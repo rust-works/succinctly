@@ -4451,7 +4451,9 @@ fn fanout_int_op<V: DocumentValue, S: EvalSemantics>(
         S::TAG == EvalTag::Yq
             && (left.is_some_and(fails)
                 || right.is_some_and(fails)
-                || alias_operand_op(*op, left, right).is_some())
+                || alias_operand_op(*op, left, right, rules.alias_after_any).is_some()
+                || (matches!(op, EmptyOperandOp::Arith(ArithOp::Mul(_)))
+                    && (left.is_some_and(|c| c.is_alias()) || right.is_some_and(|c| c.is_alias()))))
     })
 }
 
@@ -4460,18 +4462,18 @@ fn alias_operand_op<C: DocumentCursor>(
     op: EmptyOperandOp,
     left: Option<C>,
     right: Option<C>,
+    after_any: bool,
 ) -> Option<ArithOp> {
     let EmptyOperandOp::Arith(op @ (ArithOp::Add | ArithOp::Sub)) = op else {
         return None;
     };
-    let after_any = yq_alias_operands() == AliasOperands::AfterAny;
     (right?.is_alias() && left.map_or(after_any, |c| !c.is_alias())).then_some(op)
 }
 
 /// Builds the [`Flow`] that aborts a binary fanout on a `combine` error.
 #[cold]
 #[inline(never)]
-fn fanout_combine_err(optional: bool, e: EvalError) -> Flow {
+pub(super) fn fanout_combine_err(optional: bool, e: EvalError) -> Flow {
     if optional {
         Flow::Exhausted
     } else {
@@ -4504,7 +4506,7 @@ fn yq_int_fanout_push<V: DocumentValue, S: EvalSemantics>(
     debug_assert!(rules.left_major);
     let lc = super::eval::KeptNode::node(outer_int);
     let rc = super::eval::KeptNode::node(inner_int);
-    let alias_op = alias_operand_op(op, lc, rc);
+    let alias_op = alias_operand_op(op, lc, rc, rules.alias_after_any);
     if let Some(op) = alias_op {
         let tag_val = lc
             .and_then(|c| yq_cursor_int_failure(&c.value(), Some(&c)))
@@ -4519,10 +4521,24 @@ fn yq_int_fanout_push<V: DocumentValue, S: EvalSemantics>(
             return abort.stop_with_downstream(fanout_combine_err(optional, e));
         }
     }
+    let mul_alias_right = matches!(op, EmptyOperandOp::Arith(ArithOp::Mul(_)))
+        && rc.is_some_and(|c| c.is_alias())
+        && !lc.is_some_and(|c| c.is_alias());
     let passthrough = match op {
-        _ if alias_op.is_some() => None,
         EmptyOperandOp::Arith(ArithOp::Add | ArithOp::Sub) if outer_val.is_null() => rc,
         EmptyOperandOp::Arith(ArithOp::Mul(_)) if inner_val.is_null() => lc,
+        _ if mul_alias_right
+            && matches!(
+                (outer_val, inner_val),
+                (OwnedValue::Int(1), OwnedValue::Int(_))
+            )
+            && rc.is_some_and(|c| {
+                c.alias()
+                    .is_some_and(|n| crate::yaml::go_yaml_resolved_tag(n) == "!!str")
+            }) =>
+        {
+            rc
+        }
         _ => None,
     };
     if let Some(node) = passthrough {
@@ -4533,13 +4549,22 @@ fn yq_int_fanout_push<V: DocumentValue, S: EvalSemantics>(
     }
     let li = lc.and_then(|c| yq_cursor_int_failure(&c.value(), Some(&c)));
     let ri = rc.and_then(|c| yq_cursor_int_failure(&c.value(), Some(&c)));
-    let res = yq_int_binary_op(op, outer_val, inner_val, li.as_ref(), ri.as_ref());
+    let res = match (li.as_ref(), ri.as_ref(), op) {
+        (None, None, EmptyOperandOp::Arith(arith)) => {
+            arith_combine::<YqSemantics>(arith, outer_val.clone(), inner_val.clone())
+        }
+        (li, ri, _) => yq_int_binary_op(op, outer_val, inner_val, li, ri),
+    };
     #[cfg(feature = "std")]
     crate::jq::eval::alias_identity::clear_pending_loaded();
     match res {
         Ok(v) => {
             let _left = left_snap.enter_with(result_detached, result_at_root);
-            sink.push(fanout_result::<V, S>(rules, left_node, outer_val, v, false))
+            sink.push(if mul_alias_right {
+                GenericItem::Owned(v)
+            } else {
+                fanout_result::<V, S>(rules, left_node, outer_val, v, false)
+            })
         }
         Err(e) => abort.stop_with_downstream(fanout_combine_err(optional, e)),
     }
@@ -16156,18 +16181,18 @@ fn alias_operands(program: &Expr) -> AliasOperands {
     let mut reads = AliasOperands::AfterAny;
     let mut slices = false;
     let mut inspect = |e: &Expr| match e {
-        Expr::Assign { .. } | Expr::CompoundAssign { .. } => {
+        Expr::Assign { .. } | Expr::CompoundAssign { .. } | Expr::Update { .. } => {
             writes += 1;
             false
         }
-        Expr::Arithmetic {
-            op, left, right, ..
-        } => {
-            reads = reads.min(operands_of(*op, left, right));
+        Expr::As { expr, .. } => {
+            if expr_may_be_alias(expr, true, true) {
+                reads = AliasOperands::AfterNode;
+            }
             false
         }
         Expr::Array(_) | Expr::Object(_) | Expr::Compare { .. } | Expr::Alternative(..) => false,
-        Expr::As { .. } | Expr::YqAsWithOuter(_) | Expr::Var(_) | Expr::Literal(_) => false,
+        Expr::Arithmetic { .. } | Expr::YqAsWithOuter(_) | Expr::Var(_) | Expr::Literal(_) => false,
         Expr::Pipe(_) | Expr::Comma(_) | Expr::Paren(_) | Expr::And(..) | Expr::Or(..) => false,
         Expr::Not => false,
         Expr::Builtin(
@@ -16188,63 +16213,82 @@ fn alias_operands(program: &Expr) -> AliasOperands {
     let in_doubt = core.iter().any(|stage| any_subexpr(stage, &mut inspect));
     match writes {
         0 if !in_doubt && !slices => reads,
-        1.. if !in_doubt && direct_pipe_writes(core) => AliasOperands::InWrites,
-        1 if !in_doubt => AliasOperands::InTheWrite,
+        1.. if !in_doubt && reads == AliasOperands::AfterAny && direct_pipe_writes(core) => {
+            AliasOperands::InWrites
+        }
+        1 if !in_doubt && reads == AliasOperands::AfterAny => AliasOperands::InTheWrite,
         _ => AliasOperands::Read,
     }
 }
 
-/// Whether every write in `stages` is a direct top-level pipe stage with only navigation or direct
-/// writes ahead of it, so `alias_identity` tracks every rebind in lockstep with yq (#9511).
+/// Whether every write in `stages` is a direct top-level pipe stage with only navigation, `as`
+/// bindings, or direct writes ahead of it, so `alias_identity` tracks every rebind in lockstep
+/// with yq (#9511).
 fn direct_pipe_writes(stages: &[Expr]) -> bool {
-    let has_write = |expr: &Expr| {
-        any_subexpr(expr, &mut |e| {
-            matches!(e, Expr::Assign { .. } | Expr::CompoundAssign { .. })
-        })
-    };
-    let mut seen_non_nav = false;
-    for stage in stages {
-        match unwrap_paren(stage) {
-            Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. }
-                if !seen_non_nav && !has_write(path) && !has_write(value) => {}
-            s if has_write(s) => return false,
-            s if !is_navigation(s) => seen_non_nav = true,
-            _ => {}
+    fn ps(e: &Expr) -> &[Expr] {
+        match unwrap_paren(e) {
+            Expr::Pipe(s) => s,
+            e => core::slice::from_ref(e),
         }
     }
-    true
+    fn has_write(e: &Expr) -> bool {
+        any_subexpr(e, &mut |e| {
+            matches!(
+                e,
+                Expr::Assign { .. } | Expr::CompoundAssign { .. } | Expr::Update { .. }
+            )
+        })
+    }
+    fn check(stages: &[Expr], seen: &mut bool) -> bool {
+        for stage in stages {
+            match unwrap_paren(stage) {
+                Expr::Pipe(inner) if !check(inner, seen) => return false,
+                Expr::Pipe(_) => {}
+                Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. }
+                    if !*seen && !has_write(path) && !has_write(value) => {}
+                Expr::Update { path, filter }
+                    if !*seen && !has_write(path) && direct_pipe_writes(ps(filter)) => {}
+                Expr::As { expr, body, .. }
+                    if !*seen && !has_write(expr) && check(ps(body), seen) => {}
+                s if has_write(s) => return false,
+                s if !is_navigation(s) => *seen = true,
+                _ => {}
+            }
+        }
+        true
+    }
+    check(stages, &mut false)
 }
 
-/// [`alias_operands`] for one operator, whose operands the fanout sees only as items.
-///
-/// Arithmetic hands on its leftmost node, but yq's `*` may answer its right one (`(.a * .b) + .b`).
-fn operands_of(op: ArithOp, left: &Expr, right: &Expr) -> AliasOperands {
-    fn leftmost(expr: &Expr, mul: bool) -> &Expr {
-        match expr {
-            Expr::Paren(inner) => leftmost(inner, mul),
-            Expr::Arithmetic { op, left, .. } if mul || !matches!(op, ArithOp::Mul(_)) => {
-                leftmost(left, mul)
+/// Whether `expr` can yield a yq alias (`owned = false`), or a cursorless `Owned` one (`true`).
+fn expr_may_be_alias(expr: &Expr, o: bool, cur: bool) -> bool {
+    match unwrap_paren(expr) {
+        Expr::Literal(_)
+        | Expr::Array(_)
+        | Expr::Object(_)
+        | Expr::Compare { .. }
+        | Expr::And(..)
+        | Expr::Or(..)
+        | Expr::Not
+        | Expr::Builtin(
+            Builtin::Length | Builtin::Tag | Builtin::Type | Builtin::Kind | Builtin::Has(_),
+        ) => false,
+        e if o && cur && is_navigation(e) => false,
+        Expr::Comma(ps) => ps.iter().any(|p| expr_may_be_alias(p, o, cur)),
+        Expr::Alternative(l, r) => expr_may_be_alias(l, o, cur) || expr_may_be_alias(r, o, cur),
+        Expr::Pipe(s) => s.last().is_some_and(|e| expr_may_be_alias(e, false, false)),
+        Expr::Arithmetic {
+            op, left, right, ..
+        } => match op {
+            ArithOp::Div | ArithOp::Mod => false,
+            ArithOp::Mul(_) => {
+                expr_may_be_alias(left, o, cur) || expr_may_be_alias(right, false, cur)
             }
-            _ => expr,
-        }
-    }
-    let navigates = |operand: &Expr| match operand {
-        Expr::Comma(parts) => parts.iter().all(is_navigation),
-        operand => is_navigation(operand),
-    };
-    match leftmost(right, true) {
-        _ if !matches!(op, ArithOp::Add | ArithOp::Sub) => return AliasOperands::AfterAny,
-        Expr::Literal(_) | Expr::Array(_) | Expr::Object(_) => return AliasOperands::AfterAny,
-        right if !navigates(right) => return AliasOperands::Read,
-        _ => {}
-    }
-    match leftmost(left, false) {
-        Expr::Object(_) if matches!(unwrap_paren(left), Expr::Object(_)) => AliasOperands::AfterAny,
-        // `(null + .b) + .b` has an alias on the left in yq, and `{}` may answer nothing.
-        Expr::Literal(Literal::Null) | Expr::Object(_) => AliasOperands::AfterNode,
-        Expr::Literal(_) | Expr::Array(_) => AliasOperands::AfterAny,
-        left if navigates(left) => AliasOperands::AfterNode,
-        _ => AliasOperands::Read,
+            ArithOp::Add | ArithOp::Sub => {
+                expr_may_be_alias(left, false, cur) || expr_may_be_alias(right, o, cur)
+            }
+        },
+        _ => true,
     }
 }
 
@@ -32437,7 +32481,7 @@ fn eval_arithmetic_each_generic<S: EvalSemantics, V: DocumentValue>(
         left,
         right,
         optional,
-        arithmetic_fanout_rules::<S>(op),
+        arithmetic_fanout_rules::<S>(op, left, cursor.is_some()),
         |outer_val, inner_val, outer_is_left| {
             #[cfg(feature = "std")]
             if S::TAG == EvalTag::Yq {
@@ -38567,6 +38611,9 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
     #[cfg(feature = "std")]
     let need_alias_step = S::TAG == EvalTag::Yq
         && (loaded_capture.is_active() || crate::jq::eval::alias_identity::active());
+    #[cfg(feature = "std")]
+    let yq_write_first =
+        S::TAG == EvalTag::Yq && crate::jq::eval::alias_stage_may_refuse_after_write(first);
     let upstream = {
         let mut driver = forward_budget(outer_budget, |item: GenericItem<V>| -> Demand {
             #[cfg(feature = "std")]
@@ -38584,6 +38631,21 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
             };
             #[cfg(feature = "std")]
             let export_loaded = need_alias_step && loaded_alias_guard.transitioned();
+            #[cfg(feature = "std")]
+            if let Some(demand) = match &item {
+                GenericItem::Owned(o) if yq_write_first => {
+                    crate::jq::eval::stop_after_write_alias_refusal(
+                        owned_rest.as_ref().unwrap_or(&rest).stages(),
+                        o,
+                        optional,
+                        &mut downstream,
+                        &mut stopped_at,
+                    )
+                }
+                _ => None,
+            } {
+                return demand;
+            }
             let mut run = |item: GenericItem<V>, snk: &mut dyn Sink<V>| -> Flow {
                 let _alias = yq_leaves_alias.then(|| crate::jq::eval::enter_yq_alias_target(false));
                 match first_leave {
@@ -47327,11 +47389,18 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
 /// presentation, as yq's does. Out of line, so the arithmetic arm, which every level of a
 /// recursion through arithmetic passes, holds no copy of the rules of its own (ADR-0025).
 #[inline(never)]
-fn arithmetic_fanout_rules<S: EvalSemantics>(op: ArithOp) -> BinaryFanoutRules {
+fn arithmetic_fanout_rules<S: EvalSemantics>(
+    op: ArithOp,
+    left: &Expr,
+    has_cursor: bool,
+) -> BinaryFanoutRules {
     let mut rules = binary_fanout_rules::<S>(EmptyOperandOp::Arith(op));
     if S::TAG == EvalTag::Yq {
         rules.keeps_left_node = crate::jq::presentation_src::is_open();
         rules.null_left_keeps_node = !op.yq_null_left_copies_right();
+        rules.alias_after_any = matches!(op, ArithOp::Add | ArithOp::Sub)
+            && yq_alias_operands() == AliasOperands::AfterAny
+            && !expr_may_be_alias(left, true, has_cursor);
     }
     rules
 }
