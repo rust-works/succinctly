@@ -32,7 +32,7 @@ pub(crate) fn alias_operand_error(op: ArithOp, left: &OwnedValue) -> Option<Eval
 pub(crate) use write::stage_may_refuse_after_write;
 pub(super) use write::{may_check_alias, may_read_alias, read_as_yq, read_as_yq_at_target};
 #[cfg(feature = "std")]
-pub(super) use write::{refused, refused_after_write, refused_at_target};
+pub(super) use write::{refuse_at, refused, refused_after_write};
 
 #[cfg(not(feature = "std"))]
 mod write {
@@ -466,29 +466,21 @@ mod write {
         FIRST_WRITE.with(|c| c.set(prev));
         res
     }
-
     #[cold]
     #[inline(never)]
-    pub(in super::super) fn refused_after_write(s: &[Expr], doc: &OwnedValue) -> Option<EvalError> {
+    pub(super) fn refused_after_write(s: &[Expr], d: &OwnedValue) -> Option<EvalError> {
         table_tells(false)
-            .then(|| eval_pipe(s, &[], doc).err().flatten())
+            .then(|| eval_pipe(s, &[], d).err().flatten())
             .flatten()
     }
     #[cold]
     #[inline(never)]
-    pub(in super::super) fn refused_at_target(
-        first_write: bool,
-        path: &Expr,
-        doc: &OwnedValue,
-        filter: &Expr,
-    ) -> Option<EvalError> {
-        (table_tells(first_write) && may_refuse_add_sub(filter))
+    pub(super) fn refuse_at(fw: bool, p: &Expr, d: &OwnedValue, f: &Expr) -> Option<EvalError> {
+        (table_tells(fw) && may_refuse_add_sub(f))
             .then(|| {
                 let mut steps = Vec::new();
-                push_path_components(&mut steps, path);
-                with_first(first_write, || eval_expr(filter, &steps, doc))
-                    .err()
-                    .flatten()
+                push_path_components(&mut steps, p);
+                with_first(fw, || eval_expr(f, &steps, d)).err().flatten()
             })
             .flatten()
     }
@@ -555,21 +547,21 @@ mod write {
             Expr::CompoundAssign { op, path, value }
                 if matches!(op, AssignOp::Add | AssignOp::Sub) && is_single_static_path(path) =>
             {
-                let op = if *op == AssignOp::Add {
+                let a = if *op == AssignOp::Add {
                     ArithOp::Add
                 } else {
                     ArithOp::Sub
                 };
-                eval_arith(op, path, value, base, doc).and(Err(None))
+                eval_arith(a, path, value, base, doc).and(Err(None))
             }
             Expr::TrackedVar(tv) => {
                 let is_alias = match tv.yq_bind_slot.as_ref().ok_or(None)? {
                     slot if slot.is_alias_node() => true,
-                    YqBindSlot::Live(_, st) if matches!(st.link, BoundLink::Subtree(_)) => false,
-                    YqBindSlot::Live(steps, st)
-                        if FIRST_WRITE.with(core::cell::Cell::get)
-                            && matches!(st.link, BoundLink::Unknown)
-                            && pristine_non_alias_at(steps, doc) =>
+                    YqBindSlot::Live(s, st)
+                        if matches!(st.link, BoundLink::Subtree(_))
+                            || (FIRST_WRITE.with(core::cell::Cell::get)
+                                && matches!(st.link, BoundLink::Unknown)
+                                && pristine_non_alias_at(s, doc)) =>
                     {
                         false
                     }

@@ -68200,7 +68200,7 @@ fn prepare_update_node_merge_into<'e, S: EvalSemantics>(
         .map_or(Cow::Borrowed(filter_expr), |as_yq| Cow::Owned(*as_yq));
     #[cfg(feature = "std")]
     if let Some(e) = (S::TAG == EvalTag::Yq)
-        .then(|| alias_operand::refused_at_target(first_write, path, doc, &filter))
+        .then(|| alias_operand::refuse_at(first_write, path, doc, &filter))
         .flatten()
     {
         return Err(EvalEscape::Error(e));
