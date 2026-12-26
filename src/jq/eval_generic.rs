@@ -4319,22 +4319,22 @@ fn yq_cursor_json_int_error_at_depth<V: DocumentValue>(
 
 #[cold]
 #[inline(never)]
-fn yq_src_ref_json_int_error<V: DocumentValue>(
+fn yq_src_ref_json_int_error<C: DocumentCursor>(
     src: SrcRef,
     val: &OwnedValue,
-    root: &V::Cursor,
+    root: &C,
     depth: usize,
 ) -> Option<Option<String>> {
     let id = crate::jq::presentation_src::resolve(src, root.document_token())?;
     let node = root.at_node_id(id)?;
     let target = node.alias_target_cursor().unwrap_or(node);
     match (val, target.is_container()) {
-        (OwnedValue::Array(_), true) if target.value().as_array().is_some() => {
-            Some(yq_cursor_json_int_error_msg_at_depth::<V>(&node, depth))
-        }
-        (OwnedValue::Object(_), true) if target.value().as_object().is_some() => {
-            Some(yq_cursor_json_int_error_msg_at_depth::<V>(&node, depth))
-        }
+        (OwnedValue::Array(_), true) if target.value().as_array().is_some() => Some(
+            yq_cursor_json_int_error_msg_at_depth::<C::Value>(&node, depth),
+        ),
+        (OwnedValue::Object(_), true) if target.value().as_object().is_some() => Some(
+            yq_cursor_json_int_error_msg_at_depth::<C::Value>(&node, depth),
+        ),
         (scalar, false) if !matches!(scalar, OwnedValue::Array(_) | OwnedValue::Object(_)) => {
             let Some(fail) = yq_cursor_int_failure(&target.value(), Some(&target)) else {
                 return Some(None);
@@ -4358,9 +4358,9 @@ fn yq_src_ref_json_int_error<V: DocumentValue>(
 #[doc(hidden)]
 #[cold]
 #[inline(never)]
-pub fn yq_owned_json_int_error_msg<V: DocumentValue>(
+pub fn yq_owned_json_int_error_msg<C: DocumentCursor>(
     value: &OwnedValue,
-    root: &V::Cursor,
+    root: &C,
     base_depth: usize,
 ) -> Option<String> {
     if root.canonicalize_numbers()
@@ -4378,7 +4378,7 @@ pub fn yq_owned_json_int_error_msg<V: DocumentValue>(
             _ => None,
         });
         if let Some(src) = src {
-            if let Some(checked) = yq_src_ref_json_int_error::<V>(src, val, root, depth) {
+            if let Some(checked) = yq_src_ref_json_int_error::<C>(src, val, root, depth) {
                 if checked.is_some() {
                     return checked;
                 }

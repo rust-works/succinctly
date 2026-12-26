@@ -1075,13 +1075,13 @@ pub fn expr_encodes_yaml(expr: &super::Expr) -> bool {
     })
 }
 
-/// Whether `expr` contains a yq JSON encoder (`to_json`, `to_json(N)`, `tojson`, `@json`, or
-/// `format(...)`) anywhere inside it (#7141).
+/// Whether `expr` contains a yq JSON encoder (`to_json`, `to_json(N)`, `tojson`, or `@json`)
+/// anywhere inside it (#7141).
 pub fn expr_encodes_json(expr: &super::Expr) -> bool {
     super::walk::any_subexpr(expr, &mut |e| {
         matches!(
             e,
-            super::Expr::Builtin(super::Builtin::ToJson | super::Builtin::Format(_))
+            super::Expr::Builtin(super::Builtin::ToJson)
                 | super::Expr::Format(super::FormatType::Json | super::FormatType::YqJson(_))
         )
     })
