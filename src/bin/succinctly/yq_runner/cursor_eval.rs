@@ -1987,6 +1987,11 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     // ADR-0030 P2 (#5429): an element the evaluator built (`map({"k": .a})`) keeps
                     // the presentation its handles resolve to.
                     seq.drain_atomic().map(|items| {
+                        if check_json_ints {
+                            if let Some(err) = succinctly::jq::yq_elems_json_int_error(&items) {
+                                return Err(err);
+                            }
+                        }
                         reshape_presentation::sequence_of_nodes_with(items, |v| {
                             _presentation_gate
                                 .as_ref()
@@ -1997,6 +2002,9 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                             (val, tree)
                         })
                     })
+                } else if check_json_ints {
+                    succinctly::jq::yq_materialize_lazy_seq_checked(*seq, true)
+                        .map(|v| Ok(no_comments(v)))
                 } else {
                     seq.materialize_atomic::<YqSemantics>()
                         .map(|v| Ok(no_comments(v)))
@@ -2017,15 +2025,19 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     }
                 }
             }
-            // jq mode builds this; yq never does, but the DOM boundary answers it
-            // as the owned object it stands for (#4044).
+            // #4044 / #7141: jq builds `LazyObject` for container members; yq also builds one
+            // when a member holds a `!!int`/`!!float` parse failure so `-o=json` raises yq's
+            // `MarshalJSON` error and `-o=yaml` hands the value to `core_replay`.
             GenericResult::LazyObject(obj) => {
-                let object = sink.materialize(
-                    DiagStyle::Yq,
-                    obj.materialize_atomic::<YqSemantics>(),
-                    &no_location(),
-                );
-                Ok(object.map(no_comments).into_iter().collect()) // patchcov: coverage tolerate-line reason="unreachable: only jq mode builds a LazyObject; this arm is the exhaustiveness answer for the shared enum (#4044)"
+                let res = match check_json_ints
+                    .then(|| succinctly::jq::yq_lazy_object_json_int_error(&obj))
+                    .flatten()
+                {
+                    Some(err) => Err(err),
+                    None => obj.materialize_atomic::<YqSemantics>(),
+                };
+                let object = sink.materialize(DiagStyle::Yq, res, &no_location());
+                Ok(object.map(with_source_presentation).into_iter().collect())
             }
             GenericResult::None => Ok(vec![]),
             // Real yq streams nothing before a top-level error/break — a

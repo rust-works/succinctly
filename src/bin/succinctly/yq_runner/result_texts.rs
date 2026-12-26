@@ -170,6 +170,11 @@ impl<'a> ResultTexts<'a> {
                         return false; // patchcov: coverage tolerate-line reason="pure-read array elements fail materialization only on nesting/malformed errors that the fallback reports"
                     };
                     self.write_yaml_value(&value, &mut tree, flags, out)
+                } else if self.config.output_format == OutputFormat::Json {
+                    match succinctly::jq::yq_materialize_lazy_seq_checked(*seq, true) {
+                        Ok(value) => self.write_owned(&value, cursor, flags, out),
+                        Err(_) => false,
+                    }
                 } else {
                     match seq.materialize_atomic::<YqSemantics>() {
                         Ok(value) => self.write_owned(&value, cursor, flags, out),

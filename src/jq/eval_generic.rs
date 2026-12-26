@@ -3807,6 +3807,15 @@ fn yq_string_input_tag<V: DocumentValue>(
     value: &V,
     cursor: Option<V::Cursor>,
 ) -> Option<String> {
+    // #7141: `@base64`, `@uri`, and `@sh` resolve an alias to its target before checking its tag.
+    if matches!(op, YqStringOp::Base64 | YqStringOp::Uri) {
+        if let Some(target) = cursor
+            .and_then(|c| c.alias_target_cursor())
+            .filter(|t| !t.is_alias())
+        {
+            return yq_string_input_tag(op, &target.value(), Some(target));
+        }
+    }
     // The common case first. A document's plain scalar reads as text whatever it resolves to, so
     // an untagged one is accepted here only if its first byte can start none of a null, a bool, a
     // number, a date or `<<` (`~`, `t`/`f`/`n` in any case, a digit, a sign, `.`, `<`); the rest
@@ -4233,43 +4242,48 @@ fn yq_cursor_int_failure<V: DocumentValue>(v: &V, c: Option<&V::Cursor>) -> Opti
 const YQ_MARSHAL_JSON_WRAP: &str =
     "json: error calling MarshalJSON for type *yqlib.CandidateNode: ";
 
-/// Walks a YAML cursor depth-first for a `!!int` `ParseInt` failure on `to_json`/`@json`,
+/// Walks a YAML cursor depth-first for a `!!int`/`!!float` parse failure on `to_json`/`@json`,
 /// wrapping `MarshalJSON` once per node up to the root (#7141).
 #[doc(hidden)]
 #[cold]
 #[inline(never)]
 pub fn yq_cursor_json_int_error<V: DocumentValue>(
-    v: &V,
+    _v: &V,
     c: Option<&V::Cursor>,
 ) -> Option<EvalError> {
-    let c = c?;
+    yq_cursor_json_int_error_at_depth::<V>(c?, 1)
+}
+
+#[cold]
+#[inline(never)]
+fn yq_cursor_json_int_error_at_depth<V: DocumentValue>(
+    c: &V::Cursor,
+    base_depth: usize,
+) -> Option<EvalError> {
     if c.canonicalize_numbers() {
         return None;
     }
-    if !c.is_container() {
-        let fail = yq_cursor_int_failure(v, Some(c))?;
-        return Some(EvalError::decode_failure(format!(
-            "{YQ_MARSHAL_JSON_WRAP}{}",
-            fail.parse_int
-        )));
+    let root = c.alias_target_cursor().unwrap_or(*c);
+    let wrap = |depth: usize, msg: &str| {
+        EvalError::decode_failure(format!("{}{msg}", YQ_MARSHAL_JSON_WRAP.repeat(depth)))
+    };
+    if !root.is_container() {
+        let fail = yq_cursor_int_failure(&root.value(), Some(&root))?;
+        return Some(wrap(base_depth, &fail.parse_int));
     }
-    let mut stack: Vec<(usize, V::Cursor)> = alloc::vec![(1, *c)];
+    let mut stack: Vec<(usize, V::Cursor)> = alloc::vec![(base_depth, root)];
     let mut children: Vec<V::Cursor> = Vec::new();
-    while let Some((depth, node)) = stack.pop() {
+    while let Some((depth, mut node)) = stack.pop() {
         if depth > MAX_PATH_WALK_DEPTH {
             return None;
+        }
+        if let Some(target) = node.alias_target_cursor() {
+            node = target;
         }
         let nv = node.value();
         if !node.is_container() {
             if let Some(fail) = yq_cursor_int_failure(&nv, Some(&node)) {
-                let mut msg = crate::jq::eval::string_with_capacity(
-                    YQ_MARSHAL_JSON_WRAP.len() * depth + fail.parse_int.len(),
-                );
-                for _ in 0..depth {
-                    msg.push_str(YQ_MARSHAL_JSON_WRAP);
-                }
-                msg.push_str(&fail.parse_int);
-                return Some(EvalError::decode_failure(msg));
+                return Some(wrap(depth, &fail.parse_int));
             }
         } else if let Some(arr) = nv.as_array() {
             stack.extend(
@@ -4293,27 +4307,94 @@ pub fn yq_cursor_json_int_error<V: DocumentValue>(
     None
 }
 
+/// Checks drained yq `LazySeq` elements for a `!!int`/`!!float` JSON parse failure (#7141).
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn yq_elems_json_int_error<V: DocumentValue>(elems: &[LazyElem<V>]) -> Option<EvalError> {
+    elems.iter().find_map(|elem| match elem {
+        LazyElem::Cursor(c) => yq_cursor_json_int_error_at_depth::<V>(c, 2),
+        LazyElem::Owned(_) => None,
+    })
+}
+
+/// Drains and materializes a yq `LazySeq`, checking `!!int`/`!!float` JSON or sort errors (#7141).
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn yq_materialize_lazy_seq_checked<V: DocumentValue>(
+    seq: LazySeq<V>,
+    for_json: bool,
+) -> Result<OwnedValue, Control> {
+    let bits = seq.yq_map_meta();
+    let items = seq.drain_atomic()?;
+    let err = if for_json {
+        yq_elems_json_int_error(&items)
+    } else {
+        yq_scan_int_error::<V>(&mut items.iter().map(|elem| match elem {
+            LazyElem::Cursor(c) => Ok(*c),
+            LazyElem::Owned(v) => Err(crate::jq::eval::owned_yaml_type_tag(v)),
+        }))
+    };
+    if let Some(err) = err {
+        return Err(Control::Error(err));
+    }
+    let mut settled = LazySeq::from_mixed(items);
+    settled.instructions = (bits != 0).then(|| {
+        Rc::new(alloc::vec![Instruction {
+            f: Rc::new(Expr::Identity),
+            run: identity_stage::<V>,
+            yq_map_meta: bits,
+        }])
+    });
+    settled.materialize_atomic::<YqSemantics>()
+}
+
+/// Checks a yq `LazyObject`'s cursor members for a `!!int`/`!!float` JSON parse failure (#7141).
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn yq_lazy_object_json_int_error<V: DocumentValue>(obj: &LazyObject<V>) -> Option<EvalError> {
+    obj.entries.iter().find_map(|(_, elem)| match elem {
+        LazyElem::Cursor(c) => yq_cursor_json_int_error_at_depth::<V>(c, 2),
+        LazyElem::Owned(_) => None,
+    })
+}
+
 /// Checks a document array in yq `sort`/`min`/`max` for a `!!int`/`!!float` parse failure (#7141).
 #[cold]
 #[inline(never)]
 fn yq_array_int_error<V: DocumentValue>(cursors: &[V::Cursor]) -> Option<EvalError> {
+    yq_scan_int_error::<V>(&mut cursors.iter().copied().map(Ok))
+}
+
+#[cold]
+#[inline(never)]
+fn yq_scan_int_error<V: DocumentValue>(
+    items: &mut dyn Iterator<Item = Result<V::Cursor, &'static str>>,
+) -> Option<EvalError> {
     let (mut last_int, mut last_float, mut ints, mut floats) = (None, None, 0u8, 0u8);
-    for c in cursors {
-        let v = c.value();
-        if let Some(fail) = yq_cursor_int_failure(&v, Some(c)) {
-            if fail.is_float {
-                floats = floats.saturating_add(1);
-                last_float = Some(fail);
-            } else {
-                ints = ints.saturating_add(1);
-                last_int = Some(fail);
+    let mut bump = |tag: &str| match tag {
+        "!!int" => ints = ints.saturating_add(1),
+        "!!float" => floats = floats.saturating_add(1),
+        _ => {}
+    };
+    for item in items {
+        match item {
+            Ok(c) => {
+                let v = c.value();
+                if let Some(fail) = yq_cursor_int_failure(&v, Some(&c)) {
+                    bump(fail.tag());
+                    if fail.is_float {
+                        last_float = Some(fail);
+                    } else {
+                        last_int = Some(fail);
+                    }
+                } else {
+                    bump(yq_type_tag(&v, Some(c)).as_str());
+                }
             }
-        } else {
-            match yq_type_tag(&v, Some(*c)).as_str() {
-                "!!int" => ints = ints.saturating_add(1),
-                "!!float" => floats = floats.saturating_add(1),
-                _ => {}
-            }
+            Err(tag) => bump(tag),
         }
     }
     if let Some(fail) = last_int.as_ref().filter(|_| ints >= 2) {
@@ -4432,8 +4513,19 @@ fn yq_int_fanout_push<V: DocumentValue, S: EvalSemantics>(
     let lc = super::eval::KeptNode::node(outer_int);
     let rc = super::eval::KeptNode::node(inner_int);
     let alias_op = alias_operand_op(op, lc, rc);
-    if let Some(e) = alias_op.and_then(|op| alias_operand_error(op, outer_val)) {
-        return abort.stop_with_downstream(fanout_combine_err(optional, e));
+    if let Some(op) = alias_op {
+        let tag_val = lc
+            .and_then(|c| yq_cursor_int_failure(&c.value(), Some(&c)))
+            .map(|f| {
+                if f.is_float {
+                    OwnedValue::Float(0.5)
+                } else {
+                    OwnedValue::Int(0)
+                }
+            });
+        if let Some(e) = alias_operand_error(op, tag_val.as_ref().unwrap_or(outer_val)) {
+            return abort.stop_with_downstream(fanout_combine_err(optional, e));
+        }
     }
     let passthrough = match op {
         _ if alias_op.is_some() => None,
@@ -9322,6 +9414,17 @@ impl<V: DocumentValue> LazyObject<V> {
     /// node two members name is decoded once and shared, as an array's is
     /// (#3477). This is the walk the object owes whoever reads all of it.
     pub fn materialize_atomic<S: EvalSemantics>(self) -> Result<OwnedValue, EvalError> {
+        let stamps = (S::TAG == EvalTag::Yq
+            && crate::jq::presentation_src::is_open_for_constructions()
+            && self
+                .entries
+                .iter()
+                .find_map(|(_, e)| match e {
+                    LazyElem::Cursor(c) => Some(c),
+                    LazyElem::Owned(_) => None,
+                })
+                .is_some_and(stamp_construction))
+        .then(|| self.entries.iter().map(|(_, e)| stamp_elem(e)).collect());
         let node = |e: &LazyElem<V>| match e {
             LazyElem::Cursor(c) => Some((c.document_token(), c.node_id())),
             LazyElem::Owned(_) => None,
@@ -9346,9 +9449,7 @@ impl<V: DocumentValue> LazyObject<V> {
             }
             let values = to_owned_all_elems_shared::<S, V>(&elems)?;
             let pairs: Vec<(SharableString, OwnedValue)> = keys.into_iter().zip(values).collect();
-            return Ok(OwnedValue::Object(
-                FieldMap::from_unique_shared_entries(pairs).into(),
-            ));
+            return finish_lazy_object::<S>(pairs, stamps);
         }
         let mut members = vec_with_capacity(self.entries.len());
         for (key, elem) in self.entries {
@@ -9358,10 +9459,26 @@ impl<V: DocumentValue> LazyObject<V> {
             };
             members.push((key, value));
         }
-        Ok(OwnedValue::Object(
-            FieldMap::from_unique_shared_entries(members).into(),
-        ))
+        finish_lazy_object::<S>(members, stamps)
     }
+}
+
+fn finish_lazy_object<S: EvalSemantics>(
+    pairs: Vec<(SharableString, OwnedValue)>,
+    stamps: Option<Vec<Option<SrcRef>>>,
+) -> Result<OwnedValue, EvalError> {
+    let mut map: ObjectMapOf<OwnedValue> = if S::TAG == EvalTag::Yq {
+        super::eval::object_from_pairs::<S, _>(pairs)?
+    } else {
+        FieldMap::from_unique_shared_entries(pairs).into()
+    };
+    if !map.has_shadows() {
+        if let Some(refs) = stamps.filter(|r| r.len() == map.len() && r.iter().any(Option::is_some))
+        {
+            map = map.with_source(Rc::new(NodeSource::origin(0, 0).with_elems(refs.into())));
+        }
+    }
+    Ok(OwnedValue::Object(map))
 }
 
 /// The drained elements of a `LazySeq` as a cursor slice, or `None` when this
@@ -25792,11 +25909,18 @@ fn fold_lazy_index_range_stage<S: EvalSemantics, V: DocumentValue>(
 /// one of them (`.a.x`, `.a[0]`, the postfix spelling of a pipe). Any other
 /// stage takes the object as the owned value it stands for, through the arm
 /// that has always handled one.
-fn lazy_object_reads_natively(stage: &Expr) -> bool {
+fn lazy_object_reads_natively_in<S: EvalSemantics>(stage: &Expr) -> bool {
     match unwrap_paren(stage) {
-        Expr::Field(_) => true,
+        Expr::Field(name) if S::TAG == EvalTag::Jq || !name.contains(['*', '?']) => true,
         Expr::Builtin(Builtin::Length | Builtin::Keys | Builtin::KeysUnsorted) => true,
-        Expr::Pipe(stages) => stages.first().is_some_and(lazy_object_reads_natively),
+        Expr::Format(FormatType::Json | FormatType::YqJson(_)) | Expr::Builtin(Builtin::ToJson)
+            if S::TAG == EvalTag::Yq =>
+        {
+            true
+        }
+        Expr::Pipe(stages) => stages
+            .first()
+            .is_some_and(lazy_object_reads_natively_in::<S>),
         _ => false,
     }
 }
@@ -25815,7 +25939,7 @@ fn fold_lazy_object_stage<'e, S: EvalSemantics, V: DocumentValue>(
     handoff: Option<&mut Handoff<'e>>,
 ) -> GenericResult<V> {
     match unwrap_paren(expr) {
-        Expr::Field(name) => match obj
+        Expr::Field(name) if S::TAG == EvalTag::Jq || !name.contains(['*', '?']) => match obj
             .entries
             .into_iter()
             .find(|(key, _)| key.as_str() == name)
@@ -25868,10 +25992,23 @@ fn fold_lazy_object_stage<'e, S: EvalSemantics, V: DocumentValue>(
             object_chain_rest::<S, V>(answered, chain, optional, handoff)
         }
         // Any other stage reads the object as the owned value it stands for.
-        _ => match obj.materialize_atomic::<S>() {
-            Ok(owned) => hand_off_owned::<S, V>(expr, owned, optional, handoff),
-            Err(e) => GenericResult::Error(e),
-        },
+        _ => {
+            if S::TAG == EvalTag::Yq
+                && matches!(
+                    unwrap_paren(expr),
+                    Expr::Format(FormatType::Json | FormatType::YqJson(_))
+                        | Expr::Builtin(Builtin::ToJson)
+                )
+            {
+                if let Some(err) = yq_lazy_object_json_int_error(&obj) {
+                    return GenericResult::Error(err);
+                }
+            }
+            match obj.materialize_atomic::<S>() {
+                Ok(owned) => hand_off_owned::<S, V>(expr, owned, optional, handoff),
+                Err(e) => GenericResult::Error(e),
+            }
+        }
     }
 }
 
@@ -26386,6 +26523,22 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
                 Err(Control::Error(e)) => GenericResult::Error(e),
                 Err(Control::Break(label)) => GenericResult::Break(label),
                 Err(Control::Halt(code)) => GenericResult::Halt(code),
+            }
+        }
+
+        // #7141: keep cursor `!!int`/`!!float` parse failures on constructed arrays for JSON
+        // encoding and `sort`/`min`/`max` before `materialize_atomic` drops YAML tags.
+        Expr::Format(FormatType::Json | FormatType::YqJson(_))
+        | Expr::Builtin(Builtin::ToJson | Builtin::Sort | Builtin::Min | Builtin::Max)
+            if S::TAG == EvalTag::Yq =>
+        {
+            let for_json = matches!(
+                unwrap_paren(expr),
+                Expr::Format(_) | Expr::Builtin(Builtin::ToJson)
+            );
+            match yq_materialize_lazy_seq_checked(*seq, for_json) {
+                Ok(owned) => hand_off_owned::<S, V>(expr, owned, optional, handoff),
+                Err(control) => GenericResult::from_control(control),
             }
         }
 
@@ -32985,7 +33138,7 @@ fn continue_pipe_element_generic<S: EvalSemantics, V: DocumentValue>(
             if rest
                 .stages()
                 .first()
-                .is_some_and(lazy_object_reads_natively)
+                .is_some_and(lazy_object_reads_natively_in::<S>)
             {
                 return fold_pipe_stages_sink::<S, V>(
                     GenericResult::LazyObject(obj),
@@ -63462,6 +63615,11 @@ fn object_construction_generic<S: EvalSemantics, V: DocumentValue>(
     if let Some(object) = lazy_object_generic::<S, V>(entries, &value, optional, cursor) {
         return object;
     }
+    if S::TAG == EvalTag::Yq && route == super::eval::ObjectRoute::Fanout {
+        if let Some(object) = yq_lazy_object_generic::<V>(entries, &value, optional, cursor) {
+            return object;
+        }
+    }
     if route == super::eval::ObjectRoute::Fanout {
         if let Some(object) = single_object_jq_generic::<S, V>(entries, &value, optional, cursor) {
             return object;
@@ -63545,6 +63703,11 @@ fn object_construction_sink_generic<S: EvalSemantics, V: DocumentValue>(
     }
     if let Some(object) = lazy_object_generic::<S, V>(entries, &value, optional, cursor) {
         return drain_result_generic::<V>(object, sink);
+    }
+    if S::TAG == EvalTag::Yq && route == super::eval::ObjectRoute::Fanout {
+        if let Some(object) = yq_lazy_object_generic::<V>(entries, &value, optional, cursor) {
+            return drain_result_generic::<V>(object, sink);
+        }
     }
     if route == super::eval::ObjectRoute::Fanout {
         if let Some(flow) =
@@ -64091,6 +64254,70 @@ fn object_value_names_one_node(expr: &Expr) -> bool {
         Expr::Pipe(stages) => stages.iter().all(object_value_names_one_node),
         _ => false,
     }
+}
+
+/// Evaluates a pure literal-keyed yq object once, returning [`GenericResult::LazyObject`] when a
+/// scalar/scalar-alias member holds a #7141 failure and materializing directly otherwise (#7141).
+#[inline(never)]
+fn yq_lazy_object_generic<V: DocumentValue>(
+    entries: &[ObjectEntry],
+    value: &V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+) -> Option<GenericResult<V>> {
+    if cursor.map_or(true, |c| c.canonicalize_numbers())
+        || entries.is_empty()
+        || !entries.iter().all(|e| {
+            literal_object_key(e).is_some()
+                && (matches!(e.value, Expr::Literal(_)) || object_value_names_one_node(&e.value))
+        })
+    {
+        return None;
+    }
+    let bad_scalar = |c: &V::Cursor| {
+        let t = c.alias_target_cursor().unwrap_or(*c);
+        !t.is_container() && yq_has_cursor_int_failure(&t.value(), &t)
+    };
+    let is_cont = |e: &LazyElem<V>| matches!(e, LazyElem::Cursor(c) if c.alias_target_cursor().unwrap_or(*c).is_container());
+    let mut members: Vec<(SharableString, LazyElem<V>)> = vec_with_capacity(entries.len());
+    let (mut holds_bad_int, mut has_dup) = (false, false);
+    for entry in entries {
+        let name = literal_object_key(entry)?;
+        let elem =
+            match eval_single::<YqSemantics, V>(&entry.value, value.clone(), optional, cursor) {
+                GenericResult::OneCursor(c) => {
+                    holds_bad_int = holds_bad_int || bad_scalar(&c);
+                    LazyElem::Cursor(c)
+                }
+                GenericResult::Owned(o) => LazyElem::Owned(o),
+                _ => return None,
+            };
+        if let Some(slot) = members.iter_mut().find(|(k, _)| k.as_str() == name) {
+            if is_cont(&slot.1) && is_cont(&elem) {
+                return None;
+            }
+            slot.1 = elem;
+            has_dup = true;
+        } else {
+            members.push((SharableString::from(name), elem));
+        }
+    }
+    if has_dup {
+        holds_bad_int = members
+            .iter()
+            .any(|(_, e)| matches!(e, LazyElem::Cursor(c) if bad_scalar(c)));
+    }
+    let obj = LazyObject { entries: members };
+    if holds_bad_int {
+        return Some(GenericResult::LazyObject(Box::new(obj)));
+    }
+    if has_dup {
+        return None;
+    }
+    // STYLE-0012: on decode failure, decline to `build_object_entries_stamped`.
+    obj.materialize_atomic::<YqSemantics>()
+        .ok()
+        .map(GenericResult::Owned)
 }
 
 /// An object construction over document nodes, in jq mode (#4044): `{a:
