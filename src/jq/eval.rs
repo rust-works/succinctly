@@ -80027,7 +80027,7 @@ fn contains_del(stage: &Expr) -> bool {
 /// Whether `expr`, read as the right side of a write, leaves every node it reads as it was
 /// (#9000): it holds no write, and no call that might hold one. What such a right side puts at a
 /// path is a new node there, not an edit of the one that stood at it.
-fn edits_no_node(expr: &Expr) -> bool {
+pub(crate) fn edits_no_node(expr: &Expr) -> bool {
     !any_subexpr(expr, &mut |e| {
         is_assignment_expr(e)
             || matches!(
