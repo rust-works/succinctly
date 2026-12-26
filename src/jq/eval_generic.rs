@@ -16341,7 +16341,8 @@ fn expr_may_be_alias(expr: &Expr, o: bool, cur: bool) -> bool {
         } => match op {
             ArithOp::Div | ArithOp::Mod => false,
             ArithOp::Mul(_) => {
-                expr_may_be_alias(left, o, cur) || expr_may_be_alias(right, false, cur)
+                let lo = o && !matches!(unwrap_paren(right), Expr::Literal(Literal::Null));
+                expr_may_be_alias(left, lo, cur) || expr_may_be_alias(right, false, cur)
             }
             ArithOp::Add | ArithOp::Sub => {
                 expr_may_be_alias(left, false, cur) || expr_may_be_alias(right, o, cur)
