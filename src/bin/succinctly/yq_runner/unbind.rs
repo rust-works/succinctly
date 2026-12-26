@@ -1654,9 +1654,7 @@ impl<'e> UnbindState<'_, 'e> {
         path_expr: &'e Expr,
         value_expr: &'e Expr,
     ) -> Option<()> {
-        if static_nav_targets(path_expr, true).is_none() {
-            return None;
-        }
+        static_nav_targets(path_expr, true)?;
         let (mut resolved_path, mut target_meta_paths) = self.resolve_target_path(path_expr)?;
         if target_meta_paths.is_empty() {
             return Some(());
