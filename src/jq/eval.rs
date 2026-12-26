@@ -2560,15 +2560,21 @@ pub(crate) mod yq_empty_reemit {
     }
 
     #[must_use]
-    pub(crate) struct Isolate(bool);
+    pub(crate) struct Isolate(bool, bool);
+
+    impl Isolate {
+        pub(crate) fn preserve(&mut self) {
+            self.1 = true;
+        }
+    }
 
     pub(crate) fn isolate() -> Isolate {
-        Isolate(LATCHED.with(|c| c.replace(false)))
+        Isolate(LATCHED.with(|c| c.replace(false)), false)
     }
 
     impl Drop for Isolate {
         fn drop(&mut self) {
-            LATCHED.with(|c| c.set(self.0));
+            LATCHED.with(|c| c.set(self.0 || (self.1 && c.get())));
         }
     }
 }
@@ -2594,6 +2600,10 @@ pub(crate) mod yq_empty_reemit {
     }
 
     pub(crate) struct Isolate;
+
+    impl Isolate {
+        pub(crate) fn preserve(&mut self) {}
+    }
 
     pub(crate) fn isolate() -> Isolate {
         Isolate
@@ -71456,7 +71466,7 @@ fn collect_rhs_outputs<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // builtins already read `0`/`""` from an assignment's right side on the
     // cursor route too, so nothing regresses either way; see
     // `docs/compliance/yq/limitations.md`.)
-    let _isolate_reemit = yq_empty_reemit::isolate();
+    let mut isolate_reemit = yq_empty_reemit::isolate();
     let evaluated = match vivified {
         Some(doc) => eval_owned_input::<W, S>(value_expr, doc, optional, Reentry::REBUILT),
         None => eval_single::<W, S>(value_expr, input.clone(), optional),
@@ -71493,6 +71503,12 @@ fn collect_rhs_outputs<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 eval_owned_input::<W, S>(&reemit, &OwnedValue::Null, optional, Reentry::REBUILT)
                     .materialize_cursor();
         }
+    }
+    if matches!(
+        evaluated,
+        QueryResult::Error(_) | QueryResult::Partial(_, Control::Error(_))
+    ) {
+        isolate_reemit.preserve();
     }
     match evaluated {
         QueryResult::One(v) => match to_owned::<S, _>(&v) {
@@ -83679,6 +83695,8 @@ impl PlacedFilter<'_> {
                 .settle(tail_head)
                 .filter(super::eval_generic::path_context_at_resolvable_past_writes)?;
             let (positioned, path) = step.resolve(&written).ok()?;
+            let positioned =
+                reroot_positioned_filter::<YqSemantics>(positioned, &step.value, Reentry::REBUILT);
             let _scope = yq_rhs_reemit::enter_positioned(&positioned, &written);
             let flow = super::eval_generic::with_absolute_path_base(path, || {
                 eval_each_owned::<YqSemantics>(
