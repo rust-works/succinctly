@@ -21,7 +21,6 @@ const MS: &str = "a: &a {zz: 1}\nb: &b [*a]\nm: {<<: *b}\n";
 const ML: &str = "a: &a {zz: [1]}\nb: &b [*a]\nm: {<<: *b}\n";
 const EB: &str = "Error: b";
 const EX: &str = "Error: x";
-const ES: &str = "Error: s";
 const IDX: &str = "Cannot index array with string";
 const T: bool = true;
 const F: bool = false;
@@ -33,6 +32,7 @@ const EA_OK: &[(&str, &str, &str)] = &[
     (BS, "((.zz[] | select(. == 1)) = $R) as $x | $x", BS),
     (B2, r#"[(.zz[] | select(tag == "!!int")) = $R] | .[0]"#, B2),
     (B2, "[(.zz | .. | select(. == 1)) = $E] | .[0]", B2),
+    (B2, "[(.zz | select(true)) = $E]", "- b: 2\n"),
     (B2, "[(.zz[] | select(. == 1)) |= $R] | .[0]", B2),
     (B2Z, "[(.zz[] | select(. == 1)) = $R] | .[0]", B2Z),
     (BS, r#"(.zz[] | select(tag == "!!int")) = $R"#, ZE),
@@ -68,7 +68,7 @@ const ERR_ROWS: &[(bool, &str, &str, &str)] = &[
     (T, HEA, r#"(.zz[] | select(tag == "!!int")) = $R"#, EB),
     (T, HZ1, "(.zz | .. | select(. == 1)) = $R", EB),
     (T, "r: [1]\n", "[(.r.x[] | select(. == 1)) = $E]", IDX),
-    (T, B2, r#"[(.zz | select(true) | error("s")) = 5]"#, ES),
+    (T, B2, "[((.zz | select(false)) // .b) = $E]", EX),
     (T, HD2, "(.zz | .. | select(. == 1)) = $E", EX),
     (T, ML, "[(.m.zz[] | select(. == 1)) = $R] | .[0]", EB),
     (F, ML, "((.m.zz[] | select(. == 1)) = $R) as $v | $v", EB),
