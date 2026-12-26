@@ -8570,6 +8570,8 @@ impl<V: DocumentValue> LazySeq<V> {
     /// Mode-less, as `Iterator::next` has to be: each stage carries its
     /// mode's evaluation in `Instruction::run`.
     fn fold_one(&self, elem: LazyElem<V>) -> Result<Vec<LazyElem<V>>, Control> {
+        #[cfg(feature = "std")]
+        let _no_mul = crate::jq::eval::alias_identity::suspend_mul_read();
         let mut items = vec![elem];
         for instr in self.instructions.iter().flat_map(|rc| rc.iter()) {
             let mut next_items = vec_with_capacity(items.len());
@@ -32269,6 +32271,26 @@ fn eval_compare_each_generic<S: EvalSemantics, V: DocumentValue>(
     )
 }
 
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn prepare_mul_read_cursor<C: DocumentCursor>(
+    flags: super::expr::MergeFlags,
+    left: &Expr,
+    right: &Expr,
+    cursor: Option<&C>,
+) -> Option<Box<crate::jq::eval::alias_identity::MulRead>> {
+    let c = cursor?;
+    if core::iter::successors(C::document_parent(c), C::document_parent).count()
+        != crate::jq::eval::alias_identity::table_root_depth()
+    {
+        return None;
+    }
+    // STYLE-0012: decode failure falls through to normal fanout which reports/suppresses it.
+    let doc = to_owned_cursor::<YqSemantics, _>(c).ok()?;
+    crate::jq::eval::alias_identity::prepare_mul_read(flags, left, right, doc)
+}
+
 #[cfg_attr(debug_assertions, inline(never))]
 fn eval_arithmetic_each_generic<S: EvalSemantics, V: DocumentValue>(
     op: ArithOp,
@@ -32304,6 +32326,16 @@ fn eval_arithmetic_each_generic<S: EvalSemantics, V: DocumentValue>(
             } else {
                 (inner_val, outer_val.clone())
             };
+            #[cfg(feature = "std")]
+            if let ArithOp::Mul(flags) = op {
+                if S::TAG == EvalTag::Yq
+                    && crate::jq::eval::alias_identity::has_merge_nodes(flags.only_existing)
+                {
+                    if let Some(mr) = prepare_mul_read_cursor(flags, left, right, cursor.as_ref()) {
+                        return mr.combine(left_val, right_val);
+                    }
+                }
+            }
             arith_combine::<S>(op, left_val, right_val)
         },
         sink,
@@ -74179,6 +74211,8 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
             // `with_entries(select(false) | error("x"))` raises `x`. `map(f)` would run it once
             // over the whole list.
             if S::TAG == EvalTag::Yq && yq_pipe_may_reemit(f) {
+                #[cfg(feature = "std")]
+                let _no_mul = crate::jq::eval::alias_identity::suspend_mul_read();
                 let OwnedValue::Array(listed) = &entries else {
                     return GenericResult::None; // patchcov: coverage tolerate-line reason="unreachable: `to_entries` of an object is an array"
                 };
@@ -81996,6 +82030,8 @@ fn eval_map_family_positioned<S: EvalSemantics, V: DocumentValue>(
     sink: &mut dyn FnMut(OwnedValue) -> Demand,
 ) -> Option<Flow> {
     let members = map_family_members(family, container, typed_keys)?;
+    #[cfg(feature = "std")]
+    let _no_mul = (S::TAG == EvalTag::Yq).then(crate::jq::eval::alias_identity::suspend_mul_read);
     // `with_entries`'s member is an entry of the array `to_entries` built,
     // which stands where the container stood (`to_entries` keeps); the
     // other two families run over the container's own members.
