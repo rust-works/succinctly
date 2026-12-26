@@ -648,7 +648,7 @@ mod write {
 
     /// Whether `steps` in an untouched doc reaches a plain non-alias with no shadows or merges.
     fn pristine_non_alias_at(steps: &[YqBindStep], doc: &OwnedValue) -> bool {
-        let mut exprs = Vec::with_capacity(steps.len());
+        let mut exprs = Vec::new();
         for s in steps {
             exprs.push(match s {
                 YqBindStep::Field(k) => Expr::Field(k.clone()),
