@@ -3553,9 +3553,17 @@ fn trace_map_seq(
             }
             items.is_empty()
         }
-        OwnedValue::Object(fields) if is_map && select.is_none() && !fields.is_empty() => {
-            for (key, item) in fields {
-                let (v, t) = eval_item(item, tree.field(key).clone())?;
+        OwnedValue::Object(fields) if is_map && !fields.is_empty() => {
+            for (i, (key, item)) in fields.iter().enumerate() {
+                let (v, t) = match &select {
+                    Some((cond, _)) if !evaluated(cond, item)?.is_truthy() => {
+                        first_dropped |= i == 0;
+                        continue;
+                    }
+                    Some((_, Some(tail))) => next(tail, &(item.clone(), tree.field(key).clone()))?,
+                    Some((_, None)) => (item.clone(), tree.field(key).clone()),
+                    None => eval_item(item, tree.field(key).clone())?,
+                };
                 values.push(v);
                 trees.push(t);
             }
