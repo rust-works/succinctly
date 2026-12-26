@@ -6,7 +6,7 @@
 //! none, so [`refused`] asks the alias table instead, before the right side runs.
 //!
 //! For the same reason [`read_as_yq`] puts yq's answer in place of a slice, `length`, `tag`, `type`,
-//! `kind`, or literal-key `has` of an alias there (#8519).
+//! `kind`, or `has` of an alias there (#8519).
 
 use super::{yq_operand_tag, ArithOp, EvalError, OwnedValue};
 use alloc::format;
@@ -29,7 +29,23 @@ pub(crate) fn alias_operand_error(op: ArithOp, left: &OwnedValue) -> Option<Eval
 }
 
 #[cfg(feature = "std")]
-pub(super) use write::{read_as_yq, refused};
+pub(super) use write::refused;
+pub(super) use write::{may_read_alias, read_as_yq, read_as_yq_at_target};
+
+#[cfg(not(feature = "std"))]
+mod write {
+    use super::super::{Expr as E, OwnedValue as V};
+    type Opt = Option<alloc::boxed::Box<E>>;
+    pub(in super::super) const fn read_as_yq(_: bool, _: Option<&V>, _: &E) -> Opt {
+        None
+    }
+    pub(in super::super) const fn read_as_yq_at_target(_: &E, _: &V, _: &E) -> Opt {
+        None
+    }
+    pub(in super::super) const fn may_read_alias(_: &E) -> bool {
+        false
+    }
+}
 
 #[cfg(feature = "std")]
 mod write {
@@ -38,10 +54,10 @@ mod write {
         shows_what_yq_reads,
     };
     use super::super::{
-        arith_combine, input_free_operand, literal_to_owned, push_path_components, unwrap_paren,
-        unwrap_path_component, yq_empty_left_skips_right, yq_together_rhs, yq_write_rhs, ArithOp,
-        ArrayVec, Builtin, EmptyOperandOp, EvalError, Expr, Literal, ObjectKey, ObjectMap,
-        OwnedValue, YqAssignTargets, YqSemantics,
+        arith_combine, edits_no_node, input_free_operand, literal_to_owned, push_path_components,
+        unwrap_paren, unwrap_path_component, yq_empty_left_skips_right, yq_together_rhs,
+        yq_write_rhs, ArithOp, ArrayVec, Builtin, CompareOp, EmptyOperandOp, EvalError, Expr,
+        Literal, ObjectKey, ObjectMap, OwnedValue, YqAssignTargets, YqSemantics,
     };
     use super::alias_operand_error;
     use crate::jq::eval_generic::{yq_alias_operands, AliasOperands};
@@ -68,75 +84,96 @@ mod write {
 
     /// A read of an alias node whose answer yq takes from the alias node itself rather than its
     /// anchor's value (#8519).
-    enum AliasRead {
+    enum AliasRead<'a> {
         Slice,
         Length,
         TagOrType,
         Kind,
-        Has,
+        Has(&'a Expr),
     }
 
-    impl AliasRead {
-        fn into_expr(self) -> Expr {
+    impl AliasRead<'_> {
+        fn into_expr(self, at: &[Expr], doc: &OwnedValue) -> Expr {
             match self {
                 Self::Slice => Expr::Array(Box::new(Expr::Builtin(Builtin::Empty))),
                 Self::Length => Expr::Literal(Literal::Int(0)),
                 Self::TagOrType => Expr::Literal(Literal::String("".into())),
                 Self::Kind => Expr::Literal(Literal::String("alias".into())),
-                Self::Has => Expr::Literal(Literal::Bool(false)),
+                Self::Has(arg) if matches!(unwrap_paren(arg), Expr::Literal(_)) => {
+                    Expr::Literal(Literal::Bool(false))
+                }
+                Self::Has(arg) => {
+                    let arg = with_alias_reads(arg, at, doc).unwrap_or_else(|| arg.clone());
+                    Expr::pipe(vec![
+                        Expr::Array(Box::new(arg)),
+                        Expr::Literal(Literal::Bool(false)),
+                    ])
+                }
             }
         }
     }
 
-    fn alias_read_of(expr: &Expr) -> Option<AliasRead> {
+    fn alias_read_of(expr: &Expr) -> Option<AliasRead<'_>> {
         match expr {
             Expr::Slice { .. } => Some(AliasRead::Slice),
             Expr::Builtin(Builtin::Length) => Some(AliasRead::Length),
             Expr::Builtin(Builtin::Tag | Builtin::Type) => Some(AliasRead::TagOrType),
             Expr::Builtin(Builtin::Kind) => Some(AliasRead::Kind),
-            Expr::Builtin(Builtin::Has(arg)) if matches!(unwrap_paren(arg), Expr::Literal(_)) => {
-                Some(AliasRead::Has)
-            }
+            Expr::Builtin(Builtin::Has(arg)) => Some(AliasRead::Has(arg)),
             _ => None,
         }
     }
 
-    /// The right side of a yq write with each slice, `length`, `tag`, `type`, `kind`, and
-    /// literal-key `has` of an alias node as yq answers it.
-    ///
-    /// Those are `[]`, `0`, `""`, `"alias"`, and `false`, since the alias node itself has no
-    /// members (#8519). `None` where the right side has no such read.
+    /// Whether `expr` holds a slice, `length`, `tag`, `type`, `kind`, or `has` (#8519).
+    #[cold]
+    #[inline(never)]
+    pub(in super::super) fn may_read_alias(expr: &Expr) -> bool {
+        any_subexpr(expr, &mut |e| alias_read_of(e).is_some())
+    }
+
+    /// Rewrite alias-node reads (`slice`, `length`, `tag`, `type`, `kind`, `has`) on a write RHS (#8519).
     #[cold]
     #[inline(never)]
     pub(in super::super) fn read_as_yq(
         first_write: bool,
-        targets: Option<&YqAssignTargets>,
+        doc: Option<&OwnedValue>,
         value: &Expr,
     ) -> Option<Box<Expr>> {
-        let may_read_one =
-            table_tells(first_write) && any_subexpr(value, &mut |e| alias_read_of(e).is_some());
-        if !may_read_one {
+        (table_tells(first_write) && may_read_alias(value))
+            .then(|| with_alias_reads(value, &[], doc?).map(Box::new))
+            .flatten()
+    }
+
+    /// Like [`read_as_yq`], for an update body (`|=`, `with`) running at `path` (#8519).
+    #[cold]
+    #[inline(never)]
+    pub(in super::super) fn read_as_yq_at_target(
+        path: &Expr,
+        doc: &OwnedValue,
+        filter: &Expr,
+    ) -> Option<Box<Expr>> {
+        if !shows_what_yq_reads()
+            || yq_together_rhs::from_several_documents()
+            || !may_read_alias(filter)
+        {
             return None;
         }
-        let targets = targets?;
-        let doc = &targets.doc;
-        let read = with_alias_reads(value, &[], doc)?;
-        // yq reads the right side again for each target, where an earlier one may have replaced the
-        // alias (`(.b, .c) = (.b | length)`). A scalar that is no alias holds none.
-        let stays = |path: &Expr| {
-            find_at(path, doc, &mut |at, node| {
-                let holds_none = !matches!(node, OwnedValue::Array(_) | OwnedValue::Object(_));
-                Some(holds_none && !is_live_alias_at(doc, at))
-            }) == Some(true)
-        };
-        (targets.paths.len() == 1 || targets.paths.iter().all(stays)).then(|| Box::new(read))
+        let mut steps = Vec::new();
+        push_path_components(&mut steps, path);
+        with_alias_reads(filter, &steps, doc).map(Box::new)
+    }
+
+    fn is_single_static_path(expr: &Expr) -> bool {
+        match unwrap_path_component(expr).0 {
+            Expr::Identity | Expr::Index { key: None, .. } => true,
+            Expr::Field(name) => !name.contains(['*', '?']),
+            Expr::Pipe(stages) => !stages.is_empty() && stages.iter().all(is_single_static_path),
+            _ => false,
+        }
     }
 
     /// `expr`, which runs on the node at `at`, with the reads [`read_as_yq`] replaces, or `None`
     /// where it has none.
-    ///
-    /// Does not descend into `Builtin::Has(_)`'s argument so `has(error("boom"))` and
-    /// `has(.b | length)` are left untouched.
     fn with_alias_reads(expr: &Expr, at: &[Expr], doc: &OwnedValue) -> Option<Expr> {
         if let Some(read) = alias_read_of(expr) {
             let mut alias = false;
@@ -144,12 +181,38 @@ mod write {
                 alias = is_live_alias_at(doc, at);
                 false
             });
-            return alias.then(|| read.into_expr());
+            return if alias {
+                Some(read.into_expr(at, doc))
+            } else if let AliasRead::Has(arg) = read {
+                with_alias_reads(arg, at, doc).map(|a| Expr::Builtin(Builtin::Has(Box::new(a))))
+            } else {
+                None
+            };
         }
         match expr {
             Expr::Pipe(stages) => stages_with_alias_reads(stages, at, doc),
-            // Each part runs on the same node.
+            Expr::Assign { path, value } if is_single_static_path(path) => Some(Expr::Assign {
+                path: path.clone(),
+                value: Box::new(with_alias_reads(value, at, doc)?),
+            }),
+            Expr::CompoundAssign { op, path, value } if is_single_static_path(path) => {
+                Some(Expr::CompoundAssign {
+                    op: *op,
+                    path: path.clone(),
+                    value: Box::new(with_alias_reads(value, at, doc)?),
+                })
+            }
+            Expr::Update { path, filter } if is_single_static_path(path) => {
+                let mut steps = at.to_vec();
+                push_path_components(&mut steps, path);
+                Some(Expr::Update {
+                    path: path.clone(),
+                    filter: Box::new(with_alias_reads(filter, &steps, doc)?),
+                })
+            }
+            // Each part runs on the same node; multi-child forms require no mutating subexpr.
             Expr::Paren(_)
+            | Expr::Optional(_)
             | Expr::Array(_)
             | Expr::Object(_)
             | Expr::Comma(_)
@@ -157,7 +220,10 @@ mod write {
             | Expr::Compare { .. }
             | Expr::And(..)
             | Expr::Or(..)
-            | Expr::Alternative(..) => {
+            | Expr::Alternative(..)
+            | Expr::Builtin(Builtin::Select(_))
+                if matches!(expr, Expr::Paren(_) | Expr::Optional(_)) || edits_no_node(expr) =>
+            {
                 let mut replaced = false;
                 let read = map_subexprs(expr, &mut |part| {
                     let read = with_alias_reads(part, at, doc);
@@ -178,8 +244,33 @@ mod write {
         while let Some(stage) = rest.pop() {
             if let Expr::Pipe(inner) = unwrap_paren(stage) {
                 rest.extend(inner.iter().rev());
+            } else if matches!(unwrap_paren(stage), Expr::Identity) {
+                continue;
             } else if is_static_nav_stage(stage) {
                 push_path_components(&mut steps, stage);
+            } else if let Expr::Builtin(Builtin::Select(c)) = unwrap_paren(stage) {
+                let cond = with_alias_reads(c, &steps, doc);
+                let tail: Vec<Expr> = rest.into_iter().rev().cloned().collect();
+                let tail_read = stages_with_alias_reads(&tail, &steps, doc);
+                if cond.is_none() && tail_read.is_none() {
+                    return None;
+                }
+                let mut out = steps.split_off(at.len());
+                let c = cond.unwrap_or_else(|| (**c).clone());
+                if let Some(t) = tail_read {
+                    out.push(Expr::If {
+                        cond: Box::new(c),
+                        then_branch: Box::new(t),
+                        else_branch: Box::new(empty_select_tail(&tail)),
+                    });
+                } else {
+                    out.push(Expr::Builtin(Builtin::Select(Box::new(c))));
+                    out.extend(tail);
+                }
+                return Some(Expr::pipe(out));
+            } else if matches!(unwrap_paren(stage), Expr::Iterate) {
+                let tail: Vec<Expr> = rest.into_iter().rev().cloned().collect();
+                return iterate_with_alias_reads(&steps, at.len(), &tail, doc);
             } else {
                 let read = with_alias_reads(stage, &steps, doc)?;
                 // The steps name one node, so a stage that no longer reads it runs once without them.
@@ -194,6 +285,93 @@ mod write {
             }
         }
         None
+    }
+
+    fn empty_select_tail(tail: &[Expr]) -> Expr {
+        let mut fb = vec![Expr::Builtin(Builtin::Select(Box::new(Expr::Literal(
+            Literal::Bool(false),
+        ))))];
+        fb.extend_from_slice(tail);
+        Expr::pipe(fb)
+    }
+
+    fn iterate_with_alias_reads(
+        steps: &[Expr],
+        base_len: usize,
+        tail: &[Expr],
+        doc: &OwnedValue,
+    ) -> Option<Expr> {
+        if tail.is_empty() {
+            return None;
+        }
+        let mut children: Option<Vec<Expr>> = None;
+        walk_nodes(doc, &mut Vec::new(), steps, doc, &mut |at, node| {
+            children = match node {
+                OwnedValue::Object(map)
+                    if !map.has_shadows()
+                        && !has_merge_at(doc, at)
+                        && !map.keys().any(|k| k.contains(['*', '?'])) =>
+                {
+                    Some(map.keys().map(|k| Expr::Field(k.into())).collect())
+                }
+                OwnedValue::Array(items) => (0..items.len())
+                    .map(|i| i64::try_from(i).ok().map(Expr::index))
+                    .collect(),
+                _ => None,
+            };
+            false
+        });
+        let sel = match tail {
+            [f, r @ ..] if !r.is_empty() => match unwrap_paren(f) {
+                Expr::Builtin(Builtin::Select(c)) => Some((&**c, r)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let mut branches = Vec::new();
+        let (mut cs, mut any) = (steps.to_vec(), false);
+        for child in children? {
+            cs.push(child.clone());
+            let read = match sel {
+                Some((cond, rest)) => {
+                    let c = with_alias_reads(cond, &cs, doc);
+                    let r = stages_with_alias_reads(rest, &cs, doc);
+                    any |= c.is_some() || r.is_some();
+                    Some(Expr::If {
+                        cond: Box::new(c.unwrap_or_else(|| cond.clone())),
+                        then_branch: Box::new(r.unwrap_or_else(|| Expr::pipe(rest.to_vec()))),
+                        else_branch: Box::new(Expr::Builtin(Builtin::Empty)),
+                    })
+                }
+                None => stages_with_alias_reads(tail, &cs, doc).inspect(|_| any = true),
+            };
+            cs.pop();
+            branches.push(match read {
+                Some(r) if input_free_operand(&r) => r,
+                read => {
+                    let mut out = steps[base_len..].to_vec();
+                    out.push(child);
+                    out.extend(read.map_or_else(|| tail.to_vec(), |r| vec![r]));
+                    Expr::pipe(out)
+                }
+            });
+        }
+        let comma = any.then_some(Expr::Comma(branches))?;
+        let Some((_, rest)) = sel else {
+            return Some(comma);
+        };
+        Some(Expr::pipe(vec![
+            Expr::Array(Box::new(comma)),
+            Expr::If {
+                cond: Box::new(Expr::Compare {
+                    op: CompareOp::Gt,
+                    left: Box::new(Expr::Builtin(Builtin::Length)),
+                    right: Box::new(Expr::Literal(Literal::Int(0))),
+                }),
+                then_branch: Box::new(Expr::Iterate),
+                else_branch: Box::new(empty_select_tail(rest)),
+            },
+        ]))
     }
 
     /// yq's refusal of an alias node in a yq write: the right side itself, for the `op` of an `op=`,
@@ -335,10 +513,14 @@ mod write {
                         }
                     };
                     let ok = walk_nodes(doc, &mut Vec::new(), &steps, doc, &mut run);
-                    return err.map_or_else(
-                        || (ok.is_some() && rest.is_empty()).then_some(out).ok_or(None),
-                        Err,
-                    );
+                    return match (err, ok, rest.as_slice()) {
+                        (Some(e), _, _) => Err(e),
+                        (_, Some(()), []) => Ok(out),
+                        (_, Some(()), [Expr::Literal(l)]) => {
+                            Ok(vec![(literal_to_owned(l), false); out.len()])
+                        }
+                        _ => Err(None),
+                    };
                 }
             }
         }

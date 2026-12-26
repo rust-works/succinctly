@@ -10229,7 +10229,7 @@ pub mod alias_identity {
                     // A pipe that ends in a construction, or that only walks into a closed literal
                     // (`{"x": {..}} | .x`), builds its node; any other is read as one path.
                     [first, rest @ ..]
-                        if rest.last().is_some_and(|stage| builds(stage, doc, slots))
+                        if pipe_builds(&flat, doc, slots)
                             || (is_closed_literal(first)
                                 && rest.iter().all(|stage| {
                                     matches!(
@@ -10250,15 +10250,40 @@ pub mod alias_identity {
             Expr::Literal(_)
             | Expr::Object(_)
             | Expr::Array(_)
+            | Expr::Slice { .. }
             | Expr::StringInterpolation(_)
             | Expr::Format(_)
             | Expr::Negate(_)
             | Expr::Compare { .. }
             | Expr::And(..)
             | Expr::Or(..)
-            | Expr::Not => ValueSource::Built,
+            | Expr::Not
+            | Expr::Builtin(
+                Builtin::Length | Builtin::Tag | Builtin::Type | Builtin::Kind | Builtin::Has(_),
+            ) => ValueSource::Built,
             _ => ValueSource::Read(concrete_steps(expr, doc)),
         }
+    }
+
+    fn pipe_builds(
+        flat: &[&Expr],
+        doc: &OwnedValue,
+        slots: &dyn Fn(&[YqBindStep], &BindStamp, &OwnedValue) -> ValueSource,
+    ) -> bool {
+        fn keeps(
+            e: &Expr,
+            d: &OwnedValue,
+            s: &dyn Fn(&[YqBindStep], &BindStamp, &OwnedValue) -> ValueSource,
+        ) -> bool {
+            match unwrap_paren(e) {
+                Expr::Identity => true,
+                Expr::Arithmetic { left, right, .. } => keeps(left, d, s) && keeps(right, d, s),
+                other => builds(other, d, s),
+            }
+        }
+        flat.iter().fold(false, |b, &s| {
+            builds(s, doc, slots) || (b && keeps(s, doc, slots))
+        })
     }
 
     /// The stages of a pipe, nested pipes flattened and `.` dropped.
@@ -65040,21 +65065,22 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     drop(noop);
 
     let of_the_list = yq_together_rhs::from_several_documents();
-    // #8519: yq reads an alias node itself in a slice or `length`, where `input` holds its anchor's
-    // value.
+    // #8519: yq reads an alias node itself in a slice, `length`, `tag`, `type`, `kind`, or `has`.
+    let as_yq = alias_operand::read_as_yq(
+        first_write.0,
+        yq_targets.as_ref().map(|t| &t.doc),
+        value_expr,
+    );
+    let rhs_expr = as_yq.as_deref().unwrap_or(value_expr);
     #[cfg(feature = "std")]
-    let as_yq = alias_operand::read_as_yq(first_write.0, yq_targets.as_ref(), value_expr);
-    #[cfg(feature = "std")]
-    let value_expr = as_yq.as_deref().unwrap_or(value_expr);
-    #[cfg(feature = "std")]
-    if let Some(e) = alias_operand::refused(None, first_write.0, yq_targets.as_ref(), value_expr) {
+    if let Some(e) = alias_operand::refused(None, first_write.0, yq_targets.as_ref(), rhs_expr) {
         return suppress_or_raise(e, optional);
     }
     // Evaluate the RHS once, keeping every output instead of collapsing to
     // the first (#392) -- shared with `eval_compound_assign`/
     // `eval_alternative_assign` (#1778/#1844).
     let (rhs_values, terminal) = match collect_rhs_outputs::<W, S>(
-        value_expr,
+        rhs_expr,
         &input,
         yq_targets.as_ref().and_then(YqAssignTargets::rhs_document),
         optional,
@@ -65142,7 +65168,9 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // container no-op flags are simply `S::TAG == EvalTag::Yq` here, unlike
     // `eval_update`'s operator-gated `scalar_noop`).
     let yq_noop = S::TAG == EvalTag::Yq;
-    let reread = |doc: &OwnedValue| yq_reread_rhs::<W, S>(value_expr, &input, doc, optional);
+    let reread = |doc: &OwnedValue| {
+        yq_reread_rhs::<W, S>(value_expr, &input, doc, optional, Some(first_write.0))
+    };
     let again = if of_the_list {
         None
     } else {
@@ -65165,6 +65193,7 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         original.as_ref(),
         yq_assign_detach(value_expr, &reread),
         again,
+        AliasReread(as_yq.is_some()),
         edits_no_node(value_expr),
         true,
         RebuiltPaths::Track,
@@ -66943,6 +66972,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     .then(DeleteRemovals::default);
     let mut untouched = true;
     let mut last_rebased_idx = 0usize;
+    let mut wrote_paths: Vec<Expr> = Vec::new();
     if S::TAG == EvalTag::Yq
         && paths.len() > 1
         && update_replaces_nodes(filter_expr)
@@ -67006,7 +67036,11 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             }
         }
         #[cfg(feature = "std")]
-        if body_on_document && S::TAG == EvalTag::Yq && paths.len() > 1 {
+        if body_on_document
+            && S::TAG == EvalTag::Yq
+            && paths.len() > 1
+            && !alias_operand::may_read_alias(filter_expr)
+        {
             match alias_identity::eval_linear_body(&result, &paths, &target_aliases, filter_expr) {
                 Ok(Some(done)) => return QueryResult::Owned(done),
                 Ok(None) => {}
@@ -67040,6 +67074,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 Ok(false) => {}
                 Ok(true) => {
                     untouched = false;
+                    wrote_paths.clear();
                     last_rebased_idx = idx + 1;
                     continue;
                 }
@@ -67134,7 +67169,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 &mut deletes,
                 self_del_log.as_mut(),
                 &mut pre,
-                &paths,
+                &mut wrote_paths,
                 idx,
                 &mut last_rebased_idx,
                 &mut slice_handled,
@@ -67153,10 +67188,12 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 }
                 if step.wrote() {
                     untouched = false;
+                    wrote_paths.push(paths[idx].clone());
                 }
                 if slice_handled {
                     if let Some(prev) = pre.as_mut() {
                         *prev = result.clone();
+                        wrote_paths.clear();
                         last_rebased_idx = idx + 1;
                     }
                 }
@@ -67171,7 +67208,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                         }
                         if let Some(prev) = pre.as_mut() {
                             let flushed = if last_rebased_idx <= idx {
-                                &paths[last_rebased_idx..=idx]
+                                wrote_paths.as_slice()
                             } else {
                                 &[]
                             };
@@ -67187,15 +67224,16 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                                 )),
                             );
                             *prev = result.clone();
+                            wrote_paths.clear();
                             last_rebased_idx = idx + 1;
                         }
                     }
                 }
                 if let Some(plan) = ext_plan.as_deref() {
                     if let Some(prev) = pre.as_mut() {
-                        if last_rebased_idx <= idx {
+                        if last_rebased_idx <= idx && !wrote_paths.is_empty() {
                             let rb = (alias_identity::Rebind::Update(step_filter), first_write);
-                            let fl = &paths[last_rebased_idx..=idx];
+                            let fl = wrote_paths.as_slice();
                             flush_alias_update_range(
                                 prev,
                                 &mut result,
@@ -67210,6 +67248,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     result = apply_external_yq_var_dels(result, &plan.batches, rem);
                     if let Some(prev) = pre.as_mut() {
                         *prev = result.clone();
+                        wrote_paths.clear();
                         last_rebased_idx = idx + 1;
                     }
                 }
@@ -67226,6 +67265,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 }
                 result = OwnedValue::Null;
                 untouched = false;
+                wrote_paths.push(paths[idx].clone());
             }
             Err(EvalEscape::Error(_)) if optional => return QueryResult::None,
             // #8209: yq runs the filter at the targets from the last to the first, so the error it
@@ -67258,7 +67298,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             pre,
             &mut result,
             filter_expr,
-            &paths[last_rebased_idx..],
+            &wrote_paths,
             &[],
             (S::TAG == EvalTag::Yq)
                 .then_some((alias_identity::Rebind::Update(filter_expr), first_write)),
@@ -67373,6 +67413,7 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
 ) -> Result<OwnedValue, EvalEscape> {
     let mut untouched = true;
     let mut rehome = alias_identity::RehomeMap::default();
+    let mut wrote_paths: Vec<Expr> = Vec::new();
     for idx in 0..paths.len() {
         let pos = cfg.positioned.then(|| UpdatePos {
             path: cfg.base.to_vec(),
@@ -67411,6 +67452,7 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                 candidate,
                 at_anchor,
             } => {
+                let mut live_wrote = false;
                 for live_path in &live_paths {
                     let mut merge_relaid = Vec::new();
                     let filter = prepare_update_node_merge_into::<S>(
@@ -67445,14 +67487,19 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                             }
                             if step.wrote() {
                                 untouched = false;
+                                live_wrote = true;
                             }
                         }
                         Err(EvalEscape::Error(e)) if e.is_update_collapse() => {
                             result = OwnedValue::Null;
                             untouched = false;
+                            live_wrote = true;
                         }
                         Err(escape) => return Err(escape),
                     }
+                }
+                if live_wrote {
+                    wrote_paths.push(paths[idx].clone());
                 }
                 let step_ops = self_del_log
                     .as_mut()
@@ -67466,7 +67513,7 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                         rebase_remaining_update_paths(&mut paths[idx + 1..], &step_ops);
                     }
                     alias_identity::mirror_and_rebase_after_del(&step_pre, &mut result, &step_ops);
-                } else {
+                } else if live_wrote {
                     let (rb, rm) = (
                         (!at_anchor).then_some(alias_identity::Rebind::Update(cfg.filter_expr)),
                         Some(&mut rehome),
@@ -67584,6 +67631,7 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                         }
                         if step.wrote() {
                             untouched = false;
+                            wrote_paths.push(paths[idx].clone());
                         }
                         let step_ops = self_del_log
                             .as_mut()
@@ -67601,7 +67649,7 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                                 &mut result,
                                 &step_ops,
                             );
-                        } else {
+                        } else if step.wrote() {
                             let rb = Some(alias_identity::Rebind::Update(cfg.filter_expr));
                             let (ps, rm) = (core::slice::from_ref(&paths[idx]), Some(&mut rehome));
                             alias_identity::apply_prov(&step_pre, &result, ps, rb, rm);
@@ -67629,6 +67677,7 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                     Err(EvalEscape::Error(e)) if e.is_update_collapse() => {
                         result = OwnedValue::Null;
                         untouched = false;
+                        wrote_paths.push(paths[idx].clone());
                     }
                     Err(escape) => return Err(escape),
                 }
@@ -67637,7 +67686,7 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
     }
     // #8139: as `flush_alias_update_range` marks the targets the one-pass loop wrote.
     let below = writes_only_below_target(cfg.filter_expr);
-    mark_rebuilt_update_targets(&paths, cfg.filter_expr, below, &initial_pre);
+    mark_rebuilt_update_targets(&wrote_paths, cfg.filter_expr, below, &initial_pre);
     Ok(result)
 }
 
@@ -67657,7 +67706,7 @@ fn eval_update_default_step<S: EvalSemantics>(
     deletes: &mut DeferredUpdateDeletes,
     self_del_log: Option<&mut DeleteRemovals>,
     pre: &mut Option<OwnedValue>,
-    paths: &[Expr],
+    wrote_paths: &mut Vec<Expr>,
     idx: usize,
     last_rebased_idx: &mut usize,
     slice_handled: &mut bool,
@@ -67672,15 +67721,16 @@ fn eval_update_default_step<S: EvalSemantics>(
         && alias_identity::slice_members_may_leave_copy(path, result)
     {
         if let Some(prev) = pre.as_mut() {
-            if idx > *last_rebased_idx {
+            if idx > *last_rebased_idx && !wrote_paths.is_empty() {
                 flush_alias_update_range(
                     prev,
                     result,
                     filter_expr,
-                    &paths[*last_rebased_idx..idx],
+                    wrote_paths,
                     &[],
                     Some((alias_identity::Rebind::Update(filter_expr), first_write)),
                 );
+                wrote_paths.clear();
                 *prev = result.clone();
                 *last_rebased_idx = idx;
             }
@@ -67689,6 +67739,23 @@ fn eval_update_default_step<S: EvalSemantics>(
             *slice_handled = true;
             return Ok(step);
         }
+    }
+    if let Some(prev) = pre.as_mut().filter(|_| {
+        S::TAG == EvalTag::Yq
+            && !wrote_paths.is_empty()
+            && alias_operand::may_read_alias(filter_expr)
+    }) {
+        flush_alias_update_range(
+            prev,
+            result,
+            filter_expr,
+            wrote_paths,
+            &[],
+            Some((alias_identity::Rebind::Update(filter_expr), first_write)),
+        );
+        wrote_paths.clear();
+        *prev = result.clone();
+        *last_rebased_idx = idx;
     }
     let filter = prepare_update_node_merge_into::<S>(
         result,
@@ -67746,6 +67813,12 @@ fn prepare_update_node_merge_into<'e, S: EvalSemantics>(
             *relaid = mappings;
             return Cow::Owned(prepared);
         }
+    }
+    if let Some(as_yq) = (S::TAG == EvalTag::Yq && alias_identity::active())
+        .then(|| alias_operand::read_as_yq_at_target(path, doc, filter_expr))
+        .flatten()
+    {
+        return Cow::Owned(*as_yq);
     }
     Cow::Borrowed(filter_expr)
 }
@@ -68609,6 +68682,8 @@ fn eval_update_body_for_one<S: EvalSemantics>(
     }
     let table = alias_identity::checkpoint();
     let mut doc = result.clone();
+    let as_yq = alias_operand::read_as_yq_at_target(alias.unwrap_or(target), &doc, filter_expr);
+    let filter_expr = as_yq.as_deref().unwrap_or(filter_expr);
     match run_body_on_document::<S>(&mut doc, target, alias, filter_expr) {
         Ok(_) => {
             if let Some(prev) = pre.as_mut() {
@@ -68649,7 +68724,7 @@ fn eval_update_body_for_all<S: EvalSemantics>(
     targets: &[Expr],
     filter_expr: &Expr,
 ) -> Result<Option<OwnedValue>, EvalEscape> {
-    if targets.len() < 2 {
+    if targets.len() < 2 || (S::TAG == EvalTag::Yq && alias_operand::may_read_alias(filter_expr)) {
         return Ok(None);
     }
     let (mut selects, mut stages) = (Vec::new(), Vec::new());
@@ -73800,7 +73875,10 @@ fn yq_reread_rhs<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     input: &StandardJson<'_, W>,
     doc: &OwnedValue,
     optional: bool,
+    first_write: Option<bool>,
 ) -> Result<Option<OwnedValue>, EvalEscape> {
+    let as_yq = first_write.and_then(|fw| alias_operand::read_as_yq(fw, Some(doc), value_expr));
+    let value_expr = as_yq.as_deref().unwrap_or(value_expr);
     match collect_rhs_outputs::<W, S>(value_expr, input, Some(doc), optional) {
         Ok((mut values, None)) => Ok(values.pop()),
         Ok((_, Some(control))) => Err(control.into()),
@@ -74065,6 +74143,8 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
     detach: Detach<'_>,
     // #9395: the right side read again for a target an earlier write may have changed it for.
     mut reread: Option<rhs_reread::RhsReread<'_>>,
+    // #8519: the right side rewrote an alias read, so per-step rebind/detach keeps re-reads live.
+    alias_reread: AliasReread,
     // Whether the right side edits no node it reads ([`edits_no_node`], #9000).
     replaces: bool,
     // Whether every write replaces its target's children even on an equal value (`=`/`op=`, not `//=`, #9510).
@@ -74086,7 +74166,7 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
     let saved_table = (rhs_values.len() > 1 && pre.is_some()).then(alias_identity::checkpoint);
     let touches_alias_home =
         pre.is_some() && paths.len() > 1 && alias_identity::any_target_may_detach(paths, &pristine);
-    let per_step_detach = touches_alias_home && replaces;
+    let per_step_detach = (touches_alias_home || (alias_reread.0 && reread.is_some())) && replaces;
     // #8142: yq resolved every target before writing any; a path under one an earlier write
     // replaced writes the detached copy instead of the document.
     // The plan is spelled over the input, before any target was created (`original`).
@@ -74267,6 +74347,9 @@ enum DetachOnEqual {
     OnChange,
 }
 
+#[derive(Clone, Copy)]
+struct AliasReread(bool);
+
 #[allow(clippy::too_many_arguments)]
 fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
@@ -74277,6 +74360,7 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value_expr: &Expr,
     of_the_list: bool,
     reread: &rhs_reread::ReadRhs<'_>,
+    alias_reread: AliasReread,
     // A `*=` merge's flags for node-aware alias/merge-key handling (#8193, #9394).
     node_merge: Option<MergeFlags>,
     compound_op: Option<ArithOp>,
@@ -74344,6 +74428,7 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         original.as_ref(),
         yq_assign_detach(value_expr, reread),
         again,
+        alias_reread,
         replaces,
         detach_on_equal == DetachOnEqual::Always,
         RebuiltPaths::Track,
@@ -74415,7 +74500,6 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // Convert to update: .path op= value  becomes  .path |= . op value
     let arith_op = compound_arith_op(op);
     // #9511: as in `eval_assign`, asked before this write's own targets mark the table.
-    #[cfg(feature = "std")]
     let first_write = alias_identity::nothing_written();
     // #8193, #9394: `*=` reaches live aliases under `?` and merged members under every flag.
     let node_merge = match arith_op {
@@ -74457,18 +74541,17 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
     let of_the_list = yq_together_rhs::from_several_documents();
     // #8519: as in `eval_assign`.
-    #[cfg(feature = "std")]
-    let as_yq = alias_operand::read_as_yq(first_write, yq_targets.as_ref(), value_expr);
-    #[cfg(feature = "std")]
-    let value_expr = as_yq.as_deref().unwrap_or(value_expr);
+    let as_yq =
+        alias_operand::read_as_yq(first_write, yq_targets.as_ref().map(|t| &t.doc), value_expr);
+    let rhs_expr = as_yq.as_deref().unwrap_or(value_expr);
     #[cfg(feature = "std")]
     if let Some(e) =
-        alias_operand::refused(Some(arith_op), first_write, yq_targets.as_ref(), value_expr)
+        alias_operand::refused(Some(arith_op), first_write, yq_targets.as_ref(), rhs_expr)
     {
         return suppress_or_raise(e, optional);
     }
     let (rhs_values, terminal) = match collect_rhs_outputs::<W, S>(
-        value_expr,
+        rhs_expr,
         &input,
         yq_targets.as_ref().and_then(YqAssignTargets::rhs_document),
         optional,
@@ -74477,7 +74560,9 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Err(early_return) => return early_return,
     };
 
-    let reread = |doc: &OwnedValue| yq_reread_rhs::<W, S>(value_expr, &input, doc, optional);
+    let reread = |doc: &OwnedValue| {
+        yq_reread_rhs::<W, S>(value_expr, &input, doc, optional, Some(first_write))
+    };
 
     // #8454 / #2643: a built-collection-headed or variable-rooted compound assignment
     // (`([.a[]] | .[0]) -= "bad"`, `(. as $y | $y.a.b) -= "bad"`) has no document target in
@@ -74513,6 +74598,7 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         value_expr,
         of_the_list,
         &reread,
+        AliasReread(as_yq.is_some()),
         node_merge,
         Some(arith_op),
         edits_no_node(value_expr),
@@ -74577,7 +74663,7 @@ fn eval_alternative_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Ok(v) => v,
         Err(early_return) => return early_return,
     };
-    let reread = |doc: &OwnedValue| yq_reread_rhs::<W, S>(value_expr, &input, doc, optional);
+    let reread = |doc: &OwnedValue| yq_reread_rhs::<W, S>(value_expr, &input, doc, optional, None);
 
     // `true`: real yq has no `//=` syntax at all (`'//' expects 2 args but
     // there is 1`, confirmed live), so there's no external oracle for this
@@ -74600,6 +74686,7 @@ fn eval_alternative_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         value_expr,
         of_the_list,
         &reread,
+        AliasReread(false),
         None,
         None,
         edits_no_node(value_expr),
@@ -75429,6 +75516,7 @@ fn eval_key_rename_resolved<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         None,
         Detach::Off,
         None,
+        AliasReread(false),
         false,
         false,
         RebuiltPaths::Skip,
