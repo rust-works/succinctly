@@ -4830,6 +4830,10 @@ pub mod alias_identity {
         path.len() >= prefix.len() && path.iter().zip(prefix).all(|(step, p)| step.identical(p))
     }
 
+    fn path_eq(a: &[OwnedValue], b: &[OwnedValue]) -> bool {
+        a.len() == b.len() && path_starts_with(a, b)
+    }
+
     impl RehomeMap {
         fn record(&mut self, entry: RehomeEntry) {
             if let Some(existing) = self.entries.iter_mut().find(|e| {
@@ -12676,14 +12680,15 @@ pub mod alias_identity {
             | Expr::Compare { .. }
             | Expr::Negate(_)
             | Expr::StringInterpolation(_)
+            | Expr::Error(_)
             | Expr::Builtin(
-                Builtin::Error(_)
-                | Builtin::Line
+                Builtin::Line
                 | Builtin::Column
                 | Builtin::Anchor
                 | Builtin::Alias
                 | Builtin::Key
-                | Builtin::Path
+                | Builtin::PathNoArg
+                | Builtin::Path(_)
                 | Builtin::Tag
                 | Builtin::Style,
             ) => false,
