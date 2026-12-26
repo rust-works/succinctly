@@ -1056,7 +1056,7 @@ pub(super) fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
         apply_tostring_styles(&value, Some(&seq_val), &mut comments);
         if has_aliases && sort_alias_keys::expr_sorts_keys(&write_tail) {
             let mut pair = [(value, comments)];
-            sort_alias_keys::sort_alias_keys(&write_tail, Some(&seq_val), &[], &mut pair);
+            sort_alias_keys::sort_alias_keys(&write_tail, Some(&seq_val), &[], &mut pair, None);
             [(value, comments)] = pair;
         }
         if !resolved_meta_writes.is_empty() {

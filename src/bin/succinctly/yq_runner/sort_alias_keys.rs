@@ -4,14 +4,19 @@
 //! [`CommentTree`] does, so the mappings are put in yq's order here, against the tree that prints
 //! them. Keys added by a write after the sort (or deleted after it and written back) stay last.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use succinctly::jq::eval_generic::{AnchorMark, CommentTree};
 use succinctly::jq::{Builtin, Expr, MetaSlot, ObjectMap, OwnedValue, MAX_VALUE_TREE_DEPTH};
 
-use super::{alias_identity, values_render_identically, ResultWithComments};
+use super::{
+    alias_identity, calls_a_def, condition_has_effect, evaluate_input_quiet, holds_write,
+    reads_node_context, values_render_identically, ResultWithComments,
+};
 
 const MAX_TARGET_PATHS: usize = 64;
+pub(super) type PathResolver<'r> = &'r mut dyn FnMut(&Expr, bool) -> Option<Vec<Vec<OwnedValue>>>;
 
 /// Whether `expr` contains any `sort_keys` call.
 pub(crate) fn expr_sorts_keys(expr: &Expr) -> bool {
@@ -26,9 +31,9 @@ pub(crate) fn has_non_explode_meta(expr: &Expr) -> bool {
     )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Step<'a> {
-    Field(&'a str),
+    Field(Cow<'a, str>),
     Index(i64),
     Iterate,
     Descent,
@@ -40,6 +45,7 @@ struct KeyMods<'a> {
     post_del: Vec<&'a str>,
     may_add: bool,
     bad_del: bool,
+    self_del: bool,
     exploded: bool,
 }
 
@@ -99,8 +105,10 @@ pub(super) fn sort_alias_keys(
     input: Option<&OwnedValue>,
     alias_groups: &[alias_identity::AliasGroup],
     docs: &mut [ResultWithComments],
+    mut resolve_pristine: Option<PathResolver<'_>>,
 ) {
-    let actions = build_plan(expr, input, alias_groups);
+    let post_doc = (docs.len() == 1).then(|| &docs[0].0);
+    let actions = build_plan(expr, input, post_doc, alias_groups, &mut resolve_pristine);
     for (value, tree) in docs.iter_mut() {
         let mut changed = false;
         for (steps, mods) in &actions {
@@ -191,14 +199,19 @@ fn equal_but_for_key_order(a: &OwnedValue, b: &OwnedValue, depth: usize) -> bool
     }
 }
 
-type SortSpec<'a> = (Vec<Vec<Step<'a>>>, Vec<&'a Expr>, Vec<&'a Expr>);
+enum SortTargets<'a> {
+    Static(Vec<Vec<Step<'a>>>),
+    Dynamic(&'a Expr, Vec<Vec<Step<'a>>>),
+}
+
+type SortSpec<'a> = (SortTargets<'a>, Vec<&'a Expr>, Vec<&'a Expr>);
 type AliasLink<'a> = (Vec<Step<'a>>, Vec<Step<'a>>);
 
 fn alias_links(groups: &[alias_identity::AliasGroup]) -> Vec<AliasLink<'_>> {
     fn to_steps(path: &[OwnedValue]) -> Option<Vec<Step<'_>>> {
         path.iter()
             .map(|p| match p {
-                OwnedValue::String(name) => Some(Step::Field(name.as_str())),
+                OwnedValue::String(name) => Some(Step::Field(Cow::Borrowed(name.as_str()))),
                 OwnedValue::Int(idx) => Some(Step::Index(*idx)),
                 _ => None,
             })
@@ -286,7 +299,9 @@ fn prune_aliases_for_stage(stage: &Expr, aliases: &mut Vec<AliasLink<'_>>) {
 fn build_plan<'a>(
     expr: &'a Expr,
     input: Option<&OwnedValue>,
+    post_doc: Option<&OwnedValue>,
     alias_groups: &'a [alias_identity::AliasGroup],
+    resolve_pristine: &mut Option<PathResolver<'_>>,
 ) -> Vec<(Vec<Step<'a>>, KeyMods<'a>)> {
     let mut stages = Vec::new();
     push_stages(expr, &mut stages);
@@ -296,7 +311,7 @@ fn build_plan<'a>(
     for (idx, stage) in stages.iter().enumerate() {
         let prev_aliases = live_before.clone();
         prune_aliases_for_stage(stage, &mut live_before);
-        let Some((targets, pre, post)) = stage_sort_spec(stage) else {
+        let Some((spec_targets, pre, post)) = stage_sort_spec(stage) else {
             continue;
         };
         if stages[..idx]
@@ -306,6 +321,29 @@ fn build_plan<'a>(
         {
             continue;
         }
+        let targets = match spec_targets {
+            SortTargets::Static(paths) => paths,
+            SortTargets::Dynamic(base, tail) => {
+                let has_tail = !matches!(tail.as_slice(), [only] if only.is_empty());
+                let no_pre = stages[..idx].is_empty();
+                let no_post = pre.is_empty()
+                    && post.is_empty()
+                    && stages[idx + 1..].iter().copied().all(is_explode);
+                let flags = (no_pre, no_post, has_tail);
+                let Some(bases) = resolve_dynamic(base, flags, (input, post_doc), resolve_pristine)
+                else {
+                    continue;
+                };
+                if has_tail {
+                    bases
+                        .iter()
+                        .flat_map(|b| tail.iter().map(|t| b.iter().chain(t).cloned().collect()))
+                        .collect()
+                } else {
+                    bases
+                }
+            }
+        };
         for raw_target in targets {
             let Some(target) = redirect_strict_prefix(&raw_target, &prev_aliases) else {
                 continue;
@@ -313,6 +351,7 @@ fn build_plan<'a>(
             let mut mods = KeyMods::default();
             let mut post_live = prev_aliases.clone();
             if !record_stages(&post, &[], false, &mut Vec::new(), &mut mods)
+                || (mods.self_del && matches!(target.last(), Some(Step::Index(_))))
                 || !record_stages(
                     &stages[idx + 1..],
                     &target,
@@ -336,25 +375,123 @@ fn build_plan<'a>(
     actions
 }
 
+fn is_explode(stage: &Expr) -> bool {
+    matches!(
+        unwrap_parens(stage),
+        Expr::MetaAssign {
+            slot: MetaSlot::Explode,
+            ..
+        }
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_dynamic<'a>(
+    base: &Expr,
+    (no_pre, no_post, has_tail): (bool, bool, bool),
+    (input, post_doc): (Option<&OwnedValue>, Option<&OwnedValue>),
+    resolve_pristine: &mut Option<PathResolver<'_>>,
+) -> Option<Vec<Vec<Step<'a>>>> {
+    if no_pre {
+        if let (Some(resolver), Some(doc)) = (resolve_pristine.as_mut(), input) {
+            return resolver(base, has_tail).map(|raw| {
+                raw.iter()
+                    .filter_map(|p| owned_path_to_mapping_steps(doc, p, has_tail))
+                    .collect()
+            });
+        }
+        return input
+            .filter(|_| !owned_inexact(base))
+            .and_then(|doc| resolve_paths_on_owned(base, doc, has_tail));
+    }
+    (no_post && !owned_inexact(base) && !reads_key_order(base))
+        .then(|| post_doc.and_then(|doc| resolve_paths_on_owned(base, doc, has_tail)))
+        .flatten()
+}
+
+fn owned_inexact(expr: &Expr) -> bool {
+    reads_node_context(expr)
+        || succinctly::jq::walk::contains_builtin(expr, |b| {
+            matches!(b, Builtin::Kind | Builtin::Type | Builtin::InputFilename)
+        })
+}
+
+fn reads_key_order(expr: &Expr) -> bool {
+    succinctly::jq::walk::any_subexpr(expr, &mut |sub| {
+        let Expr::Builtin(Builtin::Select(cond)) = sub else {
+            return false;
+        };
+        succinctly::jq::walk::any_subexpr(cond, &mut |e| match e {
+            Expr::Iterate
+            | Expr::RecursiveDescent
+            | Expr::RecursiveDescentWithKeys
+            | Expr::Format(_)
+            | Expr::StringInterpolation(_) => true,
+            Expr::Builtin(b) => matches!(
+                b,
+                Builtin::Keys
+                    | Builtin::KeysUnsorted
+                    | Builtin::ToEntries
+                    | Builtin::WithEntries(_)
+                    | Builtin::ToJson
+                    | Builtin::ToString
+                    | Builtin::TextCodec(_)
+                    | Builtin::ToJsonStream
+                    | Builtin::ToStream
+                    | Builtin::Map(_)
+                    | Builtin::MapValues(_)
+                    | Builtin::Values
+                    | Builtin::Join(_)
+                    | Builtin::Flatten
+                    | Builtin::FlattenDepth(_)
+                    | Builtin::Add
+                    | Builtin::Reverse
+                    | Builtin::FormatNamed(_)
+                    | Builtin::First
+                    | Builtin::Last
+                    | Builtin::Nth(_)
+                    | Builtin::Recurse
+                    | Builtin::RecurseF(_)
+                    | Builtin::RecurseCond(..)
+                    | Builtin::Walk(_)
+            ),
+            _ => false,
+        })
+    })
+}
+
+fn parse_targets(path: &Expr) -> Option<SortTargets<'_>> {
+    target_paths(path)
+        .map(SortTargets::Static)
+        .or_else(|| is_dynamic_target(path).then(|| SortTargets::Dynamic(path, vec![Vec::new()])))
+}
+
 fn stage_sort_spec(stage: &Expr) -> Option<SortSpec<'_>> {
     match unwrap_parens(stage) {
         Expr::Builtin(Builtin::SortKeys(Some(path))) => {
-            Some((target_paths(path)?, Vec::new(), Vec::new()))
+            Some((parse_targets(path)?, Vec::new(), Vec::new()))
         }
         Expr::Update { path, filter } => {
-            let bases = target_paths(path)?;
-            if let Some((inner, pre, post)) = stage_sort_spec(filter) {
+            let base = parse_targets(path)?;
+            if let Some((SortTargets::Static(inner), pre, post)) = stage_sort_spec(filter) {
                 if pre.is_empty() && post.is_empty() {
-                    let mut out = Vec::new();
-                    for base in &bases {
-                        for tail in &inner {
-                            if out.len() >= MAX_TARGET_PATHS {
-                                return None;
+                    let combined = match base {
+                        SortTargets::Static(bases) => {
+                            let mut out = Vec::new();
+                            for b in &bases {
+                                for tail in &inner {
+                                    if out.len() >= MAX_TARGET_PATHS {
+                                        return None;
+                                    }
+                                    out.push(b.iter().chain(tail).cloned().collect());
+                                }
                             }
-                            out.push(base.iter().chain(tail).copied().collect());
+                            SortTargets::Static(out)
                         }
-                    }
-                    return Some((out, Vec::new(), Vec::new()));
+                        SortTargets::Dynamic(base, _) => SortTargets::Dynamic(base, inner),
+                    };
+                    return Some((combined, Vec::new(), Vec::new()));
                 }
             }
             let mut body = Vec::new();
@@ -368,10 +505,111 @@ fn stage_sort_spec(stage: &Expr) -> Option<SortSpec<'_>> {
             })?;
             let post = body.split_off(at + 1);
             body.pop();
-            Some((bases, body, post))
+            Some((base, body, post))
         }
         _ => None,
     }
+}
+
+fn is_pure_expr(expr: &Expr) -> bool {
+    !holds_write(expr)
+        && !condition_has_effect(expr)
+        && !calls_a_def(expr)
+        && !succinctly::jq::walk::any_subexpr(expr, &mut |sub| {
+            matches!(
+                sub,
+                Expr::Var(_)
+                    | Expr::TrackedVar(_)
+                    | Expr::Error(_)
+                    | Expr::DefCall { .. }
+                    | Expr::Builtin(Builtin::EvalExpr(..) | Builtin::Load(..))
+            )
+        })
+}
+
+fn is_dynamic_target(path: &Expr) -> bool {
+    fn walk(expr: &Expr, dyn_seen: &mut bool) -> bool {
+        match expr {
+            Expr::Identity
+            | Expr::Field(_)
+            | Expr::Index { .. }
+            | Expr::Iterate
+            | Expr::RecursiveDescent
+            | Expr::RecursiveDescentWithKeys => true,
+            Expr::Paren(e) | Expr::Optional(e) => walk(e, dyn_seen),
+            Expr::Pipe(ps) => ps.iter().all(|p| walk(p, dyn_seen)),
+            Expr::Comma(is) => !is.is_empty() && is.iter().all(|i| walk(i, dyn_seen)),
+            Expr::Alternative(l, r) => {
+                *dyn_seen = true;
+                walk(l, dyn_seen) && walk(r, dyn_seen)
+            }
+            Expr::Builtin(Builtin::Select(c)) => {
+                *dyn_seen = true;
+                is_pure_expr(c)
+            }
+            _ => false,
+        }
+    }
+    let mut dyn_seen = false;
+    walk(path, &mut dyn_seen) && dyn_seen
+}
+
+fn is_self_del(path: &Expr) -> bool {
+    match unwrap_parens(path) {
+        Expr::Identity => true,
+        Expr::Builtin(Builtin::Select(cond)) => is_pure_expr(cond),
+        Expr::Pipe(parts) => !parts.is_empty() && parts.iter().all(is_self_del),
+        _ => false,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_paths_on_owned<'a>(
+    path: &Expr,
+    doc: &OwnedValue,
+    has_tail: bool,
+) -> Option<Vec<Vec<Step<'a>>>> {
+    let raw = evaluate_input_quiet(doc, &Expr::Builtin(Builtin::Path(Box::new(path.clone()))))?;
+    let mut out = Vec::new();
+    for item in raw {
+        let OwnedValue::Array(parts) = item else {
+            return None; // patchcov: coverage tolerate-line reason="defensive: path() always emits Arrays (#9174)"
+        };
+        if let Some(steps) = owned_path_to_mapping_steps(doc, &parts, has_tail) {
+            out.push(steps);
+        }
+    }
+    Some(out)
+}
+
+fn owned_path_to_mapping_steps<'a>(
+    mut cur: &OwnedValue,
+    parts: &[OwnedValue],
+    has_tail: bool,
+) -> Option<Vec<Step<'a>>> {
+    let mut steps = Vec::with_capacity(parts.len());
+    for part in parts {
+        match (cur, part) {
+            (OwnedValue::Object(map), OwnedValue::String(s)) => {
+                cur = map.get(s.as_str())?;
+                steps.push(Step::Field(Cow::Owned(s.as_str().to_owned())));
+            }
+            (OwnedValue::Object(map), OwnedValue::Int(i)) => {
+                let key = i.to_string();
+                cur = map.get(key.as_str())?;
+                steps.push(Step::Field(Cow::Owned(key)));
+            }
+            (OwnedValue::Array(items), _) => {
+                let idx = part.as_i64()?;
+                cur = items.get(usize::try_from(idx).ok()?)?;
+                steps.push(Step::Index(idx));
+            }
+            _ => return None,
+        }
+    }
+    (matches!(cur, OwnedValue::Object(_)) || (has_tail && matches!(cur, OwnedValue::Array(_))))
+        .then_some(steps)
 }
 
 fn unwrap_parens(mut expr: &Expr) -> &Expr {
@@ -409,17 +647,17 @@ fn steps_may_hit_target(target: &[Step<'_>], steps: &[Step<'_>], scalar_write: b
     if target.is_empty() || (target == [Step::Descent] && scalar_write) {
         return false;
     }
-    for (&t_step, &w_step) in target.iter().zip(steps) {
+    for (t_step, w_step) in target.iter().zip(steps) {
         let alias = match (t_step, w_step) {
             (Step::Field(a), Step::Field(b)) => a == b,
-            (Step::Index(a), Step::Index(b)) => a == b || a < 0 || b < 0,
+            (Step::Index(a), Step::Index(b)) => a == b || *a < 0 || *b < 0,
             (Step::Field(_), Step::Index(_)) | (Step::Index(_), Step::Field(_)) => false,
             _ => true,
         };
         if !alias {
             return false;
         }
-        if t_step == Step::Descent || w_step == Step::Descent {
+        if matches!(t_step, Step::Descent) || matches!(w_step, Step::Descent) {
             return true;
         }
     }
@@ -479,6 +717,14 @@ fn record_stages<'a>(
             Expr::Update { path, filter } if !has_meta(filter, false) => {
                 (path, false, true, is_lit(filter))
             }
+            Expr::Builtin(Builtin::Del(path))
+                if !before && target.is_empty() && is_self_del(path) =>
+            {
+                mods.bad_del = true;
+                mods.self_del = true;
+                aliases.clear();
+                continue;
+            }
             Expr::Builtin(Builtin::Del(path)) => (path, true, false, false),
             _ => return false,
         };
@@ -519,11 +765,11 @@ fn record_stages<'a>(
                 steps.len() > target.len()
             };
             if target_static && steps_static && steps.starts_with(target) && len_ok {
-                if let Step::Field(key) = steps[target.len()] {
+                if let Step::Field(Cow::Borrowed(key)) = &steps[target.len()] {
                     if before {
-                        mods.pre.push((key, !is_del));
+                        mods.pre.push((*key, !is_del));
                     } else {
-                        mods.post_del.push(key);
+                        mods.post_del.push(*key);
                     }
                 }
             } else if is_del && !before && (!target_static || !steps_static) {
@@ -553,13 +799,13 @@ fn target_paths(path: &Expr) -> Option<Vec<Vec<Step<'_>>>> {
 fn push_target_paths<'e>(path: &'e Expr, out: &mut Vec<Vec<Step<'e>>>) -> bool {
     let push_all = |out: &mut Vec<Vec<Step<'e>>>, step: Step<'e>| {
         for target in out {
-            target.push(step);
+            target.push(step.clone());
         }
         true
     };
     match path {
         Expr::Identity => true,
-        Expr::Field(name) => push_all(out, Step::Field(name.as_str())),
+        Expr::Field(name) => push_all(out, Step::Field(Cow::Borrowed(name.as_str()))),
         Expr::Index { idx, .. } => push_all(out, Step::Index(*idx)),
         Expr::Iterate => push_all(out, Step::Iterate),
         Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys => push_all(out, Step::Descent),
@@ -595,7 +841,7 @@ fn walk(
     if depth >= MAX_VALUE_TREE_DEPTH {
         return; // patchcov: coverage tolerate-line reason="defensive: OwnedValue nesting is bounded by MAX_VALUE_TREE_DEPTH (#9174)"
     }
-    let Some((&step, rest)) = steps.split_first() else {
+    let Some((step, rest)) = steps.split_first() else {
         if let OwnedValue::Object(map) = value {
             *changed |= reorder(map, tree, held);
         }
@@ -603,6 +849,7 @@ fn walk(
     };
     match step {
         Step::Field(name) => {
+            let name: &str = name;
             if let OwnedValue::Object(map) = value {
                 if let Some(child) = map.get_mut(name) {
                     let held = held.field(name);
@@ -614,7 +861,7 @@ fn walk(
             if let OwnedValue::Array(items) = value {
                 let mut items = items.make_vec();
                 let back = usize::try_from(idx.unsigned_abs()).unwrap_or(usize::MAX);
-                let at = if idx < 0 {
+                let at = if *idx < 0 {
                     items.len().checked_sub(back)
                 } else {
                     Some(back)
@@ -711,13 +958,29 @@ mod tests {
             "sort_keys(.a.x)",
             "sort_keys(.e) | .a.x.z = 1",
             "sort_keys(.e) | .e.z = 1 | sort_keys(.a.x)",
+            "sort_keys(.missing // .e)",
+            ".d = 1 | sort_keys(.e | select(.m == 1)) | .e.z = 1",
+            "sort_keys(.e | select(.m == $x))",
+            "sort_keys(keys | select(true))",
         ] {
             let expr = parse_with_mode(f, ParserMode::Yq).unwrap();
-            assert!(build_plan(&expr, None, &groups).is_empty(), "{f}");
+            assert!(
+                build_plan(&expr, None, None, &groups, &mut None).is_empty(),
+                "{f}"
+            );
         }
         let mut live = alias_links(&groups);
         let dyn_w = parse_with_mode("(.b | select(true)) = 1", ParserMode::Yq).unwrap();
         prune_aliases_for_stage(&dyn_w, &mut live);
         assert!(live.is_empty());
+        let mut map = ObjectMap::default();
+        map.insert("1".to_owned(), OwnedValue::Object(ObjectMap::default()));
+        let obj = OwnedValue::Object(map);
+        fn step_of(v: &OwnedValue, p: &[OwnedValue]) -> Option<usize> {
+            owned_path_to_mapping_steps(v, p, false).map(|s| s.len())
+        }
+        assert_eq!(step_of(&OwnedValue::Int(1), &[s("a")]), None);
+        assert_eq!(step_of(&obj, &[OwnedValue::Null]), None);
+        assert_eq!(step_of(&obj, &[OwnedValue::Int(1)]), Some(1));
     }
 }

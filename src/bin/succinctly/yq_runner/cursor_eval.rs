@@ -1061,6 +1061,44 @@ fn evaluate_aliased_static_nav_sort_keys<W: AsRef<[u64]> + Clone>(
     .map(Some)
 }
 
+#[cold]
+#[inline(never)]
+fn resolve_paths_on_cursor<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    path: &Expr,
+    has_tail: bool,
+) -> Option<Vec<Vec<OwnedValue>>> {
+    let yq_path = |c: YamlCursor<'_, W>| {
+        match eval_with_cursor_using::<YqSemantics, _>(&Expr::Builtin(Builtin::PathNoArg), c) {
+            GenericResult::Owned(OwnedValue::Array(parts)) => Some(parts.into_vec()),
+            _ => None, // patchcov: coverage tolerate-line reason="defensive: PathNoArg on a live YamlCursor always yields an Array unless key decoding fails (#9174)"
+        }
+    };
+    let base = yq_path(cursor)?;
+    let mut out = Vec::new();
+    let mut ok = true;
+    let control = eval_each_with_cursor_using::<YqSemantics, _>(path, cursor, &mut |res| {
+        match res {
+            GenericResult::OneCursor(node) => {
+                let keep = (!node.is_alias() && matches!(node.value(), YamlValue::Mapping(_)))
+                    || (has_tail
+                        && (node.is_alias() || matches!(node.value(), YamlValue::Sequence(_))));
+                if keep {
+                    if let Some(full) = yq_path(node).filter(|full| full.starts_with(&base)) {
+                        out.push(full[base.len()..].to_vec());
+                    } else {
+                        ok = false; // patchcov: coverage tolerate-line reason="defensive: navigated sub-cursors already exclude external value aliases (#9174)"
+                    }
+                }
+            }
+            GenericResult::Owned(v) if !matches!(v, OwnedValue::Object(_)) => {}
+            _ => ok = false, // patchcov: coverage tolerate-line reason="defensive: pure navigation on YamlCursor yields cursors or non-object nulls (#9174)"
+        }
+        ok
+    });
+    (control.is_none() && ok).then_some(out)
+}
+
 /// Whether `expr` writes below a node it navigates to first, and that node holds an alias, so that
 /// the write can reach a node the result shows more than once (#9321). An answer that is no node of
 /// the document says nothing about its aliases, and counts as holding one.
@@ -2336,7 +2374,16 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // Before metadata writes (`explode` clears key aliases) and held-comment placement.
     if sorts_alias_keys {
         let pristine = presentation_sync_ctx.as_ref().map(|(value, _)| value);
-        sort_alias_keys::sort_alias_keys(expr, pristine, alias_groups, &mut docs);
+        let mut resolve_pristine =
+            |path: &Expr, has_tail: bool| resolve_paths_on_cursor(cursor, path, has_tail);
+        let resolve_pristine: sort_alias_keys::PathResolver<'_> = &mut resolve_pristine;
+        sort_alias_keys::sort_alias_keys(
+            expr,
+            pristine,
+            alias_groups,
+            &mut docs,
+            Some(resolve_pristine),
+        );
     }
 
     // Apply every `PATH <slot> = value` write resolved above (#798) into
