@@ -70645,20 +70645,26 @@ pub(crate) fn yq_ordered_update_paths_on_docs(
                     for (t_doc, t_prefix) in step(target, docs, vec![(doc_idx, prefix)])? {
                         let container = value_at(&docs[t_doc], &t_prefix);
                         for k in &keys {
-                            let comp = match (k, container) {
-                                (OwnedValue::String(s), OwnedValue::Object(_) | owned_null!()) => {
+                            let comp = match k {
+                                OwnedValue::String(s)
+                                    if matches!(container, OwnedValue::Object(_))
+                                        || container.is_null() =>
+                                {
                                     OwnedValue::String(s.clone())
                                 }
-                                (
-                                    OwnedValue::Int(n)
-                                    | OwnedValue::NumberLiteral(NumberRepr::Int(n), _),
-                                    OwnedValue::Array(_) | owned_null!(),
-                                ) => OwnedValue::Int(*n),
-                                (
-                                    OwnedValue::Int(n)
-                                    | OwnedValue::NumberLiteral(NumberRepr::Int(n), _),
-                                    OwnedValue::Object(_),
-                                ) => OwnedValue::string(n.to_string()),
+                                OwnedValue::Int(n)
+                                | OwnedValue::NumberLiteral(NumberRepr::Int(n), _)
+                                    if matches!(container, OwnedValue::Array(_))
+                                        || container.is_null() =>
+                                {
+                                    OwnedValue::Int(*n)
+                                }
+                                OwnedValue::Int(n)
+                                | OwnedValue::NumberLiteral(NumberRepr::Int(n), _)
+                                    if matches!(container, OwnedValue::Object(_)) =>
+                                {
+                                    OwnedValue::string(n.to_string())
+                                }
                                 _ => return None,
                             };
                             let mut next = t_prefix.clone();
