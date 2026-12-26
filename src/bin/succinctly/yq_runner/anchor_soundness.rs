@@ -66,6 +66,7 @@ pub(super) fn key_reads_as_string(kc: &CommentTree, key: &str) -> bool {
         }
     }
     is_quoted_string_style(kc.key_style(key))
+        || matches!(kc.key_style(key), "literal" | "folded")
         || matches!(resolve_plain_yq(key), ResolvedScalar::Str)
 }
 

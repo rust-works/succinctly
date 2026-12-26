@@ -14316,7 +14316,14 @@ fn test_key_meta_entry_rules_3601() {
     assert!(KeyMeta::new(None, false, "").is_none());
     // A style the writer does not reproduce is nothing to say either.
     assert!(KeyMeta::new(None, false, "flow").is_none());
-    assert!(KeyMeta::new(None, true, "literal").is_none());
+    // Block-scalar key styles are preserved for key-node emission (#5450).
+    let literal = KeyMeta::new(None, true, "literal").expect("block-scalar key has an entry");
+    assert_eq!(literal.style, "literal");
+    assert!(literal.is_block());
+    assert_eq!(literal.with_style_stripped().style, KEY_STYLE_STRING);
+    let folded = KeyMeta::new(None, false, "folded").expect("folded block key has an entry");
+    assert_eq!(folded.style, "folded");
+    assert!(folded.is_block());
 
     let quoted = KeyMeta::new(None, false, "single").expect("quoted key has an entry");
     assert_eq!(quoted.style, "single");

@@ -467,7 +467,7 @@ pub(super) fn record_wearer(
 /// Whether the record `tree` keeps for `key` can be that of a key with `note`.
 fn is_record_of(tree: &CommentTree, key: &str, note: Option<&KeyNote>) -> bool {
     let record = tree.key_meta(key);
-    let quoted = record.is_some_and(KeyMeta::is_quoted);
+    let quoted = record.is_some_and(|meta| meta.is_quoted() || meta.is_block());
     let tag = tree.key_tag(key);
     let alias = tree.key_alias(key).is_some();
     match note {
@@ -1019,6 +1019,20 @@ pub(super) fn emit_yaml_value_at_depth(
                             block_digit(config, &val_indent, indent),
                         )
                         .map(|scalar| with_key_anchor(kc, k, scalar, false))
+                    } else if let Some(scalar) = matches!(kc.key_style(k), "literal" | "folded")
+                        .then(|| {
+                            go_yaml_block_scalar(
+                                k,
+                                kc.key_style(k) == "folded",
+                                &val_indent,
+                                block_digit(config, &val_indent, indent),
+                            )
+                        })
+                        .flatten()
+                    {
+                        // #5450, #7032: a literal or folded block key keeps its block style as an
+                        // explicit key when it holds a line break or is over 128 bytes.
+                        Some(with_key_anchor(kc, k, scalar, false))
                     } else if let Some(scalar) = (kc.key_style(k) == "single")
                         .then(|| {
                             go_yaml_single_quoted_line_feed(k, &val_indent).or_else(|| {
@@ -2142,7 +2156,7 @@ fn emit_quoted_key(
 ) -> String {
     let style = match (kc.key_style(k), note) {
         ("", Some(KeyNote::Str)) if kc.key_tag(k).is_none() => KEY_STYLE_STRING,
-        ("single" | "double" | KEY_STYLE_STRING, Some(KeyNote::Plain))
+        ("single" | "double" | "literal" | "folded" | KEY_STYLE_STRING, Some(KeyNote::Plain))
             if kc.key_tag(k).is_none() =>
         {
             ""
@@ -2174,7 +2188,7 @@ pub(super) fn yaml_quote_key(s: &str, style: &str, flow: bool, json_sourced: boo
     // typed-key guard below cannot tell, so `"1": 3` stays a string key.
     match style {
         "single" if can_single_quote(s) => return yaml_single_quote_escaped(s),
-        "double" => return yaml_double_quote_escaped(s),
+        "double" | "literal" | "folded" => return yaml_double_quote_escaped(s),
         KEY_STYLE_PLAIN_MERGE => return String::from("<<"),
         // `-P` stripped the quoting but not the fact that the key is a string, so it
         // is written the way go-yaml writes any string: plain unless that would read

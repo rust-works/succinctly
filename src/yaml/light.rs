@@ -14148,11 +14148,14 @@ fn write_yaml_block_field_key<W: AsRef<[u64]>, Out: core::fmt::Write>(
             }
         }
     }
-    // #7032: a key written as a literal block scalar (`? |-`) cannot stand as a simple key, so yq
-    // writes it as the explicit key it came as when its text has a line break or is longer than
-    // 128 bytes, and double-quoted when it is one short line, with the anchor and tag it carries
-    // either way.
-    if let YamlValue::String(s @ YamlString::BlockLiteral { .. }) = field.key() {
+    // #7032, #5450: a key written as a literal or folded block scalar (`? |-`, `? >`) cannot stand
+    // as a simple key, so yq writes it as the explicit key it came as when its text has a line
+    // break or is longer than 128 bytes, and double-quoted when it is one short line, with the
+    // anchor and tag it carries either way.
+    if let YamlValue::String(
+        s @ (YamlString::BlockLiteral { .. } | YamlString::BlockFolded { .. }),
+    ) = field.key()
+    {
         if let Ok(decoded) = s.as_str() {
             if go_yaml_key_is_simple(&decoded) {
                 let own_key = field.key_cursor();
@@ -14169,12 +14172,13 @@ fn write_yaml_block_field_key<W: AsRef<[u64]>, Out: core::fmt::Write>(
                 return Ok(false);
             }
             let child_indent = deeper_yaml_indent(indent, indent_spaces, unit);
-            // The key keeps its literal style, also when it is only too long to be simple.
+            // The key keeps its block style, also when it is only too long to be simple.
             let block_digit = child_indent
                 .chars()
                 .count()
                 .saturating_sub(indent.chars().count());
-            if let Some(scalar) = go_yaml_block_scalar(&decoded, false, &child_indent, block_digit)
+            let folded = matches!(s, YamlString::BlockFolded { .. });
+            if let Some(scalar) = go_yaml_block_scalar(&decoded, folded, &child_indent, block_digit)
                 .or_else(|| go_yaml_explicit_key_scalar(&decoded, &child_indent, indent_spaces))
             {
                 write_explicit_scalar_key(out, field, &scalar, indent)?;
@@ -14292,10 +14296,13 @@ fn write_yaml_block_field_key_checked<W: AsRef<[u64]>, Out: core::fmt::Write>(
                     raw.len() > 128 || raw.contains(&b'\\')
                 }
             };
-            // (#7032: a literal block key keeps its block style, which `write_yaml_block_field_key`
-            // writes.)
+            // (#7032, #5450: a literal or folded block key keeps its block style, which
+            // `write_yaml_block_field_key` writes.)
             if long
-                && !matches!(s, YamlString::BlockLiteral { .. })
+                && !matches!(
+                    s,
+                    YamlString::BlockLiteral { .. } | YamlString::BlockFolded { .. }
+                )
                 && s.as_str()
                     .is_ok_and(|decoded| !go_yaml_key_is_simple(&decoded))
             {

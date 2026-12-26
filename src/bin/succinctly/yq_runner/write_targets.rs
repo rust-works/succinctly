@@ -807,7 +807,8 @@ fn is_recreated_quoted(
         }
     }
     matches!(value, OwnedValue::Object(members) if members.contains_key(key))
-        && is_quoted_string_style(held.key_style(key))
+        && (is_quoted_string_style(held.key_style(key))
+            || matches!(held.key_style(key), "literal" | "folded"))
 }
 
 /// The node of `tree` at `path`, which `result` holds.

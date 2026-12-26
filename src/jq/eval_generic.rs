@@ -5818,7 +5818,12 @@ impl KeyMeta {
         shadows: Vec<CommentTree>,
     ) -> Option<Self> {
         let style = match style {
-            "single" | "double" | KEY_STYLE_STRING | KEY_STYLE_PLAIN_MERGE => style,
+            "single"
+            | "double"
+            | "literal"
+            | "folded"
+            | KEY_STYLE_STRING
+            | KEY_STYLE_PLAIN_MERGE => style,
             _ => "",
         };
         if comment.is_none()
@@ -6012,6 +6017,11 @@ impl KeyMeta {
     /// Whether the source quoted this key ([`is_quoted_string_style`]).
     pub fn is_quoted(&self) -> bool {
         is_quoted_string_style(self.style)
+    }
+
+    /// Whether the source wrote this key as a literal (`|`) or folded (`>`) block scalar (#5450).
+    pub fn is_block(&self) -> bool {
+        matches!(self.style, "literal" | "folded")
     }
 
     /// Whether the key was written behind an explicit `!!str` (#4088).
@@ -7198,8 +7208,8 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
             // `*a : 1` printed as its text (`"true": 1`) must still read back as a string.
             // #8740: an untagged (or non-specific `!`) plain `<<` merge key (or a copied
             // `!!merge <<` under an alias) carries `KEY_STYLE_PLAIN_MERGE`, while a block-scalar
-            // `<<` key carries `KEY_STYLE_STRING`, so plain/computed `"<<"` keys without that
-            // marker can always be written quoted (`"<<":`).
+            // `<<` key keeps its `"literal"`/`"folded"` style (#5450) and prints quoted as a
+            // mapping key so plain/computed `"<<"` keys without that marker stay quoted (`"<<":`).
             let key_style = if key_alias.is_some() {
                 key_cursor.alias_target_style()
             } else {
@@ -7207,9 +7217,7 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
                 let has_specific_tag = key_tag
                     .as_deref()
                     .is_some_and(|tag| !crate::yaml::is_non_specific_tag(tag));
-                if matches!(style, "literal" | "folded") && key == "<<" {
-                    KEY_STYLE_STRING
-                } else if style.is_empty()
+                if style.is_empty()
                     && !has_specific_tag
                     // Asked first: a plain merge key's text is `<<`, and the key is in hand, where
                     // the node's text position has to be looked up (#8992).
