@@ -37734,7 +37734,7 @@ impl Drop for ReemitDeclined {
 
 /// Asks the walk's hand-off ([`REEMIT_SUPPRESSED`]), and clears it: the first pipe entry that sees
 /// it is the walk's rest. Always `false` without `std`, which has no `thread_local!`.
-fn take_reemit_suppression() -> bool {
+pub(crate) fn take_reemit_suppression() -> bool {
     #[cfg(feature = "std")]
     {
         REEMIT_SUPPRESSED.with(|flag| flag.replace(false))

@@ -928,12 +928,13 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     }
     // #8199: a `..` target with no match still creates what comes before it.
     let _descent_creation = jq::enter_yq_descent_creation_scope(&program.expr);
-    // #9128: a pipe nested as an operand answers yq's empty-stage rule, outside a write too; asked of
-    // the program as written, as the scope above is. Not under `--eval-all`, which hands the program
-    // a list of nodes where a pipe of the scope's own runs once per node (`1 | .zz | (5 + 1)` over
-    // two documents printed `6` twice, as yq prints it once), nor under `--split-exp`, whose name
-    // expression runs with the scope open and is not the program checked.
-    let _run_reemit = (!args.eval_all && args.split_exp.is_none() && args.split_exp_file.is_none())
+    // #9128, #9181: a pipe nested as an operand answers yq's empty-stage rule, outside a write
+    // too; asked of the program as written, as the scope above is. Also under `--eval-all`, where
+    // multi-stage tails handed off per entry are declined (`ReemitDeclined::carry`) so a top-level
+    // empty stage still re-emits once (`1 | .zz | (5 + 1)` -> `6`) while a pipe nested in a
+    // per-node stage (`1 | [(.zz | 5), 6]`) answers per node. Still not under `--split-exp`, whose
+    // name expression runs with the scope open and is not the program checked.
+    let _run_reemit = (args.split_exp.is_none() && args.split_exp_file.is_none())
         .then(|| jq::enter_yq_run_reemit_scope(&program.expr));
     // #8174: decided on the program as written, before the `-o` encoder is piped on.
     let _alias_refusal = jq::enter_alias_refusal_scope(Some(&program.expr));
