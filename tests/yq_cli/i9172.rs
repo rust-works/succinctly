@@ -353,7 +353,7 @@ fn alias_doc_with_select_and_computed_bounds_9172() -> Result<()> {
 .c as $i | .a[$i:] as $s | .c = 2 | $s[$i] => "dq"
 .a[1:] as $s | .c = 2 | [$s[0], .c] => [{"p":1},2]
 1 as $i | .a as $i | .c as $s | .x = 99 | $i[3] => 99
-.a as $s | eval(".x = 99") | $s[3] => 99
+.a[3] as $s | eval(".x = 99") | $s => 99
 (0, 1) as $i | .a[$i:] as $s | select($i == 1) | .c = 1 | $s[0] => 0\n{"p":1}\n"dq"\n1\n{"p":1}
 .a as $s | with(.x; . = 9) | $s[3] => 9
 .a[1:] as $s | .a[] = 1 | $s | length => 3
