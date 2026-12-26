@@ -51802,6 +51802,27 @@ fn apply_bom_chunk(chunk: &str) -> (String, bool) {
             }
             continue;
         }
+        let (first_line, _) = split_yaml_line(rest_slice.as_bytes());
+        if opens_block_collection(first_line)
+            && !first_line.contains(&b'"')
+            && !first_line.contains(&b'\'')
+        {
+            out.push_str(&rest_slice[..first_line.len()]);
+            at += first_line.len();
+            while at < bytes.len() {
+                let blen = yaml_break_len(&bytes[at..]);
+                out.push_str(&chunk[at..at + blen]);
+                at += blen;
+                if at < bytes.len() && yaml_break_len(&bytes[at..]) == 0 {
+                    out.push(' ');
+                    at += chunk[at..].chars().next().map_or(0, char::len_utf8);
+                }
+                let (line, _) = split_yaml_line(&bytes[at..]);
+                out.push_str(&chunk[at..at + line.len()]);
+                at += line.len();
+            }
+            return (out, false);
+        }
         out.push_str(rest_slice);
         return (out, false);
     }

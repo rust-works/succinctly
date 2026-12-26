@@ -11767,7 +11767,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// a comment (`# ` and the line, indent included). The head is the lines before the first
     /// `---` or content, or between a leading `---` and the first content line.
     fn yq_indented_head_directive(&self) -> Option<usize> {
-        if !self.yq_mode || !self.at_line_start() {
+        if !self.yq_header_slurped || !self.at_line_start() {
             return None;
         }
         let mut at = self.pos;
@@ -11791,7 +11791,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// lines of the head, so `  ---` is its `---` as `  %YAML` is its `%YAML` (#6408), and what follows is
     /// the document. The head is the same as for [`Self::yq_indented_head_directive`].
     fn yq_indented_head_marker(&self) -> Option<usize> {
-        if !self.yq_mode || !self.at_line_start() {
+        if !self.yq_header_slurped || !self.at_line_start() {
             return None;
         }
         // The head test is two comparisons; the indent walk and the line walk come after it, so a line

@@ -97,6 +97,11 @@ fn test_from_yaml_bom_double_crlf_and_comment_continuations_9237() -> Result<()>
         (" ---\n  a: 1\n : b", r#"{"a":1}"#), (" %YAML 1.1\n  a: 1\n : b", r#"{"a":1}"#),
         ("\t---\n  a: 1\n: b", r#"{"a":1}"#), ("\t%YAML 1.1\n  a: 1\n: b", r#"{"a":1}"#),
         (" ---\n\u{feff}  a: 1\n : b", r#"{"a":1}"#),
+        ("\u{feff}\r\n\u{feff}? a\nx: b", r#"{"a":"b"}"#),
+        ("\u{feff}\r\n\u{feff}a: 1\n b: 2", r#"{"a":1,"b":2}"#),
+        ("\u{feff}\r\n\u{feff}- a\nx- b", r#"["a","b"]"#),
+        ("\u{feff}\u{feff}? a\n: b", r#"{"a":null}"#),
+        ("\u{feff}\u{feff}a: 1\n: b", r#"{"a":1}"#),
     ] {
         assert_eq!(yq(&["strenv(V) | from_yaml"], text)?, (format!("{want}\n"), Some(0)), "{text:?}");
     }
@@ -124,6 +129,8 @@ fn test_from_yaml_bom_double_crlf_and_comment_continuations_9237() -> Result<()>
         "\u{feff}  a: 1\n-\u{2028}@bad", "\u{feff}# c\n: b", "   ---\n a: 1\n : b",
         "   %YAML 1.1\n a: 1\n : b", "\u{feff} ---\n  a: 1\n : b", "\u{feff}   ---\n a: 1\n : b",
         "\u{feff} %YAML 1.1\n  a: 1\n : b", "   ---\n\u{feff} a: 1\n : b",
+        "\u{feff}\r\n\u{feff}a: 1\n: b", "\u{feff}\r\n\u{feff}a: 1\nb: 2",
+        "\u{feff}\r\n\u{feff}- a\n- b", "\u{feff}\r\n\u{feff}? a\n\n: b",
     ] {
         assert_eq!(yq(&["strenv(V) | from_yaml"], text)?, (String::new(), Some(1)), "{text:?}");
     }
@@ -132,14 +139,15 @@ fn test_from_yaml_bom_double_crlf_and_comment_continuations_9237() -> Result<()>
         ("\u{feff}\u{feff}\r\n\u{feff}b", r#""b""#),
         ("\u{feff}\u{feff}\r\r\n\u{feff}b", r#""b""#),
         ("\u{feff}a\n\t# d", r#""a""#),
-        ("\u{feff}- # c\n\t# d\n- a", r#"[null,"a"]"#),
+        ("\u{feff}- # c\n\t# d\n- a", r#"[null,"a"]"#), ("   ---\na", r#""--- a""#),
     ] {
         assert_eq!(yq(no_hp, text)?, (format!("{want}\n"), Some(0)), "no-hp {text:?}");
     }
     for text in [
         "- &a # c\n\t# d\n- b", "a: 1 # c\n\t# d\nb: 2", "!!str\n\t\n", " ---\n  a: 1\n : b",
         "   ---\n a: 1\n : b", " %YAML 1.1\n  a: 1\n : b", "\t---\n  a: 1\n: b",
-        "\t%YAML 1.1\n  a: 1\n: b",
+        "\t%YAML 1.1\n  a: 1\n: b", "   %YAML 1.1\n a: 1\n : b", "\u{feff}\u{feff}? a\n: b",
+        "\u{feff}\u{feff}a: 1\n: b",
     ] {
         assert_eq!(yq(no_hp, text)?, (String::new(), Some(1)), "no-hp {text:?}");
     }
