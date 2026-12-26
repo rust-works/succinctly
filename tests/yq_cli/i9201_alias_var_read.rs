@@ -218,43 +218,15 @@ fn test_9201_stages_run_again_over_an_empty_context_read_what_they_did_before() 
 
 #[test]
 #[rustfmt::skip]
-fn test_9201_anchor_deleted_exploded_or_last_alias_removed() -> Result<()> {
-    check(
-        DOC,
-        &[
+fn test_9201_followed_anchor_nav_and_nested_bindings() -> Result<()> {
+    for (doc, rows) in [
+        (DOC, &[
             (".c as $v | .a[0] = 7 | del(.a) | $v[0]", "7\n"),
             (".c as $v | .a[0] = 7 | del(.a) | .a = 99 | $v", "[7,2]\n"),
             (".c as $v | .a[0] = 7 | explode(.) | $v[0]", "7\n"),
             (".c as $v | explode(.) | .a[0] = 7 | $v", "[7,2]\n"),
             (".c as $v | .c | explode(.) | .[0] = 8 | $v", "[1,2]\n"),
             (".c as $v | .a[0] = 7 | .c | explode(.) | .[0] = 8 | $v", "[7,2]\n"),
-        ],
-    )?;
-    check(
-        "a: &x [1, 2]\nc: *x\nz: 0\n",
-        &[
-            (".c as $v | .a[0] = 7 | del(.a) | .c[0] = 8 | $v", "[8,2]\n"),
-            (".c as $v | .a[0] = 7 | del(.a) | .c = 99 | $v", "[7,2]\n"),
-            (".c as $v | del(.a) | .c[0] = 7 | $v", "[7,2]\n"),
-            (".c as $v | .a[0] = 7 | del(.a) | del(.c) | .z = 5 | $v", "[7,2]\n"),
-            (".c as $v | .a[0] = 7 | .c = 9 | .a[0] = 8 | $v", "[8,2]\n"),
-            (".c as $v | del(.c) | .a[0] = 8 | $v", "[8,2]\n"),
-            (".c as $v | .a[0] = 7 | explode(.) | .a[0] = 8 | $v", "[8,2]\n"),
-            (".c as $v | .a[0] = 7 | del(.a) | explode(.) | .c[0] = 8 | $v", "[7,2]\n"),
-        ],
-    )?;
-    check(
-        "a: &x [1, 2]\nl: [*x]\n",
-        &[(".l[0] as $v | .l |= map(select(false)) | .a[0] = 8 | $v", "[8,2]\n")],
-    )
-}
-
-#[test]
-#[rustfmt::skip]
-fn test_9201_write_below_navigated_stage_and_nested_alias_bindings() -> Result<()> {
-    check(
-        DOC,
-        &[
             (".c as $v | .a | .[0] = 7 | $v[0]", "7\n"),
             (".c as $v | .c | .[0] = 7 | $v[0]", "7\n"),
             (".c as $v | .a | . = 99 | $v", "99\n"),
@@ -263,11 +235,19 @@ fn test_9201_write_below_navigated_stage_and_nested_alias_bindings() -> Result<(
             (".c as $v | .l | .[0] = 99 | $v", "[1,2]\n"),
             (".c as $v | with(.c; .[0] = 7) | $v[0]", "7\n"),
             (".f as $v | .e | .p = 7 | $v.p", "7\n"),
-        ],
-    )?;
-    check(
-        "a: &x [1, 2]\nc: *x\nd: {p: *x, q: [3, *x]}\nr: [*x, {k: *x}]\nz: 0\n",
-        &[
+        ][..]),
+        ("a: &x [1, 2]\nc: *x\nz: 0\n", &[
+            (".c as $v | .a[0] = 7 | del(.a) | .c[0] = 8 | $v", "[8,2]\n"),
+            (".c as $v | .a[0] = 7 | del(.a) | .c = 99 | $v", "[7,2]\n"),
+            (".c as $v | del(.a) | .c[0] = 7 | $v", "[7,2]\n"),
+            (".c as $v | .a[0] = 7 | del(.a) | del(.c) | .z = 5 | $v", "[7,2]\n"),
+            (".c as $v | .a[0] = 7 | .c = 9 | .a[0] = 8 | $v", "[8,2]\n"),
+            (".c as $v | del(.c) | .a[0] = 8 | $v", "[8,2]\n"),
+            (".c as $v | .a[0] = 7 | explode(.) | .a[0] = 8 | $v", "[8,2]\n"),
+            (".c as $v | .a[0] = 7 | del(.a) | explode(.) | .c[0] = 8 | $v", "[7,2]\n"),
+        ][..]),
+        ("a: &x [1, 2]\nl: [*x]\n", &[(".l[0] as $v | .l |= map(select(false)) | .a[0] = 8 | $v", "[8,2]\n")][..]),
+        ("a: &x [1, 2]\nc: *x\nd: {p: *x, q: [3, *x]}\nr: [*x, {k: *x}]\nz: 0\n", &[
             (".d as $v | .a[0] = 7 | $v.p", "[7,2]\n"),
             (".d as $v | .a[0] = 7 | $v", "{\"p\":[7,2],\"q\":[3,[7,2]]}\n"),
             (".d as $v | .a = 5 | $v.p", "5\n"),
@@ -281,15 +261,10 @@ fn test_9201_write_below_navigated_stage_and_nested_alias_bindings() -> Result<(
             (".d as $v | .d | .p[0] = 7 | $v.p[0]", "7\n"),
             (".d as $v | .d | .p = 9 | $v.p", "[1,2]\n"),
             (".d as $v | .a[0] = 1 | .z = ($v as $u | select($u.p[0] == 1) | .a[0] = 7 | .z | select(false) | {\"k\": 5}) | .z", "{\"k\":5}\n"),
-        ],
-    )?;
-    check(
-        "m: &m {p: 1, q: 2}\nd: {<<: *m, r: 3}\nz: 0\n",
-        &[
-            (".d as $v | .m.p = 7 | .z | $v.p", "7\n"),
-            (".d as $v | del(.m.p) | $v", "{\"q\":2,\"r\":3}\n"),
-        ],
-    )
+        ][..]),
+        ("m: &m {p: 1, q: 2}\nd: {<<: *m, r: 3}\nz: 0\n", &[(".d as $v | .m.p = 7 | .z | $v.p", "7\n"), (".d as $v | del(.m.p) | $v", "{\"q\":2,\"r\":3}\n")][..]),
+    ] { check(doc, rows)?; }
+    Ok(())
 }
 
 #[test]

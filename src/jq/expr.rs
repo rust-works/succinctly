@@ -91,9 +91,6 @@ pub(crate) struct BindStamp {
     pub(crate) writes: u32,
     /// The node's alias link, which stays the variable's whatever is written after (#9051).
     pub(crate) link: BoundLink,
-    /// Shared anchor-value cells for `Subtree`/`Computed`/`FollowedSubtree` links (#9201, #9657).
-    #[cfg_attr(not(feature = "std"), allow(dead_code))]
-    pub(crate) origs: Option<LiveOrigs>,
 }
 
 impl BindStamp {
@@ -101,26 +98,21 @@ impl BindStamp {
     /// spelled from the outer table, is no longer known there, while a followed alias keeps its
     /// live anchor cell (#9201).
     pub(crate) fn in_scope(&self) -> Self {
-        let (link, origs) = match &self.link {
-            BoundLink::Alias(_, live) | BoundLink::Followed(live) => {
-                (BoundLink::Followed(live.clone()), None)
-            }
-            BoundLink::Subtree(sub)
-            | BoundLink::Computed(_, Some(sub))
-            | BoundLink::FollowedSubtree(sub)
-                if !sub.is_empty() && self.origs.is_some() =>
-            {
-                (
-                    BoundLink::FollowedSubtree(Rc::clone(sub)),
-                    self.origs.clone(),
-                )
-            }
-            _ => (BoundLink::Unknown, None),
-        };
         Self {
             writes: self.writes,
-            link,
-            origs,
+            link: match &self.link {
+                BoundLink::Alias(_, live) | BoundLink::Followed(live) => {
+                    BoundLink::Followed(live.clone())
+                }
+                BoundLink::Subtree(sub, Some(origs))
+                | BoundLink::Computed(_, Some((sub, Some(origs))))
+                | BoundLink::FollowedSubtree(sub, origs)
+                    if !sub.is_empty() =>
+                {
+                    BoundLink::FollowedSubtree(Rc::clone(sub), origs.clone())
+                }
+                _ => BoundLink::Unknown,
+            },
         }
     }
 }
@@ -128,8 +120,9 @@ impl BindStamp {
 /// Alias or merge-key provenance inside a yq-bound node: `(rel_path, orig_anchor_key, is_merge)` (#9445).
 pub(crate) type BoundAlias = (Vec<OwnedValue>, Vec<u8>, bool);
 
-/// What the anchor of an alias a variable is bound to holds after the last write that reached it
-/// (#9201). Empty until one runs, and for good where the variable is no alias node itself.
+/// What the anchor of an alias a variable is bound to holds after the filter's last write, with
+/// the `alias_identity::write_count` of that write (#9201). Empty until one runs, and for good
+/// where the variable is no alias node itself.
 #[cfg_attr(not(feature = "std"), allow(dead_code))]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LiveAlias(pub(crate) Rc<RefCell<Option<OwnedValue>>>);
@@ -169,20 +162,19 @@ pub(crate) enum BoundLink {
     /// outer table's position key dropped so an inner scope's table cannot match it (#9201).
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
     Followed(LiveAlias),
-    /// A subtree/computed node's internal alias links kept across scope rebasing or detachment,
-    /// without letting an inner scope's table match its outer-table position keys (#9201).
+    /// Subtree/computed internal alias links kept across scope rebasing/detachment (#9201).
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
-    FollowedSubtree(Rc<[BoundAlias]>),
+    FollowedSubtree(Rc<[BoundAlias]>, LiveOrigs),
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
     /// No alias itself, with these aliases and merged members inside it. With none, it is an
     /// anchor bound before the filter's first write (#9135).
-    Subtree(Rc<[BoundAlias]>),
+    Subtree(Rc<[BoundAlias]>, Option<LiveOrigs>),
     /// None: the variable is a value computed from the node there (`$v | length`, `$v[0:1]`,
     /// `($v | [.])`), so no write to that node reaches it and a write of the variable alone
     /// replaces an alias as a literal does, re-registering any internal aliases kept second. An
     /// expression over it is still read by the node's own link, kept first (#9657).
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
-    Computed(Box<Self>, Option<Rc<[BoundAlias]>>),
+    Computed(Box<Self>, Option<(Rc<[BoundAlias]>, Option<LiveOrigs>)>),
 }
 
 /// A bound variable's slot in the document for yq `del($v)` (#8454).
@@ -224,8 +216,14 @@ impl YqBindSlot {
     /// Whether the bound node was an alias.
     pub(crate) fn is_alias(&self) -> bool {
         self.stamp().is_some_and(|stamp| {
-            matches!(stamp.link, BoundLink::Alias(..) | BoundLink::Followed(_))
-                || stamp.origs.is_some()
+            matches!(
+                stamp.link,
+                BoundLink::Alias(..)
+                    | BoundLink::Followed(_)
+                    | BoundLink::FollowedSubtree(..)
+                    | BoundLink::Subtree(_, Some(_))
+                    | BoundLink::Computed(_, Some((_, Some(_))))
+            )
         })
     }
 
@@ -236,7 +234,7 @@ impl YqBindSlot {
             Self::Live(..) => true,
             Self::Detached(Some(s)) | Self::Built(Some(s)) => !matches!(
                 s.link,
-                BoundLink::Followed(_) | BoundLink::FollowedSubtree(_)
+                BoundLink::Followed(_) | BoundLink::FollowedSubtree(..)
             ),
             _ => false,
         }
@@ -248,7 +246,6 @@ impl YqBindSlot {
             &mut self
         {
             stamp.link = link;
-            stamp.origs = None;
         }
         self
     }
@@ -259,10 +256,16 @@ impl YqBindSlot {
         if let Self::Live(_, stamp) | Self::Detached(Some(stamp)) | Self::Built(Some(stamp)) =
             &mut self
         {
-            if let BoundLink::Alias(_, live) | BoundLink::Followed(live) = &mut stamp.link {
-                *live = LiveAlias::default();
+            match &mut stamp.link {
+                BoundLink::Alias(_, live) | BoundLink::Followed(live) => {
+                    *live = LiveAlias::default();
+                }
+                BoundLink::Subtree(_, origs) | BoundLink::Computed(_, Some((_, origs))) => {
+                    *origs = None;
+                }
+                BoundLink::FollowedSubtree(..) => stamp.link = BoundLink::Unknown,
+                _ => {}
             }
-            stamp.origs = None;
         }
         self
     }

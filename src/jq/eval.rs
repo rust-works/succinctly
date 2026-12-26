@@ -7569,13 +7569,13 @@ pub mod alias_identity {
 
     fn bound_aliases_of_link(link: &BoundLink) -> Option<Cow<'_, [BoundAlias]>> {
         match link {
-            BoundLink::Subtree(sub) | BoundLink::Computed(_, Some(sub)) => {
+            BoundLink::Subtree(sub, _) | BoundLink::Computed(_, Some((sub, _))) => {
                 Some(Cow::Borrowed(sub.as_ref()))
             }
             BoundLink::Alias(def, _) => Some(Cow::Owned(vec![(Vec::new(), def.clone(), false)])),
             BoundLink::Unknown
             | BoundLink::Followed(_)
-            | BoundLink::FollowedSubtree(_)
+            | BoundLink::FollowedSubtree(..)
             | BoundLink::Computed(_, None) => None,
         }
     }
@@ -7702,8 +7702,7 @@ pub mod alias_identity {
     fn stamp_subtree(out: Vec<BoundAlias>) -> Option<BindStamp> {
         (!out.is_empty()).then(|| BindStamp {
             writes: write_count(),
-            link: BoundLink::Subtree(Rc::from(out)),
-            origs: None,
+            link: BoundLink::Subtree(Rc::from(out), None),
         })
     }
     #[cold]
@@ -7811,20 +7810,25 @@ pub mod alias_identity {
         if tail.iter().all(|&st| is_pass(unwrap_paren(st))) {
             return base.unwrap_or(BoundLink::Unknown);
         }
-        let (of, mut cur_alias, mut cur_inner) = match base
-            .unwrap_or_else(|| bound_link(&[], false))
-        {
-            BoundLink::Computed(of, sub) => (*of, None, sub.map_or_else(Vec::new, |s| s.to_vec())),
-            BoundLink::Alias(o, _) => (
-                BoundLink::Alias(o.clone(), LiveAlias::default()),
-                Some(o),
-                Vec::new(),
-            ),
-            BoundLink::Subtree(sub) => (BoundLink::Subtree(Rc::clone(&sub)), None, sub.to_vec()),
-            BoundLink::Unknown | BoundLink::Followed(_) | BoundLink::FollowedSubtree(_) => {
-                (BoundLink::Unknown, None, Vec::new())
-            }
-        };
+        let (of, mut cur_alias, mut cur_inner) =
+            match base.unwrap_or_else(|| bound_link(&[], false)) {
+                BoundLink::Computed(of, sub) => {
+                    (*of, None, sub.map_or_else(Vec::new, |(s, _)| s.to_vec()))
+                }
+                BoundLink::Alias(o, _) => (
+                    BoundLink::Alias(o.clone(), LiveAlias::default()),
+                    Some(o),
+                    Vec::new(),
+                ),
+                BoundLink::Subtree(sub, _) => (
+                    BoundLink::Subtree(Rc::clone(&sub), None),
+                    None,
+                    sub.to_vec(),
+                ),
+                BoundLink::Unknown | BoundLink::Followed(_) | BoundLink::FollowedSubtree(..) => {
+                    (BoundLink::Unknown, None, Vec::new())
+                }
+            };
         for s in tail
             .iter()
             .map(|st| unwrap_paren(st))
@@ -7860,7 +7864,7 @@ pub mod alias_identity {
         }
         BoundLink::Computed(
             Box::new(of),
-            (!cur_inner.is_empty()).then(|| Rc::from(cur_inner)),
+            (!cur_inner.is_empty()).then(|| (Rc::from(cur_inner), None)),
         )
     }
 
@@ -8072,10 +8076,10 @@ pub mod alias_identity {
         let st = tv.yq_bind_slot.as_ref()?.stamp()?;
         match &st.link {
             BoundLink::Alias(_, live) | BoundLink::Followed(live) => live.0.borrow().clone(),
-            BoundLink::Subtree(sub)
-            | BoundLink::Computed(_, Some(sub))
-            | BoundLink::FollowedSubtree(sub) => {
-                patch_origs(&tv.value, sub, &st.origs.as_ref()?.0.borrow())
+            BoundLink::Subtree(sub, Some(origs))
+            | BoundLink::Computed(_, Some((sub, Some(origs))))
+            | BoundLink::FollowedSubtree(sub, origs) => {
+                patch_origs(&tv.value, sub, &origs.0.borrow())
             }
             _ => None,
         }
@@ -8105,7 +8109,11 @@ pub mod alias_identity {
             }
             tbl.followed_origs.clone()
         }) {
-            st.origs = Some(origs);
+            match &mut st.link {
+                BoundLink::Subtree(_, slot_origs)
+                | BoundLink::Computed(_, Some((_, slot_origs))) => *slot_origs = Some(origs),
+                _ => {}
+            }
         }
     }
 
@@ -10015,7 +10023,7 @@ pub mod alias_identity {
                 match link {
                     BoundLink::Unknown
                     | BoundLink::Followed(_)
-                    | BoundLink::FollowedSubtree(_)
+                    | BoundLink::FollowedSubtree(..)
                     | BoundLink::Computed(..) => ValueSource::Read(None),
                     BoundLink::Alias(def, _) => table
                         .orig_defs
@@ -10028,10 +10036,10 @@ pub mod alias_identity {
                         .map_or(ValueSource::Read(None), |idx| {
                             ValueSource::Linked(AliasLink::Group(idx))
                         }),
-                    BoundLink::Subtree(sub) if sub.is_empty() => {
+                    BoundLink::Subtree(sub, _) if sub.is_empty() => {
                         ValueSource::Read(bound_anchor(table, steps, bound))
                     }
-                    BoundLink::Subtree(_) => ValueSource::Built,
+                    BoundLink::Subtree(..) => ValueSource::Built,
                 }
             };
             let source_of = |rhs: &Expr| {
@@ -10325,7 +10333,7 @@ pub mod alias_identity {
             // alias may have moved into the anchor's position (#9135).
             let is_anchor =
                 || !table.wrote.get() && table.groups.iter().any(|(def, _)| *def == path);
-            (!out.is_empty() || is_anchor()).then(|| BoundLink::Subtree(Rc::from(out)))
+            (!out.is_empty() || is_anchor()).then(|| BoundLink::Subtree(Rc::from(out), None))
         })
         .flatten()
         .unwrap_or(BoundLink::Unknown)
@@ -147335,7 +147343,6 @@ fn yq_bind_slot_from_del_node(node: &YqDelNode) -> Option<YqBindSlot> {
                     BindStamp {
                         writes: alias_identity::UNKNOWN_WRITES,
                         link: BoundLink::Unknown,
-                        origs: None,
                     },
                 )
             }))
