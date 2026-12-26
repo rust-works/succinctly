@@ -7063,12 +7063,12 @@ pub mod alias_identity {
                 tbl.exploded.set(exploded);
             }
             HAS_TABLE.with(|a| a.set(self.table.is_some()));
-            TABLE.with(|t| *t.borrow_mut() = self.table.clone());
+            TABLE.with(|t| (*t.borrow_mut()).clone_from(&self.table));
             for (cell, value) in &self.live {
-                *cell.borrow_mut() = value.clone();
+                (*cell.borrow_mut()).clone_from(value);
             }
             if let Some((cell, entries)) = &self.origs {
-                *cell.0.borrow_mut() = entries.clone();
+                (*cell.0.borrow_mut()).clone_from(entries);
             }
         }
     }
