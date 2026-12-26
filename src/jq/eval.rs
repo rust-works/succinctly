@@ -67531,6 +67531,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             eval_update_default_step::<S>(
                 &mut result,
                 path,
+                target_aliases[idx].as_ref(),
                 step_filter,
                 root_path,
                 target_is_alias,
@@ -68071,6 +68072,7 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
 fn eval_update_default_step<S: EvalSemantics>(
     result: &mut OwnedValue,
     path: &Expr,
+    alias: Option<&Expr>,
     filter_expr: &Expr,
     root_path: bool,
     target_is_alias: bool,
@@ -68134,7 +68136,7 @@ fn eval_update_default_step<S: EvalSemantics>(
     let filter = prepare_update_node_merge_into::<S>(
         result,
         pre.as_ref().filter(|_| !target_is_alias && pos.is_none()),
-        path,
+        alias.unwrap_or(path),
         filter_expr,
         first_write.0,
         merge_relaid,
