@@ -1334,7 +1334,10 @@ pub(super) fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
             continue;
         }
         let tail = wrap_func_defs(&defs, pipe_of(&stages[split + 1..]));
-        if tail_reads_stream_context(&tail) || condition_has_effect(&prefix) {
+        if tail_reads_stream_context(&tail)
+            || condition_has_effect(&prefix)
+            || has_merge_mul(&tail, succinctly::yaml::may_hold_merge_keys(cursor), true)
+        {
             continue;
         }
         let reports_start = sink.report_count();
