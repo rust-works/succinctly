@@ -984,7 +984,9 @@ mod tests {
         let mut map = ObjectMap::default();
         map.insert("1".to_owned(), OwnedValue::Object(ObjectMap::default()));
         let obj = OwnedValue::Object(map);
-        let step_of = |v, p| owned_path_to_mapping_steps(v, p, false).map(|s| s.len());
+        fn step_of(v: &OwnedValue, p: &[OwnedValue]) -> Option<usize> {
+            owned_path_to_mapping_steps(v, p, false).map(|s| s.len())
+        }
         assert_eq!(step_of(&OwnedValue::Int(1), &[s("a")]), None);
         assert_eq!(step_of(&obj, &[OwnedValue::Null]), None);
         assert_eq!(step_of(&obj, &[OwnedValue::Int(1)]), Some(1));
