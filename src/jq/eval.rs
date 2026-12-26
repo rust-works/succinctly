@@ -51379,11 +51379,13 @@ fn process_yq_header_for_bom(text: &str) -> (bool, String, &str) {
 fn crlf_empties_chunk(first_chunk: &str) -> bool {
     first_chunk.strip_suffix("\r\n").is_some_and(|first| {
         first
-            .chars()
-            .all(|ch| matches!(ch, ' ' | '\u{2028}' | '\u{2029}' | '\u{85}'))
-            || first
-                .strip_prefix("---")
-                .is_some_and(|rest| rest.chars().all(|ch| matches!(ch, ' ' | '\t')))
+            .split(['\r', '\u{2028}', '\u{2029}', '\u{85}'])
+            .all(|seg| {
+                seg.bytes().all(|b| b == b' ')
+                    || seg
+                        .strip_prefix("---")
+                        .is_some_and(|rest| rest.bytes().all(|b| matches!(b, b' ' | b'\t')))
+            })
     })
 }
 
@@ -51394,6 +51396,21 @@ fn yaml_break_len(bytes: &[u8]) -> usize {
         [0xE2, 0x80, 0xA8 | 0xA9, ..] => 3,
         _ => 0,
     }
+}
+
+/// If `bytes[at..]` starts with ASCII `\r`/`\n`, returns the first offset past the run of ASCII
+/// spaces, tabs, and `\r`/`\n`, and whether that byte is `#` (go-yaml's `scan_comments` rule,
+/// #9237).
+fn ascii_comment_continuation(bytes: &[u8], at: usize) -> Option<(usize, bool)> {
+    if !matches!(bytes.get(at), Some(b'\r' | b'\n')) {
+        return None;
+    }
+    let probe = at
+        + bytes[at..]
+            .iter()
+            .take_while(|&&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+            .count();
+    Some((probe, bytes.get(probe) == Some(&b'#')))
 }
 
 /// Simulates go-yaml v3's `is_bom(buffer, 0)` across lines of `chunk` before the first token.
@@ -51419,20 +51436,17 @@ fn apply_bom_chunk(chunk: &str) -> String {
                     out.push_str(&chunk[start..at]);
                     return out;
                 }
-                at += blen;
-                let mut probe = at;
-                loop {
-                    probe += bytes[probe..].iter().take_while(|&&b| b == b' ').count();
-                    let next = yaml_break_len(&bytes[probe..]);
-                    if next == 0 {
-                        break;
+                if let Some((probe, continues)) = ascii_comment_continuation(bytes, at) {
+                    if continues {
+                        at = probe;
+                        continue;
                     }
-                    probe += next;
+                    if probe + yaml_break_len(&bytes[probe..]) == bytes.len() {
+                        out.push_str(&chunk[start..]);
+                        return out;
+                    }
                 }
-                if bytes.get(probe) == Some(&b'#') {
-                    at = probe;
-                    continue;
-                }
+                at += blen;
                 out.push_str(&chunk[start..at]);
                 break;
             }
@@ -51519,14 +51533,41 @@ fn dedented_past_root(bytes: &[u8], offset: usize) -> bool {
 }
 
 /// Whether `text`, read after a byte-order mark, holds nothing but spaces, line breaks (U+2029
-/// among them) and `#` comments (#9192): yq's decoder finds no document in it. A tab outside a
-/// comment is an error of its own in yq, left to the parser.
+/// among them) and `#` comment blocks (#9192, #9237): yq's decoder finds no document in it.
+/// Inside a `#` comment block, go-yaml's `scan_comments` consumes intervening ASCII spaces, tabs,
+/// and `\r`/`\n` up to a following `#`; any other tab is a scanner error left to the parser.
 fn yq_reads_no_content(text: &str) -> bool {
-    text.split(['\n', '\r', '\u{2028}', '\u{2029}', '\u{85}'])
-        .all(|line| {
-            let line = line.trim_start_matches(' ');
-            line.is_empty() || line.starts_with('#')
-        })
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b' ' {
+            at += 1;
+            continue;
+        }
+        let blen = yaml_break_len(&bytes[at..]);
+        if blen > 0 {
+            at += blen;
+            continue;
+        }
+        if bytes[at] == b'#' {
+            loop {
+                while at < bytes.len() && yaml_break_len(&bytes[at..]) == 0 {
+                    at += 1;
+                }
+                if at == bytes.len() {
+                    return true;
+                }
+                if let Some((probe, true)) = ascii_comment_continuation(bytes, at) {
+                    at = probe;
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        return false;
+    }
+    true
 }
 
 /// [`decode_yaml_text`], optionally skipping yq's control-character rejection when `allow_controls`

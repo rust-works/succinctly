@@ -7966,7 +7966,7 @@ A `map_values` there (`with(.s; map_values(. + 1))`) changes the anchor's values
 A write wrapped in `//` (`with(.a; (.z = 1) // 2)`) is dropped here and applied in yq.
 A `del` wrapped so (`with(.a; del(.x) // 1)`) is applied, as in yq, since [#9447](https://github.com/rust-works/succinctly/issues/9447).
 
-`from_yaml` now matches yq v4.53.3 across byte-order mark (`U+FEFF`) header preprocessing, CRLF buffer-boundary marks, lone `\r` marked headers, unseparated second root nodes, inline `<<` merge rendering, and tab-only lines without a slurped header ([#9237](https://github.com/rust-works/succinctly/issues/9237), `tests/yq_cli/i9237.rs`), while unlisted mark-plus-tab shapes remain open on #9237.
+`from_yaml` now matches yq v4.53.3 across byte-order mark (`U+FEFF`) header preprocessing, CRLF buffer-boundary marks (including multi-break CRLF chunks), lone `\r` marked headers, unseparated second root nodes, inline `<<` merge rendering, tab-only and tab-led comment lines without a slurped header, and standalone comment-block tab continuations ([#9237](https://github.com/rust-works/succinctly/issues/9237), `tests/yq_cli/i9237.rs`), while unlisted edge shapes (such as bare sequence-item inline comments followed by tab-led comment continuations) remain open on #9237.
 
 `from_yaml` of text the semi-index does not reject still decodes where yq fails: `"--- \n..."` is
 `null` and `"a: !!int x"` is the string `x` (`"a: b: c"` used to be `{"a":"b"}` and is yq's
