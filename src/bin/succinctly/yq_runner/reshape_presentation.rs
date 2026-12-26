@@ -2783,7 +2783,28 @@ fn iterated_static_target(expr: &Expr) -> Option<Expr> {
     })
 }
 
-/// Whether `expr` constructs a mapping or sequence from literal keys and replayable values,
+/// Whether `key` is a literal, closed-literal, or static-path computed mapping key (#9171).
+fn object_entry_key_supported(key: &ObjectKey) -> bool {
+    match key {
+        ObjectKey::Literal(_) => true,
+        ObjectKey::Expr(k) => is_closed_literal(k) || static_path(k),
+        ObjectKey::Bare => false,
+    }
+}
+
+/// Whether `expr` constructs any mapping with a non-literal computed key read from input (#9171).
+fn has_computed_key(expr: &Expr) -> bool {
+    match unwrap_paren_expr(expr) {
+        Expr::Object(entries) => entries.iter().any(|entry| {
+            matches!(&entry.key, ObjectKey::Expr(k) if !is_closed_literal(k))
+                || has_computed_key(&entry.value)
+        }),
+        Expr::Array(body) => array_operands(body).into_iter().any(has_computed_key),
+        _ => false,
+    }
+}
+
+/// Whether `expr` constructs a mapping or sequence from supported keys and replayable values,
 /// without hijacking `{...} | to_entries` from `source_presentation` (#9171, #9299).
 fn built_collection_head(expr: &Expr) -> bool {
     let inner = unwrap_paren_expr(expr);
@@ -2792,7 +2813,7 @@ fn built_collection_head(expr: &Expr) -> bool {
     }
     match inner {
         Expr::Object(entries) => entries.iter().all(|entry| {
-            matches!(entry.key, ObjectKey::Literal(_))
+            object_entry_key_supported(&entry.key)
                 && (supported(&entry.value) || built_collection_head(&entry.value))
         }),
         Expr::Array(body) => array_operands(body).into_iter().all(|operand| {
@@ -2804,33 +2825,97 @@ fn built_collection_head(expr: &Expr) -> bool {
     }
 }
 
-/// Whether `expr` is a static write or key reorder stage following a built collection (#9171).
+/// A static path or comma of static paths (`(.a, .b)`) (#9171).
+fn is_comma_static_path(expr: &Expr) -> bool {
+    match unwrap_paren_expr(expr) {
+        Expr::Comma(branches) => !branches.is_empty() && branches.iter().all(is_comma_static_path),
+        other => static_path(other),
+    }
+}
+
+/// A static path, `.[]` iteration over a static path, or comma of them — the multi-target shapes
+/// `collect_write_targets` resolves for closed-literal writes (#9171).
+fn multi_write_path(expr: &Expr) -> bool {
+    fn each_path(expr: &Expr) -> bool {
+        match unwrap_paren_expr(expr) {
+            Expr::Iterate => true,
+            Expr::Pipe(parts) => !parts.is_empty() && parts.iter().all(each_path),
+            other => static_path(other),
+        }
+    }
+    match unwrap_paren_expr(expr) {
+        Expr::Comma(branches) => !branches.is_empty() && branches.iter().all(multi_write_path),
+        other => each_path(other),
+    }
+}
+
+/// Whether `expr` is a write or key reorder stage following a built collection (#9171).
 fn is_collection_write_stage(expr: &Expr) -> bool {
     match unwrap_paren_expr(expr) {
         Expr::Builtin(Builtin::SortKeys(Some(path))) => sort_keys_path_ok(path),
         Expr::Builtin(Builtin::Del(path)) => static_del_path(path),
-        Expr::Assign { path, value } => static_path(path) && is_closed_literal(value),
-        Expr::Update { path, filter } => static_path(path) && supported(filter),
+        Expr::Assign { path, value } => {
+            (static_path(path) && (supported(value) || built_collection_head(value)))
+                || (multi_write_path(path) && is_closed_literal(value))
+        }
+        Expr::Update { path, filter } => {
+            static_path(path)
+                && (supported(filter) || super::is_self_deleting_update_filter(filter))
+        }
         Expr::CompoundAssign { path, op, value } => {
             if matches!(unwrap_paren_expr(path), Expr::Identity) {
-                matches!(op, AssignOp::Add)
-                    && is_closed_literal(value)
-                    && matches!(unwrap_paren_expr(value), Expr::Array(_))
+                compound_as_arithmetic(op).is_some_and(|op| plain_op(&op))
+                    && (supported(value) || built_collection_head(value))
             } else {
                 !matches!(op, AssignOp::Mul(flags) if flags.clobber_tags)
-                    && static_path(path)
-                    && is_closed_literal(value)
+                    && ((static_path(path) && (supported(value) || built_collection_head(value)))
+                        || (matches!(op, AssignOp::Add)
+                            && is_comma_static_path(path)
+                            && matches!(
+                                unwrap_paren_expr(value),
+                                Expr::Literal(Literal::String(_))
+                            )))
             }
         }
         _ => false,
     }
 }
 
-/// Whether `parts` is a built collection piped into static writes or `sort_keys` (#9171).
+/// Whether `parts` is a built collection piped into writes/`sort_keys`, or a computed-key built
+/// collection piped into further supported stages (#9171).
 fn built_collection_write_pipe(parts: &[Expr]) -> bool {
     parts.len() >= 2
         && built_collection_head(&parts[0])
-        && parts[1..].iter().all(is_collection_write_stage)
+        && if has_computed_key(&parts[0]) {
+            parts[1..]
+                .iter()
+                .all(|stage| is_collection_write_stage(stage) || supported(stage))
+        } else {
+            parts[1..].iter().all(is_collection_write_stage)
+        }
+}
+
+/// Whether an `Expr::Update` filter edits inside a container (`with(.a; del(.[0]))`,
+/// `with(.a; .x = 9 | .y = 8)`, `with(.a; sort_keys(.))`) rather than replacing the target itself
+/// (#9171).
+fn is_nested_update_filter(expr: &Expr) -> bool {
+    if super::is_self_deleting_update_filter(expr) {
+        return false;
+    }
+    match unwrap_paren_expr(expr) {
+        Expr::Builtin(Builtin::Del(_) | Builtin::SortKeys(_)) => true,
+        Expr::Assign { path, .. }
+        | Expr::Update { path, .. }
+        | Expr::CompoundAssign { path, .. } => !matches!(unwrap_paren_expr(path), Expr::Identity),
+        Expr::Pipe(parts) => {
+            parts.iter().any(is_nested_update_filter)
+                && parts.iter().all(|part| {
+                    matches!(unwrap_paren_expr(part), Expr::Identity)
+                        || is_nested_update_filter(part)
+                })
+        }
+        _ => false,
+    }
 }
 
 fn has_reshape(expr: &Expr) -> bool {
@@ -4142,7 +4227,7 @@ fn trace_at_depth(
             (evaluated(expr, value)? == result).then_some((result, tree))
         }
         Expr::CompoundAssign { path, .. }
-            if static_path(path) && !matches!(unwrap_paren_expr(path), Expr::Identity) =>
+            if !matches!(unwrap_paren_expr(path), Expr::Identity) && is_comma_static_path(path) =>
         {
             reconcile_write_pair(expr, input, active_groups)
         }
@@ -4252,6 +4337,9 @@ fn trace_at_depth(
             let base = reconcile_presentation(value, tree, &result, &targets);
             Some((result, with_node_at(&base, &names, grouped_tree)?))
         }
+        Expr::Update { path, filter } if is_nested_update_filter(filter) => {
+            trace_nested_update(expr, path, filter, input, active_groups, depth)
+        }
         Expr::Assign { .. } | Expr::Update { .. } => {
             reconcile_write_pair(expr, input, active_groups)
         }
@@ -4339,8 +4427,9 @@ fn sort_keys_mapping(
     }
 }
 
-/// Replay a static write (`=`, `|=`, `del`, or field compound assignment) via
-/// `reconcile_presentation`, reusing `active_groups` while the tree stays aligned with them (#9171).
+/// Replay a write (`=`, `|=`, `del`, or field compound assignment) via `reconcile_presentation`,
+/// followed by copied-node, appended-copy, alias-mark, and spelling propagation so non-literal RHS
+/// reads keep source presentation without misattributing anchors or mutated values (#9171).
 #[cold]
 #[inline(never)]
 fn reconcile_write_pair(
@@ -4362,8 +4451,71 @@ fn reconcile_write_pair(
     } else {
         super::collect_write_targets_with_aliases(expr, Some(value), active_groups)?
     };
-    let meta = reconcile_presentation(value, tree, &result, &targets);
+    let mut meta = reconcile_presentation(value, tree, &result, &targets);
+    if !matches!(unwrap_paren_expr(expr), Expr::Builtin(Builtin::Del(_))) {
+        super::propagate_assign_copied_presentation(expr, &result, value, tree, &mut meta);
+        super::propagate_appended_copy_presentation(expr, &result, value, tree, &mut meta);
+        super::propagate_assign_alias_marks(
+            expr,
+            &result,
+            Some((value, tree)),
+            active_groups,
+            &mut meta,
+        );
+        super::propagate_assign_spellings(expr, expr, &result, value, tree, &mut meta);
+    }
     Some((result, meta))
+}
+
+/// Replay a nested container update (`with(.a; del(.[0]))`, `with(.a; .x = 9 | .y = 8)`,
+/// `with(.[0]; .x = 9)`) by tracing `filter` on the addressed child and splicing it into the
+/// reconciled parent tree (#9171).
+#[cold]
+#[inline(never)]
+fn trace_nested_update(
+    expr: &Expr,
+    path: &Expr,
+    filter: &Expr,
+    input: &ResultWithComments,
+    active_groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
+    depth: usize,
+) -> Option<ResultWithComments> {
+    let (value, tree) = input;
+    if matches!(unwrap_paren_expr(path), Expr::Identity) {
+        return trace_at_depth(filter, input, active_groups, depth + 1);
+    }
+    let steps = static_target_steps(path)?;
+    let tree_steps = super::meta_path_to_tree_steps(&steps);
+    let old_val = super::owned_value_at(value, &steps)?;
+    let mut old_tree = tree;
+    for step in &tree_steps {
+        if old_tree.alias_name().is_some() || matches!(step, super::TreeStep::Key("<<")) {
+            return None;
+        }
+        old_tree = match (old_tree, step) {
+            (CommentTree::Object(_, fields, _), super::TreeStep::Key(k)) => fields.get(*k)?,
+            (CommentTree::Array(_, items), super::TreeStep::Index(i)) => items.get(*i)?,
+            _ => return None,
+        };
+    }
+    if old_tree.alias_name().is_some() {
+        return None;
+    }
+    let (child_val, child_tree) =
+        trace_at_depth(filter, &(old_val.clone(), old_tree.clone()), &[], depth + 1)?;
+    let result = evaluated(expr, value)?;
+    if super::owned_value_at(&result, &steps) != Some(&child_val) {
+        return None;
+    }
+    let targets = if active_groups.is_empty() {
+        collect_write_targets(expr, Some(value))?
+    } else {
+        super::collect_write_targets_with_aliases(expr, Some(value), active_groups)?
+    };
+    let mut base = reconcile_presentation(value, tree, &result, &targets);
+    let slot = super::comment_tree_at_path_mut(&mut base, &tree_steps)?;
+    *slot = child_tree;
+    Some((result, base))
 }
 
 /// Drop a document-level leading header or `---` preamble carried by a traced node before placing
@@ -4442,7 +4594,48 @@ fn trace_array(
     ))
 }
 
-/// Replay an object construction (`{"a": .b}`, `{"1": .a.k}`, `{1: .a.k}`) (#9299).
+/// Key text and [`KeyMeta`] of a computed mapping key read from a node (#9171). Keeps quoting,
+/// explicit tag, declared anchor, and line comment (placed or deferred by
+/// `defer_held_line_comments` and the emitter across scalars, block scalars, collections, and
+/// later stages). Declines non-strings, `"<<"`, aliases, block-scalar keys, and head/foot comments.
+#[cold]
+#[inline(never)]
+fn computed_key_entry(
+    key_val: &OwnedValue,
+    key_tree: &CommentTree,
+) -> Option<(String, Option<KeyMeta>)> {
+    let OwnedValue::String(text) = key_val else {
+        return None;
+    };
+    let text = text.as_ref();
+    let meta = key_tree.meta();
+    if text == "<<"
+        || key_tree.alias_name().is_some()
+        || !meta.head_comment().is_empty()
+        || !meta.foot_comment().is_empty()
+        || !meta.value_head().is_empty()
+        || !meta.value_foot().is_empty()
+    {
+        return None;
+    }
+    let style = match meta.style {
+        // Plain stays plain: go-yaml may not call it `!!str` (`2020-01-01`, `0b11`).
+        "" => "",
+        quoted @ ("double" | "single") => quoted,
+        _ => return None,
+    };
+    let key_meta = KeyMeta::with_properties(
+        meta.comment.clone(),
+        false,
+        style,
+        key_tree.declared_anchor().map(str::to_string),
+        meta.tag().map(str::to_string),
+    );
+    Some((text.to_owned(), key_meta))
+}
+
+/// Replay an object construction (`{"a": .b}`, `{"1": .a.k}`, `{1: .a.k}`, `{(.s): .n}`)
+/// (#9299, #9171).
 #[cold]
 #[inline(never)]
 fn trace_object(
@@ -4455,9 +4648,13 @@ fn trace_object(
     let mut trees = IndexMap::new();
     let mut keys = IndexMap::new();
     for (position, entry) in entries.iter().enumerate() {
-        let (key_text, note, is_string) = match &entry.key {
-            ObjectKey::Literal(k) => (k.clone(), string_key_note(k), true),
-            ObjectKey::Expr(k_expr) => {
+        let (key_text, note, key_meta) = match &entry.key {
+            ObjectKey::Literal(k) => (
+                k.clone(),
+                string_key_note(k),
+                KeyMeta::new(None, false, KEY_STYLE_STRING),
+            ),
+            ObjectKey::Expr(k_expr) if is_closed_literal(k_expr) => {
                 let kv = evaluated(k_expr, &OwnedValue::Null)?;
                 let is_str = matches!(kv, OwnedValue::String(_));
                 let alone = Expr::Object(vec![ObjectEntry {
@@ -4468,7 +4665,16 @@ fn trace_object(
                     return None; // patchcov: coverage tolerate-line reason="unreachable: Expr::Object evaluates to an Object (#9299)"
                 };
                 let (k, _) = map.iter().next()?;
-                (k.to_owned(), map.key_note(k).cloned(), is_str)
+                let meta = is_str
+                    .then(|| KeyMeta::new(None, false, KEY_STYLE_STRING))
+                    .flatten();
+                (k.to_owned(), map.key_note(k).cloned(), meta)
+            }
+            ObjectKey::Expr(k_expr) => {
+                let (kv, kt) = trace_at_depth(k_expr, input, &[], depth + 1)?;
+                let (key, meta) = computed_key_entry(&kv, &kt)?;
+                let note = string_key_note(&key);
+                (key, note, meta)
             }
             ObjectKey::Bare => return None, // patchcov: coverage tolerate-line reason="unreachable: supported() rejects ObjectKey::Bare (#9299)"
         };
@@ -4478,8 +4684,8 @@ fn trace_object(
         let (v, mut t) = trace_at_depth(&entry.value, input, &[], depth + 1)?;
         strip_document_leading(&mut t);
         as_mapping_entry(position, &v, &mut t);
-        if is_string {
-            mark_string_key(&mut keys, &key_text);
+        if let Some(meta) = key_meta {
+            keys.insert(key_text.clone(), meta);
         }
         notes.push(&key_text, note);
         values.insert(key_text.clone(), v);
