@@ -29933,7 +29933,14 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
                     return yq_comma_array_generic::<S, V>(exprs, &value, optional, cursor);
                 }
             }
-            let inner_result = if S::TAG == EvalTag::Yq
+            let collect_meta_stages = if S::TAG == EvalTag::Yq {
+                yq_collect_pipe_meta_stages(inner)
+            } else {
+                None
+            };
+            let inner_result = if let Some(stages) = collect_meta_stages {
+                eval_yq_collect_meta_empty::<V>(inner, stages, value, optional, cursor)
+            } else if S::TAG == EvalTag::Yq
                 && crate::jq::presentation_src::is_open()
                 && matches!(
                     unwrap_paren(inner),
@@ -41070,24 +41077,9 @@ fn yq_meta_write_may_raise(stage: &Expr) -> bool {
     }
 }
 
-/// Whether `stages` starts with a write ([`yq_keeps_empty_list`]) and reaches a metadata write's
-/// `=` whose right side may raise ([`yq_meta_write_may_raise`]) through stages that each keep an
-/// empty list empty (#8180): over an empty list yq runs each of them and raises that write's
-/// error (`ea '.z[] | .b |= 1 | .c line_comment = error("x")'` raises `x`).
-fn yq_meta_chain_may_raise(stages: &[Expr]) -> bool {
-    // `stages` is never empty here: the callers pass the rest of a pipe from a stage it holds.
-    if !matches!(
-        stages.first().map(unwrap_paren),
-        Some(
-            Expr::MetaAssign { .. }
-                | Expr::Assign { .. }
-                | Expr::Update { .. }
-                | Expr::CompoundAssign { .. }
-                | Expr::Builtin(Builtin::Del(_))
-        )
-    ) {
-        return false;
-    }
+/// Whether `stages` over an already-empty list reaches a raising metadata write (`=`) through
+/// stages that keep an empty list empty (#8180).
+fn yq_empty_stages_reach_meta_raise(stages: &[Expr]) -> bool {
     for stage in stages {
         if yq_meta_write_may_raise(stage) {
             return true;
@@ -41099,6 +41091,91 @@ fn yq_meta_chain_may_raise(stages: &[Expr]) -> bool {
     false
 }
 
+/// Whether `stages` starts with a stage that keeps an empty list empty (a write, `del`, `not`, or
+/// binary/alternative/boolean op) and reaches a raising metadata write (`=`) through such stages
+/// (#8180): over an empty list yq runs each of them and raises that write's error
+/// (`ea '.z[] | .b |= 1 | .c line_comment = error("x")'` raises `x`).
+fn yq_meta_chain_may_raise(stages: &[Expr]) -> bool {
+    // `stages` is never empty here: the callers pass the rest of a pipe from a stage it holds.
+    if !matches!(
+        stages.first().map(unwrap_paren),
+        Some(
+            Expr::MetaAssign { .. }
+                | Expr::Assign { .. }
+                | Expr::Update { .. }
+                | Expr::CompoundAssign { .. }
+                | Expr::Builtin(Builtin::Del(_))
+                | Expr::Not
+                | Expr::Alternative(..)
+                | Expr::Compare { .. }
+                | Expr::And(..)
+                | Expr::Or(..)
+                | Expr::Arithmetic { .. }
+        )
+    ) {
+        return false;
+    }
+    yq_empty_stages_reach_meta_raise(stages)
+}
+
+/// Allocation-free gate for [`eval_yq_collect_meta_empty`]: returns the pipe stages of a
+/// non-union collect body without path reads that holds a raising metadata write (#8180).
+fn yq_collect_pipe_meta_stages(expr: &Expr) -> Option<&[Expr]> {
+    let Expr::Pipe(stages) = unwrap_paren(expr) else {
+        return None;
+    };
+    (!yq_pipe_has_union(stages)
+        && !stages.iter().any(needs_path_context)
+        && any_subexpr(expr, &mut yq_meta_write_may_raise))
+    .then_some(&stages[..])
+}
+
+/// Flattens a collect body's pipe stages and returns the first stage `i > 0` where a raising
+/// metadata write (or chain) sits behind position-keeping stages (#8180).
+fn yq_collect_meta_empty_split(stages: &[Expr]) -> Option<(Vec<Expr>, usize)> {
+    let mut flat = Vec::new();
+    super::eval::yq_flatten_keeping_dotless(stages, &mut flat);
+    for (i, stage) in flat.iter().enumerate() {
+        if i > 0 && (yq_meta_write_may_raise(stage) || yq_meta_chain_may_raise(&flat[i..])) {
+            return Some((flat, i));
+        }
+        if !yq_stage_keeps_position(stage) {
+            return None;
+        }
+    }
+    None
+}
+
+/// Evaluates `[PREFIX | ... | PATH meta = error(...)]` in yq mode so an empty `PREFIX` still
+/// evaluates the metadata write's right side once without re-evaluating `PREFIX` (#8180).
+#[cold]
+#[inline(never)]
+fn eval_yq_collect_meta_empty<V: DocumentValue>(
+    inner: &Expr,
+    stages: &[Expr],
+    value: V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+) -> GenericResult<V> {
+    let Some((flat, at)) = yq_collect_meta_empty_split(stages) else {
+        return eval_single::<YqSemantics, V>(inner, value, optional, cursor);
+    };
+    collect_drive_generic::<YqSemantics, V>(|sink| {
+        with_yq_root_context::<YqSemantics, V, _>(&flat, value, cursor, |root, cur| {
+            let context = match collect_yq_context::<YqSemantics, V>(
+                &flat[..at],
+                core::slice::from_ref(root),
+                optional,
+                cur,
+            ) {
+                Ok(ctx) => ctx,
+                Err(control) => return Flow::Escaped(control),
+            };
+            eval_yq_context_pipe::<YqSemantics, V>(&flat[at..], &context, optional, cur, sink)
+        })
+    })
+}
+
 /// Whether a pipe stage evaluated over an *already empty* context list in yq leaves it empty,
 /// terminates without side effects, and raises nothing (#8180).
 ///
@@ -41107,9 +41184,14 @@ fn yq_meta_chain_may_raise(stages: &[Expr]) -> bool {
 #[must_use]
 pub fn yq_keeps_empty_after_empty(stage: &Expr) -> bool {
     match unwrap_paren(stage) {
-        Expr::Builtin(Builtin::Select(_)) => true,
+        Expr::Builtin(Builtin::Select(_)) | Expr::Not => true,
         Expr::Builtin(Builtin::Del(path)) => yq_navigates_only(path),
         Expr::Pipe(stages) => stages.iter().all(yq_keeps_empty_after_empty),
+        Expr::Alternative(left, _)
+        | Expr::Compare { left, .. }
+        | Expr::And(left, _)
+        | Expr::Or(left, _)
+        | Expr::Arithmetic { left, .. } => yq_keeps_empty_after_empty(left),
         Expr::Assign { path, .. }
         | Expr::CompoundAssign { path, .. }
         | Expr::Update { path, .. } => yq_navigates_only(path),
@@ -41314,6 +41396,12 @@ fn yq_list_stage_over(
     entries: usize,
     documents: bool,
 ) -> Option<(usize, YqListStage<'_>)> {
+    // #8180: over an already-empty list (e.g. a union branch or collect tail), a raising metadata
+    // write (or chain through stages that keep the empty list empty) still evaluates its right
+    // side in yq before any later stage.
+    if entries == 0 && yq_empty_stages_reach_meta_raise(stages) {
+        return Some((0, YqListStage::MetaEmpty));
+    }
     let errors = entries > 0;
     let several = entries > 1;
     let mut together = together;
@@ -41863,7 +41951,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
     // The stage is asked again over the empty list itself, where only a stage that has a rule of
     // its own for one is picked (a union, a once-built stage, a `with_dtf`), so a stage that already
     // sees the list it was given (`at == 0`) is that rule's and is not asked again.
-    if context.is_empty() && at > 0 {
+    if context.is_empty() && (at > 0 || matches!(kind, YqListStage::MetaEmpty)) {
         // #8160: a metadata write's right side is still evaluated over the empty list, and its
         // error raised, as yq does (`select(.z) | .b line_comment = error("x")` raises `x`); an
         // answer writes nothing, so the rule below keeps it. A key rename's (and `=`'s) right side
@@ -41891,10 +41979,14 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                 };
                 let first = next == at;
                 // A write with no `error` in its right side (or a `|=`, or a rename) writes
-                // nothing over the empty list and raises nothing here.
+                // nothing over the empty list when it is harmless; stop at one that may raise
+                // on its own (`style = "bogus"`, `1 - "a"`).
                 if !(yq_meta_write_may_raise(stage) || (first && together_write)) {
-                    next += 1;
-                    continue;
+                    if yq_keeps_empty_after_empty(stage) {
+                        next += 1;
+                        continue;
+                    }
+                    break;
                 }
                 let mut flat: Vec<Expr> = Vec::new();
                 yq_flatten_pipe_stages(core::slice::from_ref(&**rhs), &mut flat);

@@ -18255,11 +18255,19 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
                     .collect(),
             ))
         }
-        // Arithmetic needs every operand to re-emit, see `reemit_operands`. Over an empty context,
-        // `+` yields nothing when either operand empties (`#9184`), see `reemit_guard_add`.
+        // Arithmetic normally needs every operand to re-emit, see `reemit_operands`; an `error`
+        // left operand always raises first in yq even when the right reads the empty context
+        // (`error("x") + .b`, #8180). Over an empty context, `+` yields nothing when either
+        // operand empties (`#9184`), see `reemit_guard_add`.
         Expr::Arithmetic {
             op, left, right, ..
         } => {
+            if matches!(
+                super::eval_generic::strip_parens(left),
+                Expr::Error(Some(_))
+            ) {
+                return yq_empty_context_reemit_in(left, scope.nest());
+            }
             let (left, right) = reemit_operands(left, right, scope)?;
             if *op == ArithOp::Add
                 && (!reemit_always_answers(&left) || !reemit_always_answers(&right))
@@ -18532,7 +18540,13 @@ fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool, nested: bool) -> b
         // #8102: whatever its parts. Like a collection it is a stage pipes have after their head
         // (`.users[] | "\(.name)"`), so it counts only where a collection does.
         Expr::StringInterpolation(_) => arrays,
-        Expr::Arithmetic { left, right, .. } => inner(left) && inner(right),
+        Expr::Arithmetic { left, right, .. } => {
+            (inner(left) && inner(right))
+                || matches!(
+                    super::eval_generic::strip_parens(left),
+                    Expr::Error(Some(_))
+                )
+        }
         Expr::Compare { left, .. }
         | Expr::And(left, _)
         | Expr::Or(left, _)

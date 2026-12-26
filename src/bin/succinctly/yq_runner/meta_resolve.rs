@@ -812,12 +812,16 @@ fn raise_meta_writes_over_empty_list(
     let Some(found) = found else {
         return false;
     };
-    let aborts;
+    let wrapped;
     let raise = match found {
         EmptyRhsRaise::Error(expr) => expr,
         EmptyRhsRaise::Aborted => {
-            aborts = Expr::Error(Some(Box::new(Expr::Builtin(Builtin::Empty))));
-            &aborts
+            wrapped = Expr::Error(Some(Box::new(Expr::Builtin(Builtin::Empty))));
+            &wrapped
+        }
+        EmptyRhsRaise::Scalar(lit) => {
+            wrapped = Expr::Error(Some(Box::new(lit.clone())));
+            &wrapped
         }
     };
     let Ok(doc) = OwnedValue::Null
@@ -839,6 +843,7 @@ fn raise_meta_writes_over_empty_list(
 enum EmptyRhsRaise<'a> {
     Error(&'a Expr),
     Aborted,
+    Scalar(&'a Expr),
 }
 
 /// Whether `expr` has a top-level non-update metadata write after stage 0 that raises over empty.
@@ -919,32 +924,61 @@ fn empty_list_rhs_raise(rhs: &Expr) -> Option<EmptyRhsRaise<'_>> {
             None
         }
         Expr::Pipe(stages) => {
+            let mut value: Option<&Expr> = None;
             for stage in stages {
-                if let Some(raise) = empty_list_rhs_raise(stage) {
-                    return Some(raise);
-                }
-                if !jq::yq_keeps_empty_after_empty(stage) {
-                    return None;
+                let stage = strip_parens(stage);
+                match value {
+                    None => {
+                        if let Some(raise) = empty_list_rhs_raise(stage) {
+                            return Some(raise);
+                        }
+                        if is_rendered_scalar(stage) {
+                            value = Some(stage);
+                        } else if !jq::yq_keeps_empty_after_empty(stage) {
+                            return None;
+                        }
+                    }
+                    Some(lit) => match stage {
+                        Expr::Error(Some(message)) if is_constant_message(message) => {
+                            return Some(EmptyRhsRaise::Error(stage));
+                        }
+                        Expr::Error(Some(message))
+                            if matches!(strip_parens(message), Expr::Identity) =>
+                        {
+                            return Some(EmptyRhsRaise::Scalar(lit));
+                        }
+                        Expr::Builtin(Builtin::Select(cond)) => match strip_parens(cond) {
+                            Expr::Literal(Literal::Bool(true)) => {}
+                            Expr::Literal(Literal::Bool(false) | Literal::Null) => value = None,
+                            _ => return None,
+                        },
+                        other if is_rendered_scalar(other) => value = Some(other),
+                        _ => return None,
+                    },
                 }
             }
             None
         }
-        Expr::Alternative(left, right) => empty_list_rhs_raise(left).or_else(|| {
-            matches!(
-                strip_parens(left),
-                Expr::Literal(Literal::Bool(false) | Literal::Null)
-            )
-            .then_some(&**right)
-            .and_then(empty_list_rhs_raise)
+        Expr::Alternative(left, right) | Expr::Or(left, right) => empty_list_rhs_raise(left)
+            .or_else(|| {
+                matches!(
+                    strip_parens(left),
+                    Expr::Literal(Literal::Bool(false) | Literal::Null)
+                )
+                .then_some(&**right)
+                .and_then(empty_list_rhs_raise)
+            }),
+        Expr::And(left, right) => empty_list_rhs_raise(left).or_else(|| {
+            matches!(strip_parens(left), Expr::Literal(Literal::Bool(true)))
+                .then_some(&**right)
+                .and_then(empty_list_rhs_raise)
         }),
-        Expr::Arithmetic { left, right, .. } => {
-            if is_small_scalar(left) {
-                empty_list_rhs_raise(right)
-            } else if is_small_scalar(right) {
-                empty_list_rhs_raise(left)
-            } else {
-                None
-            }
+        Expr::Arithmetic { left, right, .. } | Expr::Compare { left, right, .. } => {
+            empty_list_rhs_raise(left).or_else(|| {
+                is_small_scalar(left)
+                    .then_some(&**right)
+                    .and_then(empty_list_rhs_raise)
+            })
         }
         _ => None,
     }
@@ -1007,6 +1041,16 @@ fn is_joined_string(expr: &Expr) -> bool {
         } => is_joined_string(left) && is_joined_string(right),
         _ => false,
     }
+}
+
+/// A scalar literal that renders identically in yq and succinctly (`"a"`, small int, bool,
+/// `null`) (#8180).
+fn is_rendered_scalar(expr: &Expr) -> bool {
+    is_small_scalar(expr)
+        || matches!(
+            strip_parens(expr),
+            Expr::Literal(Literal::Bool(_) | Literal::Null)
+        )
 }
 
 /// A string, or an integer below 2^15 written as its decimal value (#8180).
