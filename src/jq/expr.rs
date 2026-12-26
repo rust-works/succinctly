@@ -256,28 +256,6 @@ impl YqBindSlot {
         }
         self
     }
-
-    /// This slot for a variable that does not follow the anchor of the node there: a value
-    /// computed from the node (`$v[1:]`), or one read ahead of a write (#9201).
-    pub(crate) fn computed(mut self) -> Self {
-        if let Self::Live(_, stamp) | Self::Detached(Some(stamp)) | Self::Built(Some(stamp)) =
-            &mut self
-        {
-            match &mut stamp.link {
-                BoundLink::Alias(b) => b.1 = LiveAlias::default(),
-                BoundLink::Followed(live) => *live = LiveAlias::default(),
-                BoundLink::Subtree(b) if b.2 => stamp.link = BoundLink::Unknown,
-                BoundLink::Subtree(b) => b.1 = None,
-                BoundLink::Computed(b) => {
-                    if let Some((_, origs)) = &mut b.1 {
-                        *origs = None;
-                    }
-                }
-                BoundLink::Unknown => {}
-            }
-        }
-        self
-    }
 }
 
 /// The payload of an [`Expr::TrackedVar`] marker: the frozen value and

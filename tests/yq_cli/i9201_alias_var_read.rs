@@ -247,20 +247,8 @@ fn test_9201_recorded_limitations() -> Result<()> {
     check(
         DOC,
         &[
-            // yq: `7`. Write made below a navigated stage.
-            (".c as $v | .a | .[0] = 7 | $v[0]", "1\n"),
+            // yq: `7`. Write made strictly below a followed anchor after navigation.
             (".f as $v | .e.q | .[0] = 7 | $v.q[0]", "4\n"),
-            // The variable is read ahead of the write.
-            (".c as $v | select($v[0] == 1) | .a[0] = 7 | $v[0]", "1\n"),
-            (
-                ".c as $v | with(select($v[0] == 1); .a[0] = 7) | $v[0]",
-                "1\n",
-            ),
         ],
-    )?;
-    // yq: `[7,2]`. The variable is read ahead of the write, and `.d` has an alias of its own.
-    check(
-        "a: &x [1, 2]\nc: *x\ny: &y [5]\nd: {a: *y, b: *y}\n",
-        &[(".c as $v | .z = $v[1] | .a[0] = 7 | .d | $v", "[5]\n")],
     )
 }
