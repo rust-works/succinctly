@@ -2558,6 +2558,19 @@ pub(crate) mod yq_empty_reemit {
         let saw = LATCHED.with(|c| c.replace(prev));
         (out, saw)
     }
+
+    #[must_use]
+    pub(crate) struct Isolate(bool);
+
+    pub(crate) fn isolate() -> Isolate {
+        Isolate(LATCHED.with(|c| c.replace(false)))
+    }
+
+    impl Drop for Isolate {
+        fn drop(&mut self) {
+            LATCHED.with(|c| c.set(self.0));
+        }
+    }
 }
 
 #[cfg(not(feature = "std"))]
@@ -2578,6 +2591,12 @@ pub(crate) mod yq_empty_reemit {
 
     pub(crate) fn track<T>(f: impl FnOnce() -> T) -> (T, bool) {
         (f(), false)
+    }
+
+    pub(crate) struct Isolate;
+
+    pub(crate) fn isolate() -> Isolate {
+        Isolate
     }
 }
 
@@ -19119,30 +19138,52 @@ pub(crate) fn yq_empty_stage_head(expr: &Expr) -> Option<Expr> {
     yq_empty_input_reemit(expr).or_else(|| yq_error_of_position_head(expr))
 }
 
-/// Whether `expr` is `error(pos)` for a bare position read (`key`, `path`, `parent`,
-/// `parent(n)`, `line`) that raises `aborted` over an empty context (#9421).
+/// Whether `expr` provably yields no values without raising over yq's empty context because it
+/// reads a node's position (`key`, `path`, `parent`, `parent(lit)`, `line`, `column`) (#9421).
+fn yq_pos_expr_empty_over_empty(expr: &Expr) -> bool {
+    match unwrap_paren(expr) {
+        Expr::Builtin(
+            Builtin::Key | Builtin::PathNoArg | Builtin::Parent | Builtin::Line | Builtin::Column,
+        ) => true,
+        Expr::Builtin(Builtin::ParentN(levels)) => matches!(**levels, Expr::Literal(_)),
+        Expr::Arithmetic { left, right, .. } => {
+            yq_pos_expr_empty_over_empty(left)
+                || (matches!(unwrap_paren(left), Expr::Literal(_))
+                    && yq_pos_expr_empty_over_empty(right))
+        }
+        Expr::Compare { left, .. }
+        | Expr::And(left, _)
+        | Expr::Or(left, _)
+        | Expr::Alternative(left, _) => yq_pos_expr_empty_over_empty(left),
+        Expr::Pipe(stages) => {
+            stages.first().is_some_and(yq_pos_expr_empty_over_empty)
+                && !stages.iter().skip(1).any(yq_stage_can_reemit)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `expr` is `error(message)` whose message provably yields nothing over an empty context
+/// due to a position read, so yq's `errorOperator` raises `aborted` even under [`yq_write_rhs`]
+/// (#9421).
 #[cold]
 #[inline(never)]
 fn yq_error_of_position_head(expr: &Expr) -> Option<Expr> {
     let Expr::Error(Some(message)) = unwrap_paren(expr) else {
         return None;
     };
-    let reads_position = match unwrap_paren(message) {
-        Expr::Builtin(Builtin::Key | Builtin::PathNoArg | Builtin::Parent | Builtin::Line) => true,
-        Expr::Builtin(Builtin::ParentN(levels)) => matches!(**levels, Expr::Literal(_)),
-        _ => false,
-    };
-    reads_position.then(|| {
+    yq_pos_expr_empty_over_empty(message).then(|| {
         let aborted = Expr::Literal(Literal::String("aborted".into()));
         Expr::Error(Some(Box::new(aborted)))
     })
 }
 
 /// `written` with its first stage after the head that may re-emit as the error yq raises there,
-/// when that stage is an `error` of a bare `key`, `path`, `parent`, `parent(n)` or `line` (#9421):
-/// over the empty context the message answers nothing, so `errorOperator` raises `aborted`.
-/// Positioning turns the read into the target's, which would raise it (`key`) or decline (`path`,
-/// `parent`), and a write's right side declines `error` of an empty message ([`yq_write_rhs`]).
+/// when that stage is an `error` whose message provably yields nothing over an empty context due
+/// to a position read ([`yq_error_of_position_head`], #9421): `errorOperator` then raises
+/// `aborted`. Positioning turns the read into the target's, which would raise it (`key`) or
+/// decline (`path`, `parent`), and a write's right side declines `error` of an empty message
+/// ([`yq_write_rhs`]).
 #[cold]
 #[inline(never)]
 fn yq_error_of_position_aborts(written: &Expr) -> Option<Expr> {
@@ -71415,6 +71456,7 @@ fn collect_rhs_outputs<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // builtins already read `0`/`""` from an assignment's right side on the
     // cursor route too, so nothing regresses either way; see
     // `docs/compliance/yq/limitations.md`.)
+    let _isolate_reemit = yq_empty_reemit::isolate();
     let evaluated = match vivified {
         Some(doc) => eval_owned_input::<W, S>(value_expr, doc, optional, Reentry::REBUILT),
         None => eval_single::<W, S>(value_expr, input.clone(), optional),
@@ -79160,15 +79202,15 @@ fn update_root_with_filter_step<S: EvalSemantics>(
         .and_then(|pos| Some((pos, pos.ancestors(filter_expr)?)));
     // One that cannot be placed runs over its target as if that were the document.
     let pos = pos.filter(|pos| !pos.placed || ancestors.is_some());
-    let first_output = |body: &Expr, as_written: Option<&Expr>| match &ancestors {
+    let first_output = |body: &Expr, as_written: Option<&Expr>| {
         // An empty stage in this filter is no concern of a filter around it, which asks the same.
-        Some((pos, ancestors)) => {
-            yq_empty_reemit::track(|| {
+        let _isolate = yq_empty_reemit::isolate();
+        match &ancestors {
+            Some((pos, ancestors)) => {
                 eval_placed_multi_first::<S>(body, root, ancestors, pos, reentry)
-            })
-            .0
+            }
+            None => eval_owned_multi_first_as::<S>(body, as_written, root, reentry),
         }
-        None => eval_owned_multi_first_as::<S>(body, as_written, root, reentry),
     };
     let run = || {
         let output = first_output(filter_expr, as_written)?;
@@ -83535,8 +83577,8 @@ impl PlacedFilter<'_> {
             return self.answers(pipe);
         }
         let (stage, later) = rest.split_first()?;
-        if later.iter().any(needs_path_context) {
-            return None;
+        if later.iter().any(Self::reads_pos) {
+            return self.settle_navigated_pipe(pipe, stages);
         }
         let mut settled = head.to_vec();
         settled.push(self.settle(stage)?);
@@ -83544,45 +83586,145 @@ impl PlacedFilter<'_> {
         Some(Expr::pipe(settled))
     }
 
+    fn reads_pos(e: &Expr) -> bool {
+        needs_path_context(e) || crate::jq::walk::uses_position_builtins(e)
+    }
+
     /// What `pipe` answers at the target, yq's empty-stage rule included, as an expression that
-    /// holds the values; `None` where it raises.
+    /// holds the values; `None` where it raises an uncatchable escape.
     fn answers(&self, pipe: &Expr) -> Option<Expr> {
         let mut values = Vec::new();
-        let mut flow = self.run(pipe, &mut |value| {
+        let flow = self.run(pipe, &mut |value| {
             values.push(Expr::tracked_value(value));
             Demand::Continue
         });
         if values.is_empty() && matches!(flow, Flow::Exhausted) {
-            let aborting = yq_error_of_position_aborts(pipe);
-            let reemitted = yq_reemit_after_empty_stage_as(
-                pipe,
-                aborting.as_ref(),
-                LaterPositionRead::Allow,
-                &mut |prefix| self.yields(prefix),
-            );
-            if let Some(reemitted) = reemitted {
-                // A stage that re-emits stands nowhere, and so do the stages after it.
-                let _reemit = yq_empty_reemit::enter();
-                flow = eval_each_owned::<YqSemantics>(
-                    &reemitted,
-                    &OwnedValue::Null,
-                    false,
-                    Reentry::REBUILT,
-                    &mut |value| {
-                        values.push(Expr::tracked_value(value));
-                        Demand::Continue
-                    },
-                );
-            }
+            return self.reemit_empty(pipe);
         }
         if !matches!(flow, Flow::Exhausted) {
-            return None;
+            return Self::deferred_error(flow);
         }
-        Some(if values.is_empty() {
+        Some(Self::values_to_expr(values))
+    }
+
+    /// What `pipe`, whose own run yielded nothing at the target, emits under yq's empty-stage rule.
+    fn reemit_empty(&self, pipe: &Expr) -> Option<Expr> {
+        let mut values = Vec::new();
+        let aborting = yq_error_of_position_aborts(pipe);
+        let Some(reemitted) = yq_reemit_after_empty_stage_as(
+            pipe,
+            aborting.as_ref(),
+            LaterPositionRead::Allow,
+            &mut |prefix| self.yields(prefix),
+        ) else {
+            return Some(Expr::Builtin(Builtin::Empty));
+        };
+        let _reemit = yq_empty_reemit::enter();
+        let flow = eval_each_owned::<YqSemantics>(
+            &reemitted,
+            &OwnedValue::Null,
+            false,
+            Reentry::REBUILT,
+            &mut |value| {
+                values.push(Expr::tracked_value(value));
+                Demand::Continue
+            },
+        );
+        if matches!(flow, Flow::Exhausted) {
+            Some(Self::values_to_expr(values))
+        } else {
+            Self::deferred_error(flow)
+        }
+    }
+
+    /// [`settle_pipe`](Self::settle_pipe) for a pipe that navigates before a stage holding both a
+    /// nested re-emitting pipe and a position read (#9421).
+    #[cold]
+    #[inline(never)]
+    fn settle_navigated_pipe(&self, pipe: &Expr, stages: &[Expr]) -> Option<Expr> {
+        let split = stages
+            .iter()
+            .position(|e| {
+                any_subexpr(e, &mut |sub| {
+                    matches!(sub, Expr::Pipe(_)) && yq_pipe_may_reemit(sub)
+                })
+            })
+            .filter(|&i| i > 0 && !stages[i + 1..].iter().any(Self::reads_pos))?;
+        let (prefix, tail) = stages.split_at(split);
+        let (tail_head, tail_rest) = (&tail[0], &tail[1..]);
+        let mut steps = Vec::new();
+        let flow = super::eval_generic::eval_placed_update_body_pairs(
+            prefix,
+            self.input,
+            self.ancestors,
+            crate::jq::walk::uses_position_builtins(pipe),
+            &mut |step| {
+                steps.push(step);
+                Flow::Exhausted
+            },
+        );
+        if !matches!(flow, Flow::Exhausted) {
+            return Self::deferred_error(flow);
+        }
+        if steps.is_empty() {
+            return self.reemit_empty(pipe);
+        }
+        let mut values = Vec::new();
+        for step in steps {
+            let child = PlacedFilter {
+                input: &step.value,
+                ancestors: &step.ancestors,
+            };
+            let written = child
+                .settle(tail_head)
+                .filter(super::eval_generic::path_context_at_resolvable_past_writes)?;
+            let (positioned, path) = step.resolve(&written).ok()?;
+            let _scope = yq_rhs_reemit::enter_positioned(&positioned, &written);
+            let flow = super::eval_generic::with_absolute_path_base(path, || {
+                eval_each_owned::<YqSemantics>(
+                    &positioned,
+                    &step.value,
+                    false,
+                    Reentry::REBUILT,
+                    &mut |out| {
+                        values.push(Expr::tracked_value(out));
+                        Demand::Continue
+                    },
+                )
+            });
+            if !matches!(flow, Flow::Exhausted) {
+                values.push(Self::deferred_error(flow)?);
+                break;
+            }
+        }
+        let head_expr = Self::values_to_expr(values);
+        if tail_rest.is_empty() {
+            return Some(head_expr);
+        }
+        let mut piped = vec![head_expr];
+        piped.extend_from_slice(tail_rest);
+        Some(Expr::pipe(piped))
+    }
+
+    fn deferred_error(flow: Flow) -> Option<Expr> {
+        let Flow::Escaped(Control::Error(err)) = flow else {
+            return None; // patchcov: coverage tolerate-line reason="defensive: only Break/Halt escapes decline deferral in a yq update body"
+        };
+        (!err.is_uncatchable_at_value_position()).then(|| {
+            let msg = match err.value {
+                super::error::EvalErrorPayload::Value(v) => Expr::tracked_value(v),
+                _ => Expr::Literal(Literal::String(err.message.into())),
+            };
+            Expr::Error(Some(Box::new(msg)))
+        })
+    }
+
+    fn values_to_expr(values: Vec<Expr>) -> Expr {
+        if values.is_empty() {
             Expr::Builtin(Builtin::Empty)
         } else {
             Expr::comma(values)
-        })
+        }
     }
 
     /// Whether `pipe` answers anything at the target; `None` where it raises.
