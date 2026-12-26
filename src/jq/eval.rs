@@ -31349,6 +31349,7 @@ impl<'a> RestPipe<'a> {
         }
         // A rest of several stages: the copy the owner keeps, once it keeps one
         // (#5417); this `RestPipe`'s own, built on the first call, otherwise.
+        let is_whole = S::TAG == EvalTag::Yq && self.owner.is_some() && self.tail().is_whole();
         let kept;
         let whole = match lone.is_none().then(|| self.tail().plan::<S>()) {
             Some(TailPlan::Whole(copy)) => {
@@ -31364,14 +31365,7 @@ impl<'a> RestPipe<'a> {
         if lone.is_some() {
             eval_each_owned_past_front_doors::<S>(whole, input, optional, reentry, sink)
         } else if S::TAG == EvalTag::Yq && self.owner.is_some() {
-            run_owned_yq_owned_pipe(
-                whole,
-                self.tail().is_whole(),
-                input,
-                optional,
-                reentry,
-                sink,
-            )
+            run_owned_yq_owned_pipe(whole, is_whole, input, optional, reentry, sink)
         } else {
             eval_each_owned::<S>(whole, input, optional, reentry, sink)
         }
