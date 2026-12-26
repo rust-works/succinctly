@@ -29,7 +29,7 @@ pub(crate) fn alias_operand_error(op: ArithOp, left: &OwnedValue) -> Option<Eval
 }
 
 #[cfg(feature = "std")]
-pub(crate) use write::stage_may_refuse_after_write;
+pub use write::stage_may_refuse_after_write;
 pub(super) use write::{may_check_alias, may_read_alias, read_as_yq, read_as_yq_at_target};
 #[cfg(feature = "std")]
 pub(super) use write::{refuse_at, refused, refused_after_write};
@@ -443,7 +443,7 @@ mod write {
         })
     }
 
-    pub(crate) fn stage_may_refuse_after_write(mut first: &Expr, rest: &[Expr]) -> bool {
+    pub fn stage_may_refuse_after_write(mut first: &Expr, rest: &[Expr]) -> bool {
         if yq_alias_operands() != AliasOperands::InWrites || !rest.iter().any(may_refuse_add_sub) {
             return false;
         }

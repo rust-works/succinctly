@@ -613,7 +613,7 @@ mod rhs_reread;
 mod alias_operand;
 pub(crate) use alias_operand::alias_operand_error;
 #[cfg(feature = "std")]
-pub(crate) use alias_operand::stage_may_refuse_after_write as alias_stage_may_refuse_after_write;
+pub use alias_operand::stage_may_refuse_after_write as alias_stage_may_refuse_after_write;
 
 /// Which binary operator an operand that produced *zero outputs* is being
 /// combined under, for [`yq_empty_operand_output`].

@@ -28358,13 +28358,6 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
         return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
     }
     #[cfg(feature = "std")]
-    if S::TAG == EvalTag::Yq
-        && exprs.len() > 1
-        && crate::jq::eval::alias_stage_may_refuse_after_write(&exprs[0], &exprs[1..])
-    {
-        return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
-    }
-    #[cfg(feature = "std")]
     let alias_pre = if S::TAG == EvalTag::Yq
         && crate::jq::eval::alias_identity::PreDescend::needed(&exprs[0], &exprs[1..])
     {
