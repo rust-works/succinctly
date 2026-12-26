@@ -1479,9 +1479,10 @@ pub fn enter_yq_setpath_uncounted_scope(program: &Expr) -> Option<YqSetpathUncou
 /// in yq, where it was empty.
 ///
 /// Only a program of single-output expressions (a path, a literal, a pipe, a collection, an
-/// operator, an interpolation), or one whose every `.[]` / `.[]?` has at most one stage after it,
-/// itself no pipe (#9181): one with another fan-out or a builtin that runs a body per node runs its
-/// nested pipes once per node, where yq answers the whole list once.
+/// operator, an interpolation), or one whose every `.[]` / `.[]?` stands in a pipe or collection
+/// spine and whose every comma stands directly in a collection (#9181): one with another fan-out
+/// or a builtin that runs a body per node runs its nested pipes once per node, where yq answers
+/// the whole list once.
 ///
 /// The setting belongs to the calling thread, as the file-names table does.
 #[must_use = "the scope ends when the guard is dropped"]
@@ -26205,14 +26206,14 @@ mod yq_rhs_reemit {
     /// fan-out (`..`, a comma, a binding, a fold), a pipe that is a stage of another pipe, or a
     /// builtin that runs a body once per node (`map`, `with_dtf`) runs a nested pipe once per node,
     /// where yq answers the emptiness of the whole list once; those keep the reading they had. So
-    /// does an iteration, unless [`iterations_over_one_stage`] admits it (#9181).
+    /// does an iteration, unless [`iterations_in_pipe_spine`] admits it (#9181).
     fn single_output_kinds(program: &Expr) -> bool {
         !super::super::walk::any_subexpr(program, &mut |sub| {
             nested_as_stage(sub) || !is_single_output(sub)
         }) && count_kind(program, |sub| matches!(sub, Expr::Comma(_)))
             == commas_that_fan_nothing_out(program)
             && count_kind(program, |sub| matches!(sub, Expr::Iterate))
-                == iterations_over_one_stage(program)
+                == iterations_in_pipe_spine(program)
     }
 
     /// Whether `expr` is one of the expression kinds that answer one output for one input.
@@ -26270,37 +26271,35 @@ mod yq_rhs_reemit {
         count
     }
 
-    /// How many of `program`'s iterations (`.[]`, `.[]?`) have at most one stage after them, in
-    /// their pipe and the pipes that one heads (#9181), so that no pipe is left to run once per
-    /// node: what is nested in that stage (`[.a.x] | [.[]? | {"k": (.zz | 5)}]`) yq too answers
-    /// once per node, where a second stage's emptiness is asked of the whole list. That stage must
-    /// not itself be a pipe ([`nested_as_stage`]). A collect holds the outputs of its own, so it
-    /// may stand anywhere in the pipe. An iteration inside an operand, an object or a `select` is
-    /// not counted: yq's `|` binds tighter than `and` and `or`, so `.l[] | (null | .d | 5) or
-    /// false` holds its iteration in the left operand, and is one `true` over the whole list.
-    fn iterations_over_one_stage(program: &Expr) -> usize {
-        fn count(expr: &Expr, stages_after: usize) -> usize {
+    /// How many of `program`'s iterations (`.[]`, `.[]?`) stand in a pipe or collection spine
+    /// (#9181), rather than inside an operand, an object or a `select`: what is nested in a stage
+    /// after such an iteration (`[.a.x] | [.[]? | {"k": (.zz | 5)}]`,
+    /// `[.a.x] | [.[] | . | {"k": (.zz | 5)}]`) yq too answers once per node, while a multi-stage
+    /// tail of that pipe (`[.l[]] | [.[] | .zz | 5]`) is declined by `RestPipe` and
+    /// `eval_owned_pipe` so its emptiness is still asked once for the whole list. A stage after
+    /// the iteration must not itself be a pipe ([`nested_as_stage`]). An iteration inside an
+    /// operand, an object or a `select` is not counted: yq's `|` binds tighter than `and` and
+    /// `or`, so `.l[] | (null | .d | 5) and true` holds its iteration in the left operand, and is
+    /// one `true` over the whole list.
+    fn iterations_in_pipe_spine(program: &Expr) -> usize {
+        fn count(expr: &Expr, in_array: bool) -> usize {
             match super::super::eval_generic::strip_parens(expr) {
-                Expr::Pipe(stages) => stages
-                    .iter()
-                    .rev()
-                    .enumerate()
-                    .map(|(after, stage)| count(stage, stages_after + after))
-                    .sum(),
-                Expr::Array(inner) => count(inner, 0),
-                other => usize::from(
-                    stages_after <= 1
-                        && (matches!(other, Expr::Iterate) || is_optional_iterate(other)),
-                ),
+                Expr::Pipe(stages) => stages.iter().map(|stage| count(stage, false)).sum(),
+                Expr::Array(inner) => count(inner, true),
+                Expr::Comma(branches) if in_array => {
+                    branches.iter().map(|branch| count(branch, true)).sum()
+                }
+                other => usize::from(matches!(other, Expr::Iterate) || is_optional_iterate(other)),
             }
         }
-        count(program, 0)
+        count(program, false)
     }
 
-    /// How many of `program`'s commas fan nothing out: the branches of the union of a
-    /// collection that is the program's last stage (`1 | [(.zz | 5), 6]`). A comma anywhere else (a stage before the
-    /// last, an operand, a bare last stage, which `--eval-all` runs once per node) makes a nested
-    /// pipe run once per output.
+    /// How many of `program`'s commas fan nothing out: the branches directly inside any
+    /// collection (`1 | [(.zz | 5), 6]`, `[.a.x, 2] | [.[] | {"k": (.zz | 5)}]`,
+    /// `1 | {"a": [(.zz | 5), 6]}`). A collection gathers its branches into one array, so a comma
+    /// there fans nothing out; a comma anywhere else (a bare union stage, an operand, or inside a
+    /// pipe within a collection) makes a nested pipe run once per output.
     fn commas_that_fan_nothing_out(program: &Expr) -> usize {
         fn chain(expr: &Expr) -> usize {
             match super::super::eval_generic::strip_parens(expr) {
@@ -26308,11 +26307,14 @@ mod yq_rhs_reemit {
                 _ => 0,
             }
         }
-        match super::super::eval_generic::strip_parens(program) {
-            Expr::Pipe(stages) => stages.last().map_or(0, commas_that_fan_nothing_out),
-            Expr::Array(inner) => chain(inner),
-            _ => 0,
-        }
+        let mut count = 0;
+        super::super::walk::any_subexpr(program, &mut |sub| {
+            if let Expr::Array(inner) = sub {
+                count += chain(inner);
+            }
+            false
+        });
+        count
     }
 
     fn enable<S: EvalSemantics>(expr: &Expr, mode: u8) -> Guard {
@@ -31361,10 +31363,42 @@ impl<'a> RestPipe<'a> {
         };
         if lone.is_some() {
             eval_each_owned_past_front_doors::<S>(whole, input, optional, reentry, sink)
+        } else if S::TAG == EvalTag::Yq && self.owner.is_some() {
+            run_owned_yq_owned_pipe(
+                whole,
+                self.tail().is_whole(),
+                input,
+                optional,
+                reentry,
+                sink,
+            )
         } else {
             eval_each_owned::<S>(whole, input, optional, reentry, sink)
         }
     }
+}
+
+/// [`RestPipe::run_owned_past_front_doors`] for a multi-stage yq pipe owned by an enclosing pipe
+/// (#9181): a strict tail, or the whole pipe handed off per entry by `eval_yq_context_pipe` under
+/// `ReemitSuppressed`, must not re-emit on its own inside `eval_each_owned`, because its enclosing
+/// pipe or context-list walk answers yq's empty-stage rule once over the whole list.
+#[cold]
+#[inline(never)]
+fn run_owned_yq_owned_pipe(
+    whole: &Expr,
+    is_whole: bool,
+    input: &OwnedValue,
+    optional: bool,
+    reentry: Reentry,
+    sink: &mut dyn FnMut(OwnedValue) -> Demand,
+) -> Flow {
+    let _declined = match whole {
+        Expr::Pipe(stages) if !is_whole || super::eval_generic::take_reemit_suppression() => {
+            super::eval_generic::ReemitDeclined::carry(stages)
+        }
+        _ => None, // patchcov: coverage tolerate-line reason="unreachable: `run_owned_yq_owned_pipe` runs only when `lone.is_none()` and `owner.is_some()`, so `whole` is always `Expr::Pipe` and `is_whole` always carries `ReemitSuppressed`"
+    };
+    eval_each_owned::<YqSemantics>(whole, input, optional, reentry, sink)
 }
 
 /// Whether a lone plain stage the front doors declined can go on past them as
@@ -32764,7 +32798,12 @@ fn owned_select_door<S: EvalSemantics>(
         return None;
     }
     let mut stages = match unwrap_paren(expr) {
-        Expr::Pipe(stages) => skip_identity_stages(stages),
+        Expr::Pipe(stages) => {
+            if S::TAG == EvalTag::Yq && super::eval_generic::reemit_declined(stages) {
+                return None;
+            }
+            skip_identity_stages(stages)
+        }
         single => core::slice::from_ref(single),
     };
     // Each leading `select` is settled here in turn -- a loop, not a recursion
@@ -32952,6 +32991,11 @@ fn projection_peel<S: EvalSemantics>(
     let Expr::Pipe(stages) = unwrap_paren(expr) else {
         return None;
     };
+    // #9181: peeling a declined yq pipe into an unowned `RestPipe::new(rest)` would lose its
+    // `ReemitDeclined` mark and let a multi-stage tail re-emit per entry.
+    if S::TAG == EvalTag::Yq && super::eval_generic::reemit_declined(stages) {
+        return None;
+    }
     let [first, rest @ ..] = skip_identity_stages(stages) else {
         return None;
     };
@@ -58609,7 +58653,27 @@ fn eval_owned_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // an owned stage answered `[1,2]` instead of `1` then `2`.
     // `reduce`/`foreach`/path-tracking still want that single-value collapse, so
     // only the pipe continuation is widened here.
+    if S::TAG == EvalTag::Yq && exprs.len() > 1 {
+        return eval_owned_pipe_yq_tail::<W>(rest, &value, optional);
+    }
     eval_owned_input::<W, S>(rest, &value, optional, Reentry::REBUILT)
+}
+
+/// [`eval_owned_pipe`]'s yq multi-stage tail (#9181): declines re-emit on the rebuilt tail pipe so
+/// its enclosing pipe answers yq's empty-stage rule once over the whole list instead of per node.
+/// Out of line so `eval_owned_pipe`'s recursive stack frame stays unchanged.
+#[cold]
+#[inline(never)]
+fn eval_owned_pipe_yq_tail<'a, W: Clone + AsRef<[u64]>>(
+    rest: &Expr,
+    value: &OwnedValue,
+    optional: bool,
+) -> QueryResult<'a, W> {
+    let _declined = match rest {
+        Expr::Pipe(stages) => super::eval_generic::ReemitDeclined::carry(stages),
+        _ => None, // patchcov: coverage tolerate-line reason="unreachable: `eval_owned_pipe_yq_tail` runs only when `exprs.len() > 1`, where `rest` is always `Expr::Pipe`"
+    };
+    eval_owned_input::<W, YqSemantics>(rest, value, optional, Reentry::REBUILT)
 }
 
 /// Find a field in an object by name.
