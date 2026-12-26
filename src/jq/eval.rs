@@ -12710,10 +12710,10 @@ pub mod alias_identity {
                 })
             }
             Expr::Pipe(ss) => {
-                !ss.last().is_some_and(|s| !r(s, false))
-                    && !(root
-                        && ss.first().is_some_and(|s| !r(s, true))
-                        && ss[1..].iter().all(is_static_nav_stage))
+                let nav = root
+                    && ss.first().is_some_and(|s| !r(s, true))
+                    && ss[1..].iter().all(is_static_nav_stage);
+                !nav && ss.last().is_none_or(|s| r(s, false))
             }
             _ => true,
         }
@@ -12811,12 +12811,11 @@ pub mod alias_identity {
                 owned: Vec::new(),
             };
             let view = merge_view(&mut walk, &mut pos, &left, &rhs, 0);
-            let shelled = (!walk.append_conflict)
-                .then_some(walk.shelled)
-                .unwrap_or_default();
             let base = self.target.len();
-            for at in &shelled {
-                replace_existing_at_path(&mut left, &at[base..], OwnedValue::Null);
+            if !walk.append_conflict {
+                for at in &walk.shelled {
+                    replace_existing_at_path(&mut left, &at[base..], OwnedValue::Null);
+                }
             }
             for member in &walk.owned {
                 remove_existing_at_path(&mut left, &member[base..]);
