@@ -207,16 +207,6 @@ enum SortTargets<'a> {
 type SortSpec<'a> = (SortTargets<'a>, Vec<&'a Expr>, Vec<&'a Expr>);
 type AliasLink<'a> = (Vec<Step<'a>>, Vec<Step<'a>>);
 
-fn owned_steps<'a>(path: &[OwnedValue]) -> Option<Vec<Step<'a>>> {
-    path.iter()
-        .map(|p| match p {
-            OwnedValue::String(name) => Some(Step::Field(Cow::Owned(name.as_str().to_owned()))),
-            OwnedValue::Int(idx) => Some(Step::Index(*idx)),
-            _ => None,
-        })
-        .collect()
-}
-
 fn alias_links(groups: &[alias_identity::AliasGroup]) -> Vec<AliasLink<'_>> {
     fn to_steps(path: &[OwnedValue]) -> Option<Vec<Step<'_>>> {
         path.iter()
@@ -404,9 +394,12 @@ fn resolve_dynamic<'a>(
     resolve_pristine: &mut Option<PathResolver<'_>>,
 ) -> Option<Vec<Vec<Step<'a>>>> {
     if no_pre {
-        if let Some(resolver) = resolve_pristine.as_mut() {
-            return resolver(base, has_tail)
-                .map(|raw| raw.iter().filter_map(|p| owned_steps(p)).collect());
+        if let (Some(resolver), Some(doc)) = (resolve_pristine.as_mut(), input) {
+            return resolver(base, has_tail).map(|raw| {
+                raw.iter()
+                    .filter_map(|p| owned_path_to_mapping_steps(doc, p, has_tail))
+                    .collect()
+            });
         }
         return input
             .filter(|_| !owned_inexact(base))
@@ -980,7 +973,6 @@ mod tests {
         let dyn_w = parse_with_mode("(.b | select(true)) = 1", ParserMode::Yq).unwrap();
         prune_aliases_for_stage(&dyn_w, &mut live);
         assert!(live.is_empty());
-        assert!(owned_steps(&[OwnedValue::Null]).is_none());
         let mut map = ObjectMap::default();
         map.insert("1".to_owned(), OwnedValue::Object(ObjectMap::default()));
         let obj = OwnedValue::Object(map);

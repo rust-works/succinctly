@@ -1068,13 +1068,13 @@ fn resolve_paths_on_cursor<W: AsRef<[u64]> + Clone>(
     path: &Expr,
     has_tail: bool,
 ) -> Option<Vec<Vec<OwnedValue>>> {
-    let jq_path = |c: YamlCursor<'_, W>| {
-        match eval_with_cursor_using::<jq::JqSemantics, _>(&Expr::Builtin(Builtin::PathNoArg), c) {
+    let yq_path = |c: YamlCursor<'_, W>| {
+        match eval_with_cursor_using::<YqSemantics, _>(&Expr::Builtin(Builtin::PathNoArg), c) {
             GenericResult::Owned(OwnedValue::Array(parts)) => Some(parts.into_vec()),
             _ => None, // patchcov: coverage tolerate-line reason="defensive: PathNoArg on a live YamlCursor always yields an Array unless key decoding fails (#9174)"
         }
     };
-    let base = jq_path(cursor)?;
+    let base = yq_path(cursor)?;
     let mut out = Vec::new();
     let mut ok = true;
     let control = eval_each_with_cursor_using::<YqSemantics, _>(path, cursor, &mut |res| {
@@ -1084,7 +1084,7 @@ fn resolve_paths_on_cursor<W: AsRef<[u64]> + Clone>(
                     || (has_tail
                         && (node.is_alias() || matches!(node.value(), YamlValue::Sequence(_))));
                 if keep {
-                    if let Some(full) = jq_path(node).filter(|full| full.starts_with(&base)) {
+                    if let Some(full) = yq_path(node).filter(|full| full.starts_with(&base)) {
                         out.push(full[base.len()..].to_vec());
                     } else {
                         ok = false; // patchcov: coverage tolerate-line reason="defensive: navigated sub-cursors already exclude external value aliases (#9174)"
