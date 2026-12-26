@@ -1449,7 +1449,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 {
                     follows_foot_at = Some(self.pending_block.column);
                 }
-                self.resolve_split_block(column);
+                if let Some(closed_at) = self.resolve_split_block(column) {
+                    follows_foot_at = Some(closed_at);
+                }
             }
         }
         // So does a line at a different column below the innermost open
@@ -1461,12 +1463,25 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // across a blank line above the run (`    c: 1` / blank / `    # c2`
         // / `# c3` still gives `c` the `c2`, measured); the segment it
         // starts inherits the run's own blank-line detachment.
+        // When an earlier block already settled a foot (`follows_foot_at`, #5053),
+        // settle the pending block onto the outer key at `column` instead of
+        // misattributing it back onto the already-closed `PREV`.
         let mut after_split = false;
         if !self.pending_head_lines.is_empty()
             && column != self.pending_block.column
             && column < self.pending_block.prev_indent
         {
-            if let Some(prev) = self.last_head_foot_bp {
+            if let Some(owner) = self.outer_key_of_settled_foot(column) {
+                self.mark_blank_runs_in_pending(start as usize);
+                self.drain_pending_into_foot(owner);
+                follows_foot_at = self.pending_block.follows_foot_at;
+            } else if let Some(prev) = self
+                .pending_block
+                .follows_foot_at
+                .is_none()
+                .then_some(self.last_head_foot_bp)
+                .flatten()
+            {
                 self.drain_pending_into_foot(prev);
                 after_split = true;
             }
@@ -1621,6 +1636,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         }
         let column = self.pending_block.column;
         let prev_indent = self.pending_block.prev_indent;
+        let follows_foot_at = self.pending_block.follows_foot_at;
         // A blank line between the block and whatever follows detaches it
         // forward; so does having nothing follow at all. Either way it falls
         // back onto `PREV` — which `record_standalone_comment` has already
@@ -1705,12 +1721,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             } else if let Some((_, next_column)) = next {
                 // A blank line after the run's second block changes nothing: it is still the foot of the key
                 // that owns the blocks the first one closed (#5053).
-                if self.defers_foot_to_next_item(next_column) {
-                    self.defer_pending_foot_to_next_item();
-                    return;
-                }
-                if let Some(owner) = self.outer_key_of_settled_foot(next_column) {
-                    self.drain_pending_into_owner_foot(owner);
+                if follows_foot_at
+                    .is_some_and(|closed_at| self.place_settled_foot_block(next_column, closed_at))
+                {
                     return;
                 }
                 if self.detached_block_to_prev_before_dedent(next_column) {
@@ -1731,12 +1744,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             if next_column < prev_indent && column != next_column {
                 if self.pending_block.after_split && column < prev_indent {
                     self.settle_dedented_block(next, root);
-                } else if self.defers_foot_to_next_item(next_column) {
-                    self.defer_pending_foot_to_next_item();
-                } else if let Some(owner) = self.outer_key_of_settled_foot(next_column) {
-                    // The run's first block already closed the blocks at its column as `PREV`'s foot, so this
-                    // one is the foot of the key that owns them (#5053).
-                    self.drain_pending_into_owner_foot(owner);
+                } else if follows_foot_at
+                    .is_some_and(|closed_at| self.place_settled_foot_block(next_column, closed_at))
+                {
+                    // Handled by `place_settled_foot_block`.
                 } else {
                     self.drain_pending_into_foot(prev);
                 }
@@ -1807,42 +1818,91 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         self.drain_pending_into_foot(owner);
     }
 
-    /// The key whose value block the run's first block closed, for the block after it (#5053): the last key of
-    /// the open mapping the following node (at `next_column`) belongs to, when it dedents past the closed column. `a:` /
-    /// `  b: 1` / `  # A` / blank / `  # B` / `c: 2` is `# A` on `.a.b`'s key and `# B` on `.a`'s.
+    /// The last key of a closing mapping at or enclosing `pending_block.column` when that column sits
+    /// strictly between `next_column` and `closed_at` (#5053): `x:` / `  a:` / `    b: 1` / `    # A` /
+    /// blank / `  # B` / `c: 2` places `# B` on `.x.a`'s key, and the same applies before a sequence item
+    /// (`s:` / `- a: 1` / `  w:` / `    l: x` / `    # c1` / blank / `  # c2` / blank / `- b: 2` places
+    /// `# c2` on `w`'s key instead of deferring it to `b` or dropping it before `- [1, 2]`).
+    fn intermediate_mapping_of_settled_foot(
+        &self,
+        next_column: usize,
+        closed_at: usize,
+    ) -> Option<usize> {
+        let column = self.pending_block.column;
+        if column <= next_column || column >= closed_at {
+            return None;
+        }
+        let frames = &self.pending_block.frames;
+        let at = frames.iter().rposition(|frame| frame.indent == column)?;
+        Self::last_mapping_key(
+            frames[..=at]
+                .iter()
+                .rev()
+                .take_while(|frame| frame.indent > next_column),
+        )
+    }
+
+    /// Place a block that follows a blank-settled foot (`follows_foot_at = Some(closed_at)`, #5053)
+    /// when a node opens at `next_column`: an intermediate closing mapping at the block's own column
+    /// wins even before a sequence item, otherwise a sequence item defers it to its first key/scalar
+    /// (or drops it before a flow collection), otherwise an enclosing mapping at `next_column` claims
+    /// it when `next_column` dedents below `prev_indent` at or left of `closed_at` and the block is
+    /// not at `next_column`. Returns whether the block was placed.
+    #[cold]
+    #[inline(never)]
+    fn place_settled_foot_block(&mut self, next_column: usize, closed_at: usize) -> bool {
+        if let Some(owner) = self.intermediate_mapping_of_settled_foot(next_column, closed_at) {
+            self.drain_pending_into_owner_foot(owner);
+            return true;
+        }
+        if self.defers_foot_to_next_item(next_column) {
+            self.defer_pending_foot_to_next_item();
+            return true;
+        }
+        if let Some(owner) = (self.current_type != Some(NodeType::SequenceItem)
+            && next_column <= closed_at
+            && next_column < self.pending_block.prev_indent
+            && self.pending_block.column != next_column)
+            .then(|| {
+                self.pending_block
+                    .frames
+                    .iter()
+                    .find(|frame| frame.indent == next_column)
+                    .and_then(|frame| frame.is_mapping.then_some(frame.last_key_bp).flatten())
+                    .filter(|&bp| bp != usize::MAX)
+            })
+            .flatten()
+        {
+            self.drain_pending_into_owner_foot(owner);
+            return true;
+        }
+        false
+    }
+
+    /// The key whose value block the run's first block closed, for the block after it (#5053): an
+    /// intermediate closing mapping at the block's own column (`intermediate_mapping_of_settled_foot`),
+    /// otherwise the last key of the mapping at or enclosing `next_column`, when `next_column` dedents
+    /// past the closed column and the block is deeper than `next_column`. Used at `---`/`...`
+    /// boundaries and when a dedenting third comment line splits the run.
     fn outer_key_of_settled_foot(&self, next_column: usize) -> Option<usize> {
         let closed_at = self.pending_block.follows_foot_at?;
-        // The node after this block dedents past the column the first one closed, and this block is not at or
-        // left of that node's own column (a block there is placed by that column, not moved).
         if next_column >= closed_at || self.pending_block.column <= next_column {
             return None;
         }
-        // A block left of the closed column, at the column of a block still open, is placed by that column:
-        // the foot of that block's last key (`x:` / `  a:` / `    b: 1` / `    # A` / blank / `  # B` /
-        // `c: 2` is `# B` at column 2 on `.x.a`'s key).
-        let column = self.pending_block.column;
-        if column < closed_at {
-            if let Some(frame) = self
-                .pending_block
-                .frames
-                .iter()
-                .find(|frame| frame.indent == column)
-            {
-                return frame.is_mapping.then_some(frame.last_key_bp).flatten();
-            }
-        }
-        // The mapping the following node belongs to: the key it follows owns the blocks that closed.
-        self.pending_block
-            .frames
-            .iter()
-            .find(|frame| frame.indent == next_column)
-            .and_then(|frame| frame.is_mapping.then_some(frame.last_key_bp).flatten())
+        self.intermediate_mapping_of_settled_foot(next_column, closed_at)
+            .or_else(|| {
+                let frames = &self.pending_block.frames;
+                let at = frames
+                    .iter()
+                    .rposition(|frame| frame.indent == next_column)?;
+                Self::last_mapping_key(frames[..=at].iter().rev())
+            })
     }
 
     /// Whether the pending block is the second of a run that a blank line split, and the node opening now is
-    /// an item of a sequence that the block is deeper than: yq makes it the foot of that item's first key, not of
-    /// an outer key (#5053), and drops it before a flow collection item; a block at or left of the item's column
-    /// is placed by that column.
+    /// an item of a sequence that the block is not aligned with: yq makes it the foot of that item's first
+    /// key, not of an outer key (#5053), and drops it before a flow collection item; a block at the item's
+    /// own column heads it.
     /// GitHub's default CodeQL workflow has `languages:` / block / blank / block / blank / `- name:`.
     fn defers_foot_to_next_item(&self, next_column: usize) -> bool {
         // Like `outer_key_of_settled_foot`: the node must dedent past the column the first block closed.
@@ -1850,7 +1910,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             .follows_foot_at
             .is_some_and(|closed_at| next_column < closed_at)
             && self.current_type == Some(NodeType::SequenceItem)
-            && self.pending_block.column > next_column
+            && self.pending_block.column != next_column
     }
 
     /// The pending head lines that start at or before `pos`: the run's head, since lines are
@@ -2366,30 +2426,86 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         self.block_passed_absent_item = true;
     }
 
+    /// Column of the next non-blank, non-comment content line after `from`, or `None` at end of
+    /// input or a `---`/`...` document marker (#5053).
+    #[cold]
+    #[inline(never)]
+    fn next_content_indent(&self, from: usize) -> Option<usize> {
+        let mut p = from;
+        while p < self.input.len() {
+            if self.is_break_at(p) {
+                p += self.break_len_at(p);
+                let line_start = p;
+                while p < self.input.len() && Self::is_inline_whitespace(self.input[p]) {
+                    p += 1;
+                }
+                if p < self.input.len() && !self.is_break_at(p) && self.input[p] != b'#' {
+                    let indent = p - line_start;
+                    let rest = &self.input[line_start..];
+                    if indent == 0
+                        && (Self::marker_prefix(rest, b"---") || Self::marker_prefix(rest, b"..."))
+                    {
+                        return None;
+                    }
+                    return Some(indent);
+                }
+            } else {
+                p += 1;
+            }
+        }
+        None
+    }
+
     /// [`Self::resolve_pending_block_backward`] for a block that a blank line split off a later one of its run
-    /// (#5053). A block dedented to the column of a block that is still open (`x:` / `  k: 1` / `# A` / blank /
-    /// `# B`, or `steps:` / `  - run: x` / `  # A` / blank / `  # B`) is the foot of the last key of the nearest
-    /// enclosing mapping, as go-yaml's `unrollIndent` places it when the node that follows is not yet known: a
-    /// block sequence hands the block on to the mapping that holds it. It is not `PREV`, the innermost key, which
-    /// would print it at `PREV`'s own column. That applies when the next block of the run is at that column too (a
-    /// block after it at another column leaves the choice to the node that follows, which is not known yet). Any
-    /// other block settles on `PREV`.
-    fn resolve_split_block(&mut self, next_column: usize) {
+    /// (#5053). A block dedented below the innermost open block (`x:` / `  k: 1` / `# A` / blank / `# B`,
+    /// `steps:` / `  - run: x` / `  # A` / blank / `  # B`, or differing columns `k:` / `  - v` / `# c28` /
+    /// blank / `  # c1`) is placed on the last key of the nearest enclosing mapping for the deeper of the open
+    /// blocks at this block's column and `next_column`, as go-yaml's `unrollIndent` places it: a block sequence
+    /// hands the block on to the mapping that holds it. Only applies when the next content line closes
+    /// `prev_indent`, and never settles onto an outer mapping shallower than that content line (so a comment
+    /// is never reordered past a following deeper sibling). Returns the column from which open blocks are now
+    /// closed (`follows_foot_at` for the next block of the run) when settled onto an open frame; otherwise
+    /// settles on `PREV` and returns `None`.
+    #[cold]
+    #[inline(never)]
+    fn resolve_split_block(&mut self, next_column: usize) -> Option<usize> {
         if self.pending_block.column < self.pending_block.prev_indent
-            && next_column == self.pending_block.column
             && self.attached_prev().is_some()
         {
-            let frames = &self.pending_block.frames;
-            let target = frames
-                .iter()
-                .rposition(|frame| frame.indent == self.pending_block.column)
-                .and_then(|at| Self::last_mapping_key(frames[..=at].iter().rev()));
-            if let Some(target) = target {
-                self.drain_pending_into_foot(target);
-                return;
+            let next_content = self.next_content_indent(self.pos);
+            if next_content.is_none_or(|col| col < self.pending_block.prev_indent) {
+                let frames = &self.pending_block.frames;
+                let at1 = frames
+                    .iter()
+                    .rposition(|frame| frame.indent == self.pending_block.column);
+                let at2 = frames.iter().rposition(|frame| frame.indent == next_column);
+                let resolved = at2
+                    .map(|b| (b, next_column + 1))
+                    .filter(|&(b, _)| at1.is_none_or(|a| b > a))
+                    .or_else(|| at1.map(|a| (a, self.pending_block.column)));
+                if let Some((target, closed_at)) = resolved.and_then(|(at, closed_at)| {
+                    let frame = frames[..=at].iter().rev().find(|frame| frame.is_mapping)?;
+                    let (frame, closed_at) = match next_content {
+                        Some(col) if frame.indent < col => (
+                            frames
+                                .iter()
+                                .find(|frame| frame.indent == col && frame.is_mapping)?,
+                            col,
+                        ),
+                        _ => (frame, closed_at),
+                    };
+                    frame
+                        .last_key_bp
+                        .filter(|&bp| bp != usize::MAX)
+                        .map(|t| (t, closed_at))
+                }) {
+                    self.drain_pending_into_foot(target);
+                    return Some(closed_at);
+                }
             }
         }
         self.resolve_pending_block_backward();
+        None
     }
 
     /// Whether the line just above the pending block is a mapping key that has no value on its line
