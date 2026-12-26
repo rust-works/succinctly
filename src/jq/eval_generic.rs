@@ -35617,6 +35617,9 @@ fn yq_each_as_over_stages<S: EvalSemantics, V: DocumentValue>(
     let outer_at_root = crate::jq::eval::yq_owned_at_doc_root::active();
     for (bound, origin, from) in made {
         let _body_alias = alias_scope.enter_body();
+        let slot = may_need_var_slot(body)
+            .then(|| yq_bind_slot_from_origin(source, Some(&origin), Some(&root)))
+            .flatten();
         let mut substituted = with_yq_bound_origin(&from, || {
             substitute_bound_var_from_with_yq_slot::<S>(
                 source,
@@ -35624,7 +35627,7 @@ fn yq_each_as_over_stages<S: EvalSemantics, V: DocumentValue>(
                 var,
                 &bound,
                 Some(origin),
-                None,
+                slot,
             )
         });
         materialize_yq_update_origins(&mut substituted, &root);
@@ -76687,10 +76690,25 @@ pub(crate) fn unplaced_bind_origin() -> BindOrigin {
     }
 }
 
+/// Member `comp` read through an unexpanded `<<: *list` merge alias (`#9361`) after writes.
+fn unlisted_merge_field<'a>(parent: &'a OwnedValue, comp: &OwnedValue) -> Option<&'a OwnedValue> {
+    let (OwnedValue::Object(map), OwnedValue::String(k)) = (parent, comp) else {
+        return None;
+    };
+    (!map.contains_key(k.as_str()))
+        .then(|| map.get("<<").and_then(OwnedValue::as_array))??
+        .iter()
+        .map_while(OwnedValue::as_object)
+        .filter_map(|m| m.get(k.as_str()))
+        .last()
+}
+
 /// Whether `parent` holds `component` as an existing key or in-bounds index (#9141).
 fn owned_has_component(parent: &OwnedValue, component: &OwnedValue) -> bool {
     match (parent.as_object(), parent.as_array(), component) {
-        (Some(map), _, OwnedValue::String(k)) => map.get(k.as_str()).is_some(),
+        (Some(map), _, OwnedValue::String(k)) => {
+            map.get(k.as_str()).is_some() || unlisted_merge_field(parent, component).is_some()
+        }
         (_, Some(items), OwnedValue::Int(i)) => {
             usize::try_from(*i).is_ok_and(|idx| idx < items.len())
         }
@@ -79527,9 +79545,25 @@ fn owned_identity_step<S: EvalSemantics, V: DocumentValue>(
             let parent = Rc::new(padded.unwrap_or_else(|| value.clone()));
             let step_id = was_padded.then(|| id.clone().rebuilt());
             let step_id = step_id.as_ref().unwrap_or(id);
-            out.extend(children.into_iter().map(|(component, v)| {
+            out.extend(children.into_iter().map(|(component, mut v)| {
                 let vid = match component {
-                    Some(component) => jq_step_identity::<S, V>(step_id, &parent, component),
+                    Some(component) => {
+                        if let Some(mv) = (S::TAG == EvalTag::Yq
+                            && v.is_null()
+                            && super::eval::alias_identity::has_written())
+                        .then(|| {
+                            let c = step_id.meta_cursor.or(step_id.base)?;
+                            let mv = unlisted_merge_field(&parent, &component)?;
+                            step_cursor_by_component::<V>(c, &component)
+                                .filter(|nc| nc.document_parent().is_none_or(|p| !p.same_node(&c)))
+                                .map(|_| mv.clone())
+                        })
+                        .flatten()
+                        {
+                            v = mv;
+                        }
+                        jq_step_identity::<S, V>(step_id, &parent, component)
+                    }
                     None => id.clone(),
                 };
                 (v, vid)

@@ -3565,13 +3565,11 @@ pub mod alias_identity {
         pub fn with_merged_mappings(mut self, merged_mappings: Vec<MergedMapping>) -> Self {
             self.has_merges |= !merged_mappings.is_empty();
             self.orig_merge_sources.clear();
-            for mm in &merged_mappings {
-                for slot in &mm.slots {
-                    if let MergedSlot::Merge(srcs) = slot {
-                        for p in srcs.iter().filter_map(|s| s.path.as_ref()) {
-                            if !self.orig_merge_sources.iter().any(|(o, _)| o == p) {
-                                self.orig_merge_sources.push((p.clone(), p.clone()));
-                            }
+            for s in merged_mappings.iter().flat_map(|m| &m.slots) {
+                if let MergedSlot::Merge(srcs) = s {
+                    for p in srcs.iter().filter_map(|s| s.path.as_ref()) {
+                        if !self.orig_merge_sources.iter().any(|(o, _)| o == p) {
+                            self.orig_merge_sources.push((p.clone(), p.clone()));
                         }
                     }
                 }

@@ -395,9 +395,9 @@ fn split_bound_slice_read(expr: &Expr) -> Option<BoundSliceRead> {
 
 /// Whether the slice reads the same after the writes as before them.
 ///
-/// Its elements are copies, which no write reaches; but an alias or `<<` merge key inside one
-/// still names the document's own anchored node, so no write may change, replace, remove or move
-/// any anchor or merge source reachable from the bound node or slice (#9141, #9172).
+/// Its elements are copies, which no write reaches; but an alias in one still names the document's
+/// own anchored node, so where the sequence holds an alias, no write may change, replace, remove or
+/// move an aliased anchor.
 fn slice_outlives_writes<W: AsRef<[u64]> + Clone>(
     split: &BoundSliceRead,
     cursor: YamlCursor<'_, W>,
@@ -414,30 +414,29 @@ fn slice_outlives_writes<W: AsRef<[u64]> + Clone>(
     while idx < roots.len() {
         let root = roots[idx];
         idx += 1;
-        for p in groups
-            .iter()
-            .filter(|(_, al)| al.iter().any(|a| overlaps(a, root)))
-            .map(|(anc, _)| anc.as_slice())
-            .chain(
-                merged_mappings
-                    .iter()
-                    .filter(|m| overlaps(&m.mapping, root))
-                    .flat_map(|mm| {
-                        mm.list_alias.as_deref().into_iter().chain(
-                            mm.slots
-                                .iter()
-                                .filter_map(|s| match s {
-                                    jq::MergedSlot::Merge(ms) => Some(ms),
-                                    jq::MergedSlot::Own(_) => None,
-                                })
-                                .flatten()
-                                .filter_map(|s| s.path.as_deref()),
-                        )
-                    }),
-            )
-        {
+        let mut add = |p| {
             if !roots[1..].iter().any(|w| path_eq(w, p)) {
                 roots.push(p);
+            }
+        };
+        for (anc, al) in &groups {
+            if al.iter().any(|a| overlaps(a, root)) {
+                add(anc.as_slice());
+            }
+        }
+        for mm in merged_mappings
+            .iter()
+            .filter(|m| overlaps(&m.mapping, root))
+        {
+            if let Some(la) = mm.list_alias.as_deref() {
+                add(la);
+            }
+            for s in &mm.slots {
+                if let jq::MergedSlot::Merge(ms) = s {
+                    ms.iter()
+                        .filter_map(|m| m.path.as_deref())
+                        .for_each(&mut add);
+                }
             }
         }
     }
