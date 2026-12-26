@@ -372,7 +372,33 @@ impl EaPresentation {
         value: &OwnedValue,
         sources: &[GatheredSource],
     ) -> Option<CommentTree> {
-        source_presentation::tree_with(value, &|src, item| self.node_tree(src, item, sources))
+        source_presentation::tree_with(
+            value,
+            &|src, item| self.node_tree(src, item, sources),
+            &|src, flow_only| self.map_meta(src, flow_only, sources),
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn map_meta(&self, src: SrcRef, flow_only: bool, sources: &[GatheredSource]) -> (bool, bool) {
+        (|| {
+            let (at, node) = presentation_src::resolve_document(src)?;
+            let copy = self.kept.get(at)?.as_ref()?.root().at_node_id(node)?;
+            let &(src_at, doc_at) = self.documents.get(at)?;
+            let (idx, roots) = self.indexes.get(src_at)?.as_ref()?;
+            let root = idx
+                .root(&sources.get(src_at)?.0)
+                .at_node_id(*roots.get(doc_at)?)?;
+            self.source_node(at, &copy, &root, 0, false)
+        })()
+        .filter(|n| !n.is_alias())
+        .map_or((false, false), |n| {
+            (
+                n.style() == "flow",
+                !flow_only && n.explicit_tag_of_non_alias().is_some(),
+            )
+        })
     }
 
     fn node_tree(

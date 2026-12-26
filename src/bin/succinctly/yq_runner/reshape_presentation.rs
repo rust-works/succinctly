@@ -66,7 +66,10 @@ pub(super) fn supported(expr: &Expr) -> bool {
         ) => true,
         Expr::Builtin(Builtin::WithEntries(f)) => supported(f) || select_prefix(f).is_some(),
         Expr::Builtin(Builtin::Map(f)) => {
-            supported(f) || select_prefix(f).is_some() || is_key_expr(f)
+            supported(f)
+                || select_prefix(f).is_some()
+                || is_key_expr(f)
+                || (pure_condition(f) && super::builds_bool(f))
         }
         Expr::Array(_) => key_array_nav_parts(expr).is_some(),
         Expr::Builtin(Builtin::MapValues(f)) => supported(f),
@@ -1003,6 +1006,21 @@ pub(super) fn assign_rhs_supported(expr: &Expr) -> bool {
             matches!(b, Builtin::Pick(_) | Builtin::Omit(_))
         })
         && !expr_mutates(expr)
+}
+
+/// Single-doc pure `map` write whose `--eval-all` answer matches per-document (#7018).
+pub(super) fn is_single_doc_map_write(expr: &Expr) -> bool {
+    match unwrap_paren_expr(expr) {
+        Expr::Assign { path, value } => {
+            static_path(path)
+                && succinctly::jq::walk::contains_builtin(value, |b| matches!(b, Builtin::Map(_)))
+                && assign_entries_rhs_supported(value)
+        }
+        Expr::Update { path, filter } => {
+            static_path(path) && is_map(filter) && pure_tail_stage(filter) && !expr_mutates(filter)
+        }
+        _ => false,
+    }
 }
 
 /// Whether `expr` is a pure entry-list, key-list, or `pick` expression (optionally wrapped in
@@ -2645,16 +2663,34 @@ fn is_with_entries(expr: &Expr) -> bool {
     )
 }
 
-/// Target container metadata for `|= group_by`/`pick`/sequence `with_entries` (#9171).
-fn updated_container_meta(old_meta: &NodeMeta, is_entries: bool, val: &OwnedValue) -> NodeMeta {
+/// Target container metadata for `|= group_by`/`pick`/sequence `with_entries`/`map` (#9171, #7018).
+fn updated_container_meta(
+    old_meta: &NodeMeta,
+    filter: &Expr,
+    old_val: &OwnedValue,
+    val: &OwnedValue,
+) -> NodeMeta {
     let empty = matches!(val, OwnedValue::Object(m) if m.is_empty());
-    if is_entries && !empty && old_meta.style == "flow" {
+    let mapped_nonempty = matches!(old_val, OwnedValue::Array(a) if !a.is_empty())
+        || matches!(old_val, OwnedValue::Object(m) if !m.is_empty());
+    if is_with_entries(filter) && !empty && old_meta.style == "flow" {
         let mut meta = old_meta.with_style("");
         meta.comment = None;
         meta
+    } else if is_map(filter) && mapped_nonempty && old_meta.tag().is_some_and(|t| !is_custom_tag(t))
+    {
+        old_meta.clone().with_tag(Some("!!seq".to_string()))
     } else {
         old_meta.clone()
     }
+}
+
+fn is_map(expr: &Expr) -> bool {
+    matches!(unwrap_paren_expr(expr), Expr::Builtin(Builtin::Map(_)))
+}
+
+fn is_container_update(expr: &Expr) -> bool {
+    is_group_by(expr) || is_pick(expr) || is_with_entries(expr) || is_map(expr)
 }
 
 fn is_write_stage(expr: &Expr) -> bool {
@@ -2781,9 +2817,7 @@ fn has_reshape(expr: &Expr) -> bool {
         // #8009: `.a |= env(X)` writes the decoded node, whatever `.a` was.
         // #9480: `.a |= group_by(f)` keeps each member's presentation without value matching.
         // #5003: `.a |= pick(keys)` keeps each kept member's presentation (including reordered indices).
-        Expr::Update { filter, .. } => {
-            is_env(filter) || is_group_by(filter) || is_pick(filter) || is_with_entries(filter)
-        }
+        Expr::Update { filter, .. } => is_env(filter) || is_container_update(filter),
         Expr::Array(_) => key_array_nav_parts(expr).is_some(),
         _ => false,
     }
@@ -3489,6 +3523,14 @@ fn trace_map_seq(
     let next = |e: &Expr, pair: &ResultWithComments| trace_at_depth(e, pair, &[], depth + 1);
     let (mut values, mut trees, mut first_dropped) = (Vec::new(), Vec::new(), false);
     let select = select_prefix(f);
+    let bool_body = select.is_none() && pure_condition(f) && super::builds_bool(f);
+    let eval_item = |item: &OwnedValue, t: CommentTree| {
+        if bool_body {
+            Some((evaluated(f, item)?, CommentTree::empty()))
+        } else {
+            next(f, &(item.clone(), t))
+        }
+    };
     let input_empty = match value {
         OwnedValue::Array(items) => {
             for (i, item) in items.iter().enumerate() {
@@ -3505,7 +3547,7 @@ fn trace_map_seq(
                     trees.push(t);
                     continue;
                 }
-                let (v, t) = next(f, &(item.clone(), tree.at_index(i).clone()))?;
+                let (v, t) = eval_item(item, tree.at_index(i).clone())?;
                 values.push(v);
                 trees.push(t);
             }
@@ -3513,7 +3555,7 @@ fn trace_map_seq(
         }
         OwnedValue::Object(fields) if is_map && select.is_none() && !fields.is_empty() => {
             for (key, item) in fields {
-                let (v, t) = next(f, &(item.clone(), tree.field(key).clone()))?;
+                let (v, t) = eval_item(item, tree.field(key).clone())?;
                 values.push(v);
                 trees.push(t);
             }
@@ -4119,9 +4161,7 @@ fn trace_at_depth(
         }
         // #9480, #5003, #9171: `. |= group_by(f)` / `pick(keys)` / sequence `with_entries(f)` and
         // `.a.b |= ...` preserve member presentation and target metadata (unflowing flow sequences).
-        Expr::Update { path, filter }
-            if is_group_by(filter) || is_pick(filter) || is_with_entries(filter) =>
-        {
+        Expr::Update { path, filter } if is_container_update(filter) => {
             let is_entries = is_with_entries(filter);
             if matches!(unwrap_paren_expr(path), Expr::Identity) {
                 if is_entries && !matches!(value, OwnedValue::Array(_)) {
@@ -4129,7 +4169,7 @@ fn trace_at_depth(
                 }
                 let (grouped_val, mut grouped_tree) = next(filter, input)?;
                 *grouped_tree.meta_mut() =
-                    updated_container_meta(tree.meta(), is_entries, &grouped_val);
+                    updated_container_meta(tree.meta(), filter, value, &grouped_val);
                 return Some((grouped_val, grouped_tree));
             }
             let names = field_chain(path)?;
@@ -4145,10 +4185,13 @@ fn trace_at_depth(
             if is_entries && !matches!(old_val, OwnedValue::Array(_)) {
                 return reconcile_write_pair(expr, input, active_groups);
             }
+            if is_map(filter) && old_tree.alias_name().is_some() {
+                return reconcile_write_pair(expr, input, active_groups);
+            }
             let (grouped_val, mut grouped_tree) =
                 next(filter, &(old_val.clone(), old_tree.clone()))?;
             *grouped_tree.meta_mut() =
-                updated_container_meta(old_tree.meta(), is_entries, &grouped_val);
+                updated_container_meta(old_tree.meta(), filter, old_val, &grouped_val);
             let result = evaluated(expr, value)?;
             let written = names.iter().try_fold(&result, |at, name| match at {
                 OwnedValue::Object(fields) => fields.get(name.as_str()),

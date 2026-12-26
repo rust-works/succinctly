@@ -15656,10 +15656,9 @@ fn presented_slice_for_value<W: Clone + AsRef<[u64]>>(
 /// a slice is always a fresh block sequence rather than the original container node (#9171).
 #[inline]
 fn strip_yq_slice_container_source(arr: ArrayVec) -> ArrayVec {
-    if arr
-        .source()
-        .is_some_and(|s| s.node.is_some() || s.flow || s.text.is_some())
-    {
+    if arr.source().is_some_and(|s| {
+        s.node.is_some() || s.flow || s.tagged_seq || s.map_src.is_some() || s.text.is_some()
+    }) {
         strip_yq_slice_container_source_cold(arr)
     } else {
         arr
@@ -15673,6 +15672,8 @@ fn strip_yq_slice_container_source_cold(mut arr: ArrayVec) -> ArrayVec {
         stripped.node = None;
         stripped.flow = false;
         stripped.text = None;
+        stripped.tagged_seq = false;
+        stripped.map_src = None;
         if stripped.elems.is_some() {
             arr.set_source(Rc::new(stripped));
         } else {
@@ -38214,6 +38215,12 @@ pub(crate) fn arith_add<S: EvalSemantics>(
         // `null` arm above) a `NumberLiteral` operand must keep its own
         // source spelling here too (#1143).
         (OwnedValue::Array(mut a), b) if S::ARRAY_PLUS_APPENDS => {
+            if S::TAG == EvalTag::Yq && a.source().is_some() {
+                return Ok(super::eval_generic::concat_with_elem_sources(
+                    a,
+                    ArrayVec::from_array([b]),
+                ));
+            }
             a.push(b);
             Ok(OwnedValue::Array(a))
         }
@@ -42793,24 +42800,57 @@ fn map_over<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     QueryResult::Owned(OwnedValue::array_from(results))
 }
 
+#[cold]
+#[inline(never)]
+fn bridged_map_meta<W: Clone + AsRef<[u64]>>(
+    value: &StandardJson<'_, W>,
+) -> super::eval_generic::SeqMeta {
+    let text = match value {
+        StandardJson::Array(elems) if !elems.is_empty() => elems.document_text(),
+        StandardJson::Object(fields) => fields.document_text(),
+        _ => None,
+    };
+    text.zip(standard_json_node_cursor(value))
+        .and_then(|(b, c)| super::presentation_bridge::lookup(b.as_ptr() as usize, c.bp_position()))
+        .map_or((0, None), |(src, shared)| {
+            super::eval_generic::seq_map_meta_from_bridged(src, shared.as_ref())
+        })
+}
+
 fn builtin_map<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     f: &Expr,
     value: StandardJson<'a, W>,
     optional: bool,
 ) -> QueryResult<'a, W> {
-    // #5918: yq's `map(f)` over an empty mapping is that mapping, where it is an empty
-    // sequence over an empty sequence, a null or, in jq, any empty container.
-    if S::TAG == EvalTag::Yq && matches!(&value, StandardJson::Object(fields) if fields.is_empty())
+    // #5918, #7018: yq's `map(f)` over an empty mapping or empty sequence passes that container
+    // through unchanged (keeping its style and explicit tag), unlike jq which builds a fresh `[]`.
+    if S::TAG == EvalTag::Yq
+        && match &value {
+            StandardJson::Object(fields) => fields.is_empty(),
+            StandardJson::Array(elements) => elements.is_empty(),
+            _ => false,
+        }
     {
         return QueryResult::One(value);
     }
+    let meta = if S::TAG == EvalTag::Yq && super::presentation_bridge::active() {
+        bridged_map_meta(&value)
+    } else {
+        (0, None)
+    };
+    let finish = |res: QueryResult<'a, W>| match res {
+        QueryResult::Owned(v) if meta != (0, None) => QueryResult::Owned(
+            super::eval_generic::with_elem_sources_and_flow(v, Vec::new(), meta),
+        ),
+        other => other,
+    };
     // map(f) is [.[] | f], and .[] over an object iterates its values, so jq
     // accepts an object here as readily as an array (#422).
     match value {
-        StandardJson::Array(elements) => map_over::<W, S>(f, elements, optional),
+        StandardJson::Array(elements) => finish(map_over::<W, S>(f, elements, optional)),
         // #8325: the members of the object jq iterates, a repeated key once.
         StandardJson::Object(fields) => match object_values::<W, S>(fields) {
-            Ok(members) => map_over::<W, S>(f, members, optional),
+            Ok(members) => finish(map_over::<W, S>(f, members, optional)),
             Err(e) => QueryResult::Error(e),
         },
         // #1907: real yq no-ops a scalar target for `map` entirely -- `f`

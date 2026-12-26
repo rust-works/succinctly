@@ -9780,16 +9780,13 @@ These still differ:
 ## `map(f)` keeps the mapped container's flow style and explicit tag as `!!seq` ([#7018](https://github.com/rust-works/succinctly/issues/7018))
 
 yq's `map(f)` over a non-empty sequence or mapping copies only the input node's flow style and turns any explicit tag into `!!seq`, dropping its inline comment and anchor; empty containers and scalars pass through unchanged, and aliases have neither flow style nor an explicit tag.
-`LazySeq` records flow-style and explicit-tag bits on its first `Instruction` (keeping `LazySeq<YamlValue>` at 216 bytes) and propagates `NodeSource::flow` through `materialize_atomic`, `source_presentation` (preserving element presentation trees), and `stream_owned_value_yaml_at_depth`.
-`reshape_presentation` replays `Builtin::Map` over non-empty arrays and mappings for assignments such as `.c = (.a | map(.))`, dropping the mapped container's inline comment and normalizing any explicit tag to `!!seq`.
-`tests/yq_cli/i7018.rs` pins the rows captured from yq v4.53.3; `-P` strips flow style and `!!seq`, and `-o=json` is unaffected.
-These still differ:
+`LazySeq` records flow-style, explicit-tag, and deferred `--eval-all`/bridged source bits on its first `Instruction` (keeping `LazySeq<YamlValue>` at 216 bytes) and propagates them on `NodeSource` through `materialize_atomic`, `presentation_bridge`, `eval.rs::builtin_map`, `arith_add`, `source_presentation`, `ea_presentation`, and `stream_owned_value_yaml_at_depth`.
+`reshape_presentation` replays `Builtin::Map` (including pure boolean bodies and `|= map(...)` updates) and `split_map_read` peels chained trailing `map` stages so commented flow collections stay on the DOM route.
+`tests/yq_cli/i7018.rs` and `tests/yq_cli/i7018_more.rs` pin the rows captured from yq v4.53.3 across direct reads, constructions, pipes, chained maps, bound variables, `+` appends, `group_by`, assignments, updates, and `--eval-all`; `-P` strips flow style and `!!seq`, and `-o=json` is unaffected.
+Two edge cases still differ:
 
-- **Constructed and nested tagged results** (`[.a | map(.)]`, `.a | map(.) | .`, `{"x": (.a | map(.))}`, `.a | map(map(. == 1))` over `a: !!seq [1, 2]` or `a: !foo {x: 1}`) keep flow style but drop `!!seq` because `NodeSource` has no tag bit yet.
-- **`--eval-all` (`.a | map(.)`)** evaluates over reindexed JSON cursors whose `style()` is empty, so flow style and `!!seq` are still dropped there.
-- **Assignments whose `map` body is outside `reshape_presentation::supported`** (`.c = (.a | map(. == 1))`, `.c = (.a | map(. + "s"))`) still print the assigned sequence in block style.
-- **Commented flow collections in chained `map` pipes** (`a: [1, # c` / `  2]` with `.a | map(.) | map(.)`) stay on the streaming route and drop the inner comment.
-- **A `map` result bound to a variable and mapped again** (`(.a | map(.)) as $m | $m | map(. == 1)`) crosses `eval.rs::builtin_map`, which does not yet propagate `NodeSource::flow`.
+- **Multi-document `--eval-all` writes** (`ea '.c = (.a | map(.))'` over two documents) keep the mapped right side's flow style on `.c` while printing untouched fields of the written document in block style, as all multi-document `--eval-all` writes do ([#4380](https://github.com/rust-works/succinctly/issues/4380)).
+- **`to_yaml` and `tostring` over `--eval-all` or bound-variable `map` results** (`ea '(.a | map(.)) | to_yaml'`, `(.a as $m | $m | map(. == 1)) | to_yaml`) drop flow style and `!!seq` where yq preserves them, because the inline YAML serializer cannot resolve deferred `NodeSource::map_src` handles.
 
 ## An empty value inside a flow collection prints `null`, where yq prints `''` ([#8991](https://github.com/rust-works/succinctly/issues/8991))
 

@@ -167,7 +167,8 @@ pub(super) fn gather_and_evaluate(
                 && eval_all_presents(args, input_files)
                 && gathered.0.len() == 1
                 && gathered.0[0].1 == InputFormat::Yaml
-                && reshape_presentation::is_key_listing_query(expr))
+                && (reshape_presentation::is_key_listing_query(expr)
+                    || reshape_presentation::is_single_doc_map_write(expr)))
             {
                 run.per_document = true;
             } else {

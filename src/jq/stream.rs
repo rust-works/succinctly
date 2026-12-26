@@ -1226,9 +1226,13 @@ fn stream_owned_value_yaml_at_depth<W: core::fmt::Write>(
         }
         OwnedValue::String(s) => stream_yaml_string_in(out, s, indent_spaces == 0 && depth > 0),
         OwnedValue::Array(arr) => {
+            let tagged = arr.source().is_some_and(|s| s.tagged_seq);
             if arr.is_empty() {
-                out.write_str("[]")
+                out.write_str(if tagged { "!!seq []" } else { "[]" })
             } else if indent_spaces == 0 || arr.source().is_some_and(|s| s.flow) {
+                if tagged {
+                    out.write_str("!!seq ")?;
+                }
                 // Flow style
                 out.write_char('[')?;
                 for (i, elem) in arr.iter().enumerate() {
@@ -1239,6 +1243,10 @@ fn stream_owned_value_yaml_at_depth<W: core::fmt::Write>(
                 }
                 out.write_char(']')
             } else {
+                if tagged {
+                    out.write_str("!!seq\n")?;
+                    out.write_str(indent)?;
+                }
                 // Block style
                 for (i, elem) in arr.iter().enumerate() {
                     if i > 0 {
@@ -1348,7 +1356,7 @@ fn stream_owned_value_yaml_at_depth<W: core::fmt::Write>(
                     // at compact indent behind an explicit `? ` key, as go-yaml writes it).
                     if matches!(val, OwnedValue::Array(_) | OwnedValue::Object(_))
                         && !is_empty_container(val)
-                        && !matches!(val, OwnedValue::Array(a) if a.source().is_some_and(|s| s.flow))
+                        && !matches!(val, OwnedValue::Array(a) if a.source().is_some_and(|s| s.flow || s.tagged_seq))
                     {
                         let child_indent = if explicit_key {
                             out.write_char(' ')?;
