@@ -170,11 +170,12 @@ Where the target is an alias itself, a slice, `pick` and `omit` of `.` do read t
 Below such a target yq gives the position under the anchor: over `x: &x {n: 1}` / `m: {a: *x}`, `.m.a | .n | path` is `[x, n]` there, and a condition or value in such a body reads `[m, a, n]` here.
 yq's `to_json` replaces an alias it reads by a copy, so after `.new = (.e | to_json)` a later write of the body through `.e` (`del(.e.k)`) changes the copy there and the anchor here.
 A `map(...)` body that writes metadata (`tag`, `style`, comments, `anchor`, `alias`, `explode`) over aliases or `<<` merges — including `select`, in-place value writes, static navigation, and nested `map` (`.refs |= map(.p tag = "!!str")`, `.refs |= map(select(.p == 1) | .p style = "double")`) — propagates those writes to the anchor and surviving aliases while keeping alias-node identity targets (`. style = ...`, `. tag = ...`, `. anchor = ...`) from retyping `*x` ([#9455](https://github.com/rust-works/succinctly/issues/9455)).
+An update body (`PATH |= (...)`) that writes metadata behind static navigation, behind `select(...)` or plain `as $var` bindings, or before trailing value writes (other than after `style =`) or read stages (`.m |= (.a | .p tag = "!!str")`, `.m |= (.a.p tag = "!!str" | .e)`, `.m |= (.e.p as $v | .a.p line_comment = $v)`) likewise propagates those writes to the anchor and surviving aliases across YAML and JSON outputs ([#9455](https://github.com/rust-works/succinctly/issues/9455)).
 These bodies still write the position's copy only:
 
 - one that builds its value around the write (`.refs |= map(.p = 9)`, `with_entries(.value.p = 3)`, `.m |= (.x | .p = 3)`);
 - one that binds a variable first (`.svcs[] |= (.env.p as $v | .env.q = $v)`);
-- one that writes metadata inside a form the parser cannot state as pipe stages other than `map(...)` (such as `.m |= (.a | .p tag = "!!str")` or `.m |= (.a.p tag = "!!str" | .e)`);
+- one that writes metadata inside a control-flow, self-deleting, or missing-target form such as `del(.)`, `if`, `reduce`, `foreach`, or `.missing |= (...)` (for example `.m |= (.a.p tag = "!!str" | del(.))`);
 - one that copies a node into itself (`.refs[] |= (.e.prev = .e)`, `.f = .e | .e.prev = .f` in two writes, or `.e.prev = .f` over `refs: [{e: *x, f: *y}, {e: *y, f: *x}]` from one target to the next), where yq writes an alias (`prev: *x`) and a copy would gain a level at every target;
 - one that raises only because two of its writes meet in one node (`.m |= (.e.k.a = 1 | .f.k += 1)` over `m: {e: *x, f: *x}`), where yq reports the error.
 
