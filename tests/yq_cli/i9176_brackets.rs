@@ -106,14 +106,64 @@ fn an_operator_after_the_brackets_9176() -> Result<()> {
     answers(".a | length()[0] as $x | .", "[3,1,4]\n")
 }
 
+/// Computed keys, dynamic slices, array wrappers, and outer-input `min()`/`max()` chains after
+/// hoisted brackets.
+#[test]
+fn computed_brackets_and_array_wrappers_9176() -> Result<()> {
+    answers(".a | length()[.k]", "3\n1\n")?;
+    answers(".a | length()[0 + 1]", "1\n")?;
+    answers("1 as $i | .a | length()[$i]", "1\n")?;
+    answers("0 as $i | .a | min()[$i]", "1\n")?;
+    answers("1 as $i | .a | length()[$i:]", "1\n")?;
+    answers("1 as $i | .a | length()[0:$i]", "1\n")?;
+    answers("1 as $i | .a | length()[0][:$i]", "1\n")?;
+    answers(".a | length()[(length - 1):]", "1\n")?;
+    answers(".a | length()[0, 1]", "3\n1\n")?;
+    answers(".a | min()[0] + length", "1\n")?;
+    answers(".a | min()[0] + .[1]", "1\n")?;
+    answers(".a | [length()[0]]", "[3]\n")?;
+    answers(".a | [length()[0], .[0]]", "[3,3]\n")?;
+    answers(".a | [length()[0] + 1]", "[4]\n")?;
+    answers(".a | [min()[0]]", "[1]\n")?;
+    answers(".a | [parent()[0]]", "[[[3,1,4],[2]]]\n")?;
+    answers(".a as $v | select(false) | $v | length()[0]", "3\n1\n")?;
+    answers(".a as $v | select(false) | $v | length()[.k]", "3\n1\n")?;
+    let ctx = concat!(
+        "0: [100]\n1: [-10]\nk: \"r\"\ni: 1\n",
+        "x:\n  0: [200]\n  1: [-20]\n  k: \"x\"\n  i: 0\n",
+        "  a: {k: \"a\", r: [10], x: [20, 21], a: [30, 31, 32]}\n",
+        "  arr: [[50, 60], [-30], [70], [80]]\n",
+    );
+    for (filter, expected) in [
+        (".x.a | length()[.k]", "1\n"),
+        (".x | .a | length()[.k]", "2\n"),
+        (".x.a | . | length()[.k]", "3\n"),
+        (".x | .a | length()[.k] + length", "4\n"),
+        (".x | .a | length()[.k] as $n | [$n, .]", "[2,[20,21]]\n"),
+        (".x | .a | [length()[.k], .[0]]", "[2,20]\n"),
+        (
+            ".x | .a | parent()[.k]",
+            "{\"k\":\"a\",\"r\":[10],\"x\":[20,21],\"a\":[30,31,32]}\n",
+        ),
+        (".x | .a | key()[.k]", "\"x\"\n"),
+        (".x.arr | min()[0] + length", "5\n"),
+        (".x | .arr | min()[0] + length", "6\n"),
+        (".x.arr | min()[0] + .[1]", "-10\n"),
+        (".x | .arr | min()[0] + .[1]", "-20\n"),
+        ("0 as $s | .x.arr[$s:] | length()[.i]", "1\n"),
+        ("0 as $s | .x | .arr[$s:] | length()[.i]", "2\n"),
+        (".q = (.x | .a | length()[.k]) | .q", "2\n"),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, ctx, &["-o=json", "-I=0"])?;
+        assert_eq!((stdout.as_str(), code), (expected, 0), "{filter}: {stderr}");
+    }
+    Ok(())
+}
+
 /// Shapes that are not modelled, or that yq refuses, stay refused.
 #[test]
 fn what_is_not_modelled_stays_refused_9176() -> Result<()> {
     for filter in [
-        // yq answers these (non-constant RHS or computed key).
-        ".a | min()[0] + length",
-        ".a | min()[0] + .[1]",
-        ".a | length()[.k]",
         // yq answers these too: expressions that write.
         "(.a | length()[0]) = 9",
         ".a | length()[0] += 1",
@@ -134,6 +184,7 @@ fn what_is_not_modelled_stays_refused_9176() -> Result<()> {
         ".a | length()[:1]",
         ".a | length()[ :1]",
         ".a | length()[:]",
+        "1 as $i | .a | length()[:$i]",
         ".a | (length()[:1], 2)",
         ".a | min()[:1]",
         ".a | add()[0]",

@@ -3761,57 +3761,21 @@ fn yq_text_may_write(text: &str) -> bool {
         })
 }
 
-/// Whether `expr` is a path of fixed steps (`.b`, `.b[0]`, `.[]`, `.b[1:]`, `.b?`), whose keys read
-/// nothing: what [`Parser::hoist_yq_min_max_traversal`] moves.
-fn is_fixed_traversal(expr: &Expr) -> bool {
-    match expr {
-        Expr::Field(_) | Expr::Index { .. } | Expr::Iterate | Expr::Slice { .. } => true,
-        Expr::Optional(inner) => is_fixed_traversal(inner),
-        Expr::Pipe(steps) => steps.iter().all(is_fixed_traversal),
-        _ => false,
-    }
-}
-
-/// Whether `expr` reads nothing from `.`: a constant right-hand side that
-/// [`Parser::hoist_yq_min_max_traversal`] can move ahead of `min()` / `max()` (#9176).
-fn is_context_free_const(expr: &Expr) -> bool {
-    match expr {
-        Expr::Literal(_) => true,
-        Expr::Paren(inner) | Expr::Negate(inner) => is_context_free_const(inner),
-        Expr::Array(inner) => match inner.as_ref() {
-            Expr::Comma(items) => items.iter().all(is_context_free_const),
-            elem => is_context_free_const(elem),
-        },
-        Expr::Object(entries) => entries.iter().all(|entry| {
-            let key_ok = match &entry.key {
-                ObjectKey::Literal(_) => true,
-                ObjectKey::Expr(key) => is_context_free_const(key),
-                ObjectKey::Bare => false,
-            };
-            key_ok && is_context_free_const(&entry.value)
-        }),
-        Expr::Arithmetic { left, right, .. }
-        | Expr::Compare { left, right, .. }
-        | Expr::Alternative(left, right) => {
-            is_context_free_const(left) && is_context_free_const(right)
-        }
-        _ => false,
-    }
-}
-
-/// Whether `expr` can be moved ahead of `min()` / `max()` (#9176): a fixed traversal, or a binary
-/// chain of arithmetic, `//` or comparisons rooted at one whose right-hand sides read nothing.
-fn is_hoistable_min_max_expr(expr: &Expr) -> bool {
-    if is_fixed_traversal(expr) {
-        return true;
-    }
+/// Whether a binary chain built by [`Parser::parse_yq_min_max_chain`] has no assignment link
+/// (`*=`) and no bare `min`/`max`/`first` operand that yq's precedence rejects (`min().b + min`,
+/// #9176).
+fn is_yq_min_max_chain_ok(expr: &Expr) -> bool {
     match expr {
         Expr::Arithmetic { left, right, .. }
         | Expr::Compare { left, right, .. }
         | Expr::Alternative(left, right) => {
-            is_hoistable_min_max_expr(left) && is_context_free_const(right)
+            is_yq_min_max_chain_ok(left) && is_yq_min_max_chain_ok(right)
         }
-        _ => false,
+        Expr::Builtin(Builtin::Min | Builtin::Max | Builtin::First)
+        | Expr::Update { .. }
+        | Expr::Assign { .. }
+        | Expr::CompoundAssign { .. } => false,
+        _ => true,
     }
 }
 
@@ -16443,23 +16407,27 @@ impl<'a> Parser<'a> {
     }
 
     /// yq mode, at the start of a pipe stage that follows another: when the stage, alone or first
-    /// in parentheses, is a zero-argument operator written with `()` and then a traversal that yq
-    /// applies to the operator's input, push the traversal as a stage of its own and leave the
-    /// cursor where it was, for the caller to read the stage as the operator
+    /// in parentheses or brackets, is a zero-argument operator written with `()` and then a
+    /// traversal that yq applies to the operator's input, move that traversal ahead of the
+    /// operator (attaching dotless brackets and `min()`/`max()` binary chains to the immediately
+    /// preceding stage so computed keys and right-hand sides read that stage's input, as yq does)
+    /// and leave the cursor where it was, for the caller to read the stage as the operator
     /// ([`Self::yq_min_max_traversal`] has [`Self::read_after_yq_bare_operator`] skip it).
     ///
     /// yq's brackets have precedence 50, which its operators do not exceed, so they apply to the
-    /// last operand already read: `X | length()[0]` is `X | .[0] | length`, and a `.b` after them
+    /// preceding stage: `X | Y | length()[.k]` is `X | Y[.k] | length`, and a `.b` after them
     /// reads the answer, as does arithmetic, a comparison, `//` or `as` (`length()[0] + 1` is
-    /// `X | .[0] | length + 1`, #9176). `min` and `max` have precedence 40, under the 45 of the `.`
-    /// operator, so `X | min().b` is `X | .b | min` and `X | min()[0].b` is `X | .[0].b | min`.
-    /// Arithmetic, `//`, and comparisons bind at precedence 40–42 and go inside `min` too: those
-    /// are moved when their right-hand sides are context-free constants (`min().b + [0]`,
-    /// `min().b // [9, 5]`), and left alone and refused when they read `.` or compute a key.
+    /// `X | .[0] | length + 1`, #9176). `min` and `max` have precedence 40, under the 45 of `.`
+    /// and the 40–42 of arithmetic, `//`, and comparisons, so `X | Y | min().b + .c` is
+    /// `X | ((Y | .b) + .c) | min` and `X | [min().b]` is `X | .b | [min]`.
     #[inline(never)]
-    fn hoist_yq_min_max_traversal(&mut self, stages: &mut Vec<Expr>) -> Result<(), ParseError> {
+    fn hoist_yq_min_max_traversal(
+        &mut self,
+        stages: &mut Vec<Expr>,
+        last_stage_start: usize,
+    ) -> Result<(), ParseError> {
         let start = self.pos;
-        while self.peek() == Some('(') {
+        while matches!(self.peek(), Some('(' | '[')) {
             self.next();
             self.skip_ws();
         }
@@ -16482,21 +16450,38 @@ impl<'a> Parser<'a> {
                 let break_sites_len = self.break_sites.len();
                 let hoists_len = self.yq_min_max_hoists.as_ref().map_or(0, Vec::len);
                 let saved_parens_end = self.yq_parens_end;
+                let saved_key_context_seq = self.yq_key_context_seq;
+                let saved_parent_bracket = self.yq_parent_bracket;
+                let mut replace_prev = false;
                 let mut traversal = match self.peek() {
-                    Some('.') if loose => Some(self.parse_primary()?),
-                    Some('[') => match self.parse_yq_fixed_brackets()? {
-                        Some(brackets) if loose => Some(self.parse_postfix(brackets)?),
-                        other => other,
+                    Some('.') if loose => match self.parse_primary()? {
+                        Expr::Identity
+                        | Expr::RecursiveDescent
+                        | Expr::RecursiveDescentWithKeys => None,
+                        step => Some(step),
                     },
+                    Some('[') => {
+                        replace_prev = true;
+                        let prev = stages[last_stage_start..].to_vec();
+                        match self.parse_yq_hoist_brackets(prev)? {
+                            Some(brackets) if loose => Some(self.parse_postfix(brackets)?),
+                            other => other,
+                        }
+                    }
                     _ => None,
                 };
                 self.skip_ws();
-                if loose
-                    && traversal.as_ref().is_some_and(is_fixed_traversal)
-                    && self.at_yq_min_max_chain_op()
-                {
+                if loose && self.at_yq_min_max_chain_op() {
                     if let Some(base) = traversal.take() {
-                        traversal = Some(self.parse_yq_min_max_chain(base)?);
+                        let lhs = if replace_prev {
+                            base
+                        } else {
+                            let mut lhs_stages = stages[last_stage_start..].to_vec();
+                            push_pipe_stage(&mut lhs_stages, base, true);
+                            replace_prev = true;
+                            Expr::pipe(lhs_stages)
+                        };
+                        traversal = Some(self.parse_yq_min_max_chain(lhs)?);
                         self.skip_ws();
                     }
                 }
@@ -16511,18 +16496,14 @@ impl<'a> Parser<'a> {
                             || (!loose && self.matches_keyword("as"))
                     }
                 };
-                let fits = |t: &Expr| {
-                    ends_the_operand
-                        && if loose {
-                            is_hoistable_min_max_expr(t)
-                        } else {
-                            is_fixed_traversal(t)
-                        }
-                };
+                let fits = |t: &Expr| ends_the_operand && (!loose || is_yq_min_max_chain_ok(t));
                 if let Some(traversal) = traversal.filter(fits) {
                     self.yq_min_max_traversal = (at, self.pos);
                     if let Some(hoists) = &mut self.yq_min_max_hoists {
                         hoists.push(at);
+                    }
+                    if replace_prev {
+                        stages.truncate(last_stage_start);
                     }
                     push_pipe_stage(stages, traversal, true);
                 } else {
@@ -16533,6 +16514,8 @@ impl<'a> Parser<'a> {
                         hoists.truncate(hoists_len);
                     }
                     self.yq_parens_end = saved_parens_end;
+                    self.yq_key_context_seq = saved_key_context_seq;
+                    self.yq_parent_bracket = saved_parent_bracket;
                 }
             }
         }
@@ -16540,10 +16523,13 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// The run of brackets at the cursor (`[0][]`) as one traversal, or `None` when a key is
-    /// computed or the first one starts with `:`, which yq refuses after `()` (`length()[:1]`,
-    /// but not `length()[0][:1]`).
-    fn parse_yq_fixed_brackets(&mut self) -> Result<Option<Expr>, ParseError> {
+    /// The run of brackets at the cursor (`[0][]`, `[.k]`, `[$i:]`) attached to `prev`, or `None`
+    /// when the first bracket starts with `:`, which yq refuses after `()` (`length()[:1]`,
+    /// `length()[:$i]`, but not `length()[0][:1]`).
+    fn parse_yq_hoist_brackets(
+        &mut self,
+        mut chain: Vec<Expr>,
+    ) -> Result<Option<Expr>, ParseError> {
         let open = self.pos;
         self.next();
         self.skip_ws();
@@ -16551,18 +16537,36 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         self.pos = open;
-        let mut chain = Vec::new();
+        let mut dotless = matches!(chain.as_slice(), [one] if yq_marks_dotless_brackets_after(one));
+        let mut contexts = Vec::new();
         while self.peek() == Some('[') {
-            match self.parse_index_bracket_with_optional("")? {
-                Bracket::Static(step) => chain.push(step),
-                _ => return Ok(None),
+            let bracket = self.parse_index_bracket_with_optional("")?;
+            let bracket = self.keep_string_key_after_sum_or_merge(&chain, bracket);
+            match bracket {
+                Bracket::Static(step) if dotless && !yq_bracket_iterates(&step) => {
+                    chain.push(Expr::yq_dotless_bracket_of(step));
+                }
+                bracket => {
+                    let mark_dynamic = dotless && matches!(bracket, Bracket::Dynamic { .. });
+                    if matches!(bracket, Bracket::DynamicSlice { .. }) {
+                        dotless = false;
+                    }
+                    push_bracket_from(
+                        &mut chain,
+                        0,
+                        bracket,
+                        true,
+                        &mut contexts,
+                        &mut self.yq_key_context_seq,
+                    );
+                    if let Some(last) = mark_dynamic.then(|| chain.pop()).flatten() {
+                        chain.push(Expr::yq_dotless_index_expr_of(last));
+                    }
+                }
             }
             self.skip_ws();
         }
-        Ok(Some(match chain.len() {
-            1 => chain.remove(0),
-            _ => Expr::Pipe(chain.into()),
-        }))
+        Ok(Some(Expr::pipe(chain)))
     }
 
     /// yq mode: the value of an assignment (`= |= += -=`) was read from `start` up to the cursor. It
@@ -18640,6 +18644,7 @@ impl<'a> Parser<'a> {
 
         let yq = self.mode == ParserMode::Yq;
         let mut exprs = Vec::new();
+        let mut last_stage_start = 0;
         push_pipe_stage(&mut exprs, first, yq);
         let claimed = self.claim_yq_minus_owner(YqMinusOwner::Named("|"));
 
@@ -18649,9 +18654,9 @@ impl<'a> Parser<'a> {
             if self.yq_min_max_hoists.is_some()
                 && self
                     .peek()
-                    .is_some_and(|c| c == '(' || c == '@' || is_ident_start_char(c))
+                    .is_some_and(|c| matches!(c, '(' | '[' | '@') || is_ident_start_char(c))
             {
-                self.hoist_yq_min_max_traversal(&mut exprs)?;
+                self.hoist_yq_min_max_traversal(&mut exprs, last_stage_start)?;
             }
             let stage = self.parse_binding()?;
             // A traversal pushed as a stage that the operator's reading did not skip.
@@ -18661,6 +18666,7 @@ impl<'a> Parser<'a> {
                     self.yq_min_max_traversal.0,
                 ));
             }
+            last_stage_start = exprs.len();
             push_pipe_stage(&mut exprs, stage, yq);
             self.skip_ws();
         }
