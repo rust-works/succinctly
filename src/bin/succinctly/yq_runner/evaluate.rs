@@ -369,6 +369,13 @@ pub(super) fn split_map_read(expr: &Expr) -> Option<(Option<Expr>, &Expr)> {
     if !matches!(last, Expr::Builtin(Builtin::Map(_))) {
         return None;
     }
+    // #7018: peel chained trailing `map(...)` stages (`.a | map(.) | map(.)`).
+    while nav
+        .last()
+        .is_some_and(|stage| matches!(stage, Expr::Builtin(Builtin::Map(_))))
+    {
+        nav.pop();
+    }
     if nav
         .last()
         .is_some_and(|head| jq::is_yq_map_over_the_list(head, last))

@@ -38,6 +38,7 @@ pub(super) fn tree_of<C: DocumentCursor>(value: &OwnedValue, root: &C) -> Option
         value,
         &|src, item, as_root| node_tree(src, item, root, as_root),
         Some(&key_entry),
+        &|src, flow_only| node_map_meta(src, flow_only, root),
         0,
     )
 }
@@ -47,22 +48,31 @@ pub(super) fn tree_of<C: DocumentCursor>(value: &OwnedValue, root: &C) -> Option
 pub(super) fn tree_with(
     value: &OwnedValue,
     node_tree: &dyn Fn(SrcRef, &OwnedValue) -> Option<CommentTree>,
+    map_meta: &dyn Fn(SrcRef, bool) -> (bool, bool),
 ) -> Option<CommentTree> {
     if !presentation_src::stamped() {
         return None;
     }
-    tree_at(value, &|src, item, _| node_tree(src, item), None, 0)
+    tree_at(
+        value,
+        &|src, item, _| node_tree(src, item),
+        None,
+        map_meta,
+        0,
+    )
 }
 
 type NodeTree<'a> = &'a dyn Fn(SrcRef, &OwnedValue, bool) -> Option<CommentTree>;
 type KeyParts = (Vec<String>, Vec<String>, Option<KeyMeta>);
 type KeyEntry<'a> =
     &'a dyn Fn(EntrySource, &str, &OwnedValue, Option<&KeyNote>) -> Option<KeyParts>;
+type MapMeta<'a> = &'a dyn Fn(SrcRef, bool) -> (bool, bool);
 
 fn tree_at(
     value: &OwnedValue,
     node_tree: NodeTree<'_>,
     key_entry: Option<KeyEntry<'_>>,
+    map_meta: MapMeta<'_>,
     depth: usize,
 ) -> Option<CommentTree> {
     if depth >= MAX_VALUE_TREE_DEPTH {
@@ -76,9 +86,16 @@ fn tree_at(
     // Step 5d of ADR-0034 (#6547) and #7018: a container carrying `NodeSource::flow` without a
     // document node handle keeps flow style without discarding any element presentation trees.
     // Never override a `node_tree` rejection when `src.node.is_some()`.
-    let own_flow = value
-        .source()
-        .is_some_and(|src| src.node.is_none() && src.flow);
+    let (own_flow, own_tagged) = match value.source().filter(|src| src.node.is_none()) {
+        Some(src) if src.tagged_seq => (src.flow, true),
+        Some(src) => {
+            let (ms_flow, ms_tagged) = src
+                .map_src
+                .map_or((false, false), |(ms, fo)| map_meta(ms, fo));
+            (src.flow || ms_flow, ms_tagged)
+        }
+        None => (false, false),
+    };
     let arr = match value {
         OwnedValue::Array(arr) => arr,
         // A built mapping names, beside each entry copied from a node, that node (`{"k": $x}`,
@@ -101,7 +118,7 @@ fn tree_at(
                         reshape_presentation::as_mapping_entry(pos, item, &mut tree);
                         tree
                     })
-                    .or_else(|| tree_at(item, node_tree, key_entry, depth + 1));
+                    .or_else(|| tree_at(item, node_tree, key_entry, map_meta, depth + 1));
                 if let Some((head, mut foot, meta)) = key_entry
                     .zip(entry_meta.map(|meta| meta[at]))
                     .filter(|(_, entry)| entry.key.is_some())
@@ -152,7 +169,7 @@ fn tree_at(
         let tree = elems
             .and_then(|elems| elems[at])
             .and_then(|src| node_tree(src, item, false))
-            .or_else(|| tree_at(item, node_tree, key_entry, depth + 1));
+            .or_else(|| tree_at(item, node_tree, key_entry, map_meta, depth + 1));
         if let Some(trees) = trees.as_mut() {
             trees.push(tree.unwrap_or_else(CommentTree::empty));
         } else if let Some(tree) = tree {
@@ -162,15 +179,12 @@ fn tree_at(
             trees = Some(first);
         }
     }
-    if trees.is_none() && !own_flow {
+    if trees.is_none() && !own_flow && !own_tagged {
         return None;
     }
-    let meta = if own_flow {
-        NodeMeta::empty().with_style("flow")
-    } else {
-        NodeMeta::empty()
-    };
-    Some(CommentTree::array(meta, trees.unwrap_or_default()))
+    let mut tree = CommentTree::array(NodeMeta::empty(), trees.unwrap_or_default());
+    super::apply_yq_map_meta(&mut tree, own_flow, own_tagged);
+    Some(tree)
 }
 
 fn key_type<'a>(key: &str, style: &str, tag: Option<&'a str>) -> &'a str {
@@ -268,6 +282,20 @@ fn own_node(value: &OwnedValue) -> Option<SrcRef> {
         OwnedValue::Object(map) => map.source()?.node,
         _ => None,
     }
+}
+
+#[cold]
+#[inline(never)]
+fn node_map_meta<C: DocumentCursor>(src: SrcRef, flow_only: bool, root: &C) -> (bool, bool) {
+    presentation_src::resolve(src, root.document_token())
+        .and_then(|id| root.at_node_id(id))
+        .filter(|n| !n.is_alias())
+        .map_or((false, false), |n| {
+            (
+                n.style() == "flow",
+                !flow_only && n.explicit_tag_of_non_alias().is_some(),
+            )
+        })
 }
 
 /// The presentation tree of the node `src` names, when that node still holds `item`.

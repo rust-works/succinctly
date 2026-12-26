@@ -2775,6 +2775,10 @@ pub struct NodeSource {
     /// (`. + {} | to_entries`) still prints it in flow style. Cleared automatically on any
     /// mutation of the container (`clear_source`).
     pub flow: bool,
+    /// Sequence from yq `map` over an explicitly tagged container (`!!seq`, #7018).
+    pub tagged_seq: bool,
+    /// Deferred `(SrcRef, flow_only)` handle for `--eval-all`/bridged flow/tag lookup (#7018).
+    pub map_src: Option<(SrcRef, bool)>,
 }
 
 impl NodeSource {
@@ -2792,6 +2796,8 @@ impl NodeSource {
             elems_len: 0,
             text: None,
             flow: false,
+            tagged_seq: false,
+            map_src: None,
         }
     }
 
@@ -2864,6 +2870,8 @@ impl NodeSource {
             elems_len: u32::try_from(len).ok()?,
             text: None,
             flow: false,
+            tagged_seq: false,
+            map_src: None,
         })
     }
 }

@@ -42,7 +42,9 @@ pub(crate) fn carries_handles(value: &OwnedValue) -> bool {
             OwnedValue::Object(map) => map.source(),
             _ => None,
         };
-        src.is_some_and(|src| src.elems.is_some() || src.node.is_some() || src.flow)
+        src.is_some_and(|s| {
+            s.elems.is_some() || s.node.is_some() || s.flow || s.tagged_seq || s.map_src.is_some()
+        })
     }
     own(value)
         || match value {
