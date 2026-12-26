@@ -30363,18 +30363,25 @@ fn eval_positioned_stage_generic<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
-/// Whether `expr` should run on the positioned owned-identity route (#9494, ADR-0025).
+/// Whether `expr` should run on the positioned owned-identity route (#9494, #5828, ADR-0025).
 #[inline(never)]
 fn positioned_stage_supported<S: EvalSemantics>(expr: &Expr) -> bool {
-    let rhs_meta = S::TAG == EvalTag::Yq
-        && matches!(
-            expr,
-            Expr::Assign { path, value }
-                | Expr::CompoundAssign { path, value, .. }
-                | Expr::AlternativeAssign { path, value }
-                if !expr_reads_any_node_metadata(path) && expr_reads_any_node_metadata(value)
-        );
-    (needs_path_context(expr) || rhs_meta)
+    let yq_meta = S::TAG == EvalTag::Yq
+        && match expr {
+            Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. } => {
+                (!expr_reads_any_node_metadata(path) && expr_reads_any_node_metadata(value))
+                    || (expr_reads_any_yq_node_getter(path)
+                        && yq_has_detached_meta_reader_target(path))
+            }
+            Expr::AlternativeAssign { path, value } => {
+                !expr_reads_any_node_metadata(path) && expr_reads_any_node_metadata(value)
+            }
+            Expr::Update { path, .. } => {
+                expr_reads_any_yq_node_getter(path) && yq_has_detached_meta_reader_target(path)
+            }
+            _ => false,
+        };
+    (needs_path_context(expr) || yq_meta)
         && owned_identity_pipe_supported(core::slice::from_ref(expr))
 }
 
@@ -84873,9 +84880,9 @@ fn resolve_yq_write_path_meta<V: DocumentValue>(
         None => id,
     };
     let has_lost = id.pos_tree.as_deref().is_some_and(update_pos::has_lost);
-    let resolve = |p: &Expr| {
+    let resolve = |p: &Expr, detached: bool| {
         let _wp = has_lost.then(update_pos::enter_write_pos_check);
-        resolve_yq_write_path_expr(p, value, id, optional, escaped)
+        resolve_yq_write_path_expr(p, value, id, (optional, detached), escaped)
     };
     let select =
         |p: &Expr, asked| resolve_yq_selected_target(p, value, id, (asked, false), escaped);
@@ -84894,7 +84901,7 @@ fn resolve_yq_write_path_meta<V: DocumentValue>(
     };
     let resolved = match raw {
         Expr::Assign { path, value: rhs } if has_meta(path) => select(path, false)
-            .map_or_else(|| resolve(path), |t| Ok(Some(t)))?
+            .map_or_else(|| resolve(path, true), |t| Ok(Some(t)))?
             .map(|path| Expr::Assign {
                 path: Box::new(path),
                 value: rhs.clone(),
@@ -84907,7 +84914,7 @@ fn resolve_yq_write_path_meta<V: DocumentValue>(
             .then(|| select(path, false))
             .flatten()
             .or_else(|| check_lost(path))
-            .map_or_else(|| resolve(path), |t| Ok(Some(t)))?
+            .map_or_else(|| resolve(path, true), |t| Ok(Some(t)))?
             .map(|path| Expr::CompoundAssign {
                 op: *op,
                 path: Box::new(path),
@@ -84919,14 +84926,14 @@ fn resolve_yq_write_path_meta<V: DocumentValue>(
                 .then(|| resolve_yq_selected_target(path, value, id, (false, scalars), escaped))
                 .flatten()
                 .or_else(|| check_lost(path))
-                .map_or_else(|| resolve(path), |t| Ok(Some(t)))?
+                .map_or_else(|| resolve(path, true), |t| Ok(Some(t)))?
                 .map(|path| Expr::Update {
                     path: Box::new(path),
                     filter: filter.clone(),
                 })
         }
         Expr::Builtin(Builtin::Del(path)) if has_meta(path) => select(path, false)
-            .map_or_else(|| resolve(path), |t| Ok(Some(t)))?
+            .map_or_else(|| resolve(path, false), |t| Ok(Some(t)))?
             .map(|path| Expr::Builtin(Builtin::Del(Box::new(path)))),
         // The comment passes ask which nodes a write selects with its target in parentheses, and
         // with none for a `|=` that runs as written.
@@ -85285,37 +85292,132 @@ fn resolve_yq_selected_target<V: DocumentValue>(
     Some(Expr::pipe(target))
 }
 
-/// Structurally walk a yq write target `path`, resolving metadata getters only inside bracket keys
+/// If `expr` is a detached yq metadata-reader write target (`line`, `column`, `kind`, `style()`,
+/// `tag()`, `anchor()`, `alias()`, `*_comment()`, or plain navigation into one, optionally
+/// followed by `select(...)`), push its navigation prefix into `prefix` and return `true` (#5828).
+/// Bare setter-syntax getters (`style`, `tag`, `anchor`, `alias`, `*_comment` without a leading
+/// stage) return `false` so they stay refused (`'|' expects 2 args`).
+fn yq_detached_meta_prefix<'e>(expr: &'e Expr, prefix: &mut Vec<&'e Expr>) -> bool {
+    match strip_parens(expr) {
+        Expr::Builtin(Builtin::Line | Builtin::Column | Builtin::Kind) => true,
+        Expr::Pipe(_) => {
+            yq_flat_stages(expr, prefix);
+            let Some(at) = prefix.iter().position(|s| {
+                matches!(
+                    s,
+                    Expr::Builtin(b)
+                        if node_getter_meta_bit(b) != 0
+                            || matches!(b, Builtin::Tag | Builtin::Kind)
+                )
+            }) else {
+                return false;
+            };
+            let plain_nav = prefix[..at].iter().all(|s| match s {
+                Expr::Identity | Expr::Iterate | Expr::Index { key: None, .. } => true,
+                Expr::Field(name) => !name.contains(['*', '?']),
+                _ => false,
+            });
+            let only_selects = prefix[at + 1..]
+                .iter()
+                .all(|s| matches!(s, Expr::Builtin(Builtin::Select(_))));
+            if plain_nav && only_selects {
+                prefix.truncate(at);
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether `expr` is or contains (in a comma) a detached yq metadata-reader write target (#5828).
+#[cold]
+#[inline(never)]
+fn yq_has_detached_meta_reader_target(expr: &Expr) -> bool {
+    match strip_parens(expr) {
+        Expr::Comma(items) => items.iter().any(yq_has_detached_meta_reader_target),
+        other => {
+            let mut prefix = Vec::new();
+            yq_detached_meta_prefix(other, &mut prefix)
+        }
+    }
+}
+
+/// Whether every step in `prefix` already exists in `value` (no vivification needed) (#5828).
+fn yq_nav_prefix_exists(prefix: &[&Expr], value: &OwnedValue) -> bool {
+    let Some((first, rest)) = prefix.split_first() else {
+        return true;
+    };
+    match (first, value) {
+        (Expr::Identity, _) => yq_nav_prefix_exists(rest, value),
+        (Expr::Field(name), OwnedValue::Object(map)) if !map.has_shadows() => map
+            .get(name.as_str())
+            .is_some_and(|child| yq_nav_prefix_exists(rest, child)),
+        (Expr::Index { idx, key: None }, OwnedValue::Array(items)) => {
+            super::eval::resolve_read_index(&OwnedValue::Int(*idx), items.len())
+                .and_then(|i| items.get(i))
+                .is_some_and(|child| yq_nav_prefix_exists(rest, child))
+        }
+        (Expr::Iterate, OwnedValue::Array(items)) => {
+            items.iter().all(|child| yq_nav_prefix_exists(rest, child))
+        }
+        (Expr::Iterate, OwnedValue::Object(map)) if !map.has_shadows() => {
+            map.values().all(|child| yq_nav_prefix_exists(rest, child))
+        }
+        _ => false,
+    }
+}
+
+/// Structurally walk a yq write target `path`, resolving metadata getters inside bracket keys
 /// rooted at the stage's input (under `yq_read_only_context`, so an absent/deleted key yields
-/// empty and splats as yq does) while leaving later pipe stages (e.g. `.a[] | select(line >= 0)`)
-/// untouched (#4712).
+/// empty and splats as yq does) and, when `resolve_detached` is set (for `=`/`op=`/`|=`, never
+/// `del`), detached cursor-metadata targets (#4712, #5828) while leaving later pipe stages (e.g.
+/// `.a[] | select(line >= 0)`) untouched.
 #[cold]
 #[inline(never)]
 fn resolve_yq_write_path_expr<V: DocumentValue>(
     path: &Expr,
     value: &OwnedValue,
     id: &OwnedIdentity<V>,
-    optional: bool,
+    (optional, resolve_detached): (bool, bool),
     escaped: &core::cell::RefCell<Option<Control>>,
 ) -> Result<Option<Expr>, EvalError> {
+    let flags = (optional, resolve_detached);
+    if resolve_detached {
+        let mut detached_prefix = Vec::new();
+        if yq_detached_meta_prefix(path, &mut detached_prefix)
+            && yq_nav_prefix_exists(&detached_prefix, value)
+        {
+            let _ro = yq_read_only_context::enter();
+            let vals = with_owned_identity_origin::<YqSemantics, V, _>(id, || {
+                owned_identity_prefetch::<YqSemantics, V>(path, value, id, optional, escaped)
+            })?;
+            return Ok(Some(match vals.len() {
+                0 => Expr::Builtin(Builtin::Empty),
+                1 => super::eval::owned_to_expr(&vals[0]),
+                _ => Expr::Comma(vals.iter().map(super::eval::owned_to_expr).collect()),
+            }));
+        }
+    }
     let has_meta = |p: &Expr| {
         expr_reads_any_node_metadata(p)
             || (id.has_yq_exact_node() && expr_reads_any_yq_node_getter(p))
     };
     match path {
         Expr::Paren(inner) => Ok(
-            resolve_yq_write_path_expr(inner, value, id, optional, escaped)?
+            resolve_yq_write_path_expr(inner, value, id, flags, escaped)?
                 .map(|inner| Expr::Paren(Box::new(inner))),
         ),
-        Expr::Optional(inner) => Ok(resolve_yq_write_path_expr(
-            inner, value, id, optional, escaped,
-        )?
-        .map(|inner| Expr::Optional(Box::new(inner)))),
+        Expr::Optional(inner) => Ok(
+            resolve_yq_write_path_expr(inner, value, id, flags, escaped)?
+                .map(|inner| Expr::Optional(Box::new(inner))),
+        ),
         Expr::Comma(items) => {
             let mut changed = false;
             let mut out = vec_with_capacity(items.len());
             for item in items {
-                match resolve_yq_write_path_expr(item, value, id, optional, escaped)? {
+                match resolve_yq_write_path_expr(item, value, id, flags, escaped)? {
                     Some(rewritten) => {
                         changed = true;
                         out.push(rewritten);
@@ -85329,7 +85431,7 @@ fn resolve_yq_write_path_expr<V: DocumentValue>(
             let Some((first, rest)) = stages.split_first() else {
                 return Ok(None); // patchcov: coverage tolerate-line reason="defensive: the parser never produces an empty Expr::Pipe (#4712)"
             };
-            let Some(rewritten) = resolve_yq_write_path_expr(first, value, id, optional, escaped)?
+            let Some(rewritten) = resolve_yq_write_path_expr(first, value, id, flags, escaped)?
             else {
                 return Ok(None);
             };
@@ -85339,7 +85441,8 @@ fn resolve_yq_write_path_expr<V: DocumentValue>(
             Ok(Some(Expr::Pipe(out.into())))
         }
         Expr::IndexExpr { target, key } => {
-            let new_target = resolve_yq_write_path_expr(target, value, id, optional, escaped)?;
+            let new_target =
+                resolve_yq_write_path_expr(target, value, id, (optional, false), escaped)?;
             let new_key = if has_meta(key) {
                 let _ro = yq_read_only_context::enter();
                 Some(with_owned_identity_origin::<YqSemantics, V, _>(id, || {

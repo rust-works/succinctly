@@ -66893,7 +66893,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // a top-level comma, e.g. `([.a[]] | .[0]) |= f`, `([.a[]][0], .k) |= f`,
     // `(.a as $y | .c | $y.b) |= f`, `(. as $y | $y.a) |= f`) has no document path to mutate, but
     // yq still runs `f` against each target node and propagates any error it raises.
-    if S::TAG == EvalTag::Yq {
+    if S::TAG == EvalTag::Yq && !skip_absent_paths && yq_may_have_noop_write_target(path_expr) {
         if let Err(esc) = run_yq_noop_target_update_filter(
             path_expr,
             filter_expr,
@@ -91538,7 +91538,7 @@ fn resolve_alternative_per_left_output_sink<'a, S: EvalSemantics>(
         // evaluating `R` for any falsy left output (so `((.m1, .m2) // (.m3, .c.b)) = 5` and
         // `.c as $y | ((.m1, .m2) // (.m3, $y.b)) = 5` both insert `m1`, `m2`, `m3` in order).
         // `yq_in_alt_left` stays decoupled from `frame.yq_alt_vivify.is_some()` so non-vivifying
-        // passes (`collect_yq_var_noop_targets`, `sort_keys`) still let `.missing[]` yield zero
+        // passes (`collect_yq_untracked_noop_targets`, `sort_keys`) still let `.missing[]` yield zero
         // outputs instead of raising `Cannot iterate over null`.
         let track_vivify = frame.yq_alt_vivify.is_some();
         let left_frame_owned = (!frame.yq_in_alt_left).then(|| {
@@ -122354,15 +122354,37 @@ fn try_reemit_yq_var_write_after_empty_prefix<'a>(
     ))
 }
 
-/// Fast syntactic precheck for whether `expr` may produce a yq variable-rooted write target
-/// (#2643).
-fn yq_may_have_var_write_target(expr: &Expr) -> bool {
-    any_subexpr(expr, &mut |e| {
-        matches!(
-            e,
-            Expr::TrackedVar(_) | Expr::As { .. } | Expr::YqAsWithOuter(_)
-        )
-    })
+/// Whether `expr` can only produce tracked document paths (never a detached literal, metadata
+/// reader, computed builtin, or variable-rooted copy), so yq updates and compound assignments
+/// need no untracked-target check (#5828).
+fn yq_path_only_tracked_targets(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identity
+        | Expr::Field(_)
+        | Expr::Index { .. }
+        | Expr::Slice { .. }
+        | Expr::Iterate
+        | Expr::RecursiveDescent
+        | Expr::RecursiveDescentWithKeys
+        | Expr::Builtin(
+            Builtin::Select(_)
+            | Builtin::Parent
+            | Builtin::ParentN(_)
+            | Builtin::Recurse
+            | Builtin::RecurseDown
+            | Builtin::Debug
+            | Builtin::DebugMsg(_)
+            | Builtin::Stderr,
+        ) => true,
+        Expr::Builtin(b) if is_type_filter(b) => true,
+        Expr::Pipe(stages) => stages.iter().all(yq_path_only_tracked_targets),
+        Expr::Comma(branches) => branches.iter().all(yq_path_only_tracked_targets),
+        Expr::Optional(inner) | Expr::Paren(inner) => yq_path_only_tracked_targets(inner),
+        Expr::IndexExpr { target, .. } | Expr::SliceExpr { target, .. } => {
+            yq_path_only_tracked_targets(target)
+        }
+        _ => false,
+    }
 }
 
 /// Fast syntactic precheck for whether `expr` may contain a yq `//` write target whose left
@@ -122371,12 +122393,11 @@ fn yq_may_have_alt_vivify(expr: &Expr) -> bool {
     any_subexpr(expr, &mut |e| matches!(e, Expr::Alternative(..)))
 }
 
-/// Whether `path_expr` may produce built-collection-headed (#8454), computed (#9298) or
-/// variable-rooted (#2643) no-op write targets that still need `|=` / compound-assignment error checks.
+/// Whether `path_expr` may produce built-collection-headed (#8454), computed (#9298),
+/// variable-rooted (#2643), or other untracked (#5828) no-op write targets that still need
+/// `|=` / compound-assignment error checks.
 fn yq_may_have_noop_write_target(path_expr: &Expr) -> bool {
-    yq_has_built_collection_head_member(path_expr)
-        || yq_has_computed_update_target(path_expr)
-        || yq_may_have_var_write_target(path_expr)
+    !yq_path_only_tracked_targets(path_expr)
 }
 
 /// Run `filter_expr` against every target produced by built-collection-headed (#8454) or computed
@@ -122416,9 +122437,9 @@ fn run_yq_built_collection_update_filter(
     Ok(())
 }
 
-/// Whether a yq write target that resolved to zero document paths produced zero variable-copy
-/// (`yq_var_noop`) targets too (and did not recover a pathless/computed sibling), meaning yq
-/// leaves the document unchanged without evaluating the assignment's RHS (#8933).
+/// Whether a yq write target that resolved to zero document paths produced zero untracked /
+/// variable-copy targets too (and did not recover a pathless/computed sibling), meaning yq
+/// leaves the document unchanged without evaluating the assignment's RHS (#8933, #5828).
 #[cold]
 #[inline(never)]
 fn yq_var_write_has_no_targets(
@@ -122426,7 +122447,12 @@ fn yq_var_write_has_no_targets(
     doc: &OwnedValue,
     write_target: YqWriteTarget,
 ) -> bool {
-    if !yq_may_have_var_write_target(path_expr) || yq_has_built_collection_head_member(path_expr) {
+    let has_non_root_key = !matches!(unwrap_paren(path_expr), Expr::Builtin(Builtin::Key))
+        && any_subexpr(path_expr, &mut |e| matches!(e, Expr::Builtin(Builtin::Key)));
+    if yq_has_built_collection_head_member(path_expr)
+        || yq_path_only_tracked_targets(path_expr)
+        || has_non_root_key
+    {
         return false;
     }
     let _iso = alias_identity::isolate_subexpr::<YqSemantics>();
@@ -122446,22 +122472,28 @@ fn yq_var_write_has_no_targets(
     res.is_ok() && !saw_branch
 }
 
-/// Collect every winning [`PathBranch::yq_var_noop`] target value produced by `path_expr` under
-/// yq write-target resolution (honoring `//`, `,`, `as`, `select`, and trailing pipe stages)
-/// (#2643). Splits top-level commas so an unrelated built-collection or `#4360` computed sibling
-/// cannot abort resolution ahead of a variable-rooted sibling.
+/// Collect every winning untracked / no-path target value produced by non-built-collection,
+/// non-computed member(s) of `path_expr` under yq write-target resolution (honoring `//`, `,`,
+/// `as`, `select`, builtins, and trailing pipe stages) (#2643, #5828). Splits top-level commas so
+/// an unrelated built-collection or `#4360` computed sibling cannot abort resolution ahead of
+/// another untracked sibling.
 #[cold]
 #[inline(never)]
-fn collect_yq_var_noop_targets(path_expr: &Expr, doc: &OwnedValue, out: &mut Vec<OwnedValue>) {
+fn collect_yq_untracked_noop_targets(
+    path_expr: &Expr,
+    doc: &OwnedValue,
+    out: &mut Vec<OwnedValue>,
+) {
     match unwrap_paren(path_expr) {
         Expr::Comma(members) => {
             for member in members {
-                collect_yq_var_noop_targets(member, doc, out);
+                collect_yq_untracked_noop_targets(member, doc, out);
             }
             return;
         }
         _ if is_yq_built_collection_head_member(path_expr)
-            || !yq_may_have_var_write_target(path_expr) =>
+            || is_yq_computed_update_target_with(path_expr, true)
+            || yq_path_only_tracked_targets(path_expr) =>
         {
             return;
         }
@@ -122476,21 +122508,22 @@ fn collect_yq_var_noop_targets(path_expr: &Expr, doc: &OwnedValue, out: &mut Vec
         YqWriteTarget::Update,
         None,
         &mut |branch| {
-            if branch.yq_var_noop.is_noop() {
+            if !branch.trackable {
                 out.push(branch.value.into_owned());
             }
             Demand::Continue
         },
     ) {
         // `resolve_write_target` / `yq_resolve_assign_targets` already resolved `path_expr` and
-        // propagated any genuine error; any remaining refusal here belongs to a non-var target
-        // recovered upstream (e.g. a `#4360` computed member).
+        // propagated any genuine error; any remaining refusal here belongs to a non-tracked
+        // target recovered upstream (e.g. a `#4360` computed member).
     }
 }
 
 /// Run `filter_expr` against every target produced by built-collection-headed (#8454), computed
-/// (#9298) or variable-rooted (#2643) member(s) of `path_expr` (including through `//`, `as`, pipes, and
-/// nested commas), discarding outputs and propagating the first escape.
+/// (#9298), variable-rooted (#2643), or other untracked (#5828) member(s) of `path_expr`
+/// (including through `//`, `as`, `select`, pipes, and nested commas), discarding outputs and
+/// propagating the first escape.
 #[cold]
 #[inline(never)]
 fn run_yq_noop_target_update_filter(
@@ -122501,14 +122534,12 @@ fn run_yq_noop_target_update_filter(
     if yq_has_built_collection_head_member(path_expr) || yq_has_computed_update_target(path_expr) {
         run_yq_built_collection_update_filter(path_expr, filter_expr, doc)?;
     }
-    if yq_may_have_var_write_target(path_expr) {
-        let mut var_targets: Vec<OwnedValue> = Vec::new();
-        collect_yq_var_noop_targets(path_expr, doc, &mut var_targets);
-        for target in &var_targets {
-            let (_, escape) = eval_owned_multi_keep_partial::<YqSemantics>(filter_expr, target);
-            if let Some(esc) = escape {
-                return Err(esc);
-            }
+    let mut untracked_targets: Vec<OwnedValue> = Vec::new();
+    collect_yq_untracked_noop_targets(path_expr, doc, &mut untracked_targets);
+    for target in &untracked_targets {
+        let (_, escape) = eval_owned_multi_keep_partial::<YqSemantics>(filter_expr, target);
+        if let Some(esc) = escape {
+            return Err(esc);
         }
     }
     Ok(())
