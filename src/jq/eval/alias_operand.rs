@@ -29,23 +29,22 @@ pub(crate) fn alias_operand_error(op: ArithOp, left: &OwnedValue) -> Option<Eval
 }
 
 #[cfg(feature = "std")]
-pub(super) use write::{may_read_alias, read_as_yq, read_as_yq_at_target, refused};
+pub(super) use write::refused;
+pub(super) use write::{may_read_alias, read_as_yq, read_as_yq_at_target};
 
 #[cfg(not(feature = "std"))]
-use super::Expr as NoStdE;
-#[cfg(not(feature = "std"))]
-type OptE = Option<alloc::boxed::Box<NoStdE>>;
-#[cfg(not(feature = "std"))]
-pub(super) const fn read_as_yq(_: bool, _: Option<&OwnedValue>, _: &NoStdE) -> OptE {
-    None
-}
-#[cfg(not(feature = "std"))]
-pub(super) const fn read_as_yq_at_target(_: &NoStdE, _: &OwnedValue, _: &NoStdE) -> OptE {
-    None
-}
-#[cfg(not(feature = "std"))]
-pub(super) const fn may_read_alias(_: &NoStdE) -> bool {
-    false
+mod write {
+    use super::super::{Expr as E, OwnedValue as V};
+    type Opt = Option<alloc::boxed::Box<E>>;
+    pub(in super::super) const fn read_as_yq(_: bool, _: Option<&V>, _: &E) -> Opt {
+        None
+    }
+    pub(in super::super) const fn read_as_yq_at_target(_: &E, _: &V, _: &E) -> Opt {
+        None
+    }
+    pub(in super::super) const fn may_read_alias(_: &E) -> bool {
+        false
+    }
 }
 
 #[cfg(feature = "std")]
@@ -249,18 +248,23 @@ mod write {
                 continue;
             } else if is_static_nav_stage(stage) {
                 push_path_components(&mut steps, stage);
-            } else if matches!(unwrap_paren(stage), Expr::Builtin(Builtin::Select(_))) {
-                let cond = with_alias_reads(stage, &steps, doc);
+            } else if let Expr::Builtin(Builtin::Select(c)) = unwrap_paren(stage) {
+                let cond = with_alias_reads(c, &steps, doc);
                 let tail: Vec<Expr> = rest.into_iter().rev().cloned().collect();
                 let tail_read = stages_with_alias_reads(&tail, &steps, doc);
                 if cond.is_none() && tail_read.is_none() {
                     return None;
                 }
                 let mut out = steps.split_off(at.len());
-                out.push(cond.unwrap_or_else(|| stage.clone()));
+                let c = cond.unwrap_or_else(|| (**c).clone());
                 if let Some(t) = tail_read {
-                    out.push(t);
+                    out.push(Expr::If {
+                        cond: Box::new(c),
+                        then_branch: Box::new(t),
+                        else_branch: Box::new(empty_select_tail(&tail)),
+                    });
                 } else {
+                    out.push(Expr::Builtin(Builtin::Select(Box::new(c))));
                     out.extend(tail);
                 }
                 return Some(Expr::pipe(out));
@@ -281,6 +285,14 @@ mod write {
             }
         }
         None
+    }
+
+    fn empty_select_tail(tail: &[Expr]) -> Expr {
+        let mut fb = vec![Expr::Builtin(Builtin::Select(Box::new(Expr::Literal(
+            Literal::Bool(false),
+        ))))];
+        fb.extend_from_slice(tail);
+        Expr::pipe(fb)
     }
 
     fn iterate_with_alias_reads(
@@ -348,10 +360,6 @@ mod write {
         let Some((_, rest)) = sel else {
             return Some(comma);
         };
-        let mut fb = vec![Expr::Builtin(Builtin::Select(Box::new(Expr::Literal(
-            Literal::Bool(false),
-        ))))];
-        fb.extend_from_slice(rest);
         Some(Expr::pipe(vec![
             Expr::Array(Box::new(comma)),
             Expr::If {
@@ -361,7 +369,7 @@ mod write {
                     right: Box::new(Expr::Literal(Literal::Int(0))),
                 }),
                 then_branch: Box::new(Expr::Iterate),
-                else_branch: Box::new(Expr::pipe(fb)),
+                else_branch: Box::new(empty_select_tail(rest)),
             },
         ]))
     }
