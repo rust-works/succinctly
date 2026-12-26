@@ -231,7 +231,7 @@ fn elsewhere_the_traversal_is_refused_9176() -> Result<()> {
         ".a | min().b + max + [1]",
         ".a | min().b // min + [1]",
         ".a | min().b + max().c.b",
-        // No operand before it, or in a context where the traversal is not hoisted.
+        // No operand before it, runtime-refused indexing an array with `.b`, or after `as $v |`.
         "min().b",
         ".s | map(min().b)",
         ".a as $v | min().b",
