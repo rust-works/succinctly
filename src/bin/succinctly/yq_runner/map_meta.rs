@@ -841,7 +841,7 @@ impl<'a> AliasedMap<'a> {
                 if matches!(old.anchor, Some(AnchorMark::Declares(_))) {
                     return Ok(None);
                 }
-                let nm = nt.meta_mut();
+                let mut nm = nt.meta_mut();
                 let (oh, of) = (old.head_comment(), old.foot_comment());
                 let (nh, nf) = (nm.head_comment(), nm.foot_comment());
                 if (!oh.is_empty() && !nh.is_empty()) || (!of.is_empty() && !nf.is_empty()) {
