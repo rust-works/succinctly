@@ -7321,6 +7321,7 @@ pub mod alias_identity {
                             | Builtin::DelPaths(_)
                             | Builtin::SetPath(_, _)
                             | Builtin::SortKeys(_)
+                            | Builtin::EvalExpr(..)
                     )
             )
         })
@@ -7408,6 +7409,7 @@ pub mod alias_identity {
                 Expr::As { expr, body, .. } | Expr::AsPattern { expr, body, .. } => {
                     expr_may_write_alias(body).then_some(Some(expr.as_ref()))
                 }
+                Expr::YqAsWithOuter(b) => expr_may_write_alias(&b.body).then_some(Some(&b.expr)),
                 Expr::Object(_) | Expr::Array(_) => flat[idx + 1..]
                     .iter()
                     .any(|s| expr_may_write_alias(s))

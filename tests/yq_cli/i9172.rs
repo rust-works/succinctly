@@ -17,16 +17,26 @@ const RICH: &str = "k: 1\na:\n  - 0\n  # head of one\n  - &one {p: 1} # line of 
 const ALIAS: &str =
     "x: &v 1\na:\n  - 0\n  - &one {p: 1} # line of one\n  - \"dq\"\n  - *v\nb: *v\nc: 1\n";
 
-fn check(doc: &str, rows: &[(&str, &str)]) -> Result<()> {
+const ALIASED_ELEM: &str =
+    "k: 1\na:\n  - 0\n  - &one {p: 1} # line of one\n  - !!str 7\n  - \"dq\"\n  - *one # line of alias\nc: x\n";
+
+const MULTI: &str =
+    "k: 1\na:\n  - 0\n  - &one {p: 1} # first\n  - \"a\"\n---\nk: 2\na:\n  - 0\n  - &two {p: 2} # second\n  - \"b\"\n";
+
+fn check_args(doc: &str, args: &[&str], rows: &[(&str, &str)]) -> Result<()> {
     for (filter, expected) in rows {
-        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &["-o=json", "-I=0"])?;
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, args)?;
         assert_eq!(
             (stdout.as_str(), stderr.as_str(), code),
             (format!("{expected}\n").as_str(), "", 0),
-            "{filter}"
+            "{filter} {args:?}"
         );
     }
     Ok(())
+}
+
+fn check(doc: &str, rows: &[(&str, &str)]) -> Result<()> {
+    check_args(doc, &["-o=json", "-I=0"], rows)
 }
 
 /// The slice of group 1, after a metadata write, `sort_keys`, a merge and stages that hand on another value.
@@ -244,4 +254,145 @@ fn a_document_with_an_alias_keeps_them_too_9172() -> Result<()> {
             r#"[1,3,["a",1,"p"]]"#,
         )],
     )
+}
+
+/// Group 4: YAML presentation (and `to_yaml`) of a bound slice, sequence or node after a write,
+/// including anchor soundness on aliased documents and multi-document streams (#9172).
+#[test]
+fn yaml_presentation_of_bound_slice_or_node_after_write_9172() -> Result<()> {
+    let rich_slice = "# head of one\n- &one {p: 1,} # line of one\n# foot of one\n\n- !!str 7 # tagged\n- \"dq\" # quoted";
+    let rich_one = "# head of one\n&one {p: 1} # line of one\n# foot of one";
+    for filter in [
+        ".a[1:] as $s | .c = 1 | $s",
+        ".a[1:] as $s | .a[1].p = 99 | $s",
+        ".a[1:] as $s | del(.a) | $s",
+        ".a[1:] as $s | .a |= reverse | $s",
+        ".a[1:] as $s | with(.a; .[1] = 99) | $s",
+        r#".a[1:] as $s | .a[1] line_comment = "n" | $s"#,
+        r#".a[1:] as $s | .a[1] head_comment = "n" | $s"#,
+        r#".a[1:] as $s | . * {"q": 1} | .a[1] head_comment = "n" | $s"#,
+        r#".a[1:] as $s | .a | .[1] line_comment = "n" | $s"#,
+        r#".a[1:] as $s | ... comments = "" | $s"#,
+        ".a[1:] as $s | sort_keys(.) | $s",
+        r#".a[1:] as $s | . * {"q": 1} | $s"#,
+        "1 as $i | .a[$i:] as $s | .c = 1 | $s",
+        ".k as $i | .a[$i:] as $s | .k = 9 | $s",
+    ] {
+        check_args(RICH, &[], &[(filter, rich_slice)])?;
+    }
+    let rich_root = RICH.replace("{p: 1}", "{p: 1,}");
+    check_args(
+        RICH,
+        &[],
+        &[
+            (".a[1:] as $s | .c = 1 | $s | .[0]", rich_one),
+            (".a[1:] as $s | .a[1] = 99 | $s[0]", rich_one),
+            (
+                ".a[1:] as $s | .c = 1 | $s | .[1:]",
+                "- !!str 7 # tagged\n- \"dq\" # quoted",
+            ),
+            (".a as $s | .a[1] = 99 | $s", &format!("- 0\n{rich_slice}")),
+            (".a[1] as $s | .a[1] = 99 | $s", rich_one),
+            (". as $r | .c = 1 | $r", rich_root.trim_end()),
+        ],
+    )?;
+    check(
+        RICH,
+        &[(
+            ".a[1:] as $s | .c = 1 | $s | to_yaml",
+            r##""# head of one\n- &one {p: 1,} # line of one\n# foot of one\n\n- !!str 7 # tagged\n- \"dq\" # quoted\n""##,
+        )],
+    )?;
+    let (stdout, stderr, code) =
+        run_yq_stdin_with_stderr(r#".a[1:] as $s | .a[1] style = "bogus" | $s"#, RICH, &[])?;
+    assert_eq!((stdout.as_str(), code), ("", 1), "{stderr}");
+    assert!(stderr.contains("unknown style bogus"), "{stderr}");
+    // Anchor inside slice keeps `*one`; dangling `*v` expands soundly under rule 4(a).
+    let alias_yaml = "- &one {p: 1} # line of one\n- \"dq\"\n- 1";
+    for (doc, expected) in [
+        (
+            ALIASED_ELEM,
+            "- &one {p: 1} # line of one\n- !!str 7\n- \"dq\"\n- *one # line of alias",
+        ),
+        (ALIAS, alias_yaml),
+        (
+            MULTI,
+            "- &one {p: 1} # first\n- \"a\"\n---\n- &two {p: 2} # second\n- \"b\"",
+        ),
+    ] {
+        check_args(doc, &[], &[(".a[1:] as $s | .c = 1 | $s", expected)])?;
+    }
+    check(&format!("{alias_yaml}\n"), &[(".", r#"[{"p":1},"dq",1]"#)])?;
+    let (mut_yaml, stderr, code) = run_yq_stdin_with_stderr(".a as $s | .x = 99 | $s", ALIAS, &[])?;
+    assert_eq!((stderr.as_str(), code), ("", 0));
+    check(&mut_yaml, &[(".", r#"[0,{"p":1},"dq",99]"#)])
+}
+
+/// Group 3 residuals on aliased documents: `with(...)`, `select(...)` beside a write, computed
+/// slice bounds (`.a[$i:]`), and soundness guards (#9172).
+#[test]
+fn alias_doc_with_select_and_computed_bounds_9172() -> Result<()> {
+    let one = r#"[{"p":1},["a",0],4,"one"]"#;
+    for filter in [
+        ".a[1:] as $s | with(.a; .[1] = 99) | $s[0] | [., path, line, anchor]",
+        ".a[1:] as $s | with(.a; . | .[1] = 99) | $s[0] | [., path, line, anchor]",
+        ".a[1:] as $s | with(.a; del(.[0])) | $s[0] | [., path, line, anchor]",
+        ".a[1:] as $s | select(.c == 1) | .a[1] = 99 | $s[0] | [., path, line, anchor]",
+        ".a[1:] as $s | .c = 2 | select(.c == 2) | $s[0] | [., path, line, anchor]",
+        "1 as $i | .a[$i:] as $s | .c = 2 | $s[0] | [., path, line, anchor]",
+        ".c as $i | .a[$i:3] as $s | .c = 9 | $s[0] | [., path, line, anchor]",
+    ] {
+        check(ALIAS, &[(filter, one)])?;
+    }
+    for line in r#"
+.a[1:] as $s | select(.c == 9) | .a[1] = 99 | $s[0] => {"p":1}\n"dq"\n1
+1 as $i | .a[$i:] as $s | .c = 2 | $s[$i] | [., path, line, style] => ["dq",["a",1],5,"double"]
+1 as $i | .a[$i:][1:] as $s | .c = 2 | $s[0] | [., path, line, style] => ["dq",["a",0],5,"double"]
+1 as $i | .a[$i:] as $s | .c = 2 | $s[$i:] | .[0] | [., path, line] => ["dq",["a",0],5]
+1 as $i | . as $r | .c = 2 | $r.a[$i:] | .[0] | [., path, line] => [{"p":1},["a",0],4]
+.c as $i | .a[$i:] as $s | .c = 2 | $s[$i] => "dq"
+.a[1:] as $s | .c = 2 | [$s[0], .c] => [{"p":1},2]
+1 as $i | .a as $i | .c as $s | .x = 99 | $i[3] => 99
+.a[3] as $s | eval(".x = 99") | $s => 99
+(0, 1) as $i | .a[$i:] as $s | .c = 1 | $s[0] => 0\n{"p":1}
+.a as $s | with(.x; . = 9) | $s[3] => 9
+.a[1:] as $s | .a[] = 1 | $s | length => 3
+.a[1:] as $s | .a[] |= . | $s | length => 3
+.a[1:] as $s | del(.a[]) | $s | length => 3
+(.c = 1) as $i | .a[1:] as $s | .c = 2 | $s | length => 3
+"#
+    .trim()
+    .lines()
+    {
+        let (f, want) = line.split_once(" => ").expect("row");
+        check(ALIAS, &[(f, &want.replace("\\n", "\n"))])?;
+    }
+    check(
+        "x: &v {p: 1}\na:\n  - 0\n  - *v\nc: 1\n",
+        &[
+            (".a as $s | with(.a; .[1].p = 9) | $s[1]", r#"{"p":9}"#),
+            (".a as $s | with(.a[1]; .p = 9) | $s[1]", r#"{"p":9}"#),
+        ],
+    )?;
+    check(
+        ALIASED_ELEM,
+        &[
+            (
+                ".a[1:] as $s | with(.a; .[2] = 99) | $s[0] | [., path, line, anchor]",
+                one,
+            ),
+            (".a as $s | with(.a; .[1] = 99) | $s[4]", "99"),
+        ],
+    )?;
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(
+        ".a[1:] as $s | (.c = 1 | debug) | $s | length",
+        ALIAS,
+        &["-o=json", "-I=0", "--jq-extensions"],
+    )?;
+    assert_eq!(
+        (stdout.as_str(), code, stderr.matches("DEBUG").count()),
+        ("3\n", 0, 1),
+        "{stderr}"
+    );
+    Ok(())
 }

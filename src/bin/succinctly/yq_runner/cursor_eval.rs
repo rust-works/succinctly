@@ -641,8 +641,13 @@ pub(super) fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
             return Ok(results);
         }
     }
-    // #9141: a slice bound before a write is read on the document it was bound in.
-    if cursor.index().has_aliases() && matches!(strip_parens(expr), Expr::As { .. }) {
+    // #9141, #9172: a slice or node bound before a write is read on the document it was bound in,
+    // both on aliased documents and for YAML output / YAML encoding (keeping original presentation).
+    if (cursor.index().has_aliases()
+        || need_comments
+        || (!cursor.index().is_json_sourced() && jq::presentation_src::expr_encodes_yaml(expr)))
+        && matches!(strip_parens(expr), Expr::As { .. })
+    {
         if let Some(results) = evaluate_bound_slice_read(cursor, expr, sink, staged_flags)? {
             return Ok(results);
         }
