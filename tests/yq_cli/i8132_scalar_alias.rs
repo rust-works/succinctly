@@ -1,6 +1,6 @@
-//! #8132: an `--eval-all` key rename over a source with aliases is answered a document at a time
-//! where every alias is a non-null scalar, keeping the aliases, comments and quoting. Kept rows are
-//! captured from yq v4.53.3.
+//! #8132: an `--eval-all` key rename over a source with value aliases (scalar, collection, or
+//! null) is answered a document at a time, keeping the aliases, comments and quoting; key aliases,
+//! anchored keys and merge keys keep the owned-value route. Kept rows are captured from yq v4.53.3.
 
 use std::io::Write;
 
@@ -21,14 +21,26 @@ const KEPT: &[(&str, &str, &str)] = &[
         "s: &x a\nl:\n  - - *x # d\nm:\n  k: 2 # c\n---\nm:\n  k: &y 3\n  j: *y\n",
         "s: &x a\nl:\n  - - *x # d\nm:\n  q: 2 # c\n---\nm:\n  q: &y 3\n  j: *y\n",
     ),
+    (
+        "(.m.k | key) = \"q\"",
+        "m:\n  k: 1 # c\ns: &x {a: 1}\nr: *x\n",
+        "m:\n  q: 1 # c\ns: &x {a: 1}\nr: *x\n",
+    ),
+    (
+        "(.m.k | key) = \"q\"",
+        "m:\n  k: 1 # c\ns: &x [1]\nr: *x\n",
+        "m:\n  q: 1 # c\ns: &x [1]\nr: *x\n",
+    ),
+    (
+        "(.m.k | key) = \"q\"",
+        "m:\n  k: 1 # c\ns: &x ~\nr: *x\n",
+        "m:\n  q: 1 # c\ns: &x ~\nr: *x\n",
+    ),
 ];
 
-/// An alias of a collection or a null, or an aliased, anchored or merge key: these keep the
-/// owned-value route, which drops the comments (yq keeps them).
+/// An aliased, anchored or merge key: these keep the owned-value route, which drops the comments
+/// (yq keeps them).
 const DECLINED: &[&str] = &[
-    "m:\n  k: 1 # c\ns: &x {a: 1}\nr: *x\n",
-    "m:\n  k: 1 # c\ns: &x [1]\nr: *x\n",
-    "m:\n  k: 1 # c\ns: &x ~\nr: *x\n",
     "m:\n  &n k: 1 # c\nr: *n\n",
     "n: &n foo\nm:\n  *n : 1\n  k: 2 # c\n",
     "b: &b {x: 1}\nm:\n  <<: *b\n  k: 2 # c\n",

@@ -846,8 +846,12 @@ fn rename_target(expr: &Expr) -> bool {
         | Expr::Index { .. }
         | Expr::Slice { .. }
         | Expr::Iterate
+        | Expr::RecursiveDescent
         | Expr::Builtin(Builtin::Parent) => true,
         Expr::Builtin(Builtin::ParentN(n)) => super::is_numeric_parent_arg(n),
+        Expr::Builtin(Builtin::Select(cond)) => {
+            super::super::m2_gate::is_rename_select_condition(cond)
+        }
         Expr::IndexExpr { target, key } => literal_key(key) && rename_target(target),
         Expr::Pipe(parts) => parts.iter().all(rename_target),
         Expr::Paren(inner) | Expr::Optional(inner) => rename_target(inner),
@@ -4804,7 +4808,12 @@ fn renamed_tree(
     }
     match (old, new) {
         (OwnedValue::Object(before), OwnedValue::Object(after)) => {
-            if before.len() != after.len() {
+            if after.len() < before.len()
+                || after
+                    .iter()
+                    .skip(before.len())
+                    .any(|(k, v)| before.contains_key(k) || !matches!(v, OwnedValue::Null))
+            {
                 return None;
             }
             let mut fields = IndexMap::new();
@@ -4840,7 +4849,18 @@ fn renamed_tree(
                     keys.insert(new_key.to_owned(), meta);
                 }
             }
-            Some(CommentTree::object(tree.meta().clone(), fields, keys))
+            for (new_key, _) in after.iter().skip(before.len()) {
+                fields.insert(new_key.to_owned(), CommentTree::empty());
+                if named_by_a_string(after, new_key) {
+                    mark_string_key(&mut keys, new_key);
+                }
+            }
+            let meta = if before.is_empty() && !after.is_empty() && tree.style() == "flow" {
+                tree.meta().with_style("")
+            } else {
+                tree.meta().clone()
+            };
+            Some(CommentTree::object(meta, fields, keys))
         }
         (OwnedValue::Array(before), OwnedValue::Array(after)) => {
             if before.len() != after.len() {
