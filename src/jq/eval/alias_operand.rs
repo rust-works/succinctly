@@ -30,7 +30,7 @@ pub(crate) fn alias_operand_error(op: ArithOp, left: &OwnedValue) -> Option<Eval
 
 #[cfg(feature = "std")]
 pub(crate) use write::stage_may_refuse_after_write;
-pub(super) use write::{may_check_alias, may_read_alias, read_as_yq, read_as_yq_at_target};
+pub(super) use write::{may_check_alias, read_as_yq, read_as_yq_at_target};
 #[cfg(feature = "std")]
 pub(super) use write::{refused, refused_after_write, refused_at_target};
 
@@ -43,9 +43,6 @@ mod write {
     }
     pub(in super::super) const fn read_as_yq_at_target(_: &E, _: &V, _: &E) -> Opt {
         None
-    }
-    pub(in super::super) const fn may_read_alias(_: &E) -> bool {
-        false
     }
     pub(in super::super) const fn may_check_alias(_: &E) -> bool {
         false
@@ -133,7 +130,7 @@ mod write {
     /// Whether `expr` holds a slice, `length`, `tag`, `type`, `kind`, or `has` (#8519).
     #[cold]
     #[inline(never)]
-    pub(in super::super) fn may_read_alias(expr: &Expr) -> bool {
+    fn may_read_alias(expr: &Expr) -> bool {
         any_subexpr(expr, &mut |e| alias_read_of(e).is_some())
     }
 
