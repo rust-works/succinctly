@@ -38442,12 +38442,14 @@ fn descend_alias_guard_to_cursor<C: DocumentCursor>(
     item: &C,
     base: &C,
 ) {
-    if let Some(steps) = cursor_rel_steps(item, base) {
-        if let crate::jq::eval::alias_identity::LoadedTable::Table(next) =
-            crate::jq::eval::alias_identity::descend_table_by_rel(base_table, &steps)
-        {
-            guard.replace(Some(next));
+    let next = cursor_rel_steps(item, base).and_then(|steps| {
+        match crate::jq::eval::alias_identity::descend_table_by_rel(base_table, &steps) {
+            crate::jq::eval::alias_identity::LoadedTable::Table(t) => Some(t),
+            _ => None,
         }
+    });
+    if next.is_some() || crate::jq::eval::alias_identity::active() {
+        guard.replace(next);
     }
 }
 
@@ -67382,6 +67384,18 @@ fn eval_path_context_walk_and_rest<S: EvalSemantics, V: DocumentValue>(
             (Err(control), None) => Flow::Escaped(control),
         };
     }
+    #[cfg(feature = "std")]
+    let entry_alias = match &pos.node {
+        PathNode::At(base)
+            if S::TAG == EvalTag::Yq
+                && !rest.is_empty()
+                && crate::jq::eval::alias_identity::active()
+                && walked.iter().all(crate::jq::eval::edits_no_node) =>
+        {
+            crate::jq::eval::alias_identity::snapshot().map(|t| (*base, t))
+        }
+        _ => None,
+    };
     let walked_result = path_context_walk_pipe::<S, V>(walked, pos, &mut |item| {
         if rest.is_empty() {
             return sink.push(item);
@@ -67389,6 +67403,20 @@ fn eval_path_context_walk_and_rest<S: EvalSemantics, V: DocumentValue>(
         // Same driver shape as `eval_each_pipe_generic`'s own: a downstream
         // stop or escape ends the walk, and is what the caller sees.
         let _alias = leaves_alias.then(|| crate::jq::eval::enter_yq_alias_target(false));
+        #[cfg(feature = "std")]
+        let _alias_guard = if let (
+            Some((base, base_table)),
+            GenericItem::OneCursor(c)
+            | GenericItem::OneCursorValue(c, _)
+            | GenericItem::OneCursorOwned(c, _),
+        ) = (entry_alias.as_ref(), &item)
+        {
+            let mut g = crate::jq::eval::alias_identity::PipeGuard::new();
+            descend_alias_guard_to_cursor(&mut g, base_table, c, base);
+            Some(g)
+        } else {
+            None
+        };
         match continue_pipe_element_generic::<S, V>(item, &mut rest_pipe, Some(false), false, sink)
         {
             Flow::Exhausted => Demand::Continue,
