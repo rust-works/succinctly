@@ -67,26 +67,37 @@ pub(super) fn resolve_computed_assign_value(
     })
 }
 
-/// The path and right side of `stage` where it is an assignment whose path is not static.
+/// The path and right side of `stage` where it is a write whose path is not static, leaving out
+/// identity updates and sequence reshapes (`reconcile_presentation` needs `ArrayWriteShape` on
+/// `analysed()` for exact-index reshapes).
 fn computed_target(stage: &Expr) -> Option<(&Expr, &Expr)> {
     match strip_parens(stage) {
-        Expr::Assign { path, value } if tagged_text_targets(path).is_none() => {
+        Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. }
+            if tagged_text_targets(path).is_none() =>
+        {
             Some((path.as_ref(), value.as_ref()))
+        }
+        Expr::Update { path, filter }
+            if tagged_text_targets(path).is_none()
+                && !matches!(strip_parens(filter), Expr::Identity)
+                && !ArrayWriteShape::of_reshape(filter).is_reshape() =>
+        {
+            Some((path.as_ref(), filter.as_ref()))
         }
         _ => None,
     }
 }
 
-/// `expr` with each assignment to a computed path (`.d[.n] = .z`, `.m[] = .z`) rewritten as the
-/// same assignment to the nodes that path names (`.d[0] = .z`, `(.m.t, .m.u) = .z`), so that the
-/// presentation passes follow it as they follow a static one (#9219). Each path is read in the
-/// document the stages before it leave. Only for a document with mis-tagged scalars, whose text
-/// those passes otherwise lose, and with no anchor or alias, through which a write reaches nodes
-/// its path does not name. `None` where one of the paths cannot be told ([`name_targets`]), and where
-/// more named items would make [`drop_replaced_tagged_text`] give up text it keeps beside a computed
-/// path: next to `with(P; write)`, or to a key that counts from the end (`.e["-1"] = 1`). `None` too
-/// for a target through `parent` beside a `del` that may move items: the named chain puts the items'
-/// comments one off.
+/// `expr` with each write to a computed path (`.d[.n] = .z`, `.m[] = .z`, `.d[-1] |= "s"`,
+/// `.d[.n] += .z`) rewritten as the same write to the nodes that path names (`.d[0] = .z`,
+/// `(.m.t, .m.u) = .z`), so that the presentation passes follow it as they follow a static one
+/// (#9219). Each path is read in the document the stages before it leave. Only for a document with
+/// mis-tagged scalars, whose text those passes otherwise lose, and with no anchor or alias, through
+/// which a write reaches nodes its path does not name. `None` where one of the paths cannot be told
+/// ([`name_targets`]), and where more named items would make [`drop_replaced_tagged_text`] give up
+/// text it keeps beside a computed path: next to `with(P; write)`, or to a key that counts from the
+/// end (`.e["-1"] = 1`). `None` too for a target through `parent` beside a `del` that may move
+/// items: the named chain puts the items' comments one off.
 #[cold]
 #[inline(never)]
 fn name_computed_targets(expr: &Expr, root: &OwnedValue, tree: &CommentTree) -> Option<Expr> {
@@ -120,12 +131,13 @@ fn name_computed_targets(expr: &Expr, root: &OwnedValue, tree: &CommentTree) -> 
     let mut doc = std::borrow::Cow::Borrowed(root);
     for (at, stage) in stages[..=last].iter().enumerate() {
         if let Some((path, value)) = computed_target(stage) {
-            named[at] = Expr::Assign {
-                path: Box::new(name_targets(path, value, &doc, most, false)?),
-                value: Box::new(value.clone()),
-            };
+            let target = name_targets(path, value, &doc, most, false)?;
+            named[at] = retarget_write(stage, &mut |_| Some(target.clone()))?;
         }
         if at < last {
+            if rereads_differently(stage) {
+                return None;
+            }
             let [next] = <[OwnedValue; 1]>::try_from(evaluate_input_quiet(&doc, stage)?).ok()?;
             doc = std::borrow::Cow::Owned(next);
         }

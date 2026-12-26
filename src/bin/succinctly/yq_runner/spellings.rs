@@ -475,7 +475,7 @@ pub(super) fn drop_replaced_tagged_text(
     tree: &mut CommentTree,
 ) {
     if !tree_has_any_mistagged_spelling(tree)
-        || (!has_unfollowed_write(original) && is_bare_exact_array_reshape(expr, tree))
+        || (!has_unfollowed_write(original) && is_bare_exact_array_reshape(original, tree))
     {
         return;
     }
@@ -490,25 +490,12 @@ pub(super) fn drop_replaced_tagged_text(
         && !tree_has_anchor_or_alias(tree)
         && !has_unfollowed_write(original)
         && !jq::walk::any_subexpr(expr, &mut |e| e.spelled_int_bracket().is_some());
-    // A lone write whose path names its nodes only when it runs (`.d[.n] = 5`, `.m[] = .z`) replaced
-    // the nodes `path(P)` names in the document it read (#9215).
+    // A lone write whose path names its nodes only when it runs (`.d[.n] = 5`, `.m[] = .z`), an
+    // append, or a `P |= . // rhs` update, optionally beside `sort_keys` or inside a static
+    // `with(P; ..)` (#9215, #9219).
     if precise {
         if let Some(pristine) = pristine {
             if drop_text_at_computed_targets(expr, pristine, tree) {
-                return;
-            }
-        }
-    }
-    // Such an append leaves every element where it was, with no other stage.
-    let append_path = append_path(expr);
-    if let (true, Some(path)) = (precise, append_path) {
-        if let Some(targets) = tagged_text_targets(path) {
-            if targets.iter().all(|steps| {
-                matches!(
-                    comment_tree_at_path_mut(tree, steps),
-                    Some(CommentTree::Array(..))
-                )
-            }) {
                 return;
             }
         }
@@ -676,25 +663,79 @@ pub(super) fn parent_reshape_as_one_write(
     })
 }
 
-/// [`drop_replaced_tagged_text`] for `expr` a single write whose path is not static, over `pristine`,
-/// the document it reads: the text of each node `path(P)` names is forgotten, and no other's (where
-/// the path reads `parent` anywhere, a `select` condition included, the nodes of
-/// [`parent_write_targets`], which runs the path as the write does). `false`
-/// when `expr` is not such a write or its nodes cannot be named ([`rereads_differently`] among the
-/// reasons), which leaves the text to the walk.
+/// If `expr` is one non-passthrough stage optionally surrounded by `.` and `sort_keys(...)`
+/// stages, return that stage and the document it sees (with any leading `sort_keys` applied to
+/// `pristine`).
+#[cold]
+#[inline(never)]
+fn lone_stage_through_sort_keys<'e, 'v>(
+    expr: &'e Expr,
+    pristine: &'v OwnedValue,
+) -> Option<(&'e Expr, std::borrow::Cow<'v, OwnedValue>)> {
+    let mut stages = Vec::new();
+    flatten_plain_pipe(expr, &mut stages);
+    let mut lone: Option<usize> = None;
+    for (idx, stage) in stages.iter().enumerate() {
+        if matches!(
+            strip_parens(stage),
+            Expr::Identity | Expr::Builtin(Builtin::SortKeys(_))
+        ) {
+            continue;
+        }
+        if lone.is_some() {
+            return None;
+        }
+        lone = Some(idx);
+    }
+    let at = lone?;
+    let mut doc = std::borrow::Cow::Borrowed(pristine);
+    for stage in &stages[..at] {
+        if matches!(strip_parens(stage), Expr::Builtin(Builtin::SortKeys(_))) {
+            if rereads_differently(stage) {
+                return None;
+            }
+            let [next] = <[OwnedValue; 1]>::try_from(evaluate_input_quiet(&doc, stage)?).ok()?;
+            doc = std::borrow::Cow::Owned(next);
+        }
+    }
+    Some((strip_parens(stages[at]), doc))
+}
+
+/// [`drop_replaced_tagged_text`] for `expr` a single write (optionally beside `sort_keys` or inside
+/// `with(P; ..)` for `.` or a single static `P`) over `pristine`, the document it reads: appends to
+/// sequences replace nothing, `P |= . // rhs` leaves truthy targets untouched, and a computed path
+/// forgets the text only at the nodes `path(P)` names (or [`parent_write_targets`] when `P` reads
+/// `parent`). `false` when `expr` is not such a write or its nodes cannot be named, which leaves
+/// the text to the walk.
+#[cold]
+#[inline(never)]
 fn drop_text_at_computed_targets(
     expr: &Expr,
     pristine: &OwnedValue,
     tree: &mut CommentTree,
 ) -> bool {
-    // `with(.; f)` writes what `f` alone does.
-    let (expr, in_with) = match strip_parens(expr) {
-        Expr::Update { path, filter } if matches!(strip_parens(path), Expr::Identity) => {
-            (strip_parens(filter), true)
-        }
-        other => (other, false),
+    let Some((stage, doc)) = lone_stage_through_sort_keys(expr, pristine) else {
+        return false;
     };
-    let path = match expr {
+    // `with(P; f)` where `P` is `.` or a single static path writes under `P` what `f` alone does.
+    // `has_unfollowed_write` already excludes `parent` inside `f`.
+    let (prefix, write, in_with) = match stage {
+        Expr::Update { path, filter }
+            if is_write_chain(filter) && !matches!(strip_parens(filter), Expr::Identity) =>
+        {
+            let steps = if matches!(strip_parens(path), Expr::Identity) {
+                Vec::new()
+            } else {
+                let Some(steps) = static_nav_steps(path) else {
+                    return false;
+                };
+                steps
+            };
+            (steps, strip_parens(filter), true)
+        }
+        other => (Vec::new(), other, false),
+    };
+    let path = match write {
         Expr::Assign { path, value } if strip_parens(path) == strip_parens(value) => return false,
         Expr::Update { filter, .. } if matches!(strip_parens(filter), Expr::Identity) => {
             return false;
@@ -705,18 +746,51 @@ fn drop_text_at_computed_targets(
         | Expr::AlternativeAssign { path, .. } => path,
         _ => return false,
     };
-    if tagged_text_targets(path).is_some() || rereads_differently(path) {
+    let (sub_doc, sub_tree) = if prefix.is_empty() {
+        (doc.as_ref(), tree)
+    } else {
+        let Some(sub_doc) = owned_value_at(&doc, &meta_path_in(&doc, &prefix)) else {
+            return false;
+        };
+        let Some((sub_tree, true)) = written_node(tree, &prefix, false) else {
+            return false;
+        };
+        (sub_doc, sub_tree)
+    };
+    let is_append = append_path(write).is_some();
+    let alt_update = matches!(
+        write,
+        Expr::Update { filter, .. }
+            if matches!(
+                strip_parens(filter),
+                Expr::Alternative(left, _) if matches!(strip_parens(left), Expr::Identity)
+            )
+    );
+    // An append to static sequences replaces nothing.
+    if is_append {
+        if let Some(static_targets) = tagged_text_targets(path) {
+            if static_targets.iter().all(|steps| {
+                matches!(
+                    comment_tree_at_path_mut(sub_tree, steps),
+                    Some(CommentTree::Array(..))
+                )
+            }) {
+                return true;
+            }
+        }
+    }
+    if (!alt_update && tagged_text_targets(path).is_some()) || rereads_differently(path) {
         return false;
     }
     let through_parent = reads_parent(path);
     let targets = if through_parent {
-        parent_write_targets(path, pristine)
+        parent_write_targets(path, sub_doc)
     } else if write_regions(path, None).is_some() {
         let named = Expr::Builtin(Builtin::Path(Box::new((**path).clone())));
-        evaluate_input_quiet(pristine, &named).and_then(|found| {
+        evaluate_input_quiet(sub_doc, &named).and_then(|found| {
             found
                 .iter()
-                .map(|found| meta_path_from_value(found, pristine))
+                .map(|found| meta_path_from_value(found, sub_doc))
                 .collect()
         })
     } else {
@@ -725,17 +799,23 @@ fn drop_text_at_computed_targets(
     let Some(targets) = targets else {
         return false;
     };
-    // A `with` reconciles the root's items by value, so writes that overwrite one and grow the
+    // A `with` reconciles an array's items by value, so writes that overwrite one and grow the
     // sequence (`with(.; .[(0, 3)] = 5)`) can move another item's presentation onto a target.
-    if in_with && targets.len() > 1 {
+    let touches_array = matches!(sub_tree, CommentTree::Array(..))
+        || targets.iter().any(|target| {
+            target
+                .iter()
+                .any(|step| matches!(step, MetaPathStep::Index(_)))
+        });
+    if in_with && targets.len() > 1 && touches_array {
         return false;
     }
-    // An append to sequences replaces nothing, as with a static path.
+    // An append to sequences through `parent` replaces nothing, as with a static path.
     if through_parent
-        && append_path(expr).is_some()
+        && is_append
         && targets.iter().all(|target| {
             matches!(
-                written_node(tree, &meta_path_to_tree_steps(target), false),
+                written_node(sub_tree, &meta_path_to_tree_steps(target), false),
                 Some((CommentTree::Array(..), true))
             )
         })
@@ -743,7 +823,10 @@ fn drop_text_at_computed_targets(
         return true;
     }
     for target in &targets {
-        if let Some((node, _)) = written_node(tree, &meta_path_to_tree_steps(target), false) {
+        if alt_update && owned_value_at(sub_doc, target).is_some_and(OwnedValue::is_truthy) {
+            continue;
+        }
+        if let Some((node, _)) = written_node(sub_tree, &meta_path_to_tree_steps(target), false) {
             drop_tagged_text(node);
         }
     }
@@ -777,7 +860,9 @@ pub(super) fn may_move_items(expr: &Expr) -> bool {
 }
 
 /// How many nodes the writes and `del`s of `expr` name through a sequence item or a key yq can read
-/// as one. Only static paths are counted: any other gives up all text under the steps it starts with.
+/// as one. Only static paths are counted: a lone computed write is handled by
+/// [`drop_text_at_computed_targets`] (which has its own `with` guard), and any other gives up all
+/// text under the steps it starts with.
 fn item_write_count(expr: &Expr) -> usize {
     let mut count = 0;
     jq::walk::any_subexpr(expr, &mut |e| {
