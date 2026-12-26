@@ -10174,7 +10174,7 @@ impl<'a> Parser<'a> {
         self.skip_ws();
         let claimed = self.claim_yq_minus_owner(YqMinusOwner::Named(":"));
         let value = self
-            .hoist_yq_traversal_onto(&mut first)
+            .hoist_yq_traversal_onto(&mut first, true)
             .and_then(|()| self.parse_object_value());
         self.release_yq_minus_owner(claimed);
         let value = value?;
@@ -16475,32 +16475,75 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// yq mode, at the start of a pipe stage that follows another: when the stage, alone or first
-    /// in parentheses or brackets, is a zero-argument operator written with `()` and then a
-    /// traversal that yq applies to the operator's input, move that traversal ahead of the
-    /// operator (attaching dotless brackets and `min()`/`max()` binary chains to the immediately
-    /// preceding stage so computed keys and right-hand sides read that stage's input, as yq does)
-    /// and leave the cursor where it was, for the caller to read the stage as the operator
-    /// ([`Self::yq_min_max_traversal`] has [`Self::read_after_yq_bare_operator`] skip it).
+    /// Step past any enclosing `(`, `[`, or non-bare prefix builtin call (`map(`, `select(`, ...)
+    /// whose open delimiter sits on yq's operator stack without pushing a value (#9176).
+    #[cold]
+    #[inline(never)]
+    fn skip_yq_hoist_wrappers(&mut self) {
+        loop {
+            match self.peek() {
+                Some('(' | '[') => {
+                    self.next();
+                    self.skip_ws();
+                }
+                Some(c) if is_ident_start_char(c) => {
+                    let saved = self.pos;
+                    let rest = &self.input[self.pos..];
+                    let len = rest
+                        .find(|ch: char| !is_ident_continue_char(ch))
+                        .unwrap_or(rest.len());
+                    let name = &rest[..len];
+                    self.pos += len;
+                    self.skip_ws();
+                    let is_wrapper = self.peek() == Some('(')
+                        && !self.at_empty_parens()
+                        && !matches!(name, "strenv" | "and" | "or" | "as" | "ireduce")
+                        && !YQ_BARE_ENDS_THE_TERM.contains(&name)
+                        && (!YQ_BARE_TAKES_A_TRAVERSAL.contains(&name) || name == "first");
+                    if is_wrapper {
+                        self.next();
+                        self.skip_ws();
+                    } else {
+                        self.pos = saved;
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    /// yq mode, at the start of an operand that follows another (after `|`, `,`, `:`, `and`, `or`,
+    /// a comparison, or an arithmetic/`//` operator): when the operand, alone or first inside `(`,
+    /// `[` or a prefix builtin call (`map(`, `select(`, ...), is a zero-argument operator written
+    /// with `()` and then a traversal that yq applies to the operator's input, move that traversal
+    /// ahead of the operator (attaching dotless brackets and `min()`/`max()` binary chains to the
+    /// immediately preceding operand so computed keys and right-hand sides read that operand's
+    /// input, as yq does) and leave the cursor where it was, for the caller to read the stage as
+    /// the operator ([`Self::yq_min_max_traversal`] has [`Self::read_after_yq_bare_operator`] skip
+    /// it).
     ///
     /// yq's brackets have precedence 50, which its operators do not exceed, so they apply to the
-    /// preceding stage: `X | Y | length()[.k]` is `X | Y[.k] | length`, and a `.b` after them
+    /// preceding operand: `X | Y | length()[.k]` is `X | Y[.k] | length`, and a `.b` after them
     /// reads the answer, as does arithmetic, a comparison, `//` or `as` (`length()[0] + 1` is
     /// `X | .[0] | length + 1`, #9176). `min` and `max` have precedence 40, under the 45 of `.`
     /// and the 40–42 of arithmetic, `//`, and comparisons, so `X | Y | min().b + .c` is
-    /// `X | ((Y | .b) + .c) | min` and `X | [min().b]` is `X | .b | [min]`.
+    /// `X | ((Y | .b) + .c) | min` and `X | [min().b]` is `X | .b | [min]`. After arithmetic or
+    /// `//` (precedence 41–42), `allow_bare_loose` is false because an unwrapped `min()`/`max()`
+    /// pops the arithmetic operator before `.b` arrives, while a `(`, `[` or prefix call wrapper
+    /// shields it (`X + (min().b)`).
+    #[cold]
     #[inline(never)]
     fn hoist_yq_min_max_traversal(
         &mut self,
         stages: &mut Vec<Expr>,
         last_stage_start: usize,
         allow_loose_as: bool,
+        allow_bare_loose: bool,
     ) -> Result<Option<(String, Expr)>, ParseError> {
         let start = self.pos;
-        while matches!(self.peek(), Some('(' | '[')) {
-            self.next();
-            self.skip_ws();
-        }
+        self.skip_yq_hoist_wrappers();
+        let wrapped = self.pos != start;
         let rest = &self.input[self.pos..];
         let len = rest
             .find(|c: char| !is_ident_continue_char(c) && c != '@')
@@ -16511,6 +16554,10 @@ impl<'a> Parser<'a> {
             || word == "parent"
         {
             let loose = matches!(word, "min" | "max");
+            if loose && !allow_bare_loose && !wrapped {
+                self.pos = start;
+                return Ok(None);
+            }
             self.pos += len;
             self.skip_ws();
             if self.skip_yq_empty_parens() {
@@ -16627,11 +16674,15 @@ impl<'a> Parser<'a> {
         Ok(None)
     }
 
-    /// yq mode, right after `,` or `:`: when the next operand starts with `min().b`, `max().b`,
-    /// `length()[0]` or a sibling whose traversal/brackets steal the preceding stack item, attach
-    /// that traversal to `prev` (#9176).
+    /// yq mode, right after `,`, `:`, `and`, `or`, a comparison or an arithmetic/`//` operator:
+    /// when the next operand starts with `min().b`, `max().b`, `length()[0]` or a sibling whose
+    /// traversal/brackets steal the preceding stack item, attach that traversal to `prev` (#9176).
     #[inline(never)]
-    fn hoist_yq_traversal_onto(&mut self, prev: &mut Expr) -> Result<(), ParseError> {
+    fn hoist_yq_traversal_onto(
+        &mut self,
+        prev: &mut Expr,
+        allow_bare_loose: bool,
+    ) -> Result<(), ParseError> {
         if self.yq_min_max_hoists.is_none()
             || !self
                 .peek()
@@ -16640,7 +16691,7 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         let mut stages = vec![core::mem::replace(prev, Expr::Identity)];
-        self.hoist_yq_min_max_traversal(&mut stages, 0, false)?;
+        self.hoist_yq_min_max_traversal(&mut stages, 0, false, allow_bare_loose)?;
         *prev = Expr::pipe(stages);
         Ok(())
     }
@@ -17383,6 +17434,10 @@ impl<'a> Parser<'a> {
             if links.is_empty() {
                 claimed = self.claim_yq_minus_owner(YqMinusOwner::Token(self.yq_op_at));
             }
+            if !matches!(link, YqArithLink::MulAssign(_)) {
+                let last = operands.len() - 1;
+                self.hoist_yq_traversal_onto(&mut operands[last], false)?;
+            }
             links.push(link);
             self.check_expr_nesting(links.len())?;
             operands.push(self.parse_operand()?);
@@ -17466,7 +17521,10 @@ impl<'a> Parser<'a> {
     /// and a larger frame overflowed it on Linux ARM64 in CI (#5629). The chain's own locals live
     /// in [`Self::fold_yq_comparison_chain`] for the same reason.
     #[inline(never)]
-    fn parse_comparison_rest(&mut self, left: Expr, op: CompareOp) -> Result<Expr, ParseError> {
+    fn parse_comparison_rest(&mut self, mut left: Expr, op: CompareOp) -> Result<Expr, ParseError> {
+        if self.mode == ParserMode::Yq {
+            self.hoist_yq_traversal_onto(&mut left, true)?;
+        }
         let right = self.parse_additive()?;
         if self.mode == ParserMode::Yq {
             return self.fold_yq_comparison_chain(left, op, right);
@@ -17492,6 +17550,8 @@ impl<'a> Parser<'a> {
         while let Some(op) = self.take_comparison_op() {
             ops.push(op);
             self.check_expr_nesting(ops.len())?;
+            let last = operands.len() - 1;
+            self.hoist_yq_traversal_onto(&mut operands[last], true)?;
             operands.push(self.parse_additive()?);
         }
         let mut folded = operands.pop().unwrap_or(Expr::Identity);
@@ -17798,7 +17858,12 @@ impl<'a> Parser<'a> {
     /// yq mode: `left op ...` where `op` is a comparison. The comparisons share precedence 40 with
     /// the assignments and fold from the right, so the right side is the rest of the group.
     #[inline(never)]
-    fn parse_yq_comparison_tail(&mut self, left: Expr, op: CompareOp) -> Result<Expr, ParseError> {
+    fn parse_yq_comparison_tail(
+        &mut self,
+        mut left: Expr,
+        op: CompareOp,
+    ) -> Result<Expr, ParseError> {
+        self.hoist_yq_traversal_onto(&mut left, true)?;
         let right = self.parse_yq_forty_group_operand()?;
         self.yq_forty_op = Some(YqFortyOp::from_compare_op(op));
         Ok(Expr::Compare {
@@ -18256,7 +18321,7 @@ impl<'a> Parser<'a> {
             self.next();
             self.skip_ws();
             let last = exprs.len() - 1;
-            self.hoist_yq_traversal_onto(&mut exprs[last])?;
+            self.hoist_yq_traversal_onto(&mut exprs[last], true)?;
             exprs.push(self.parse_yq_boolean_expr()?);
             self.skip_ws();
         }
@@ -18331,6 +18396,8 @@ impl<'a> Parser<'a> {
             }
             ops.push(is_and);
             self.check_expr_nesting(ops.len())?;
+            let last = operands.len() - 1;
+            self.hoist_yq_traversal_onto(&mut operands[last], true)?;
             operands.push(self.parse_pipe_no_comma()?);
         }
         self.release_yq_minus_owner(claimed);
@@ -18782,7 +18849,8 @@ impl<'a> Parser<'a> {
                     .peek()
                     .is_some_and(|c| matches!(c, '(' | '[' | '@') || is_ident_start_char(c))
             {
-                hoisted_as = self.hoist_yq_min_max_traversal(&mut exprs, last_stage_start, true)?;
+                hoisted_as =
+                    self.hoist_yq_min_max_traversal(&mut exprs, last_stage_start, true, true)?;
             }
             let stage = self.parse_binding()?;
             // A traversal pushed as a stage that the operator's reading did not skip.
