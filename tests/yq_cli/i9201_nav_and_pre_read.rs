@@ -57,8 +57,10 @@ fn test_9201_pre_reads_target_reads_and_empty_reemit_probes() -> Result<()> {
             (".c as $v | select($v[0] == 2) | .a[0] = 7 | .z | select(false) | $v[0]", "1\n2\n"),
             (".c as $v | .a[0] = 7 | .z | (select($v[0] == 1) | 3)", "3\n"),
             (".c as $v | .z | select(select($v[0] == 1) | 3)", "0\n"),
-            (".c as $v | .a[0] = 7 | select(.z | select($v[0] == 7) | [.] | select(.[0] == null)) | $v[0]", "7\n2\n"),
-            (".c as $v | .a[0] = 7 | select(.z | select($v[0] == 1) | [.] | select(.[0] == null)) | $v[0]", "7\n"),
+            (".c as $v | .a[0] = 7 | [.z | select($v[0] == 1) | [.] | select(length == 0)]", "[[]]\n"),
+            (".c as $v | .a[0] = 7 | [.z | select($v[0] == 7) | [.] | select(length == 0)]", "[]\n"),
+            (".c as $v | select(.z | select($v[0] == 2) | [.] | select(length == 0)) | .a[0] = 7 | $v[0]", "7\n"),
+            (".c as $v | select(.z | select($v[0] == 1) | [.] | select(length == 0)) | .a[0] = 7 | $v[0]", "1\n2\n"),
         ][..]),
         ("a: &x [1, 2]\nc: *x\nz: 0\n", &[
             (".c as $v | .a[0] = 7 | map_values(select($v[0] == 7) | [.] | select(.[0] == null)) | [.]", "[{\"a\":[7,2],\"c\":[7,2],\"z\":0}]\n"),
