@@ -51811,8 +51811,15 @@ fn apply_bom_chunk(chunk: &str) -> (String, bool) {
             at += first_line.len();
             while at < bytes.len() {
                 let blen = yaml_break_len(&bytes[at..]);
-                out.push_str(&chunk[at..at + blen]);
-                at += blen;
+                let next_at = at + blen;
+                if next_at < bytes.len()
+                    && bytes[next_at] != b' '
+                    && yaml_break_len(&bytes[next_at..]) == 0
+                {
+                    out.push_str(" #");
+                }
+                out.push_str(&chunk[at..next_at]);
+                at = next_at;
                 if at < bytes.len() && yaml_break_len(&bytes[at..]) == 0 {
                     out.push(' ');
                     at += chunk[at..].chars().next().map_or(0, char::len_utf8);
@@ -52017,12 +52024,10 @@ fn decode_yaml_text_with_controls<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
     // When `prepare_yq_bom_text` already consumed the header prefix (`header_stripped`), the
     // remainder likewise has no further header to slurp (#9237).
     let build = |input: &[u8]| {
-        if marked || header_stripped {
+        if marked || header_stripped || (!allow_controls && !header_preprocess) {
             crate::yaml::YamlIndex::build_yq_after_bom(input)
         } else if allow_controls {
             crate::yaml::YamlIndex::build_yq_allow_controls(input, false)
-        } else if !header_preprocess {
-            crate::yaml::YamlIndex::build_yq_controls_no_head(input)
         } else {
             crate::yaml::YamlIndex::build_yq(input)
         }

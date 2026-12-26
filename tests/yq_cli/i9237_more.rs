@@ -102,6 +102,7 @@ fn test_from_yaml_bom_double_crlf_and_comment_continuations_9237() -> Result<()>
         ("\u{feff}\r\n\u{feff}- a\nx- b", r#"["a","b"]"#),
         ("\u{feff}\u{feff}? a\n: b", r#"{"a":null}"#),
         ("\u{feff}\u{feff}a: 1\n: b", r#"{"a":1}"#),
+        ("\u{feff}\r\n\u{feff}a: 1\n  b", r#"{"a":"1 b"}"#),
     ] {
         assert_eq!(yq(&["strenv(V) | from_yaml"], text)?, (format!("{want}\n"), Some(0)), "{text:?}");
     }
@@ -131,6 +132,7 @@ fn test_from_yaml_bom_double_crlf_and_comment_continuations_9237() -> Result<()>
         "\u{feff} %YAML 1.1\n  a: 1\n : b", "   ---\n\u{feff} a: 1\n : b",
         "\u{feff}\r\n\u{feff}a: 1\n: b", "\u{feff}\r\n\u{feff}a: 1\nb: 2",
         "\u{feff}\r\n\u{feff}- a\n- b", "\u{feff}\r\n\u{feff}? a\n\n: b",
+        "\u{feff}\r\n\u{feff}a: 1\nx b",
     ] {
         assert_eq!(yq(&["strenv(V) | from_yaml"], text)?, (String::new(), Some(1)), "{text:?}");
     }
@@ -140,6 +142,7 @@ fn test_from_yaml_bom_double_crlf_and_comment_continuations_9237() -> Result<()>
         ("\u{feff}\u{feff}\r\r\n\u{feff}b", r#""b""#),
         ("\u{feff}a\n\t# d", r#""a""#),
         ("\u{feff}- # c\n\t# d\n- a", r#"[null,"a"]"#), ("   ---\na", r#""--- a""#),
+        ("---\n---\nx", "null"),
     ] {
         assert_eq!(yq(no_hp, text)?, (format!("{want}\n"), Some(0)), "no-hp {text:?}");
     }
