@@ -9248,11 +9248,13 @@ These now match yq v4.53.3 on document cursors (`tests/yq_cli/i7141.rs`):
 - arithmetic (`+`, `-`, `*`, `/`, `%`) and comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`) match yq's `ParseInt`/`ParseFloat`/text rules on document cursors (including `null` passthrough, string concatenation, division via `ParseFloat`, and text-only `==`/`!=`);
 - explicit `!!int` scalars that `ParseInt` rejects (`!!int 9223372036854775808`, `!!int "9223372036854775808"`, `!!int 18446744073709551616`, `!!int 0x8000000000000000`, `!!int 0o1000000000000000000000`, `!!int 0O1000000000000000000000`, `!!int 0b1000...`, `!!int 1.5`, `!!int abc`, `!!int ""`, bare `!!int`) fail in `-o=json` and document-cursor ops as in yq;
 - plain underscore-run floats go-yaml tags `!!float` and `ParseFloat` rejects (`9223372036854775808__0`, `1__0.5`, `1.5_`, `1_e5`, `1_.2`, `1._2`, `1e_2`, `08_`, `09_`, `1._`, `1_.`, `09__1`, `08__0`) match yq in `-o=json`, `tag`, `type`, `tostring`, `@base64`, `to_json`/`@json`, arithmetic, comparisons, and `sort`;
-- `-p tsv`, `-p csv` (with or without `--tsv-auto-parse=false` / `--csv-auto-parse=false`), `-p props`, and `-p json` match yq on `[2^63, 2^64)` integers and underscore-run floats.
+- `-p tsv`, `-p csv` (with or without `--tsv-auto-parse=false` / `--csv-auto-parse=false`), `-p props`, and `-p json` match yq on `[2^63, 2^64)` integers and underscore-run floats;
+- direct alias reads (`.b | to_json`, `.b | @json`, `-o=json .b`, `.b | @base64`/`@uri`/`@sh`, container aliases, aliases inside containers, and `.a + .b`/`.a - .b` over `a: &a ...` / `b: *a`) match yq v4.53.3 (`tests/yq_cli/i7141_more.rs`);
+- single-level constructed arrays (`[.a]`, `[.a, 1]`, `map(.a)`) and literal-keyed objects holding scalar or scalar-alias members (`{"k": .a}`, `{"k": .a, "m": 1}`, `{"k": .b}`) preserve the scalar cursor for `-o=json`, `to_json`/`@json`/`tojson`, element/field reads (`[.a][0]`, `{"k": .a}.k`), and `[.a, 1] | sort`/`min`/`max`.
 These still differ:
-- a value the filter builds from such a scalar (including plain underscore-run `!!float` scalars: `[.a]`, `{"k": .a}`), and every route that evaluates on owned values (`--eval-all`, `--slurp`), still lose the `!!int` or `!!float` tag;
-- an alias node read directly (`.b | to_json` over `a: &a 9223372036854775808` / `b: *a`, or the same with a plain underscore-run `!!float` scalar) skips the alias target's `ParseInt`/`ParseFloat` failure;
-- `sort` on a document array exits 1 with `Error:` here where yq panics (exit 2).
+- constructed objects wrapping a container node (`{"m": .k}`), nested or rebuilt owned values (`[[.a]]`, `[{"k": .a}]`, computed object keys, writes such as `.b = .a`), and routes that evaluate on owned values (`--eval-all` expressions that do not reroute per document such as `ea '[.]'`, and `--slurp`), still lose the `!!int` or `!!float` tag;
+- alias-left or non-additive alias binary operations against a `#7141` target (`.b + .a`, `.b - .a`, `.a * .b`, and `.b == .a` on non-decimal targets such as `0x8000...`, `!!int abc`, or `9223372036854775808__0`) still follow the alias-op divergence rather than yq's exact answer;
+- `sort` on a document or constructed array exits 1 with `Error:` here where yq panics (exit 2).
 
 ### `-o props|shell|csv|tsv|base64|uri` — the first slice of yq's output formats; six rows still differ ([#6850](https://github.com/rust-works/succinctly/issues/6850))
 
