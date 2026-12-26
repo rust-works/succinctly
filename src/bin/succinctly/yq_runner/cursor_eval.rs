@@ -1472,11 +1472,11 @@ pub(super) fn format_yaml_value_from_tree(
     text
 }
 
-/// Runs `f` with `formatter` active when `enabled` is true (#6933).
+/// Runs `f` with `formatter` active when `enabled` is true (#6933, #7141).
 #[inline]
 fn run_with_yaml_fmt<R>(
     enabled: bool,
-    formatter: &impl Fn(&OwnedValue, Option<(usize, bool)>) -> Option<String>,
+    formatter: &impl Fn(&OwnedValue, jq::presentation_src::SourceFormat) -> Option<String>,
     f: impl FnOnce() -> R,
 ) -> R {
     if enabled {
@@ -1694,8 +1694,12 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         .map(|(pristine, _)| jq::write_snapshot::enter(&cursor, pristine));
     let encodes_yaml =
         !need_comments && !json_sourced && jq::presentation_src::expr_encodes_yaml(expr);
-    let _presentation_gate = ((need_comments || encodes_yaml) && presentation_sync_ctx.is_none())
-        .then(|| jq::presentation_src::enter(DocumentCursor::document_token(&cursor)));
+    let bad_int_json = !json_sourced
+        && DocumentCursor::document_may_hold_bad_int(&cursor)
+        && (check_json_ints || jq::presentation_src::expr_encodes_json(expr));
+    let _presentation_gate = ((need_comments || encodes_yaml || bad_int_json)
+        && presentation_sync_ctx.is_none())
+    .then(|| jq::presentation_src::enter(DocumentCursor::document_token(&cursor)));
 
     // Before evaluation, so that a write that is refused prints no document.
     let Some(resolved_meta_writes) = meta_writes(
@@ -1903,6 +1907,7 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // the gate opened above; any other value as `no_comments` gives it.
     let with_source_presentation = |v: OwnedValue| match _presentation_gate
         .as_ref()
+        .filter(|_| need_comments || keeps_scalar_tree)
         .and_then(|_| source_presentation::tree_of(&v, &cursor))
     {
         Some(tree) => (v, tree),
@@ -2094,8 +2099,36 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 sink.report(DiagStyle::Yq, &e, &no_location());
                 Ok(vec![])
             }
-            GenericResult::Owned(v) => Ok(vec![with_source_presentation(v)]),
+            GenericResult::Owned(v) => {
+                if let Some(msg) = check_json_ints
+                    .then(|| succinctly::jq::yq_owned_json_int_error_msg(&v, &cursor, 1))
+                    .flatten()
+                {
+                    sink.report(
+                        DiagStyle::Yq,
+                        &jq::EvalError::decode_failure(msg),
+                        &no_location(),
+                    );
+                    return Ok(vec![]);
+                }
+                Ok(vec![with_source_presentation(v)])
+            }
             GenericResult::ManyOwned(vs) => {
+                if let Some(msg) = check_json_ints
+                    .then(|| {
+                        vs.iter().find_map(|v| {
+                            succinctly::jq::yq_owned_json_int_error_msg(v, &cursor, 1)
+                        })
+                    })
+                    .flatten()
+                {
+                    sink.report(
+                        DiagStyle::Yq,
+                        &jq::EvalError::decode_failure(msg),
+                        &no_location(),
+                    );
+                    return Ok(vec![]);
+                }
                 Ok(vs.into_iter().map(with_source_presentation).collect())
             }
             GenericResult::Break(label) | GenericResult::Partial(_, jq::Control::Break(label)) => {
@@ -2156,17 +2189,20 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     let comma_branches = comma_branches.filter(|_| !matches!(branch_origins, Some(None)));
     let branch_origins = branch_origins.flatten();
     let use_yaml_fmt = _presentation_gate.is_some() && !json_sourced;
-    let yaml_from_sources = |v: &OwnedValue, yaml: Option<(usize, bool)>| {
+    let yaml_from_sources = |v: &OwnedValue, fmt: jq::presentation_src::SourceFormat| {
         if !matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_)) {
             return None;
         }
+        if let jq::presentation_src::SourceFormat::JsonIntError(base_depth) = fmt {
+            return succinctly::jq::yq_owned_json_int_error_msg(v, &cursor, base_depth);
+        }
         let tree = source_presentation::tree_of(v, &cursor)?;
-        Some(match yaml {
-            Some((indent, trailing_newline)) => {
+        Some(match fmt {
+            jq::presentation_src::SourceFormat::Yaml(indent, trailing_newline) => {
                 format_yaml_value_from_tree(v, &tree, indent, trailing_newline)
             }
             // `@props` / `to_props`.
-            None => jq::format_yq_props_from_tree(v, &tree),
+            _ => jq::format_yq_props_from_tree(v, &tree),
         })
     };
     let mut docs: Vec<ResultWithComments> = match comma_branches {

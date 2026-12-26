@@ -45941,6 +45941,16 @@ fn builtin_reverse<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // #2327: to_owned_vec_or_suppress!, not a bare match -- see
         // `builtin_del`'s doc comment for the shared reasoning.
         StandardJson::Array(elements) => {
+            if S::TAG == EvalTag::Yq && super::presentation_bridge::active() {
+                if let Ok((mut items, mut srcs)) = collect_bridged_elements::<W>(elements) {
+                    items.reverse();
+                    srcs.reverse();
+                    return QueryResult::Owned(super::eval_generic::with_elem_sources(
+                        OwnedValue::array_from(items),
+                        srcs,
+                    ));
+                }
+            }
             let mut items = to_owned_vec_or_suppress!(elements, optional);
             items.reverse();
             QueryResult::Owned(OwnedValue::array_from(items))
@@ -47866,6 +47876,9 @@ fn yq_json_refusal<S: EvalSemantics>(value: &OwnedValue) -> Option<EvalError> {
     if S::TAG != EvalTag::Yq {
         return None;
     }
+    if let Some(msg) = super::presentation_src::json_int_error(value, 1) {
+        return Some(EvalError::decode_failure(msg));
+    }
     value.yq_non_finite_json_error(false).map(EvalError::new)
 }
 
@@ -48054,9 +48067,9 @@ pub(crate) fn format_owned<S: EvalSemantics>(
             Ok(text)
         }
         FormatType::YqJson(indent) => {
-            // #6887: yq's JSON encoder refuses a non-finite number.
-            if let Some(message) = owned.yq_non_finite_json_error(false) {
-                return Err(EvalError::new(message));
+            // #6887 / #7141: yq's JSON encoder refuses non-finite numbers and bad `!!int`/`!!float` scalars.
+            if let Some(error) = yq_json_refusal::<S>(owned) {
+                return Err(error);
             }
             Ok(super::stream::owned_value_to_yq_json_string(owned, *indent))
         }
