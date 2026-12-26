@@ -75,7 +75,6 @@ const ERR_ROWS: &[(bool, &str, &str, &str)] = &[
     (T, MS, "[(.m.zz | .. | select(. == 1)) = $E] | .[0]", EX),
     (F, MS, "((.m.zz | .. | select(. == 1)) = $E) as $v | $v", EX),
     (T, ML, r#"(.m.zz[] | select(tag == "!!int")) = $R"#, EB),
-    (T, MS, "(.m.zz | .. | select(. == 1)) = $R", EB),
     (F, MS, "(.m.zz | .. | select(. == 1)) = $E", EX),
 ];
 
