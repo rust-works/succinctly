@@ -4549,15 +4549,22 @@ fn strip_document_leading(tree: &mut CommentTree) {
 }
 
 /// Extract a mapping field's value tree, dropping the key's own `head_comment` and promoting any
-/// `value_head` onto the extracted value (#9171).
+/// `value_head`/`value_foot` onto the extracted value (#9171, #6334).
 fn field_value_tree(tree: &CommentTree, key: &str) -> CommentTree {
     let mut field = tree.field(key).clone();
     let value_head = field.meta().value_head().to_vec();
-    if !value_head.is_empty() || !field.meta().head_comment().is_empty() {
+    let value_foot = field.meta().value_foot().to_vec();
+    if !value_head.is_empty() || !value_foot.is_empty() || !field.meta().head_comment().is_empty() {
+        let foot = if value_foot.is_empty() {
+            field.meta().foot_comment().to_vec()
+        } else {
+            value_foot
+        };
         let meta = field
             .meta()
-            .with_head_foot(value_head, field.meta().foot_comment().to_vec())
-            .with_value_head(Vec::new());
+            .with_head_foot(value_head, foot)
+            .with_value_head(Vec::new())
+            .with_value_foot(Vec::new());
         *field.meta_mut() = meta;
     }
     field

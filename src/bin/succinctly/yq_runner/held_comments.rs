@@ -19,8 +19,9 @@ use super::*;
 /// ```
 ///
 /// A block sequence item writes the pending comment on its own line: a scalar or an alias at its
-/// end (and one with a comment of its own replaces it), a block collection on its dash, as the
-/// head comment of its first member (#4231). A block mapping key moves the pending comment aside,
+/// end (and one with a comment of its own replaces it), a block collection on its dash, carried
+/// in `value_head` for the YAML writer (#4231, #6334). A block mapping key moves the pending
+/// comment aside,
 /// and it waits beside the mapping's entries until a value takes it: a scalar with no comment of
 /// its own at its end, a block collection on its key's line. A key with a comment of its own
 /// (`k: # note`) replaces both. Whatever is held when the document ends is lost. The walk follows
@@ -39,8 +40,8 @@ pub(super) fn defer_held_line_comments(value: &OwnedValue, tree: &mut CommentTre
     defer_held_line_comments_at(value, tree, pretty, &mut held, 0, false);
 }
 
-/// The slots go-yaml's emitter holds a line comment (and, under `-P`, a sequence's trailing
-/// collection foot comment, #6334) in until a line takes it, for [`defer_held_line_comments`].
+/// The slots go-yaml's emitter holds a line comment (and a block sequence element's collection
+/// foot comment, #6334) in until a line takes it, for [`defer_held_line_comments`].
 #[derive(Default)]
 struct HeldComments {
     /// `emitter.LineComment`: the next line that ends writes it, and a node that brings a comment
@@ -49,8 +50,9 @@ struct HeldComments {
     /// `emitter.key_line_comment`: the pending comment a block mapping key moved aside, for the
     /// next mapping value that can take it. The next key that finds a pending comment replaces it.
     key: Option<String>,
-    /// A foot comment from the last element of a block sequence when that element is itself a
-    /// non-empty collection, carried to the next mapping entry line under `-P` (#6334).
+    /// `emitter.foot_comment`: a foot comment from a non-empty block collection element of a block
+    /// sequence (or a mapping value's own `value_foot`), carried to the next sequence item or
+    /// mapping entry line (#6334).
     foot: Option<Vec<String>>,
 }
 
@@ -211,7 +213,7 @@ fn defer_held_line_comments_at(
     pretty: bool,
     held: &mut HeldComments,
     depth: usize,
-    next_has_key: bool,
+    has_next: bool,
 ) {
     assert_value_tree_depth(depth);
     if !is_written_as_block(value, tree, pretty) {
@@ -289,7 +291,7 @@ fn defer_held_line_comments_at(
                     pretty,
                     held,
                     depth + 1,
-                    next_has_key || idx < last_idx,
+                    has_next || idx < last_idx,
                 );
                 if idx < last_idx {
                     if let Some(foot) = held.foot.take() {
@@ -297,6 +299,10 @@ fn defer_held_line_comments_at(
                             *slot.meta_mut() = slot.meta().with_value_foot(foot);
                         }
                     }
+                } else if has_next && is_block && !slot.meta().value_foot().is_empty() {
+                    let foot = slot.meta().value_foot().to_vec();
+                    *slot.meta_mut() = slot.meta().with_value_foot(Vec::new());
+                    held.foot = Some(foot);
                 }
                 if clear_key {
                     tree.clear_key_comment(key);
@@ -306,6 +312,7 @@ fn defer_held_line_comments_at(
             }
         }
         (OwnedValue::Array(items), CommentTree::Array(..)) => {
+            let last_idx = items.len().saturating_sub(1);
             for (i, child) in items.iter().enumerate() {
                 let CommentTree::Array(_, slots) = &mut *tree else {
                     break; // patchcov: coverage tolerate-line reason="unreachable: the match arm above proved the tree is an Array and nothing in the loop changes its variant"
@@ -313,34 +320,50 @@ fn defer_held_line_comments_at(
                 if i >= slots.len() {
                     // An item the tree never saw (one the write added) has nothing to move, but
                     // can still take a held comment.
-                    if held.pending.is_none() && held.key.is_none() {
+                    if held.pending.is_none() && held.key.is_none() && held.foot.is_none() {
                         continue;
                     }
                     slots.resize_with(i + 1, CommentTree::empty);
                 }
-                // A collection item opens on its dash, and the writer puts a comment there as the
-                // head comment of the item's first member (#4231).
-                if is_written_as_block(child, &slots[i], pretty) {
-                    if let Some(comment) = held.pending.take() {
-                        head_comment_first_member(&mut slots[i], child, comment);
+                let is_block = is_written_as_block(child, &slots[i], pretty);
+                let carried_foot = held.foot.take();
+                if is_block {
+                    // A collection item opens on its dash, and the writer places any held line
+                    // comment (`value_head`) and carried foot comment (`value_foot`) on/below
+                    // that dash line (#4231, #6334).
+                    let dash_comment = held.pending.take();
+                    if dash_comment.is_some() || carried_foot.is_some() {
+                        let mut meta = slots[i].meta().clone();
+                        if let Some(comment) = dash_comment {
+                            meta = meta.with_value_head(vec![comment]);
+                        }
+                        if let Some(foot) = carried_foot {
+                            meta = meta.with_value_foot(foot);
+                        }
+                        *slots[i].meta_mut() = meta;
+                    }
+                } else if let Some(foot) = carried_foot {
+                    // A scalar, alias, empty collection, or flow item writes its own foot right
+                    // after it (replacing any carried foot), or takes the carried foot if it has
+                    // none of its own.
+                    if slots[i].meta().foot_comment().is_empty() {
+                        let head = slots[i].meta().head_comment().to_vec();
+                        *slots[i].meta_mut() = slots[i].meta().with_head_foot(head, foot);
                     }
                 }
+                let has_next_after_item = i < last_idx || has_next;
                 defer_held_line_comments_at(
                     child,
                     &mut slots[i],
                     pretty,
                     held,
                     depth + 1,
-                    next_has_key && i + 1 == items.len(),
+                    has_next_after_item,
                 );
-                // #6334: under `-P`, go-yaml holds the foot of a sequence's last element when that
-                // element is a non-empty collection and prints it after the next mapping entry line.
-                if pretty
-                    && next_has_key
-                    && i + 1 == items.len()
-                    && is_written_as_block(child, &slots[i], pretty)
-                    && !slots[i].meta().foot_comment().is_empty()
-                {
+                // #6334: go-yaml holds the foot of a block-collection sequence element and writes
+                // it after the next sequence item's dash/scalar line or the next mapping entry
+                // line (replacing any inner carried foot).
+                if has_next_after_item && is_block && !slots[i].meta().foot_comment().is_empty() {
                     let head = slots[i].meta().head_comment().to_vec();
                     let foot = slots[i].meta().foot_comment().to_vec();
                     *slots[i].meta_mut() = slots[i].meta().with_head_foot(head, Vec::new());
@@ -354,42 +377,6 @@ fn defer_held_line_comments_at(
         // One slot: a comment held after a nested collection is replaced by the next one that is
         // held, the parent's (`{x: [1] # xi` / `} # ec` writes `ec`, #4377).
         held.pending = Some(comment);
-    }
-}
-
-/// Prepend `comment` to the head comment of the first member of the non-empty collection `value`
-/// (`tree` is its tree), where the writer renders the comment on a collection item's dash line.
-fn head_comment_first_member(tree: &mut CommentTree, value: &OwnedValue, comment: String) {
-    // A collection with no tree for its members (a collapsed one, #6880, or the `Leaf` a write that
-    // changed the node's kind leaves, #7230) gets an empty one for each, as in the full tree.
-    unfold_members(tree, value);
-    let first = match (tree, value) {
-        (CommentTree::Array(_, items), OwnedValue::Array(_)) => {
-            if items.is_empty() {
-                items.push(CommentTree::empty());
-            }
-            items.first_mut()
-        }
-        (CommentTree::Object(_, fields, _), OwnedValue::Object(members)) => {
-            match members.keys().next() {
-                Some(key) => {
-                    if !fields.contains_key(key) {
-                        fields.insert(key.to_owned(), CommentTree::empty());
-                    }
-                    fields.get_mut(key)
-                }
-                None => None, // patchcov: coverage tolerate-line reason="unreachable: only a non-empty collection, written in block style, is given a held comment on its dash"
-            }
-        }
-        _ => None,
-    };
-    if let Some(first) = first {
-        let mut head = vec![comment];
-        head.extend(first.meta().head_comment().iter().cloned());
-        let meta = first
-            .meta()
-            .with_head_foot(head, first.meta().foot_comment().to_vec());
-        *first.meta_mut() = meta;
     }
 }
 
