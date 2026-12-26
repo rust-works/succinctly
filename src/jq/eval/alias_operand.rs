@@ -58,9 +58,9 @@ mod write {
     use super::super::{
         arith_combine, edits_no_node, input_free_operand, literal_to_owned, push_path_components,
         unwrap_paren, unwrap_path_component, yq_empty_left_skips_right, yq_together_rhs,
-        yq_write_rhs, ArithOp, ArrayVec, BoundLink, Builtin, CompareOp, EmptyOperandOp, EvalError,
-        Expr, Literal, ObjectKey, ObjectMap, OwnedValue, YqAssignTargets, YqBindSlot, YqBindStep,
-        YqSemantics,
+        yq_write_rhs, ArithOp, ArrayVec, AssignOp, BoundLink, Builtin, CompareOp, EmptyOperandOp,
+        EvalError, Expr, Literal, ObjectKey, ObjectMap, OwnedValue, YqAssignTargets, YqBindSlot,
+        YqBindStep, YqSemantics,
     };
     use super::alias_operand_error;
     use crate::jq::eval_generic::{yq_alias_operands, AliasOperands};
@@ -424,12 +424,24 @@ mod write {
         })
     }
 
-    /// Whether `expr` holds a `+`/`-` with a non-literal right operand that can be an alias (#9511).
+    /// Whether `expr` holds a `+`/`-`/`+=`/`-=` with a non-literal right operand (#9511).
     fn may_refuse_add_sub(expr: &Expr) -> bool {
-        any_subexpr(
-            expr,
-            &mut |e| matches!(e, Expr::Arithmetic { op: ArithOp::Add | ArithOp::Sub, right, .. } if !matches!(unwrap_paren(right), Expr::Literal(_))),
-        )
+        any_subexpr(expr, &mut |e| {
+            let r = match e {
+                Expr::Arithmetic {
+                    op: ArithOp::Add | ArithOp::Sub,
+                    right,
+                    ..
+                } => right,
+                Expr::CompoundAssign {
+                    op: AssignOp::Add | AssignOp::Sub,
+                    value,
+                    ..
+                } => value,
+                _ => return false,
+            };
+            !matches!(unwrap_paren(r), Expr::Literal(_))
+        })
     }
 
     /// Whether `first` is a direct write stage whose trailing stages may refuse an alias (#9511).
@@ -447,19 +459,13 @@ mod write {
         )
     }
 
-    /// yq's refusal of an alias node in a read stage after a direct top-level write (#9511).
     #[cold]
     #[inline(never)]
-    pub(in super::super) fn refused_after_write(
-        stages: &[Expr],
-        doc: &OwnedValue,
-    ) -> Option<EvalError> {
+    pub(in super::super) fn refused_after_write(s: &[Expr], doc: &OwnedValue) -> Option<EvalError> {
         table_tells(false)
-            .then(|| eval_pipe(stages, &[], doc).err().flatten())
+            .then(|| eval_pipe(s, &[], doc).err().flatten())
             .flatten()
     }
-
-    /// Like [`refused`], for an update body (`|=`, `with`) running at `path` (#9511).
     #[cold]
     #[inline(never)]
     pub(in super::super) fn refused_at_target(
@@ -535,6 +541,16 @@ mod write {
             } => eval_arith(*op, left, right, base, doc),
             Expr::Assign { path, value } if is_single_static_path(path) => {
                 eval_expr(value, base, doc).and(Err(None))
+            }
+            Expr::CompoundAssign { op, path, value }
+                if matches!(op, AssignOp::Add | AssignOp::Sub) && is_single_static_path(path) =>
+            {
+                let op = if *op == AssignOp::Add {
+                    ArithOp::Add
+                } else {
+                    ArithOp::Sub
+                };
+                eval_arith(op, path, value, base, doc).and(Err(None))
             }
             Expr::TrackedVar(tv) => {
                 let is_alias = match tv.yq_bind_slot.as_ref().ok_or(None)? {
