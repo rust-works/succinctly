@@ -77391,8 +77391,10 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             | if child.meta_cursor.is_some() {
                 (child.placed_index, child.placed_items) = (true, true);
                 META_ALL
-            } else {
+            } else if plan.pos_tree.is_some() {
                 META_POS
+            } else {
+                0
             };
         let mk = |meta_cursor, meta| AncestorSliceMeta {
             slice_members: None,
