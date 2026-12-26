@@ -45,12 +45,18 @@ const RAISES: &[(&str, &str)] = &[
         "x",
     ),
     ("select(.z) | .b line_comment = error(\"x\") | 1", "x"),
+    ("select(.z) | .b line_comment = (\"a\" | error(\"x\"))", "x"),
+    ("[select(.z) | .b line_comment = error(\"x\")]", "x"),
+    ("select(.z) | .b line_comment = error(\"x\") + .b", "x"),
+    ("select(false) | (.b line_comment = error(\"x\"), 1)", "x"),
 ];
 
 /// `(filter, message)`: raises over the empty list under `--eval-all`, and without it answers
 /// nothing, as before #8164 (recorded in `docs/compliance/yq/limitations.md`; yq raises there too).
-const RAISES_TOGETHER: &[(&str, &str)] =
-    &[("select(.z) | .b line_comment = (\"a\" | error(\"x\"))", "x")];
+const RAISES_TOGETHER: &[(&str, &str)] = &[(
+    "select(.z) | .b line_comment = (\"a\" | length | error(\"x\"))",
+    "x",
+)];
 
 #[test]
 fn an_eval_all_metadata_write_over_an_empty_list_raises_any_error_call_8164() -> Result<()> {
@@ -234,22 +240,10 @@ fn an_in_place_metadata_write_over_an_empty_list_keeps_the_file_8164() -> Result
 }
 
 /// `(filter, stdout without --eval-all, stdout with it)`: still answered here where yq raises `x`,
-/// as before #8164 (recorded in `docs/compliance/yq/limitations.md`): a write inside a collect, a
-/// right side the empty-list rule does not build (`error("x") + .b`), and a union branch over the
-/// empty list.
-const STILL_ANSWERS: &[(&str, &str, &str)] = &[
-    (
-        "[select(.z) | .b line_comment = error(\"x\")]",
-        "[]\n[]\n",
-        "[]\n",
-    ),
-    ("select(.z) | .b line_comment = error(\"x\") + .b", "", ""),
-    (
-        "select(false) | (.b line_comment = error(\"x\"), 1)",
-        "1\n1\n",
-        "1\n",
-    ),
-];
+/// as before #8164 (recorded in `docs/compliance/yq/limitations.md`): a right side the empty-list
+/// rule does not build (`has(error("x"))`).
+const STILL_ANSWERS: &[(&str, &str, &str)] =
+    &[("select(.z) | .b line_comment = has(error(\"x\"))", "", "")];
 
 #[test]
 fn the_shapes_8164_leaves_answer_as_before_8164() -> Result<()> {
