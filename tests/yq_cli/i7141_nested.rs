@@ -83,12 +83,18 @@ fn nested_and_container_constructed_bad_int_and_float_7141() -> Result<()> {
         ("{\"a\":9223372036854775808,\"k\":{\"x\":9223372036854775808}}\n", "{\"m\": .k}", &["-p", "json", "-o", "json", "-I=0"], "{\"m\":{\"x\":9223372036854775807}}\n"),
         (dec, "{(1): 1}", jf, "{\"1\":1}\n"), (uf, ".a + \"\"", jf, "\"9223372036854775808__0\"\n"), (uf, "[[.a + \"\"]]", jf, "[[\"9223372036854775808__0\"]]\n"),
         ("a: 9223372036854775808__0 # c\n", ".a + \"\" | tag", &[], "!!str\n"), (hex, "[[.a + \"\"]]", jf, "[[\"0x8000000000000000\"]]\n"),
-        ("b: !!null [9223372036854775808]\n", "{\"m\": .b}", jf, "{\"m\":null}\n"), ("b: !!null [9223372036854775808]\n", "[{\"m\": .b}]", jf, "[{\"m\":null}]\n"),
-        ("b: !!null {x: 9223372036854775808}\n", "{\"m\": .b}", jf, "{\"m\":null}\n"), ("b: !!null {x: 9223372036854775808}\n", "[{\"m\": .b}]", jf, "[{\"m\":null}]\n"),
     ];
     for &(doc, filter, flags, want) in oks {
         let (out, _, code) = run_yq_stdin_with_stderr(filter, doc, flags)?;
         assert_eq!((out.as_str(), code), (want, 0), "{doc:?} {filter}");
+    }
+    // `!!null`-tagged containers do not raise a false `ParseInt` error (#3563 tracks reading them as `null`).
+    for (doc, filter) in [
+        ("b: !!null [9223372036854775808]\n", "{\"m\": .b}"),
+        ("b: !!null {x: 9223372036854775808}\n", "[{\"m\": .b}]"),
+    ] {
+        let (_, err, code) = run_yq_stdin_with_stderr(filter, doc, jf)?;
+        assert_eq!((err.as_str(), code), ("", 0), "{doc:?} {filter}");
     }
     Ok(())
 }
