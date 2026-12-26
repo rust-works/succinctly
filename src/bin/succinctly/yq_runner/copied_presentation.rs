@@ -179,6 +179,7 @@ pub(super) fn collect_copy_chain(expr: &Expr) -> Option<Vec<CopyStage<'_>>> {
             key_dels(inner, &mut out).then_some(out)
         }
         Expr::Identity => Some(Vec::new()),
+        Expr::Builtin(Builtin::SortKeys(Some(path))) if !holds_a_write(path) => Some(Vec::new()),
         Expr::Paren(inner) | Expr::Optional(inner) => collect_copy_chain(inner),
         Expr::Pipe(_) => {
             let mut stages = Vec::new();
