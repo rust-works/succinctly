@@ -26661,7 +26661,7 @@ mod yq_rhs_reemit {
 
     impl Positioned {
         /// Runs `f` with this positioned scope temporarily suspended (#9421).
-        pub(super) fn suspended<R>(&self, f: impl FnOnce() -> R) -> R {
+        pub(super) fn suspended<R>(f: impl FnOnce() -> R) -> R {
             #[cfg(feature = "std")]
             let _restore = {
                 struct Restore;
@@ -31916,9 +31916,9 @@ pub(crate) fn eval_each_owned_positioned(
         return eval_each_owned::<YqSemantics>(positioned, input, optional, reentry, emit);
     }
     let positioned = reroot_positioned_filter::<YqSemantics>(positioned.clone(), input, reentry);
-    let scope = yq_rhs_reemit::enter_positioned(&positioned, written);
+    let _scope = yq_rhs_reemit::enter_positioned(&positioned, written);
     eval_each_owned::<YqSemantics>(&positioned, input, optional, reentry, &mut |out| {
-        scope.suspended(|| emit(out))
+        yq_rhs_reemit::Positioned::suspended(|| emit(out))
     })
 }
 
