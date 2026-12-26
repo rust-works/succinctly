@@ -6048,4 +6048,30 @@ mod tests {
         );
         assert_eq!(tree.key_style("a"), "");
     }
+
+    #[test]
+    fn field_value_tree_promotes_value_foot_and_preserves_foot() {
+        let with_vf = CommentTree::leaf(
+            NodeMeta::empty()
+                .with_head_foot(vec!["# h".to_string()], vec!["# f".to_string()])
+                .with_value_foot(vec!["# vf".to_string()]),
+        );
+        let without_vf = CommentTree::leaf(
+            NodeMeta::empty().with_head_foot(vec!["# h".to_string()], vec!["# f".to_string()]),
+        );
+        let obj = CommentTree::object(
+            NodeMeta::empty(),
+            IndexMap::from([("a".to_string(), with_vf), ("b".to_string(), without_vf)]),
+            IndexMap::new(),
+        );
+        let extracted_a = field_value_tree(&obj, "a");
+        assert!(extracted_a.meta().head_comment().is_empty());
+        assert_eq!(extracted_a.meta().foot_comment(), &["# vf".to_string()]);
+        assert!(extracted_a.meta().value_foot().is_empty());
+
+        let extracted_b = field_value_tree(&obj, "b");
+        assert!(extracted_b.meta().head_comment().is_empty());
+        assert_eq!(extracted_b.meta().foot_comment(), &["# f".to_string()]);
+        assert!(extracted_b.meta().value_foot().is_empty());
+    }
 }
