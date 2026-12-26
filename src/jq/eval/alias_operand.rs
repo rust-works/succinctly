@@ -34,26 +34,33 @@ pub(super) use write::{read_as_yq, refused};
 #[cfg(feature = "std")]
 mod write {
     use super::super::alias_identity::{
-        is_alias_at, is_static_nav_stage, resolve_step_for_container, shows_what_yq_reads,
+        has_merge_at, is_live_alias_at, is_static_nav_stage, resolve_step_for_container,
+        shows_what_yq_reads,
     };
     use super::super::{
-        input_free_operand, literal_to_owned, push_path_components, unwrap_paren,
-        unwrap_path_component, yq_together_rhs, yq_write_rhs, ArithOp, Builtin, EvalError, Expr,
-        Literal, OwnedValue, YqAssignTargets,
+        arith_combine, input_free_operand, literal_to_owned, push_path_components, unwrap_paren,
+        unwrap_path_component, yq_empty_left_skips_right, yq_together_rhs, yq_write_rhs, ArithOp,
+        ArrayVec, Builtin, EmptyOperandOp, EvalError, Expr, Literal, ObjectKey, ObjectMap,
+        OwnedValue, YqAssignTargets, YqSemantics,
     };
     use super::alias_operand_error;
     use crate::jq::eval_generic::{yq_alias_operands, AliasOperands};
     use crate::jq::walk::{any_subexpr, map_subexprs};
     use alloc::boxed::Box;
+    use alloc::vec;
     use alloc::vec::Vec;
 
     /// Whether the alias table tells what this write's right side reads.
     ///
-    /// Only for the program's one write, the first time it runs: another may have rebound an alias
-    /// to an equal value, which the table does not tell. One in an update's body has its own input.
+    /// For top-level pipe writes (`InWrites`), the table tracks every earlier write's rebinds;
+    /// otherwise only for the program's one write (`InTheWrite`), the first time it runs.
     fn table_tells(first_write: bool) -> bool {
-        first_write
-            && yq_alias_operands() == AliasOperands::InTheWrite
+        let write_ok = match yq_alias_operands() {
+            AliasOperands::InWrites => true,
+            AliasOperands::InTheWrite => first_write,
+            _ => false,
+        };
+        write_ok
             && !yq_write_rhs::active()
             && !yq_together_rhs::from_several_documents()
             && shows_what_yq_reads()
@@ -119,7 +126,7 @@ mod write {
         let stays = |path: &Expr| {
             find_at(path, doc, &mut |at, node| {
                 let holds_none = !matches!(node, OwnedValue::Array(_) | OwnedValue::Object(_));
-                Some(holds_none && !is_alias_at(doc, at))
+                Some(holds_none && !is_live_alias_at(doc, at))
             }) == Some(true)
         };
         (targets.paths.len() == 1 || targets.paths.iter().all(stays)).then(|| Box::new(read))
@@ -132,10 +139,12 @@ mod write {
     /// `has(.b | length)` are left untouched.
     fn with_alias_reads(expr: &Expr, at: &[Expr], doc: &OwnedValue) -> Option<Expr> {
         if let Some(read) = alias_read_of(expr) {
-            let alias = find_node(doc, &mut Vec::new(), at, &mut |at, _| {
-                Some(is_alias_at(doc, at))
+            let mut alias = false;
+            walk_nodes(doc, &mut Vec::new(), at, doc, &mut |at, _| {
+                alias = is_live_alias_at(doc, at);
+                false
             });
-            return (alias == Some(true)).then(|| read.into_expr());
+            return alias.then(|| read.into_expr());
         }
         match expr {
             Expr::Pipe(stages) => stages_with_alias_reads(stages, at, doc),
@@ -147,7 +156,8 @@ mod write {
             | Expr::Arithmetic { .. }
             | Expr::Compare { .. }
             | Expr::And(..)
-            | Expr::Or(..) => {
+            | Expr::Or(..)
+            | Expr::Alternative(..) => {
                 let mut replaced = false;
                 let read = map_subexprs(expr, &mut |part| {
                     let read = with_alias_reads(part, at, doc);
@@ -201,54 +211,190 @@ mod write {
         }
         let targets = targets?;
         let doc = &targets.doc;
-        let by_the_write =
-            op.filter(|op| matches!(op, ArithOp::Add | ArithOp::Sub) && names_alias(value, doc));
-        // The same for every target, so asked once.
-        let in_the_value = match by_the_write {
-            Some(_) => None,
-            None => Some(refused_operand(value, doc)?),
+        let rhs = match eval_expr(value, &[], doc) {
+            Ok(rhs) => rhs,
+            Err(Some(e)) => {
+                // yq runs the right side once for each node written, so not at all for `.em[]`.
+                let any = targets
+                    .paths
+                    .iter()
+                    .any(|p| find_at(p, doc, &mut |_, _| Some(())).is_some());
+                return any.then_some(e);
+            }
+            Err(None) => return None,
         };
-        // yq runs the right side once for each node written, so not at all for `.empty[]`.
-        targets.paths.iter().find_map(|path| {
-            find_at(path, doc, &mut |at, node| match by_the_write {
-                Some(op) => alias_operand_error(op, node).filter(|_| !is_alias_at(doc, at)),
-                None => in_the_value.clone(),
-            })
-        })
-    }
-
-    /// The refusal of the first `+` or `-` in `expr`, in yq's order, with an alias on its right.
-    fn refused_operand(expr: &Expr, doc: &OwnedValue) -> Option<EvalError> {
-        let Expr::Arithmetic {
-            op, left, right, ..
-        } = unwrap_paren(expr)
-        else {
+        let op = op.filter(|op| matches!(op, ArithOp::Add | ArithOp::Sub))?;
+        if !rhs.iter().any(|(_, a)| *a) {
             return None;
-        };
-        refused_operand(left, doc).or_else(|| {
-            // yq skips the right operand of a left one that is not there.
-            let (left, left_is_alias) = operand(left, doc)?;
-            refused_operand(right, doc).or_else(|| {
-                let refusable = !left_is_alias && names_alias(right, doc);
-                refusable.then(|| alias_operand_error(*op, &left))?
+        }
+        targets.paths.iter().find_map(|path| {
+            find_at(path, doc, &mut |at, node| {
+                alias_operand_error(op, node).filter(|_| !is_live_alias_at(doc, at))
             })
         })
     }
 
-    /// What a literal or a static path that names something answers, and whether that is an alias.
-    fn operand(expr: &Expr, doc: &OwnedValue) -> Option<(OwnedValue, bool)> {
+    type Val = (OwnedValue, bool);
+    /// `Err(Some(e))` is yq's alias refusal; `Err(None)` bails out where the result is unknown.
+    type Out = Result<Vec<Val>, Option<EvalError>>;
+
+    fn eval_nav(expr: &Expr, base: &[Expr], doc: &OwnedValue) -> Out {
+        let mut steps = base.to_vec();
+        push_path_components(&mut steps, expr);
+        let mut out = Vec::new();
+        walk_nodes(doc, &mut Vec::new(), &steps, doc, &mut |at, node| {
+            out.push((node.clone(), is_live_alias_at(doc, at)));
+            true
+        })
+        .map(|()| out)
+        .ok_or(None)
+    }
+
+    fn eval_expr(expr: &Expr, base: &[Expr], doc: &OwnedValue) -> Out {
         match unwrap_paren(expr) {
-            Expr::Literal(literal) => Some((literal_to_owned(literal), false)),
-            path if is_static_nav_stage(path) => find_at(path, doc, &mut |at, node| {
-                Some((node.clone(), is_alias_at(doc, at)))
-            }),
-            _ => None,
+            Expr::Literal(lit) => Ok(vec![(literal_to_owned(lit), false)]),
+            e @ (Expr::Identity | Expr::Field(_) | Expr::Index { .. } | Expr::Iterate) => {
+                eval_nav(e, base, doc)
+            }
+            Expr::Comma(parts) => {
+                let mut out = Vec::new();
+                for part in parts {
+                    out.extend(eval_expr(part, base, doc)?);
+                }
+                Ok(out)
+            }
+            Expr::Array(inner) => {
+                eval_expr(inner, base, doc)?;
+                Ok(vec![(OwnedValue::Array(ArrayVec::new()), false)])
+            }
+            Expr::Object(entries) => {
+                let mut any = entries.is_empty();
+                for entry in entries {
+                    if let ObjectKey::Expr(k) = &entry.key {
+                        if eval_expr(k, base, doc)?.is_empty() {
+                            continue;
+                        }
+                    }
+                    any |= !eval_expr(&entry.value, base, doc)?.is_empty();
+                }
+                Ok(if any {
+                    vec![(OwnedValue::Object(ObjectMap::new()), false)]
+                } else {
+                    Vec::new()
+                })
+            }
+            Expr::Pipe(stages) => eval_pipe(stages, base, doc),
+            Expr::Alternative(l, r) => eval_alt(l, r, base, doc),
+            Expr::Arithmetic {
+                op, left, right, ..
+            } => eval_arith(*op, left, right, base, doc),
+            _ => Err(None),
         }
     }
 
-    fn names_alias(expr: &Expr, doc: &OwnedValue) -> bool {
-        is_static_nav_stage(expr)
-            && find_at(expr, doc, &mut |at, _| Some(is_alias_at(doc, at))) == Some(true)
+    fn eval_alt(left: &Expr, right: &Expr, base: &[Expr], doc: &OwnedValue) -> Out {
+        let left_items = eval_expr(left, base, doc)?;
+        if left_items.is_empty() {
+            return eval_expr(right, base, doc);
+        }
+        let mut out = Vec::new();
+        for (val, is_alias) in left_items {
+            let alt = if is_alias || val.is_truthy() {
+                Vec::new()
+            } else {
+                eval_expr(right, base, doc)?
+            };
+            if alt.is_empty() {
+                out.push((val, is_alias));
+            } else {
+                out.extend(alt);
+            }
+        }
+        Ok(out)
+    }
+
+    fn eval_pipe(stages: &[Expr], base: &[Expr], doc: &OwnedValue) -> Out {
+        let mut steps = base.to_vec();
+        let mut rest: Vec<&Expr> = stages.iter().rev().collect();
+        while let Some(stage) = rest.pop() {
+            match unwrap_paren(stage) {
+                Expr::Pipe(inner) => rest.extend(inner.iter().rev()),
+                s @ (Expr::Identity | Expr::Field(_) | Expr::Index { .. } | Expr::Iterate) => {
+                    push_path_components(&mut steps, s);
+                }
+                stage => {
+                    let (mut out, mut err) = (Vec::new(), None);
+                    let mut run = |at: &[Expr], _: &OwnedValue| match eval_expr(stage, at, doc) {
+                        Ok(items) => {
+                            out.extend(items);
+                            true
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            false
+                        }
+                    };
+                    let ok = walk_nodes(doc, &mut Vec::new(), &steps, doc, &mut run);
+                    return err.map_or_else(
+                        || (ok.is_some() && rest.is_empty()).then_some(out).ok_or(None),
+                        Err,
+                    );
+                }
+            }
+        }
+        eval_nav(&Expr::Identity, &steps, doc)
+    }
+
+    fn eval_arith(op: ArithOp, left: &Expr, right: &Expr, base: &[Expr], doc: &OwnedValue) -> Out {
+        let left_items = eval_expr(left, base, doc)?;
+        if left_items.is_empty() {
+            return if yq_empty_left_skips_right(EmptyOperandOp::Arith(op)) {
+                Ok(Vec::new())
+            } else {
+                eval_expr(right, base, doc)
+            };
+        }
+        let right_items = eval_expr(right, base, doc)?;
+        let mut out = Vec::new();
+        for (lv, l_alias) in left_items {
+            if right_items.is_empty() {
+                if matches!(op, ArithOp::Add) {
+                    out.push((lv, l_alias));
+                }
+                continue;
+            }
+            for (rv, r_alias) in &right_items {
+                out.push(combine_pair(op, &lv, l_alias, rv.clone(), *r_alias)?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn combine_pair(
+        op: ArithOp,
+        lv: &OwnedValue,
+        l_alias: bool,
+        rv: OwnedValue,
+        r_alias: bool,
+    ) -> Result<Val, Option<EvalError>> {
+        match op {
+            ArithOp::Add | ArithOp::Sub if l_alias => return Ok((lv.clone(), true)),
+            ArithOp::Add | ArithOp::Sub if lv.is_null() => return Ok((rv, r_alias)),
+            ArithOp::Add | ArithOp::Sub if r_alias => {
+                return match alias_operand_error(op, lv) {
+                    Some(e) => Err(Some(e)),
+                    None => Ok((OwnedValue::Array(ArrayVec::new()), false)),
+                };
+            }
+            ArithOp::Mul(_) if l_alias && rv.is_null() => return Ok((lv.clone(), true)),
+            ArithOp::Mul(_) | ArithOp::Div | ArithOp::Mod if l_alias || r_alias => {
+                return Err(None);
+            }
+            _ => {}
+        }
+        arith_combine::<YqSemantics>(op, lv.clone(), rv)
+            .map(|v| (v, false))
+            .map_err(|_| None)
     }
 
     /// `visit`'s first answer over the nodes the fixed steps and `[]` of `path` name in `doc`, each
@@ -261,33 +407,39 @@ mod write {
     ) -> Option<R> {
         let mut steps = Vec::new();
         push_path_components(&mut steps, path);
-        find_node(doc, &mut Vec::new(), &steps, visit)
+        let mut found = None;
+        walk_nodes(doc, &mut Vec::new(), &steps, doc, &mut |at, node| {
+            found = visit(at, node);
+            found.is_none()
+        });
+        found
     }
 
-    fn find_node<R>(
+    fn walk_nodes(
         node: &OwnedValue,
         at: &mut Vec<Expr>,
         steps: &[Expr],
-        visit: &mut dyn FnMut(&[Expr], &OwnedValue) -> Option<R>,
-    ) -> Option<R> {
+        doc: &OwnedValue,
+        visit: &mut dyn FnMut(&[Expr], &OwnedValue) -> bool,
+    ) -> Option<()> {
         let Some((step, rest)) = steps.split_first() else {
-            return visit(at, node);
+            return visit(at, node).then_some(());
         };
-        let mut enter = |step: Expr, child: &OwnedValue| {
-            at.push(step);
-            let found = find_node(child, at, rest, visit);
-            at.pop();
-            found
-        };
-        if matches!(node, OwnedValue::Object(map) if map.has_shadows()) {
+        if matches!(node, OwnedValue::Object(map) if map.has_shadows() || has_merge_at(doc, at)) {
             return None;
         }
+        let mut enter = |step: Expr, child: &OwnedValue| {
+            at.push(step);
+            let ok = walk_nodes(child, at, rest, doc, visit);
+            at.pop();
+            ok
+        };
         if matches!(unwrap_path_component(step).0, Expr::Iterate) {
             return match node {
                 OwnedValue::Object(map) => map
                     .iter()
-                    .find_map(|(key, child)| enter(Expr::Field(key.into()), child)),
-                OwnedValue::Array(items) => items.iter().enumerate().find_map(|(i, child)| {
+                    .try_for_each(|(key, child)| enter(Expr::Field(key.into()), child)),
+                OwnedValue::Array(items) => items.iter().enumerate().try_for_each(|(i, child)| {
                     let idx = i64::try_from(i).ok()?;
                     enter(Expr::Index { idx, key: None }, child)
                 }),
@@ -296,8 +448,13 @@ mod write {
         }
         match (resolve_step_for_container(step, Some(node), true)?, node) {
             (OwnedValue::String(key), OwnedValue::Object(map)) => {
-                let child = map.get(key.as_str())?;
-                enter(Expr::Field(key.as_str().into()), child)
+                if key.contains(['*', '?']) {
+                    None
+                } else if let Some(child) = map.get(key.as_str()) {
+                    enter(Expr::Field(key.as_str().into()), child)
+                } else {
+                    Some(())
+                }
             }
             (OwnedValue::Int(idx), OwnedValue::Array(items)) => {
                 let child = items.get(usize::try_from(idx).ok()?)?;

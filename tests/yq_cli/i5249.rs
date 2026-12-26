@@ -861,8 +861,9 @@ fn test_compound_assign_as_a_pipe_stage_5249() -> Result<()> {
         ),
         (SCALAR, ".b = 9 | .c += .b", "a: &x 1\nb: 9\nc: 9\n"),
         (SCALAR, ".c = null | .c += .b", "a: &x 1\nb: *x\nc: *x\n"),
-        // Target set to non-null `0` before `+=`: arithmetic `0 + 1`, must not keep `*x`.
-        (SCALAR, ".c = 0 | .c += .b", "a: &x 1\nb: *x\nc: 1\n"),
+        // Target set to non-null `0` before `+=`: arithmetic `0 + 1` on the anchor `.a` must not
+        // keep `&x` (on the alias `.b`, yq v4.53.3 refuses `+=` onto a non-null int, #9511).
+        (SCALAR, ".c = 0 | .c += .a", "a: &x 1\nb: *x\nc: 1\n"),
         (
             SCALAR,
             ".c = [0] | .c += .b",
