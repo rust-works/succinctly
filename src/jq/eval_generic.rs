@@ -138,6 +138,7 @@ use super::tail_call::{
     answers_once, bind_next, body_is_reusable, pipe_settles_before_last, stage_settles, tail_def,
     tail_reachable, Tail, TailRounds,
 };
+use super::value::EntrySource;
 use super::value::FieldMap;
 use super::value::{
     jq_literal_int_to_f64, owned_value_eq, subarray_indices, CollectionKey, KeyNote, KeyNotes,
@@ -9002,8 +9003,7 @@ pub(crate) fn concat_with_elem_sources(
 ///
 /// With `multiplied` it is the source of `a * b`, whose entries are the same ones. There an entry
 /// that holds a mapping on both sides is a merge of the two and no node's copy (its own entries keep
-/// their handles), and a mapping `b` puts in the first place names no node: yq writes it as a
-/// block, and the printer would keep a flow mapping there.
+/// their handles), and a mapping `b` brings in prints as a block (`EntrySource::unflow`).
 ///
 /// `None`, and the sum prints as it did, where the entries would not line up (a repeated key), for a
 /// copied merge key, and for a small mapping added to a large one: a fold that adds an entry at a
@@ -9026,38 +9026,59 @@ pub(crate) fn added_entry_sources(
         Some(refs) => refs.to_vec(),
         None => alloc::vec![None; a.len()],
     };
+    let mut meta = match a.source().and_then(|src| src.entry_meta(a.len())) {
+        Some(meta) => meta.to_vec(),
+        None => (0..a.len())
+            .map(|at| EntrySource::new(None, at > 0))
+            .collect(),
+    };
     let added = b.source().and_then(|src| src.elem_refs(b.len()));
+    let added_meta = b.source().and_then(|src| src.entry_meta(b.len()));
     for (from, (key, value)) in b.iter().enumerate() {
         let src = added.and_then(|added| added[from]);
+        let b_entry = added_meta.map_or_else(|| EntrySource::new(None, from > 0), |m| m[from]);
         let at = a.get_index_of(key);
-        if multiplied && matches!(value, OwnedValue::Object(_)) {
-            let first = at.unwrap_or(refs.len()) == 0;
+        let (src, unflow) = if multiplied && matches!(value, OwnedValue::Object(_)) {
             let merged = matches!(a.get(key), Some(OwnedValue::Object(_)));
-            let src = src.filter(|_| !first && !merged);
-            match at {
-                Some(at) => refs[at] = src,
-                None => refs.push(src),
-            }
-            continue;
-        }
+            (src.filter(|_| !merged), !merged)
+        } else {
+            (src, b_entry.unflow)
+        };
         match at {
-            // yq prints a flow mapping as a block, without its comment, once it was built into an
-            // entry after the first. The printer goes by the entry's position in the sum, so a
-            // container that moves to the front names no node.
-            Some(0)
-                if !multiplied
-                    && from > 0
-                    && matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_)) =>
-            {
-                refs[0] = None;
+            Some(at) => {
+                refs[at] = src;
+                meta[at].unflow = unflow;
+                if multiplied {
+                    if meta[at].mul_overwritten || b_entry.mul_overwritten {
+                        meta[at].key = None;
+                        meta[at].key_right = None;
+                    } else if meta[at].key.is_some() {
+                        meta[at].key_right = b_entry.key;
+                        meta[at].mul_overwritten = true;
+                    } else {
+                        meta[at].key = b_entry.key;
+                    }
+                }
             }
-            Some(at) => refs[at] = src,
-            None => refs.push(src),
+            None => {
+                refs.push(src);
+                meta.push(EntrySource { unflow, ..b_entry });
+            }
         }
     }
-    refs.iter()
-        .any(Option::is_some)
-        .then(|| Rc::new(NodeSource::origin(0, 0).with_elems(refs.into())))
+    let has_refs = refs.iter().any(Option::is_some);
+    let has_keys = meta.iter().any(|entry| entry.key.is_some());
+    if !has_refs && !has_keys {
+        return None;
+    }
+    let mut node_src = NodeSource::origin(0, 0);
+    if has_refs {
+        node_src = node_src.with_elems(refs.into());
+    }
+    if has_keys || meta.iter().enumerate().any(|(at, e)| e.unflow != (at > 0)) {
+        node_src = node_src.with_entry_meta(meta.into());
+    }
+    Some(Rc::new(node_src))
 }
 
 /// The handles of an object construction's entries so far, one for each pair of its accumulator
@@ -47217,13 +47238,17 @@ fn fanout_operand_into_owned<V: DocumentValue, S: EvalSemantics>(
     rules: &BinaryFanoutRules,
     item: GenericItem<V>,
 ) -> Result<OwnedValue, Control> {
-    if S::TAG == EvalTag::Yq
-        && rules.keeps_left_node
-        && matches!(rules.empty, Some(EmptyOperandOp::Arith(ArithOp::Add)))
-    {
-        if let GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) = &item {
-            if let Some(res) = stamped_add_array_cursor::<V>(*c) {
-                return res;
+    if S::TAG == EvalTag::Yq && rules.keeps_left_node {
+        let add = matches!(rules.empty, Some(EmptyOperandOp::Arith(ArithOp::Add)));
+        let mul = matches!(
+            rules.empty,
+            Some(EmptyOperandOp::Arith(ArithOp::Mul(f))) if f == super::expr::MergeFlags::default()
+        );
+        if add || mul {
+            if let GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) = &item {
+                if let Some(res) = stamped_add_array_cursor::<V>(*c, add, mul) {
+                    return res;
+                }
             }
         }
     }
@@ -47238,6 +47263,8 @@ fn fanout_operand_into_owned<V: DocumentValue, S: EvalSemantics>(
 #[inline(never)]
 fn stamped_add_array_cursor<V: DocumentValue>(
     cursor: V::Cursor,
+    add: bool,
+    mul: bool,
 ) -> Option<Result<OwnedValue, Control>> {
     if cursor.kind().is_none() || cursor.is_alias() {
         return None;
@@ -47246,12 +47273,90 @@ fn stamped_add_array_cursor<V: DocumentValue>(
     if yq_null_tagged_container::<YqSemantics, V>(&val, Some(&cursor)) {
         return None;
     }
-    let elements = val.as_array()?;
-    elements.uncons_cursor()?;
+    if add {
+        if let Some(elements) = val.as_array() {
+            elements.uncons_cursor()?;
+            return Some(
+                stamped_document_slice::<YqSemantics, V>(&elements, None, None, true)
+                    .map_err(Control::Error),
+            );
+        }
+    }
+    let fields = val.as_object()?;
     Some(
-        stamped_document_slice::<YqSemantics, V>(&elements, None, None, true)
+        to_owned_cursor::<YqSemantics, _>(&cursor)
+            .map(|mut owned| {
+                if let OwnedValue::Object(map) = &mut owned {
+                    attach_mapping_cursor_sources::<V>(map, &cursor, fields, mul, 0);
+                }
+                owned
+            })
             .map_err(Control::Error),
     )
+}
+
+#[cold]
+#[inline(never)]
+fn attach_mapping_cursor_sources<V: DocumentValue>(
+    map: &mut ObjectMapOf<OwnedValue>,
+    cursor: &V::Cursor,
+    mut fields: V::Fields,
+    recursive: bool,
+    depth: usize,
+) {
+    if depth >= super::value::MAX_VALUE_TREE_DEPTH
+        || map.is_empty()
+        || map.len() > 1024
+        || map.has_shadows()
+        || map.has_copied_merge()
+        || plain_document(map.len(), Some(cursor))
+        || !cursor.may_hold_presentation()
+    {
+        return;
+    }
+    let len = map.len();
+    let (mut val_refs, mut entry_meta, mut nested) =
+        (vec_with_capacity(len), vec_with_capacity(len), Vec::new());
+    while let Some((kc, vc, rest)) = fields.uncons_cursors() {
+        if kc.is_container() || kc.is_alias() || kc.is_plain_merge_scalar() {
+            return;
+        }
+        let has_key = !kc.style().is_empty()
+            || joined_line_comments_raw(&kc).is_some()
+            || kc.explicit_tag_of_non_alias().is_some()
+            || kc.anchor().is_some()
+            || (kc.document_has_standalone_comments()
+                && (!kc.head_comment_raw().is_empty() || !kc.foot_comment_raw().is_empty()));
+        let key_src = has_key.then(|| stamp_cursor_known_present(&kc)).flatten();
+        if recursive && !vc.is_alias() {
+            let val = vc.value();
+            if !yq_null_tagged_container::<YqSemantics, V>(&val, Some(&vc))
+                && val.as_object().is_some()
+            {
+                nested.push((val_refs.len(), vc));
+            }
+        }
+        val_refs.push(stamp_cursor(&vc));
+        entry_meta.push(EntrySource::new(key_src, false));
+        fields = rest;
+    }
+    let has_vals = val_refs.iter().any(Option::is_some);
+    let has_keys = entry_meta.iter().any(|entry| entry.key.is_some());
+    if val_refs.len() != len || (!has_vals && !has_keys) {
+        return;
+    }
+    for (at, child) in nested {
+        if let (Some((_, OwnedValue::Object(m))), Some(f)) =
+            (map.get_index_mut(at), child.value().as_object())
+        {
+            attach_mapping_cursor_sources::<V>(m, &child, f, true, depth + 1);
+        }
+    }
+    let mut src = NodeSource::origin(0, 0).with_entry_meta(entry_meta.into());
+    if has_vals {
+        src = src.with_elems(val_refs.into());
+    }
+    map.set_source(Rc::new(src));
 }
 
 /// The left operand's scalar node for [`fanout_result`], as [`EvalSemantics::KeptNode`] keeps

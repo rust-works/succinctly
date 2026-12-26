@@ -9268,12 +9268,11 @@ The other formats yq lists (`hcl`; `-p hcl` is a recorded refusal under ADR-0018
 Six rows differ from yq v4.53.3, each pinned out of `tests/yq_cli/i6850.rs`:
 
 - `@props` and `to_props` write the comments of the nodes a copied or constructed value was made from (`{"z": .a} | @props`, `[.a] | to_props`), as yq does, except as follows (#6933).
-  An object `+` of two mappings the filter builds writes them too (`{"z": .a} + {"y": .b} | @props`), and so does the YAML of such a sum on the routes that print a built value (`{"z": .a} as $v | $v + {"y": .b}`).
-  In both, the entries that come from a mapping read whole from the document (`.m + {"y": .b}`) get none, nor does any entry of a sum with a repeated key or a copied `<<`, or of a small mapping added to one of more than 1,024 entries.
-  A sequence or mapping that overwrites the first entry of the left operand from a later entry of the right one (`{"x": .a} + {"y": .b, "x": .m}`) gets none either, and in the YAML a flow mapping after the first entry prints as a block.
-  An object `*` without a flag writes them as the sum does (`{"z": .a} * {"y": .b} | @props`, `{"z": .a} as $v | $v * {"y": .b}`), with the same exceptions but the last: a sequence that overwrites the first entry keeps its comments.
+  An object `+` of constructed or document-read mappings writes them too (`{"z": .a} + {"y": .b} | @props`, `.m + {"y": .b} | @props`), and so does the YAML of such a sum on the routes that print a built value (`.m as $v | $v + {"y": .b}`).
+  A sum with a repeated key, an aliased mapping operand, an alias or complex key, or a copied `<<` still gets none, nor does a document mapping of more than 1,024 entries or a small mapping added to one of more than 1,024 entries, and on built-value YAML routes a flow mapping operand prints as a block.
+  An object `*` without a flag writes them as the sum does (`{"z": .a} * {"y": .b} | @props`, `.m * {"y": .b} | @props`, `.m as $v | $v * {"y": .b}`), with the same exceptions, and a key overwritten across three or more `*` operands drops its key presentation.
   Where both sides hold a scalar, yq's `*` keeps the left one's comment if the right one has none, and its quoting and custom tag (`{"x": .a} * {"x": 5}` over `a: 1 # c` is `x: 5 # c`): here the entry has the right one's presentation alone.
-  A mapping that `*` takes from its right operand into the first entry (`{} * {"x": .m}`, `{"x": .a} * {"x": .m}`) gets none, nor do the entries a merge of two mappings takes from one read whole from the document (`{"x": .m} * {"x": {"k": .a}}`).
+  The entries a nested merge takes from a document mapping wrapped inside a construction (`{"x": .m} * {"x": {"k": .a}}`) still get none.
   A `*` with a merge flag (`*+`, `*?`, `*n`, `*d`, `*c`) writes none, where yq keeps them.
   Some head comments of a sequence item are missing, as is the blank line yq keeps where one stands under a head comment, and a TOML file's head comments may differ.
   Comments of the value's own root, such as a document's head comment on a copied document (`{"z": .} | .z | @props`), are not written where yq does write them.
