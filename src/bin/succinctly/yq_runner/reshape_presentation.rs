@@ -6,9 +6,9 @@
 
 use super::{
     collect_write_targets, copied_scalar_presentation, copied_tag, copy_takes_style, core_tag_of,
-    go_yaml_resolved_tag, is_closed_literal, is_custom_tag, reconcile_presentation, record_wearer,
-    CommentTree, Expr, IndexMap, KeyCounts, NodeMeta, NumberRepr, ObjectMap, OwnedValue,
-    ResultWithComments,
+    go_yaml_resolved_tag, is_closed_literal, is_custom_tag, is_quoted_string_style,
+    reconcile_presentation, record_wearer, resolve_plain_yq, CommentTree, Expr, IndexMap,
+    KeyCounts, NodeMeta, NumberRepr, ObjectMap, OwnedValue, ResolvedScalar, ResultWithComments,
 };
 use indexmap::IndexSet;
 use std::borrow::Cow;
@@ -306,21 +306,52 @@ fn reorder_or_dedup_key_seq(expr: &Expr, input: &ResultWithComments) -> Option<R
 }
 
 /// [`reorder_or_dedup_key_seq`] over a list of scalars read through `keys` or `to_entries`: the
-/// listed keys, `map(.value)`, or one entry's own list (#5450). Declines where two items share a text: the replay lists a number key as its text, so
-/// `"1"` and `1` could not be told apart once sorted, and one could take the other's node.
+/// listed keys, `map(.value)`, or one entry's own list (#5450). Declines where two items share a
+/// text and could carry distinct YAML types or spellings (e.g. `"1"` beside `1` from `keys`, or
+/// an alias / spelled scalar), so one item can never take another's node.
 #[cold]
 #[inline(never)]
 fn reorder_listed_keys(expr: &Expr, input: &ResultWithComments) -> Option<ResultWithComments> {
-    let (OwnedValue::Array(items), _) = input else {
+    let (OwnedValue::Array(items), tree) = input else {
         return None;
     };
     if !key_listing_seq_op(expr) {
         return None;
     }
-    let mut seen = IndexSet::new();
-    items
+    let texts: Vec<Cow<'_, str>> = items.iter().map(listed_key_text).collect::<Option<_>>()?;
+    let mut counts: IndexMap<&str, usize> = IndexMap::new();
+    for text in &texts {
+        *counts.entry(text.as_ref()).or_insert(0) += 1;
+    }
+    let safe_duplicates = items
         .iter()
-        .all(|item| listed_key_text(item).is_some_and(|text| seen.insert(text)))
+        .zip(&texts)
+        .enumerate()
+        .all(|(i, (item, text))| {
+            if counts.get(text.as_ref()).is_none_or(|&n| n <= 1) {
+                return true;
+            }
+            let node = tree.at_index(i);
+            let meta = node.meta();
+            if meta.spelling().is_some() || node.alias_name().is_some() {
+                return false;
+            }
+            match item {
+                OwnedValue::String(s) => {
+                    let tag_ok = match meta.tag() {
+                        None | Some("!!str") => true,
+                        Some(tag) => is_custom_tag(tag),
+                    };
+                    tag_ok
+                        && (is_quoted_string_style(meta.style)
+                            || matches!(meta.style, "literal" | "folded")
+                            || meta.tag() == Some("!!str")
+                            || matches!(resolve_plain_yq(s), ResolvedScalar::Str))
+                }
+                _ => meta.tag().is_none(),
+            }
+        });
+    safe_duplicates
         .then(|| reorder_or_dedup_key_seq(expr, input))
         .flatten()
 }
@@ -4508,7 +4539,10 @@ fn renamed_tree(
                     // string, so that it is quoted if it reads as another type.
                     let style = if !named_by_a_string(after, new_key) {
                         ""
-                    } else if tree.key_meta(old_key).is_some_and(KeyMeta::is_quoted) {
+                    } else if tree
+                        .key_meta(old_key)
+                        .is_some_and(|meta| meta.is_quoted() || meta.is_block())
+                    {
                         tree.key_style(old_key)
                     } else {
                         KEY_STYLE_STRING
@@ -5239,7 +5273,11 @@ fn copied_key<'a>(
     let type_of = |tree: &'a CommentTree, note: Option<&KeyNote>| -> &'a str {
         match tree.key_tag(key) {
             Some(tag) if !is_custom_tag(tag) => tag,
-            None if matches!(style_of(tree, note), "single" | "double" | KEY_STYLE_STRING) => {
+            None if matches!(
+                style_of(tree, note),
+                "single" | "double" | "literal" | "folded" | KEY_STYLE_STRING
+            ) =>
+            {
                 "!!str"
             }
             _ => go_yaml_resolved_tag(key),

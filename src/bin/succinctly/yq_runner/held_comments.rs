@@ -485,8 +485,8 @@ fn strip_presentation_style_at_depth(
     // A `-p props` string already carries the marker (#7031), and keeps it: yq's props transcode
     // prints a YAML 1.1 bool spelling plain, so no marked string is one.
     let kept_quote = |text: &str, style: &'static str| match style {
-        "single" | "double" if is_yaml_11_bool_word(text) => style,
-        s if is_quoted_string_style(s) => VALUE_STYLE_STRING,
+        "single" | "double" | "literal" | "folded" if is_yaml_11_bool_word(text) => style,
+        s if is_quoted_string_style(s) || matches!(s, "literal" | "folded") => VALUE_STYLE_STRING,
         _ => "",
     };
     match tree {
@@ -613,7 +613,8 @@ fn strip_presentation_style_at_depth(
                         // `!!str yes: v` keeps its tag the same way (#4088). Under any other tag
                         // the quotes go (#9279).
                         let kept = (key_meta.is_str_tagged()
-                            || (key_meta.is_quoted() && !key_meta.is_tagged()))
+                            || ((key_meta.is_quoted() || key_meta.is_block())
+                                && !key_meta.is_tagged()))
                             && is_yaml_11_bool_word(k);
                         (
                             k.clone(),

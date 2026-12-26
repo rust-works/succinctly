@@ -40,8 +40,8 @@ use super::value::{
     infinite_float_preview_text, jq_bare_float_display, NumberRepr, OwnedValue,
 };
 use crate::yaml::encode_style::{
-    go_yaml_multiline_scalar, go_yaml_unicode_separator_scalar, write_go_yaml_double_quoted,
-    write_go_yaml_single_quoted, write_go_yaml_string,
+    go_yaml_block_scalar, go_yaml_multiline_scalar, go_yaml_unicode_separator_scalar,
+    write_go_yaml_double_quoted, write_go_yaml_single_quoted, write_go_yaml_string,
 };
 use crate::yaml::{format_float_with_fraction, format_float_yq_yaml, format_float_yq_yaml_nested};
 
@@ -1487,6 +1487,30 @@ fn stream_yaml_key_value<W: core::fmt::Write>(
     }
 }
 
+/// Write a block-scalar key (`literal` or `folded`) for [`stream_yaml_key_node`] (#5450),
+/// placing any first line comment on the block header so it does not become scalar content.
+#[cold]
+#[inline(never)]
+fn write_yaml_key_block_scalar(
+    out: &mut dyn core::fmt::Write,
+    text: &str,
+    folded: bool,
+    indent: Option<&str>,
+    first_comment: Option<&str>,
+    wrote_comment: &mut bool,
+) -> core::fmt::Result {
+    let Some(block) =
+        indent.and_then(|ind| go_yaml_block_scalar(text, folded, ind, ind.chars().count()))
+    else {
+        return write_go_yaml_double_quoted(out, text);
+    };
+    if let Some((first, (header, body))) = first_comment.zip(block.split_once('\n')) {
+        *wrote_comment = true;
+        return write!(out, "{header} {first}\n{body}");
+    }
+    out.write_str(&block)
+}
+
 /// [`stream_yaml_key_value`] for a key read straight from its node, which a `keys` result
 /// writes as that node (#5469): an alias key is `*name`, and any other key takes its own
 /// `&anchor` and explicit tag first (`&k !!str key`), with yq's `!!merge` on a plain `<<`. A
@@ -1497,6 +1521,7 @@ fn stream_yaml_key_node<W: core::fmt::Write, C: DocumentCursor>(
     key: &OwnedValue,
     cursor: &C,
     block_indent: Option<(&str, usize)>,
+    wrote_comments: Option<&mut bool>,
 ) -> core::fmt::Result {
     if let Some(name) = cursor.alias() {
         out.write_char('*')?;
@@ -1552,13 +1577,30 @@ fn stream_yaml_key_node<W: core::fmt::Write, C: DocumentCursor>(
         }
         out.write_char(' ')?;
     }
-    // #4913: a string that holds U+2028 or U+2029 is a line break to yq's emitter, which writes
-    // it as a multi-line single-quoted scalar, the break followed by the indent of the list item
-    // (`- 'x<LS>  y'`). A flow list has no such indent to give and is left as it was.
-    if let (Some((indent, step)), OwnedValue::String(text)) = (block_indent, key) {
-        if matches!(style, "" | "single") {
-            if let Some(scalar) = go_yaml_unicode_separator_scalar(text, indent, step) {
-                return out.write_str(&scalar);
+    if let OwnedValue::String(text) = key {
+        if matches!(style, "literal" | "folded") {
+            let mut flag = false;
+            let first_comment = cursor
+                .document_has_comments()
+                .then(|| cursor.line_comment_raw())
+                .flatten();
+            return write_yaml_key_block_scalar(
+                out,
+                text,
+                style == "folded",
+                block_indent.map(|(i, _)| i),
+                first_comment.as_deref(),
+                wrote_comments.unwrap_or(&mut flag),
+            );
+        }
+        // #4913: a string that holds U+2028 or U+2029 is a line break to yq's emitter, which writes
+        // it as a multi-line single-quoted scalar, the break followed by the indent of the list item
+        // (`- 'x<LS>  y'`). A flow list has no such indent to give and is left as it was.
+        if let Some((indent, step)) = block_indent {
+            if matches!(style, "" | "single") {
+                if let Some(scalar) = go_yaml_unicode_separator_scalar(text, indent, step) {
+                    return out.write_str(&scalar);
+                }
             }
         }
     }
@@ -1590,8 +1632,14 @@ fn write_yaml_key_head_comments<C: DocumentCursor>(
 fn write_yaml_key_trailing_comments<C: DocumentCursor>(
     out: &mut dyn core::fmt::Write,
     cursor: &C,
+    skip_first_line_comment: bool,
 ) -> Result<bool, core::fmt::Error> {
-    for (idx, comment) in cursor.line_comments_raw().into_iter().enumerate() {
+    for (idx, comment) in cursor
+        .line_comments_raw()
+        .into_iter()
+        .enumerate()
+        .skip(usize::from(skip_first_line_comment))
+    {
         out.write_char(if idx == 0 { ' ' } else { '\n' })?;
         out.write_str(&comment)?;
     }
@@ -1655,7 +1703,7 @@ pub fn stream_lazy_keys_yaml<W: core::fmt::Write, F: DocumentFields>(
             if i > 0 {
                 out.write_str(", ")?;
             }
-            stream_yaml_key_node(out, &key, &cursor, None)?;
+            stream_yaml_key_node(out, &key, &cursor, None, None)?;
         }
         // #1956: `ended_unpaired()` alone missed a malformed `,`/`:` delimiter
         // -- `is_malformed()` checks both #1194 faults this walk can find.
@@ -1690,9 +1738,16 @@ pub fn stream_lazy_keys_yaml<W: core::fmt::Write, F: DocumentFields>(
             }
             out.write_str("- ")?;
             // The continuation of an item's scalar sits two columns in, whatever `-I` says.
-            stream_yaml_key_node(out, &key, &cursor, Some(("  ", indent.width)))?;
+            let mut comments_written = false;
+            stream_yaml_key_node(
+                out,
+                &key,
+                &cursor,
+                Some(("  ", indent.width)),
+                has_comments.then_some(&mut comments_written),
+            )?;
             prev_had_foot = if has_comments {
-                write_yaml_key_trailing_comments(out, &cursor)?
+                write_yaml_key_trailing_comments(out, &cursor, comments_written)?
             } else {
                 false
             };
