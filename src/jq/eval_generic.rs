@@ -84975,6 +84975,36 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                     || expr_reads_any_node_metadata(stage)
                     || (id.has_yq_exact_node() && expr_reads_any_yq_node_getter(stage))
             };
+            // #8199: read-only absent-key skip and empty-iteration prefix creation.
+            if S::TAG == EvalTag::Yq {
+                let write = match strip_parens(stage) {
+                    Expr::Assign { path, value }
+                    | Expr::CompoundAssign { path, value, .. }
+                    | Expr::AlternativeAssign { path, value } => Some((&**path, Some(&**value))),
+                    Expr::Update { path, .. } => Some((&**path, None)),
+                    _ => None,
+                };
+                if let Some((write_path, rhs)) = write {
+                    if yq_read_only_context::active()
+                        && super::eval::yq_readonly_empty_lhs(write_path, &value)
+                    {
+                        return eval_owned_identity_stages::<S, V>(rest, value, id, optional, tail);
+                    }
+                    if let Some(created) = super::eval::yq_empty_iter_prefix_create_in_scope(
+                        write_path,
+                        rhs.is_none_or(super::eval::yq_descent_rhs_unread),
+                        &value,
+                    ) {
+                        return eval_owned_identity_stages::<S, V>(
+                            rest,
+                            Cow::Owned(created),
+                            id.rebuilt(),
+                            optional,
+                            tail,
+                        );
+                    }
+                }
+            }
             let stage = if S::TAG == EvalTag::Yq && stage_needs_ext {
                 match resolve_yq_write_path_meta::<V>(stage, &value, &id, optional, &escaped) {
                     Ok(Some(rewritten)) => {

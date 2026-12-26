@@ -95,23 +95,9 @@ fn an_in_place_eval_all_assignment_whose_left_side_selects_nothing_writes_the_do
 /// - Without `--eval-all` the skip is not taken: a later document's right side can answer here
 ///   where yq raises (`aborted` for `zz: {a: 1}`), so yq prints `zz: []` for these and succinctly
 ///   raises.
-/// - Inside a collect, yq under `--eval-all` creates nothing (`b: 2`).
-/// - A `select` that reads a node's metadata or position keeps the old route.
 const STILL_RAISES: &[(&str, &str, &[&str], &str)] = &[
     (TWO_BS, RAISES_B, &[], "b"),
     ("b: 2\n---\nzz:\n  a: 1\n", RAISES_B, &[], "b"),
-    (
-        "b: 2\n",
-        "[(.zz[] | select(. == 1)) = (.b | key | error(.))] | .[0]",
-        &["--eval-all"],
-        "b",
-    ),
-    (
-        TWO_BS,
-        "(.zz[] | select(tag == \"!!int\")) = (.b | key | error(.))",
-        &["--eval-all"],
-        "b",
-    ),
 ];
 
 #[test]
@@ -194,17 +180,18 @@ fn a_descent_that_selects_nothing_creates_what_it_walked_8199() -> Result<()> {
 }
 
 /// Where the creation is not taken. Inside a collect under `--eval-all` yq creates nothing.
-/// Without `--eval-all` a right side that raises still raises, where yq creates `zz`.
+/// Without `--eval-all` a right side that may diverge on another document still raises, where yq
+/// creates `zz`.
 #[test]
 fn where_a_descent_still_creates_nothing_8199() -> Result<()> {
     let filter = "[(.zz | .. | select(. == 1)) = 5] | .[0]";
     let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, TWO_BS, &["--eval-all"])?;
     assert_eq!((stdout.as_str(), stderr.as_str(), code), ("b: 2\n", "", 0));
-    let filter = "(.zz | .. | select(. == 1)) = error(\"x\")";
+    let filter = "(.zz | .. | select(. == 1)) = (.b | error(.))";
     let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, TWO_BS, &[])?;
     assert_eq!(
         (stdout.as_str(), stderr.trim_end(), code),
-        ("", "Error: x", 1)
+        ("", "Error: 2", 1)
     );
     Ok(())
 }

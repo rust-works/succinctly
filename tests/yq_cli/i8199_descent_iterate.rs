@@ -74,12 +74,11 @@ fn a_descent_behind_an_empty_iteration_creates_what_it_walked_8199() -> Result<(
     Ok(())
 }
 
-/// A right side that is not a literal is left to raise (yq prints `zz: []`), as is an iteration
-/// that reaches a node or a scalar under one value and `null` under another (yq writes there).
+/// An iteration that reaches a node or a scalar under one value and `null` under another is left
+/// to raise (yq writes there).
 #[test]
 fn what_still_raises_behind_an_iteration_8199() -> Result<()> {
     for (input, filter) in [
-        ("b: 2\n", "(.zz[] | .. | select(. == 1)) = .b"),
         (
             "a: [{b: null}, {b: [[1]]}]\n",
             "(.a[] | .b[] | .. | select(. == 1)) = 5",
