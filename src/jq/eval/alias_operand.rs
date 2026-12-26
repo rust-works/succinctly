@@ -28,11 +28,11 @@ pub(crate) fn alias_operand_error(op: ArithOp, left: &OwnedValue) -> Option<Eval
     }))
 }
 
+#[cfg(feature = "std")]
+pub(crate) use write::stage_may_refuse_after_write;
 pub(super) use write::{may_read_alias, read_as_yq, read_as_yq_at_target};
 #[cfg(feature = "std")]
-pub(super) use write::{
-    refused, refused_after_write, refused_at_target, stage_may_refuse_after_write,
-};
+pub(super) use write::{refused, refused_after_write, refused_at_target};
 
 #[cfg(not(feature = "std"))]
 mod write {
@@ -416,7 +416,7 @@ mod write {
     }
 
     /// Whether `first` is a direct write stage whose trailing stages may refuse an alias (#9511).
-    pub(in super::super) fn stage_may_refuse_after_write(mut first: &Expr) -> bool {
+    pub(crate) fn stage_may_refuse_after_write(mut first: &Expr) -> bool {
         if yq_alias_operands() != AliasOperands::InWrites {
             return false;
         }
