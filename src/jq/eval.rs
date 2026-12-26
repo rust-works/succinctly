@@ -51627,7 +51627,7 @@ fn prepare_yq_bom_text(text: String, header_preprocess: bool) -> (String, bool, 
     const MARK: char = '\u{feff}';
     if !header_preprocess {
         return match text.strip_prefix(MARK) {
-            Some(after) if after.starts_with(MARK) => (apply_bom_chunk(after), true, false),
+            Some(after) if after.starts_with(MARK) => (apply_bom_chunk(after).0, true, false),
             Some(after) => (after.to_owned(), true, false),
             None => (text, false, false),
         };
@@ -51643,9 +51643,14 @@ fn prepare_yq_bom_text(text: String, header_preprocess: bool) -> (String, bool, 
         return (text, false, false);
     }
     let mut out = if first_body.starts_with(MARK) {
-        format!("{}{rest}", apply_bom_chunk(first_body))
+        let (first_out, emptied) = apply_bom_chunk(first_body);
+        if emptied && rest.starts_with(MARK) {
+            format!("{first_out}{}", apply_bom_chunk(rest).0)
+        } else {
+            format!("{first_out}{rest}")
+        }
     } else if rest.starts_with(MARK) && crlf_empties_chunk(first_body) {
-        format!("{first_body}{}", apply_bom_chunk(rest))
+        format!("{first_body}{}", apply_bom_chunk(rest).0)
     } else {
         format!("{first_body}{rest}")
     };
@@ -51732,10 +51737,26 @@ fn ascii_comment_continuation(bytes: &[u8], at: usize) -> Option<(usize, bool)> 
     Some((probe, bytes.get(probe) == Some(&b'#')))
 }
 
-/// Simulates go-yaml v3's `is_bom(buffer, 0)` across lines of `chunk` before the first token.
+/// Consumes any ASCII comment-block continuations (`[\r\n][ \t\r\n]*#...`) starting at
+/// `after_line` (the line break after a `#` comment) and returns the slice past the final
+/// comment line's break (#9237).
+fn skip_ascii_comment_block(mut after_line: &[u8]) -> &[u8] {
+    while let Some((probe, true)) = ascii_comment_continuation(after_line, 0) {
+        let mut end = probe;
+        while end < after_line.len() && yaml_break_len(&after_line[end..]) == 0 {
+            end += 1;
+        }
+        after_line = &after_line[end..];
+    }
+    &after_line[yaml_break_len(after_line)..]
+}
+
+/// Simulates go-yaml v3's `is_bom(buffer, 0)` across lines of `chunk` before the first token,
+/// returning `(rewritten, emptied_on_crlf)` where `emptied_on_crlf` is true when the chunk ended
+/// by consuming `\r\n` as a line break (resetting go-yaml's buffer before the next chunk, #9237).
 #[cold]
 #[inline(never)]
-fn apply_bom_chunk(chunk: &str) -> String {
+fn apply_bom_chunk(chunk: &str) -> (String, bool) {
     let bytes = chunk.as_bytes();
     let (mut out, mut at) = (string_with_capacity(chunk.len()), 0);
     while at < bytes.len() {
@@ -51753,7 +51774,7 @@ fn apply_bom_chunk(chunk: &str) -> String {
                 let blen = yaml_break_len(&bytes[at..]);
                 if blen == 0 {
                     out.push_str(&chunk[start..at]);
-                    return out;
+                    return (out, false);
                 }
                 if let Some((probe, continues)) = ascii_comment_continuation(bytes, at) {
                     if continues {
@@ -51762,7 +51783,7 @@ fn apply_bom_chunk(chunk: &str) -> String {
                     }
                     if probe + yaml_break_len(&bytes[probe..]) == bytes.len() {
                         out.push_str(&chunk[start..]);
-                        return out;
+                        return (out, false);
                     }
                 }
                 at += blen;
@@ -51773,20 +51794,28 @@ fn apply_bom_chunk(chunk: &str) -> String {
         }
         let (blen, rest_slice) = (yaml_break_len(&bytes[at..]), &chunk[at..]);
         if blen > 0 {
+            let is_crlf = blen == 2 && bytes[at] == b'\r';
             out.push_str(&rest_slice[..blen]);
             at += blen;
+            if at == bytes.len() {
+                return (out, is_crlf);
+            }
             continue;
         }
         out.push_str(rest_slice);
-        return out;
+        return (out, false);
     }
-    out
+    (out, false)
 }
 
 /// Offset where an unseparated second document root node starts after the first doc ended (#9237).
 #[cold]
 #[inline(never)]
-fn unseparated_second_root_offset(bytes: &[u8], err: &crate::yaml::YamlError) -> Option<usize> {
+fn unseparated_second_root_offset(
+    bytes: &[u8],
+    err: &crate::yaml::YamlError,
+    header_preprocess: bool,
+) -> Option<usize> {
     match *err {
         crate::yaml::YamlError::UnexpectedCharacter {
             offset,
@@ -51794,11 +51823,46 @@ fn unseparated_second_root_offset(bytes: &[u8], err: &crate::yaml::YamlError) ->
             ..
         } if offset > 0 && scalar_ended_before(&bytes[..offset]) => Some(offset),
         crate::yaml::YamlError::InconsistentIndentation { offset, .. }
-            if offset > 0 && dedented_past_root(bytes, offset) =>
-        {
-            Some(offset)
-        }
+        | crate::yaml::YamlError::UnexpectedCharacter {
+            offset,
+            context: "did not find expected key",
+            ..
+        } if offset > 0 && dedented_past_root(bytes, offset, header_preprocess) => Some(offset),
         _ => None,
+    }
+}
+
+/// Whether the token behind an unseparated second root node scans (#9237): unlike a node after
+/// a `---` marker (where the marker already used one scanner token), a block indicator (`-`, `?`,
+/// `:`) here is token 1, so go-yaml's scanner still reads the token following the indicator.
+#[cold]
+#[inline(never)]
+fn unseparated_second_token_scans(text: &[u8]) -> bool {
+    let (line, next) = split_yaml_line(text);
+    if !is_block_indicator(line) {
+        return second_token_scans(text);
+    }
+    let after = &line[1..];
+    let blanks = after
+        .iter()
+        .take_while(|&&b| matches!(b, b' ' | b'\t'))
+        .count();
+    let has_tab = after[..blanks].contains(&b'\t');
+    let rest = &after[blanks..];
+    match rest.first() {
+        None => !has_tab && next_line_token_scans(next),
+        Some(b'#') => {
+            if has_tab && text[0] == b'-' {
+                return false;
+            }
+            let below = if text[0] == b'-' {
+                skip_ascii_comment_block(&text[line.len()..])
+            } else {
+                next
+            };
+            next_line_token_scans(below)
+        }
+        Some(_) => !has_tab && content_token_scans(&text[1 + blanks..]),
     }
 }
 
@@ -51824,31 +51888,44 @@ fn scalar_ended_before(prefix: &[u8]) -> bool {
 
 #[cold]
 #[inline(never)]
-fn dedented_past_root(bytes: &[u8], offset: usize) -> bool {
-    if bytes.get(offset) == Some(&b':')
-        && matches!(
-            bytes.get(offset + 1),
-            None | Some(b' ' | b'\t' | b'\n' | b'\r')
-        )
-    {
-        return false;
-    }
+fn dedented_past_root(bytes: &[u8], offset: usize, header_preprocess: bool) -> bool {
     let offset_indent = bytes[..offset]
         .iter()
         .rev()
         .take_while(|&&byte| byte == b' ')
         .count();
-    let mut tail = &bytes[..offset - offset_indent];
+    let line_start = offset - offset_indent;
+    if line_start == 0
+        || (!matches!(bytes[line_start - 1], b'\n' | b'\r')
+            && !bytes[..line_start].ends_with(b"\xC2\x85")
+            && !bytes[..line_start].ends_with(b"\xE2\x80\xA8")
+            && !bytes[..line_start].ends_with(b"\xE2\x80\xA9"))
+    {
+        return false;
+    }
+    let start = if header_preprocess {
+        crate::yaml::slurped_header_end(bytes).min(line_start)
+    } else {
+        0
+    };
+    let mut tail = &bytes[start..line_start];
     while !tail.is_empty() {
         let (line, next) = split_yaml_line(tail);
         tail = next;
         let indent = line.iter().take_while(|&&byte| byte == b' ').count();
         let rest = &line[indent..];
-        if !rest.is_empty() && rest[0] != b'#' && !(indent == 0 && is_marker_line(rest)) {
+        let after_ws = &rest[rest
+            .iter()
+            .take_while(|&&byte| matches!(byte, b' ' | b'\t'))
+            .count()..];
+        if !after_ws.is_empty()
+            && after_ws[0] != b'#'
+            && !(indent == 0 && (is_marker_line(rest) || is_directive(rest)))
+        {
             return offset_indent < indent;
         }
     }
-    false // patchcov: coverage tolerate-line reason="unreachable: InconsistentIndentation requires an open block container on an earlier line (#9237)"
+    false
 }
 
 /// Whether `text`, read after a byte-order mark, holds nothing but spaces, line breaks (U+2029
@@ -52021,10 +52098,10 @@ fn decode_yaml_text_with_controls<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
                 }
                 Err(_) => Err(e),
             },
-            None => match unseparated_second_root_offset(bytes, &e) {
+            None => match unseparated_second_root_offset(bytes, &e, header_preprocess) {
                 Some(offset)
                     if content_token_scans(&bytes[offset..])
-                        && second_token_scans(&bytes[offset..]) =>
+                        && unseparated_second_token_scans(&bytes[offset..]) =>
                 {
                     bytes = &bytes[..offset];
                     build(bytes)
@@ -52113,6 +52190,7 @@ fn next_document_token_scans(rest: &[u8]) -> bool {
     let mut tokens = 0;
     // Whether a directive still waits for its `---`.
     let mut directive_open = false;
+    let mut after_directive = false;
     let mut tail = rest;
     while !tail.is_empty() {
         let from_line = tail;
@@ -52123,12 +52201,18 @@ fn next_document_token_scans(rest: &[u8]) -> bool {
         tokens += usize::from(marker);
         directive_open &= !marker;
         let text = if marker { &line[3..] } else { line };
+        let allow_tab = marker || after_directive;
+        after_directive = false;
         let indent = text
             .iter()
-            .take_while(|&&b| b == b' ' || (marker && b == b'\t'))
+            .take_while(|&&b| b == b' ' || (allow_tab && b == b'\t'))
             .count();
         let token = &text[indent..];
-        if token.is_empty() || token.first() == Some(&b'#') {
+        if token.is_empty() {
+            continue;
+        }
+        if token.first() == Some(&b'#') {
+            tail = skip_ascii_comment_block(&from_line[line.len()..]);
             continue;
         }
         // A token behind a byte-order mark reads, whatever it is, unless it is on the first
@@ -52145,6 +52229,7 @@ fn next_document_token_scans(rest: &[u8]) -> bool {
         if !marker && indent == 0 && is_directive(token) {
             tokens += 1;
             directive_open = true;
+            after_directive = true;
             continue;
         }
         // The text from the content's first token on.
@@ -52257,6 +52342,7 @@ fn split_yaml_line(text: &[u8]) -> (&[u8], &[u8]) {
     let mut at = 0;
     while at < text.len() {
         match text[at..] {
+            [b'\r', b'\n', ..] => return (&text[..at], &text[at + 2..]),
             [b'\n' | b'\r', ..] => return (&text[..at], &text[at + 1..]),
             [0xC2, 0x85, ..] => return (&text[..at], &text[at + 2..]),
             [0xE2, 0x80, 0xA8 | 0xA9, ..] => return (&text[..at], &text[at + 3..]),
@@ -52314,22 +52400,22 @@ fn second_token_scans(text: &[u8]) -> bool {
 /// scans. Blank and comment lines are no token, but a tab in front of anything on such a line is an
 /// error to go-yaml, except in front of a comment that follows a comment.
 fn next_line_token_scans(mut text: &[u8]) -> bool {
-    let mut commented = false;
     while !text.is_empty() {
         let (line, next) = split_yaml_line(text);
         let indent = line
             .iter()
             .take_while(|&&b| matches!(b, b' ' | b'\t'))
             .count();
-        let first = line.get(indent);
-        if line[..indent].contains(&b'\t') && !(commented && first == Some(&b'#')) {
+        if line[..indent].contains(&b'\t') {
             return false;
         }
-        commented = first == Some(&b'#');
-        if first.is_some() && !commented {
-            return (indent == 0 && is_directive(line)) || content_token_scans(&text[indent..]);
+        match line.get(indent) {
+            None => text = next,
+            Some(b'#') => text = skip_ascii_comment_block(&text[line.len()..]),
+            Some(_) => {
+                return (indent == 0 && is_directive(line)) || content_token_scans(&text[indent..]);
+            }
         }
-        text = next;
     }
     true
 }

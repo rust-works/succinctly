@@ -375,6 +375,7 @@ struct PlainScalarSpan {
     start: usize,
     end: usize,
     owner: usize,
+    at_root: bool,
 }
 
 /// Parser state for the YAML-lite oracle.
@@ -3918,7 +3919,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             return false;
         };
         match self.last_plain_scalar {
-            Some(span) if self.plain_scalar_directly_before(line_start) => indent <= span.owner,
+            Some(span) if self.plain_scalar_directly_before(line_start) => {
+                !span.at_root && indent <= span.owner
+            }
             _ => {
                 self.documents_started > 1
                     || self.bp_pos > self.document_start_bp_pos
@@ -4478,14 +4481,66 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         self.pos = at;
     }
 
-    /// In yq mode, consumes any continuation `#` comment lines that go-yaml's `scan_comments`
-    /// absorbs across intervening tabs (#9237): after a standalone `#` comment ended by ASCII
-    /// `\r`/`\n`, any run of ASCII spaces, tabs, and `\r`/`\n` leading to another `#` is part of
-    /// the same comment block, even when a tab-only or tab-indented line would otherwise be
-    /// refused without a slurped header.
+    /// Whether a `#` comment starting at `comment_start` starts a go-yaml `scan_comments` block
+    /// that absorbs tab-led continuation `#` lines (#9237): standalone comment lines, `---`/`...`
+    /// marker-line comments, and bare sequence-item `- # ...` lines (not inline comments after a
+    /// scalar, mapping key/value, property, `?`, or `:`).
     #[inline(never)]
-    fn skip_yq_comment_continuations(&mut self) {
-        if !self.yq_mode {
+    fn comment_allows_yq_tab_continuation(&self, comment_start: usize) -> bool {
+        let mut line_start = comment_start;
+        while line_start > 0 && !self.is_line_start_at(line_start) {
+            line_start -= 1;
+        }
+        let before = &self.input[line_start..comment_start];
+        let Some(trimmed_start) = before.iter().position(|&b| !matches!(b, b' ' | b'\t')) else {
+            return true;
+        };
+        let in_slurped_header =
+            self.yq_header_slurped && line_start < super::yq_header::slurped_header_end(self.input);
+        let mut rest = &before[trimmed_start..];
+        if let Some((is_doc_start, tail)) = rest
+            .strip_prefix(b"---")
+            .map(|tail| (true, tail))
+            .or_else(|| rest.strip_prefix(b"...").map(|tail| (false, tail)))
+            .filter(|&(is_doc_start, tail)| {
+                (trimmed_start == 0 || (in_slurped_header && is_doc_start))
+                    && tail.first().is_some_and(|&b| matches!(b, b' ' | b'\t'))
+            })
+        {
+            let ws = tail
+                .iter()
+                .take_while(|&&b| matches!(b, b' ' | b'\t'))
+                .count();
+            rest = &tail[ws..];
+            if rest.is_empty() {
+                return true;
+            }
+            if !in_slurped_header || !is_doc_start {
+                return false;
+            }
+        }
+        let mut last_dash = false;
+        while !rest.is_empty() {
+            match rest[0] {
+                b'-' | b'?' | b':' if rest.get(1) == Some(&b' ') => {
+                    last_dash = rest[0] == b'-';
+                    let ws = rest[1..].iter().take_while(|&&b| b == b' ').count();
+                    rest = &rest[1 + ws..];
+                }
+                _ => return false,
+            }
+        }
+        last_dash
+    }
+
+    /// In yq mode, consumes any continuation `#` comment lines that go-yaml's `scan_comments`
+    /// absorbs across intervening tabs (#9237): after a `#` comment allowed by
+    /// [`Self::comment_allows_yq_tab_continuation`] and ended by ASCII `\r`/`\n`, any run of
+    /// ASCII spaces, tabs, and `\r`/`\n` leading to another `#` is part of the same comment
+    /// block, even when a tab-only or tab-indented line would otherwise be refused.
+    #[inline(never)]
+    fn skip_yq_comment_continuations(&mut self, comment_start: usize) {
+        if !self.yq_mode || !self.comment_allows_yq_tab_continuation(comment_start) {
             return;
         }
         while matches!(self.peek(), Some(b'\r' | b'\n')) {
@@ -4520,7 +4575,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 let comment_start = self.pos;
                 self.skip_comment_to_eol();
                 self.record_standalone_comment(comment_start, self.pos);
-                self.skip_yq_comment_continuations();
+                self.skip_yq_comment_continuations(comment_start);
             } else if let Some(at) = self.yq_indented_head_directive() {
                 // #6408: an indented `%YAML` line after the head's `---` is yq's header too.
                 self.pos = at;
@@ -4533,18 +4588,13 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 break;
             } else if b == b'\t'
                 && self.at_line_start()
-                && self.documents_started <= 1
-                && self.bp_pos == self.document_start_bp_pos
-                && (((!self.yq_mode || self.yq_header_slurped)
-                    && self.tab_only_line_indent(self.pos).is_some())
-                    || (self.yq_mode
-                        && self.yq_header_slurped
-                        && self.tab_comment_line_indent(self.pos).is_some()
-                        && self.only_yq_header_lines_before_cursor()))
+                && (self.tab_only_line_indent(self.pos).is_some()
+                    || (self.yq_mode && self.tab_comment_line_indent(self.pos).is_some()))
+                && !self.tab_only_line_is_refused(self.pos)
             {
-                // #6295: a tab-only line in the head of the first document is yq's header, which its
-                // slurp takes away (`---` / `⇥` / `a: 1`): an empty line, as a space-led one is. A tab
-                // before a comment is the same (#6342): the stream `⇥ # c` is one null document.
+                // #6295, #6342, #9237: skip a tab-only or yq tab-comment line whenever go-yaml
+                // accepts it (head of the first document under a slurped header, or directly after
+                // a root plain scalar).
                 self.skip_inline_whitespace();
             } else if b == b'%' && self.at_yq_head_yaml_directive() {
                 // #6342: a `%YAML` line after the head's `---` is yq's header too, which its slurp sets
@@ -4566,7 +4616,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                         let comment_start = self.pos;
                         self.skip_comment_to_eol();
                         self.record_standalone_comment(comment_start, self.pos);
-                        self.skip_yq_comment_continuations();
+                        self.skip_yq_comment_continuations(comment_start);
                     }
                     continue;
                 }
@@ -5140,7 +5190,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 let comment_start = self.pos;
                 self.skip_comment_to_eol();
                 self.record_standalone_comment(comment_start, self.pos);
-                self.skip_yq_comment_continuations();
+                self.skip_yq_comment_continuations(comment_start);
             } else if b == b' ' || b == b'\t' {
                 let start = self.pos;
                 // #6295, #9237: without a slurped header (after `...`, after a BOM, or under
@@ -5166,7 +5216,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                         let comment_start = self.pos;
                         self.skip_comment_to_eol();
                         self.record_standalone_comment(comment_start, self.pos);
-                        self.skip_yq_comment_continuations();
+                        self.skip_yq_comment_continuations(comment_start);
                     }
                     continue;
                 }
@@ -5566,6 +5616,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             start,
             end,
             owner: self.innermost_block_indent(),
+            at_root: self.indent_stack.len() == 1,
         });
 
         // The extent the Unicode-break tab check (#6214) reads, kept for the caller: it must not
@@ -6299,7 +6350,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// themselves. Restores `self.pos` before returning.
     fn following_value_is_null(&mut self, indent: usize) -> bool {
         let saved_pos = self.pos;
+        let comment_start = (self.peek() == Some(b'#')).then_some(self.pos);
         self.skip_to_eol();
+        if let Some(start) = comment_start {
+            self.skip_yq_comment_continuations(start);
+        }
         self.skip_newlines();
         let is_null = if self.peek().is_none() {
             true
@@ -6458,6 +6513,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// Called with `self.pos` on the current line's break or its trailing comment; restores it.
     fn next_line_is_properties_of_a_null_value(&mut self, indent: usize) -> bool {
         let mut p = self.pos;
+        let mut allow_tab_cont = self.yq_mode
+            && self.input.get(p) == Some(&b'#')
+            && self.comment_allows_yq_tab_continuation(p);
         // The first line below that is neither blank nor a comment.
         let (line_start, spaces) = loop {
             while p < self.input.len() && !self.is_break_at(p) {
@@ -6466,10 +6524,24 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             if p >= self.input.len() {
                 return false;
             }
+            if allow_tab_cont && matches!(self.input.get(p), Some(b'\r' | b'\n')) {
+                let mut probe = p;
+                while matches!(self.input.get(probe), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                    probe += 1;
+                }
+                if self.input.get(probe) == Some(&b'#') {
+                    p = probe;
+                    continue;
+                }
+            }
+            allow_tab_cont = false;
             p += self.break_len_at(p);
             let spaces = super::simd::count_leading_spaces(self.input, p);
             match self.input.get(p + spaces) {
-                Some(b'#') => p += spaces,
+                Some(b'#') => {
+                    p += spaces;
+                    allow_tab_cont = self.yq_mode;
+                }
                 Some(_) if self.is_break_at(p + spaces) => p += spaces,
                 _ => break (p + spaces, spaces),
             }
