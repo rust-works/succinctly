@@ -38416,9 +38416,9 @@ fn descend_alias_guard_to_cursor<C: DocumentCursor>(
     guard: &mut crate::jq::eval::alias_identity::PipeGuard,
     base_table: &Rc<crate::jq::eval::alias_identity::AliasTable>,
     item: &C,
-    base: Option<C>,
+    base: &C,
 ) {
-    if let Some(steps) = base.and_then(|b| cursor_rel_steps(item, &b)) {
+    if let Some(steps) = cursor_rel_steps(item, base) {
         if let crate::jq::eval::alias_identity::LoadedTable::Table(next) =
             crate::jq::eval::alias_identity::descend_table_by_rel(base_table, &steps)
         {
@@ -38874,12 +38874,11 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
     let yq_write_first = S::TAG == EvalTag::Yq
         && crate::jq::eval::alias_stage_may_refuse_after_write(first, rest.stages());
     #[cfg(feature = "std")]
-    let entry_alias_table =
-        if need_alias_step && cursor.is_some() && crate::jq::eval::edits_no_node(first) {
-            crate::jq::eval::alias_identity::snapshot()
-        } else {
-            None
-        };
+    let entry_alias_table = if need_alias_step && crate::jq::eval::edits_no_node(first) {
+        cursor.zip(crate::jq::eval::alias_identity::snapshot())
+    } else {
+        None
+    };
     let upstream = {
         let mut driver = forward_budget(outer_budget, |item: GenericItem<V>| -> Demand {
             #[cfg(feature = "std")]
@@ -38896,7 +38895,7 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                 )
             };
             #[cfg(feature = "std")]
-            if let Some(base_table) = entry_alias_table
+            if let Some((base, base_table)) = entry_alias_table
                 .as_ref()
                 .filter(|_| !crate::jq::eval::alias_identity::active())
             {
@@ -38904,7 +38903,7 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                 | GenericItem::OneCursorValue(c, _)
                 | GenericItem::OneCursorOwned(c, _) = &item
                 {
-                    descend_alias_guard_to_cursor(&mut loaded_alias_guard, base_table, c, cursor);
+                    descend_alias_guard_to_cursor(&mut loaded_alias_guard, base_table, c, base);
                 }
             }
             #[cfg(feature = "std")]
@@ -70725,10 +70724,15 @@ fn eval_absent_head_and_rest<S: EvalSemantics, V: DocumentValue>(
         #[cfg(feature = "std")]
         let _alias_descend = (S::TAG == EvalTag::Yq && crate::jq::eval::alias_identity::active())
             .then(|| {
+                let entry = crate::jq::eval::alias_identity::snapshot();
                 let mut g = crate::jq::eval::alias_identity::descend_pipe_guard(head);
-                if let (PathNode::At(c), PathNode::At(base)) = (&pos.node, &root_pos.node) {
-                    if head.iter().all(crate::jq::eval::edits_no_node) {
-                        descend_alias_guard_to_cursor(&mut g, c, Some(*base));
+                if let (Some(t), PathNode::At(c), PathNode::At(base)) =
+                    (entry.as_ref(), &pos.node, &root_pos.node)
+                {
+                    if !crate::jq::eval::alias_identity::active()
+                        && head.iter().all(crate::jq::eval::edits_no_node)
+                    {
+                        descend_alias_guard_to_cursor(&mut g, t, c, base);
                     }
                 }
                 g
