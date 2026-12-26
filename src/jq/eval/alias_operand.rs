@@ -387,7 +387,9 @@ mod write {
         targets: Option<&YqAssignTargets>,
         value: &Expr,
     ) -> Option<EvalError> {
-        if !table_tells(first_write) {
+        if !table_tells(first_write)
+            || (!matches!(op, Some(ArithOp::Add | ArithOp::Sub)) && !may_refuse_add_sub(value))
+        {
             return None;
         }
         let targets = targets?;
@@ -415,9 +417,17 @@ mod write {
         })
     }
 
+    /// Whether `expr` holds a `+`/`-` with a non-literal right operand that can be an alias (#9511).
+    fn may_refuse_add_sub(expr: &Expr) -> bool {
+        any_subexpr(expr, &mut |e| {
+            matches!(e, Expr::Arithmetic { op: ArithOp::Add | ArithOp::Sub, right, .. }
+                if !matches!(unwrap_paren(right), Expr::Literal(_)))
+        })
+    }
+
     /// Whether `first` is a direct write stage whose trailing stages may refuse an alias (#9511).
-    pub(crate) fn stage_may_refuse_after_write(mut first: &Expr) -> bool {
-        if yq_alias_operands() != AliasOperands::InWrites {
+    pub(crate) fn stage_may_refuse_after_write(mut first: &Expr, rest: &[Expr]) -> bool {
+        if yq_alias_operands() != AliasOperands::InWrites || !rest.iter().any(may_refuse_add_sub) {
             return false;
         }
         while let Some(last) = match unwrap_paren(first) {
@@ -453,7 +463,7 @@ mod write {
         doc: &OwnedValue,
         filter: &Expr,
     ) -> Option<EvalError> {
-        table_tells(first_write)
+        (table_tells(first_write) && may_refuse_add_sub(filter))
             .then(|| {
                 let mut steps = Vec::new();
                 push_path_components(&mut steps, path);
@@ -465,14 +475,16 @@ mod write {
     type Val = (OwnedValue, bool);
     /// `Err(Some(e))` is yq's alias refusal; `Err(None)` bails out where the result is unknown.
     type Out = Result<Vec<Val>, Option<EvalError>>;
+    const MAX_OUT: usize = 64;
 
     fn eval_nav(expr: &Expr, base: &[Expr], doc: &OwnedValue) -> Out {
         let mut steps = base.to_vec();
         push_path_components(&mut steps, expr);
         let mut out = Vec::new();
         walk_nodes(doc, &mut Vec::new(), &steps, doc, &mut |at, node| {
-            out.push((node.clone(), is_live_alias_at(doc, at)));
-            true
+            (out.len() < MAX_OUT)
+                .then(|| out.push((node.clone(), is_live_alias_at(doc, at))))
+                .is_some()
         })
         .map(|()| out)
         .ok_or(None)
@@ -604,6 +616,9 @@ mod write {
             };
         }
         let right_items = eval_expr(right, base, doc)?;
+        if left_items.len().saturating_mul(right_items.len()) > MAX_OUT {
+            return Err(None);
+        }
         let mut out = Vec::new();
         for (lv, l_alias) in left_items {
             if right_items.is_empty() {
