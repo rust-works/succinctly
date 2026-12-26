@@ -37914,6 +37914,7 @@ fn eval_yq_nested_reemit_pipe<S: EvalSemantics, V: DocumentValue>(
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     let exprs = tail.stages();
+    let _followed = super::eval::alias_identity::FollowedSnap::enter_if(S::TAG == EvalTag::Yq);
     let mut produced = false;
     let flow = {
         let _declined = ReemitDeclined::raise_all(exprs);
@@ -37934,6 +37935,7 @@ fn eval_yq_nested_reemit_pipe<S: EvalSemantics, V: DocumentValue>(
     if produced || !matches!(flow, Flow::Exhausted) {
         return flow;
     }
+    let _probe = super::eval::alias_identity::FollowedSnap::probe();
     eval_each_pipe_reemit_flat::<S, V>(exprs, value, optional, cursor, sink)
 }
 
@@ -38160,6 +38162,7 @@ fn eval_yq_empty_context_pipe<S: EvalSemantics, V: DocumentValue>(
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     let exprs = tail.stages();
+    let _followed = super::eval::alias_identity::FollowedSnap::enter_if(S::TAG == EvalTag::Yq);
     let mut produced = false;
     let outer_budget = sink.budget();
     let flow = {
@@ -38195,6 +38198,7 @@ fn eval_yq_empty_context_pipe<S: EvalSemantics, V: DocumentValue>(
         // so a `with_dtf` scope among them is declined as it is in the whole pipe (#8076).
         let mut context_seen = false;
         let before = {
+            let _probe = super::eval::alias_identity::FollowedSnap::probe();
             let _declined = ScopesDeclined::raise(yq_reads_node_position(&exprs[at..]));
             let mut seen = |_item: GenericItem<V>| -> Demand {
                 context_seen = true;
@@ -39861,6 +39865,8 @@ fn collect_yq_context_positioned<S: EvalSemantics, V: DocumentValue>(
         let _read_only = super::eval::yq_as_source_scope::<S>();
         for item in &current {
             let _iso = super::eval::alias_identity::isolate_subexpr::<S>();
+            let _followed =
+                super::eval::alias_identity::FollowedSnap::enter_if(S::TAG == EvalTag::Yq);
             let mut any_produced = false;
             let mut any_truthy = false;
             let mut stray: Option<Control> = None;
@@ -40387,6 +40393,7 @@ fn collect_yq_context_owned_with_id<S: EvalSemantics, V: DocumentValue>(
     cur: &YqContextCursor<'_, V::Cursor>,
     keep_positions: KeepPositions,
 ) -> Result<Vec<YqContextItem<V>>, Control> {
+    let _followed = super::eval::alias_identity::FollowedSnap::enter_if(S::TAG == EvalTag::Yq);
     let preserves = stages.iter().all(yq_stage_preserves_node);
     let mut out: Vec<YqContextItem<V>> = Vec::new();
     let mut i = 0;
@@ -40629,6 +40636,7 @@ fn collect_yq_context_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
     cur: &YqContextCursor<'_, V::Cursor>,
     keep_positions: KeepPositions,
 ) -> Result<Vec<YqContextItem<V>>, Control> {
+    let _followed = super::eval::alias_identity::FollowedSnap::enter_if(S::TAG == EvalTag::Yq);
     let mid: Cow<'_, [YqContextItem<V>]> = if leave_at == 0 {
         Cow::Borrowed(inputs)
     } else {
@@ -41718,6 +41726,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         };
         let mut detached_rest = detached_stages.as_deref().map(RestPipe::new);
         let mut base_cache: Option<(V::Cursor, Rc<OwnedValue>)> = None;
+        let _followed = super::eval::alias_identity::FollowedSnap::enter_if(S::TAG == EvalTag::Yq);
         for item in inputs {
             cur.set(YqContextTag {
                 together: item.tag.together && preserves,
@@ -45514,6 +45523,7 @@ fn reemit_over_empty_context_list<S: EvalSemantics, V: DocumentValue>(
             inputs.is_empty()
         } else {
             // A `with_dtf` scope among the stages before it is declined as in the whole pipe (#8076).
+            let _probe = super::eval::alias_identity::FollowedSnap::probe();
             let _declined = ScopesDeclined::raise(yq_reads_node_position(&stages[at..]));
             match collect_yq_context::<S, V>(&stages[..at], inputs, optional, cur) {
                 Ok(context) => context.is_empty(),
@@ -70373,6 +70383,7 @@ fn eval_yq_context_owned_union<S: EvalSemantics, V: DocumentValue>(
     } else {
         None
     };
+    let _followed = super::eval::alias_identity::FollowedSnap::enter_if(S::TAG == EvalTag::Yq);
     let mut produced = false;
     let flow = eval_owned_identity_over_list::<S, V>(
         &flat,
@@ -70494,6 +70505,7 @@ fn eval_absent_head_and_rest_union_yq<S: EvalSemantics, V: DocumentValue>(
     base_cache: &mut Option<(V::Cursor, Rc<OwnedValue>)>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
+    let _followed = super::eval::alias_identity::FollowedSnap::enter_if(S::TAG == EvalTag::Yq);
     let mut positions: Vec<PathContextPos<V>> = Vec::new();
     let stepped = path_context_step_pipe_each::<S, V>(head, root_pos, &mut |pos| {
         positions.push(pos);
@@ -80564,6 +80576,7 @@ fn eval_yq_owned_identity_fold<V: DocumentValue>(
                     core::slice::from_ref(&reemitted),
                     &mut reemit_flat,
                 );
+                let _followed = super::eval::alias_identity::FollowedSnap::enter_if(true);
                 let out = collect_owned_identity_over_list::<YqSemantics, V>(
                     &reemit_flat,
                     &empty_entry,
@@ -80597,6 +80610,7 @@ fn eval_yq_owned_identity_fold<V: DocumentValue>(
                 None => Ok(Vec::new()),
             };
         }
+        let _followed = super::eval::alias_identity::FollowedSnap::enter_if(true);
         let out = collect_owned_identity_over_list::<YqSemantics, V>(flat, entries, optional)?;
         if !out.is_empty() || !yq_pipe_may_reemit(expr) {
             return Ok(out);
@@ -82483,6 +82497,10 @@ fn eval_map_family_positioned<S: EvalSemantics, V: DocumentValue>(
             };
             let kept = reemits.then(|| member.clone());
             let mut outputs: Vec<OwnedValue> = Vec::new();
+            let _followed = {
+                use super::eval::alias_identity::FollowedSnap;
+                FollowedSnap::enter_if(S::TAG == EvalTag::Yq)
+            };
             let flow = eval_owned_identity_stages::<S, V>(
                 stages,
                 Cow::Owned(member),
@@ -83340,6 +83358,7 @@ fn owned_identity_prefetch<S: EvalSemantics, V: DocumentValue>(
         return Ok(Vec::new());
     }
     let mut values: Vec<OwnedValue> = Vec::new();
+    let _followed = super::eval::alias_identity::FollowedSnap::enter_if(S::TAG == EvalTag::Yq);
     let flow = eval_owned_identity_stages::<S, V>(
         owned_identity_body_stages(sub),
         Cow::Borrowed(value),
@@ -83409,6 +83428,7 @@ fn eval_yq_owned_id_reemit_chain<S: EvalSemantics, V: DocumentValue>(
     let mut items: Vec<(OwnedValue, OwnedIdentity<V>)> = Vec::new();
     loop {
         let stages = owned_identity_body_stages(&reemitted);
+        let _followed = super::eval::alias_identity::FollowedSnap::enter_if(S::TAG == EvalTag::Yq);
         let flow = if owned_identity_pipe_supported(stages) {
             eval_owned_identity_stages::<S, V>(
                 stages,
@@ -83560,6 +83580,7 @@ fn eval_owned_identity_over_list<S: EvalSemantics, V: DocumentValue>(
     for branch in branches {
         let mut flat: Vec<Expr> = Vec::new();
         super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(branch), &mut flat);
+        let _followed = super::eval::alias_identity::FollowedSnap::enter_if(S::TAG == EvalTag::Yq);
         match collect_owned_identity_over_list::<S, V>(&flat, context, optional) {
             Ok(outputs) if outputs.is_empty() => {
                 match owned_identity_branch_reemit::<S, V>(branch, context, optional) {
@@ -83649,6 +83670,7 @@ fn eval_yq_owned_id_comma_branch<S: EvalSemantics, V: DocumentValue>(
     mut tail: OwnedIdentityTail<'_, V>,
 ) -> Flow {
     let mut produced = false;
+    let _followed = super::eval::alias_identity::FollowedSnap::enter_if(S::TAG == EvalTag::Yq);
     let flow = eval_owned_identity_stages::<S, V>(
         owned_identity_body_stages(branch),
         Cow::Borrowed(value),
@@ -83695,6 +83717,7 @@ fn owned_identity_as_body_reemit<S: EvalSemantics, V: DocumentValue>(
     if S::TAG != EvalTag::Yq {
         return None;
     }
+    let _followed = super::eval::alias_identity::FollowedSnap::enter_if(true);
     let reemitted = yq_owned_id_next_reemit::<S, V>(body, value, id, optional)?;
     let (items, flow) =
         eval_yq_owned_id_reemit_chain::<S, V>(reemitted, id.anchor.or(id.base), optional);

@@ -215,17 +215,6 @@ impl YqBindSlot {
         }
     }
 
-    /// Whether the bound node was an alias.
-    #[inline(never)]
-    pub(crate) fn is_alias(&self) -> bool {
-        self.stamp().is_some_and(|stamp| match &stamp.link {
-            BoundLink::Alias(_) | BoundLink::Followed(_) => true,
-            BoundLink::Subtree(b) => b.1.is_some(),
-            BoundLink::Computed(b) => b.1.as_ref().is_some_and(|s| s.1.is_some()),
-            BoundLink::Unknown => false,
-        })
-    }
-
     /// Whether this slot carries a live path or scope-relative stamp that rebasing or detachment
     /// needs to update (#8454, #9201).
     pub(crate) fn needs_rebase(&self) -> bool {
@@ -246,28 +235,6 @@ impl YqBindSlot {
             &mut self
         {
             stamp.link = link;
-        }
-        self
-    }
-
-    /// This slot for a variable that does not follow the anchor of the node there: a value
-    /// computed from the node (`$v[1:]`), or one read ahead of a write (#9201).
-    pub(crate) fn computed(mut self) -> Self {
-        if let Self::Live(_, stamp) | Self::Detached(Some(stamp)) | Self::Built(Some(stamp)) =
-            &mut self
-        {
-            match &mut stamp.link {
-                BoundLink::Alias(b) => b.1 = LiveAlias::default(),
-                BoundLink::Followed(live) => *live = LiveAlias::default(),
-                BoundLink::Subtree(b) if b.2 => stamp.link = BoundLink::Unknown,
-                BoundLink::Subtree(b) => b.1 = None,
-                BoundLink::Computed(b) => {
-                    if let Some((_, origs)) = &mut b.1 {
-                        *origs = None;
-                    }
-                }
-                BoundLink::Unknown => {}
-            }
         }
         self
     }

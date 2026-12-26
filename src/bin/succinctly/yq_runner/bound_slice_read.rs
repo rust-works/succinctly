@@ -195,7 +195,36 @@ fn collect_write_targets(writes: &Expr) -> Option<SafeAliasWriteTargets> {
     ) -> bool {
         match expr {
             Expr::Paren(inner) | Expr::Optional(inner) => walk(inner, prefix, strict, targets),
-            Expr::Pipe(stages) => stages.iter().all(|s| walk(s, prefix, strict, targets)),
+            Expr::Pipe(stages) => {
+                let mut cur = prefix.to_vec();
+                for (idx, stage) in stages.iter().enumerate() {
+                    let later = stages[idx + 1..].iter().any(holds_write);
+                    if holds_write(stage) {
+                        if !walk(stage, &cur, strict, targets) {
+                            return false;
+                        }
+                        if later && matches!(strip_parens(stage), Expr::Pipe(_) | Expr::Optional(_))
+                        {
+                            targets.writes.push(Vec::new());
+                            cur.clear();
+                        }
+                    } else if matches!(strip_parens(stage), Expr::Identity) {
+                        continue;
+                    } else if strict {
+                        return false;
+                    } else if later
+                        && !matches!(strip_parens(stage), Expr::Builtin(Builtin::Select(_)))
+                    {
+                        if let Some(steps) = target_steps(stage) {
+                            cur = extend_path(&cur, &steps);
+                        } else {
+                            targets.writes.push(Vec::new());
+                            cur.clear();
+                        }
+                    }
+                }
+                true
+            }
             Expr::Identity => true,
             Expr::Assign { path, value }
             | Expr::CompoundAssign { path, value, .. }

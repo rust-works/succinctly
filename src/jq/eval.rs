@@ -2868,6 +2868,8 @@ pub mod alias_identity {
     type Followed = (Vec<OwnedValue>, Weak<RefCell<Option<OwnedValue>>>);
     /// Pristine anchor path, surviving home(s) after peers vanished, and whether homes are aliases (#9201).
     type SoloAnchor = (Vec<OwnedValue>, Vec<Vec<OwnedValue>>, bool);
+    /// Followed alias cell and its snapshotted value (#9201).
+    type FollowedLiveSnap = (Rc<RefCell<Option<OwnedValue>>>, Option<OwnedValue>);
 
     /// One alias-sensitive write's view of which positions share a node.
     #[derive(Debug, Clone)]
@@ -3040,6 +3042,7 @@ pub mod alias_identity {
         /// Keeps `live` at what the anchor first read at `def` holds, for as long as a variable
         /// has it (#9201).
         fn follow(&self, def: &[OwnedValue], live: &LiveAlias) {
+            HAS_FOLLOWED.with(|f| f.set(true));
             let mut followed = self.followed.borrow_mut();
             // `.l[] as $v` binds once for each element: drop the ended bindings before growing.
             if followed.len() == followed.capacity() {
@@ -4375,6 +4378,11 @@ pub mod alias_identity {
         /// Out-of-line stack backing [`PreDescend`] so pipe frames carry only a 4-byte `u32`
         /// handle instead of an `Option<OwnedValue>` pre-stage snapshot (#8281).
         static PRE_DESCEND_STACK: RefCell<Vec<Option<Rc<AliasTable>>>> =
+            const { RefCell::new(Vec::new()) };
+        /// Cached flag set whenever an alias variable is registered for live following (#9201).
+        static HAS_FOLLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Pre-pipe followed-alias snapshots for empty-stage re-emit prefix probes (#9201).
+        static FOLLOWED_SNAPS: RefCell<Vec<(bool, Option<FollowedState>)>> =
             const { RefCell::new(Vec::new()) };
         /// Default table for the active branching sub-expression (`if`, `,`) when the branch does
         /// not itself publish a loaded table (#8281).
@@ -6525,11 +6533,24 @@ pub mod alias_identity {
     #[must_use]
     pub struct Guard(Option<Rc<AliasTable>>);
 
+    fn maybe_clear_has_followed() {
+        if FOLLOWED_SNAPS.with(|s| s.borrow().is_empty())
+            && PIPE_SAVED_STACK.with(|s| s.borrow().is_empty())
+            && SCOPES.with(|s| s.borrow().is_empty())
+        {
+            HAS_FOLLOWED.with(|f| f.set(false));
+        }
+    }
+
     impl Drop for Guard {
         fn drop(&mut self) {
             let previous = self.0.take();
-            HAS_TABLE.with(|a| a.set(previous.is_some()));
+            let has_prev = previous.is_some();
+            HAS_TABLE.with(|a| a.set(has_prev));
             TABLE.with(|t| *t.borrow_mut() = previous);
+            if !has_prev {
+                maybe_clear_has_followed();
+            }
         }
     }
 
@@ -6980,6 +7001,158 @@ pub mod alias_identity {
         BRANCH_DEFAULT.with(|b| *b.borrow_mut() = frame.branch_default);
     }
 
+    struct FollowedState {
+        table: Option<Rc<AliasTable>>,
+        flags: Option<(bool, bool)>,
+        live: Vec<FollowedLiveSnap>,
+        origs: Option<(LiveOrigs, Vec<OrigEntry>)>,
+    }
+
+    impl FollowedState {
+        fn capture() -> Self {
+            let table = TABLE.with(|t| t.borrow().clone());
+            let flags = table.as_ref().map(|t| (t.wrote.get(), t.exploded.get()));
+            let (live, origs) = table.as_ref().map_or_else(Default::default, |tbl| {
+                let live = tbl
+                    .followed
+                    .borrow()
+                    .iter()
+                    .filter_map(|(_, weak)| {
+                        let cell = weak.upgrade()?;
+                        let val = cell.borrow().clone();
+                        Some((cell, val))
+                    })
+                    .collect();
+                let entries = tbl.followed_origs.0.borrow().clone();
+                (
+                    live,
+                    (!entries.is_empty()).then(|| (tbl.followed_origs.clone(), entries)),
+                )
+            });
+            Self {
+                table,
+                flags,
+                live,
+                origs,
+            }
+        }
+
+        fn snapshot_from(snap: &Self) -> Self {
+            let table = TABLE.with(|t| t.borrow().clone());
+            let flags = table.as_ref().map(|t| (t.wrote.get(), t.exploded.get()));
+            let live = snap
+                .live
+                .iter()
+                .map(|(cell, _)| (Rc::clone(cell), cell.borrow().clone()))
+                .collect();
+            let origs = snap
+                .origs
+                .as_ref()
+                .map(|(cell, _)| (cell.clone(), cell.0.borrow().clone()));
+            Self {
+                table,
+                flags,
+                live,
+                origs,
+            }
+        }
+
+        fn restore(&self) {
+            if let (Some(tbl), Some((wrote, exploded))) = (&self.table, self.flags) {
+                tbl.wrote.set(wrote);
+                tbl.exploded.set(exploded);
+            }
+            HAS_TABLE.with(|a| a.set(self.table.is_some()));
+            TABLE.with(|t| *t.borrow_mut() = self.table.clone());
+            for (cell, value) in &self.live {
+                *cell.borrow_mut() = value.clone();
+            }
+            if let Some((cell, entries)) = &self.origs {
+                *cell.0.borrow_mut() = entries.clone();
+            }
+        }
+    }
+
+    /// 4-byte handle saving/restoring followed-alias cells around empty-stage probes (#9201).
+    #[must_use]
+    pub(crate) struct FollowedSnap(u32);
+
+    impl FollowedSnap {
+        #[inline(always)]
+        pub(crate) fn enter_if(cond: bool) -> Self {
+            Self(if cond && HAS_FOLLOWED.with(std::cell::Cell::get) {
+                followed_push_slow(false)
+            } else {
+                LOAD_INACTIVE
+            })
+        }
+
+        #[inline(always)]
+        pub(crate) fn probe() -> Self {
+            Self(if HAS_FOLLOWED.with(std::cell::Cell::get) {
+                followed_push_slow(true)
+            } else {
+                LOAD_INACTIVE
+            })
+        }
+    }
+
+    impl Drop for FollowedSnap {
+        #[inline(always)]
+        fn drop(&mut self) {
+            if self.0 != LOAD_INACTIVE {
+                followed_pop_slow(core::mem::replace(&mut self.0, LOAD_INACTIVE));
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn followed_push_slow(probe: bool) -> u32 {
+        let entry = if probe {
+            let saved = FOLLOWED_SNAPS.with(|s| {
+                let Some((false, Some(snap))) = s.borrow().last() else {
+                    return None;
+                };
+                let saved = FollowedState::snapshot_from(snap);
+                snap.restore();
+                Some(saved)
+            });
+            let Some(saved) = saved else {
+                return LOAD_INACTIVE;
+            };
+            (true, Some(saved))
+        } else {
+            let state = FollowedState::capture();
+            if !state.live.is_empty() || state.origs.is_some() {
+                (false, Some(state))
+            } else if FOLLOWED_SNAPS.with(|s| !s.borrow().is_empty()) {
+                (false, None)
+            } else {
+                return LOAD_INACTIVE;
+            }
+        };
+        FOLLOWED_SNAPS.with(|s| {
+            let mut stack = s.borrow_mut();
+            let idx = stack.len() as u32;
+            stack.push(entry);
+            idx
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn followed_pop_slow(idx: u32) {
+        let entry = FOLLOWED_SNAPS.with(|s| {
+            let mut stack = s.borrow_mut();
+            debug_assert_eq!(stack.len(), idx as usize + 1);
+            stack.pop().expect("balanced followed snap stack")
+        });
+        if let (true, Some(saved)) = entry {
+            saved.restore();
+        }
+    }
+
     /// Out-of-line precomputed descended `AliasTable` for static nav pipe stages (#8281).
     ///
     /// Keeps `Option<OwnedValue>` pre-stage snapshots off hot pipe stack frames by storing only
@@ -7115,8 +7288,12 @@ pub mod alias_identity {
             debug_assert_eq!(stack.len(), idx as usize + 1);
             stack.pop().expect("balanced pipe guard stack")
         });
-        HAS_TABLE.with(|a| a.set(prev.is_some()));
+        let has_prev = prev.is_some();
+        HAS_TABLE.with(|a| a.set(has_prev));
         TABLE.with(|t| *t.borrow_mut() = prev);
+        if !has_prev {
+            maybe_clear_has_followed();
+        }
     }
 
     /// Whether `stage` may return a freshly loaded YAML document directly (as opposed to wrapping
@@ -8201,6 +8378,7 @@ pub mod alias_identity {
             return;
         };
         if let Some(origs) = with_table(|tbl| {
+            HAS_FOLLOWED.with(|f| f.set(true));
             let mut map = tbl.followed_origs.0.borrow_mut();
             for (_, orig, _) in bound.iter() {
                 if !map.iter().any(|(k, _)| k == orig) {
@@ -14416,6 +14594,18 @@ pub mod alias_identity {
     pub(crate) fn followed_value(_: &Tracked) -> Option<OwnedValue> {
         None
     }
+    #[must_use]
+    pub(crate) struct FollowedSnap;
+    impl FollowedSnap {
+        #[inline(always)]
+        pub(crate) fn enter_if(_: bool) -> Self {
+            Self
+        }
+        #[inline(always)]
+        pub(crate) fn probe() -> Self {
+            Self
+        }
+    }
     pub(crate) fn refresh_tracked(_: &Tracked, _: &OwnedValue) -> Option<OwnedValue> {
         None
     }
@@ -18790,7 +18980,11 @@ fn yq_reemit_after_empty_stage_as(
         if yq_dotless_splat_is_empty(&head, after) {
             continue;
         }
-        if prefix_matched(&Expr::pipe(flat[..at].to_vec()))? {
+        let matched = {
+            let _probe = alias_identity::FollowedSnap::probe();
+            prefix_matched(&Expr::pipe(flat[..at].to_vec()))?
+        };
+        if matched {
             continue;
         }
         return Some(Expr::pipe(yq_reemit_rest(head, after)));
@@ -19047,6 +19241,7 @@ pub(crate) fn eval_each_owned_reemitting<S: EvalSemantics>(
     reentry: Reentry,
     sink: &mut dyn FnMut(OwnedValue) -> Demand,
 ) -> Flow {
+    let _followed = alias_identity::FollowedSnap::enter_if(S::TAG == EvalTag::Yq);
     let mut produced = false;
     let flow = eval_each_owned::<S>(body, input, optional, reentry, &mut |value| {
         produced = true;
@@ -19484,6 +19679,7 @@ fn eval_array_construction<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // `error` after a stage that matched nothing still runs once: `[.[] | select(false) | 3]` is
     // `[3]` over a computed array as over the document (#6943).
     let context = (S::TAG == EvalTag::Yq && yq_pipe_may_reemit(inner)).then(|| [value.clone()]);
+    let _followed = alias_identity::FollowedSnap::enter_if(context.is_some());
     match collect_array_items::<W, S>(inner, value, optional) {
         Ok(items) if items.is_empty() => {
             match context.and_then(|context| yq_collect_reemit::<W, S>(inner, &context, optional)) {
@@ -26578,6 +26774,7 @@ fn eval_yq_ordered_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let effect_before_last =
         S::PIPE_EFFECTS_RUN_DEPTH_FIRST && exprs.len() > 1 && pipe_effect_before_last(exprs);
     let reemits = yq_read_only_pipe_may_reemit::<S>(exprs);
+    let _followed = alias_identity::FollowedSnap::enter_if(reemits);
     let declined = reemits.then(|| yq_read_only_pipe_decline_nested::<S>(exprs));
     let result = eval_pipe::<W, S>(
         PipeTail::whole(exprs),
@@ -27127,6 +27324,7 @@ fn eval_each_yq_read_only_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
+    let _followed = alias_identity::FollowedSnap::enter_if(S::TAG == EvalTag::Yq);
     let mut produced = false;
     let flow = {
         let _declined = yq_read_only_pipe_decline_nested::<S>(exprs);
@@ -72167,6 +72365,7 @@ fn collect_rhs_outputs<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // builtins already read `0`/`""` from an assignment's right side on the
     // cursor route too, so nothing regresses either way; see
     // `docs/compliance/yq/limitations.md`.)
+    let _followed = alias_identity::FollowedSnap::enter_if(S::READ_ONLY_ABSENT_KEY_IS_EMPTY);
     let mut isolate_reemit = yq_empty_reemit::isolate();
     let evaluated = match vivified {
         Some(doc) => eval_owned_input::<W, S>(value_expr, doc, optional, Reentry::REBUILT),
@@ -84324,6 +84523,7 @@ impl PlacedFilter<'_> {
     /// What `pipe` answers at the target, yq's empty-stage rule included, as an expression that
     /// holds the values; `None` where it raises an uncatchable escape.
     fn answers(&self, pipe: &Expr) -> Option<Expr> {
+        let _followed = alias_identity::FollowedSnap::enter_if(true);
         let mut values = Vec::new();
         let flow = self.run(pipe, &mut |value| {
             values.push(Expr::tracked_value(value));
@@ -125564,54 +125764,6 @@ pub(crate) fn substitute_bound_var_from_with_yq_slot<S: EvalSemantics>(
     )
 }
 
-/// Whether `stage` writes at a path that does not name `$var` (`.z |= $v[0]`, `.z = $v`), so a
-/// read of `$var` in its value or update body after an earlier write in the same pipe is not
-/// ahead of a write (#9201).
-fn yq_stage_reads_var_only_in_write_rhs(stage: &Expr, var: &str) -> bool {
-    match unwrap_paren(stage) {
-        Expr::Update { path, .. }
-        | Expr::Assign { path, .. }
-        | Expr::CompoundAssign { path, .. }
-        | Expr::AlternativeAssign { path, .. } => !super::deferred_bind::mentions_var(path, var),
-        _ => false,
-    }
-}
-
-/// Whether a pipe in `body` reads `$var` ahead of a write, or in a write's target path (#9201).
-///
-/// yq's empty-stage rule ([`yq_reemit_after_empty_stage`], `eval_yq_empty_context_pipe`) runs the
-/// stages of a pipe again, and a `with` reads its target twice. Such a read would then see the
-/// write of the first run, so a variable with one keeps the value it was bound to. A read that only
-/// follows writes is safe: the second run makes them again before it, including in an update body
-/// or assignment right-hand side whose target path does not read `$var`. A definition may be called
-/// on either side of a write, so any counts.
-#[cold]
-#[inline(never)]
-fn yq_reads_var_before_a_write(body: &Expr, var: &str) -> bool {
-    any_subexpr(body, &mut |e| match e {
-        Expr::FuncDef { .. } | Expr::FuncCall { .. } | Expr::DefCall { .. } => true,
-        Expr::Pipe(stages) => stages
-            .iter()
-            .position(|stage| super::deferred_bind::mentions_var(stage, var))
-            .is_some_and(|at| {
-                if stages[at + 1..]
-                    .iter()
-                    .any(alias_identity::expr_may_write_alias)
-                {
-                    return true;
-                }
-                if !alias_identity::expr_may_write_alias(&stages[at]) {
-                    return false;
-                }
-                !(stages[..at]
-                    .iter()
-                    .any(alias_identity::expr_may_write_alias)
-                    && yq_stage_reads_var_only_in_write_rhs(&stages[at], var))
-            }),
-        _ => false,
-    })
-}
-
 /// [`substitute_bound_var_from_with_yq_slot`] also carrying an optional `--eval-all` document
 /// identity (`outer_doc`, #8454/#8963) for single-document live delete slots stamped onto inner
 /// [`Expr::YqAsWithOuter`] bindings.
@@ -125647,14 +125799,10 @@ pub(crate) fn substitute_bound_var_from_with_yq_slot_and_doc<S: EvalSemantics>(
         .then(|| YqBindSlot::Built(alias_identity::bound_stamp_for_expr(bind_expr)))
     });
     let yq_bind_slot = yq_bind_slot.map(|mut slot| {
-        if slot.is_alias() && yq_reads_var_before_a_write(body, var_name) {
-            slot.computed()
-        } else {
-            if alias_identity::active() && !yq_reads_var_before_a_write(body, var_name) {
-                alias_identity::follow_slot(&mut slot);
-            }
-            slot
+        if alias_identity::active() {
+            alias_identity::follow_slot(&mut slot);
         }
+        slot
     });
     substitute_bound_var_at(
         bind_expr,
@@ -135807,6 +135955,7 @@ pub(crate) fn drive_yq_reemitting_source<S: EvalSemantics>(
         return drive(per_item);
     }
     let mut produced = false;
+    let _followed = alias_identity::FollowedSnap::enter_if(S::TAG == EvalTag::Yq);
     let flow = drive(&mut |value| {
         produced = true;
         per_item(value)
@@ -135836,6 +135985,7 @@ pub(crate) fn drive_yq_reemitting_source<S: EvalSemantics>(
         // Declined, the wrapped pipe leaves out the re-emits of the stages the program has too, so
         // one that comes out empty is asked for its own next one: `1 | select(false) | 2` is `2`.
         let wrapped = Expr::pipe(vec![reemitted.clone(), tuple.clone()]);
+        let _followed = alias_identity::FollowedSnap::enter_if(S::TAG == EvalTag::Yq);
         let flow = {
             let _declined = decline_wrapper(&wrapped);
             let _reemit = yq_empty_reemit::enter();
