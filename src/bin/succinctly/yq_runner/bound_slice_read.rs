@@ -267,28 +267,43 @@ fn try_split_bind(
     let only_slice = |s: &[&Expr]| {
         reads_only_the_slice(&pipe_of(s), var, literal_vars, Place::Document).is_some()
     };
-    let (writes, read_stages) = match stages.as_slice() {
-        [Expr::Reduce {
+    let once_split = (0..stages.len()).find_map(|at| {
+        let Expr::Reduce {
             input,
             init,
             update,
             ..
-        }, Expr::If {
-            cond, then_branch, ..
-        }, rest @ ..]
-            if matches!(**init, Expr::Literal(Literal::Bool(false)))
-                && matches!(**update, Expr::Literal(Literal::Bool(true)))
-                && matches!(**cond, Expr::Identity) =>
-        {
-            let mut read = vec![then_branch.as_ref()];
-            read.extend_from_slice(rest);
-            if !only_slice(&read) {
-                return None;
+        } = stages[at]
+        else {
+            return None;
+        };
+        let read = match (&**init, &**update, &stages[at + 1..]) {
+            (
+                Expr::Literal(Literal::Bool(false)),
+                Expr::Literal(Literal::Bool(true)),
+                [Expr::If {
+                    cond, then_branch, ..
+                }, rest @ ..],
+            ) if matches!(**cond, Expr::Identity) => {
+                let mut r = vec![then_branch.as_ref()];
+                r.extend_from_slice(rest);
+                r
             }
-            ((**input).clone(), read)
-        }
-        _ if stages.len() < 2 || only_slice(&stages) => return None,
-        _ => {
+            (Expr::Literal(Literal::Null), Expr::Literal(Literal::Null), rest)
+                if !rest.is_empty() =>
+            {
+                rest.to_vec()
+            }
+            _ => return None,
+        };
+        let mut prefix = stages[..at].to_vec();
+        prefix.push(input.as_ref());
+        only_slice(&read).then(|| (pipe_of(&prefix), read))
+    });
+    let (writes, read_stages) = match once_split {
+        Some(found) => found,
+        None if stages.len() < 2 || only_slice(&stages) => return None,
+        None => {
             let split = (1..stages.len()).find(|&at| only_slice(&stages[at..]))?;
             (pipe_of(&stages[..split]), stages[split..].to_vec())
         }

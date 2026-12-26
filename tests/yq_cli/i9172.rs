@@ -344,44 +344,29 @@ fn alias_doc_with_select_and_computed_bounds_9172() -> Result<()> {
     ] {
         check(ALIAS, &[(filter, one)])?;
     }
-    check(
-        ALIAS,
-        &[
-            (
-                ".a[1:] as $s | select(.c == 9) | .a[1] = 99 | $s[0]",
-                "{\"p\":1}\n\"dq\"\n1",
-            ),
-            (
-                "1 as $i | .a[$i:] as $s | .c = 2 | $s[$i] | [., path, line, style]",
-                r#"["dq",["a",1],5,"double"]"#,
-            ),
-            (
-                "1 as $i | .a[$i:][1:] as $s | .c = 2 | $s[0] | [., path, line, style]",
-                r#"["dq",["a",0],5,"double"]"#,
-            ),
-            (
-                "1 as $i | .a[$i:] as $s | .c = 2 | $s[$i:] | .[0] | [., path, line]",
-                r#"["dq",["a",0],5]"#,
-            ),
-            (
-                "1 as $i | . as $r | .c = 2 | $r.a[$i:] | .[0] | [., path, line]",
-                r#"[{"p":1},["a",0],4]"#,
-            ),
-            (".c as $i | .a[$i:] as $s | .c = 2 | $s[$i]", r#""dq""#),
-            (".a[1:] as $s | .c = 2 | $s | parent | .c", "2"),
-            ("1 as $i | .a as $i | .c as $s | .x = 99 | $i[3]", "99"),
-            (r#".a as $s | eval(".x = 99") | $s[3]"#, "99"),
-            (
-                "(0, 1) as $i | .a[$i:] as $s | select($i == 1) | .c = 1 | $s[0]",
-                "0\n{\"p\":1}\n\"dq\"\n1\n{\"p\":1}",
-            ),
-            (".a as $s | with(.x; . = 9) | $s[3]", "9"),
-            (".a[1:] as $s | .a[] = 1 | $s | length", "3"),
-            (".a[1:] as $s | .a[] |= . | $s | length", "3"),
-            (".a[1:] as $s | del(.a[]) | $s | length", "3"),
-            ("(.c = 1) as $i | .a[1:] as $s | .c = 2 | $s | length", "3"),
-        ],
-    )?;
+    for line in r#"
+.a[1:] as $s | select(.c == 9) | .a[1] = 99 | $s[0] => {"p":1}\n"dq"\n1
+1 as $i | .a[$i:] as $s | .c = 2 | $s[$i] | [., path, line, style] => ["dq",["a",1],5,"double"]
+1 as $i | .a[$i:][1:] as $s | .c = 2 | $s[0] | [., path, line, style] => ["dq",["a",0],5,"double"]
+1 as $i | .a[$i:] as $s | .c = 2 | $s[$i:] | .[0] | [., path, line] => ["dq",["a",0],5]
+1 as $i | . as $r | .c = 2 | $r.a[$i:] | .[0] | [., path, line] => [{"p":1},["a",0],4]
+.c as $i | .a[$i:] as $s | .c = 2 | $s[$i] => "dq"
+.a[1:] as $s | .c = 2 | $s | parent | .c => 2
+1 as $i | .a as $i | .c as $s | .x = 99 | $i[3] => 99
+.a as $s | eval(".x = 99") | $s[3] => 99
+(0, 1) as $i | .a[$i:] as $s | select($i == 1) | .c = 1 | $s[0] => 0\n{"p":1}\n"dq"\n1\n{"p":1}
+.a as $s | with(.x; . = 9) | $s[3] => 9
+.a[1:] as $s | .a[] = 1 | $s | length => 3
+.a[1:] as $s | .a[] |= . | $s | length => 3
+.a[1:] as $s | del(.a[]) | $s | length => 3
+(.c = 1) as $i | .a[1:] as $s | .c = 2 | $s | length => 3
+"#
+    .trim()
+    .lines()
+    {
+        let (f, want) = line.split_once(" => ").expect("row");
+        check(ALIAS, &[(f, &want.replace("\\n", "\n"))])?;
+    }
     check(
         "x: &v {p: 1}\na:\n  - 0\n  - *v\nc: 1\n",
         &[
