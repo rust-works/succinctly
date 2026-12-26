@@ -266,6 +266,9 @@ pub use eval_generic::{
     yq_write_keeps_positions, YqPositionSourcesScope,
 };
 // #8174: the CLI driver decides once per program whether `with_entries` over an alias may raise.
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub use eval::alias_stage_may_refuse_after_write;
 #[doc(hidden)]
 pub use eval::{enter_alias_refusal_scope, AliasRefusalScope};
 // #9131: the CLI driver says, per document, whether an update's `del(line)` may delete its node.
