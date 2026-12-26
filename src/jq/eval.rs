@@ -8006,17 +8006,22 @@ pub mod alias_identity {
         }))
     }
     fn same_val(a: &OwnedValue, b: &OwnedValue) -> bool {
+        use OwnedValue as V;
         match (a, b) {
-            (OwnedValue::Object(x), OwnedValue::Object(y)) => {
-                x.len() == y.len()
-                    && x.iter()
-                        .zip(y.iter())
-                        .all(|((kx, vx), (ky, vy))| kx == ky && same_val(vx, vy))
+            (V::Object(x), V::Object(y)) => {
+                x.occurrence_len() == y.occurrence_len()
+                    && x.occurrences()
+                        .zip(y.occurrences())
+                        .all(|((k, u), (l, v))| k == l && same_val(u, v))
             }
-            (OwnedValue::Array(x), OwnedValue::Array(y)) => {
-                x.len() == y.len() && x.iter().zip(y.iter()).all(|(vx, vy)| same_val(vx, vy))
+            (V::Array(x), V::Array(y)) => {
+                x.len() == y.len() && x.iter().zip(y.iter()).all(|(u, v)| same_val(u, v))
             }
-            _ => core::mem::discriminant(a) == core::mem::discriminant(b) && a == b,
+            (V::Int(n), V::NumberLiteral(NumberRepr::Int(m), t))
+            | (V::NumberLiteral(NumberRepr::Int(m), t), V::Int(n)) => {
+                n == m && super::is_canonical_int_text(*n, t)
+            }
+            _ => a.identical(b),
         }
     }
 
@@ -8029,7 +8034,7 @@ pub mod alias_identity {
         if !bound.iter().any(|(_, o, _)| get(o).is_some()) {
             return None;
         }
-        let (mut seen, mut out, mut changed) = (HashSet::new(), base.clone(), false);
+        let (mut seen, mut out) = (HashSet::new(), base.clone());
         let mut entries: Vec<_> = bound.iter().collect();
         entries.sort_by_key(|e| e.0.len());
         for (rel, orig, is_m) in entries {
@@ -8045,27 +8050,18 @@ pub mod alias_identity {
                 Some(fv.clone())
             };
             match val {
-                Some(v) if rel.is_empty() => {
-                    changed |= !same_val(&out, &v);
-                    out = v;
-                }
+                Some(v) if rel.is_empty() => out = v,
                 Some(v) => {
-                    if !get_value_at_path(&out, rel).is_some_and(|cur| same_val(&cur, &v)) {
-                        replace_existing_at_path(&mut out, rel, v);
-                        changed = true;
-                    }
+                    replace_existing_at_path(&mut out, rel, v);
                     if !*is_m {
                         seen.extend(position_key(rel));
                     }
                 }
-                None if *is_m && get_value_at_path(&out, rel).is_some() => {
-                    remove_existing_at_path(&mut out, rel);
-                    changed = true;
-                }
+                None if *is_m => remove_existing_at_path(&mut out, rel),
                 None => {}
             }
         }
-        changed.then_some(out)
+        (!same_val(&out, base)).then_some(out)
     }
 
     /// What a variable bound to an alias (or a node holding aliases) reads now (#9201).
