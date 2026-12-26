@@ -42,7 +42,8 @@ const YAML: &[(&str, &str)] = &[
     (".m |= (.missing as $v | .a.p tag = \"!!str\")", "x: &x {p: \"1\", q: 2}\nrefs: [*x, {p: 5}, *x]\nm: {a: *x, e: {p: 3}}\n"),
     (".m |= (.e.p as $v | .a.p tag = \"!!str\" | .a.q + $v)", "x: &x {p: \"1\", q: 2}\nrefs: [*x, {p: 5}, *x]\nm: 5\n"),
     (".x.q = 9 | .m |= (.a | .p tag = \"!!str\")", "x: &x {p: \"1\", q: 9}\nrefs: [*x, {p: 5}, *x]\nm: *x\n"),
-    (".refs |= map(.p tag = \"!!str\" | del(.p | select(tag == \"!!str\")))", "x: &x {q: 2}\nrefs: [*x, {}, *x]\nm: {a: *x, e: {p: 3}}\n"),
+    (".m |= (.a.p tag = \"!!str\" | del(.a.p))", "x: &x {q: 2}\nrefs: [*x, {p: 5}, *x]\nm: {a: *x, e: {p: 3}}\n"),
+    (".refs |= map(.p tag = \"!!str\" | del(.p))", "x: &x {q: 2}\nrefs: [*x, {}, *x]\nm: {a: *x, e: {p: 3}}\n"),
 ];
 
 #[rustfmt::skip]
