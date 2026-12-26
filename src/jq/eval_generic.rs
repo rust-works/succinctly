@@ -28460,6 +28460,16 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
     } else {
         crate::jq::eval::alias_identity::LoadStageCapture::INACTIVE
     };
+    #[cfg(feature = "std")]
+    let entry_alias = if S::TAG == EvalTag::Yq
+        && exprs.len() > 1
+        && crate::jq::eval::alias_identity::active()
+        && crate::jq::eval::edits_no_node(&exprs[0])
+    {
+        cursor.zip(crate::jq::eval::alias_identity::snapshot())
+    } else {
+        None
+    };
     let current = eval_single::<S, _>(&exprs[0], value, optional, cursor);
     #[cfg(feature = "std")]
     let loaded_alias_guard = if S::TAG == EvalTag::Yq
@@ -28490,7 +28500,21 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
     }
     #[cfg(feature = "std")]
     {
-        let out = fold_pipe_stages::<S, V>(current, &exprs[1..], optional);
+        let out = match current {
+            GenericResult::ManyCursor(cs)
+                if entry_alias.is_some() && !crate::jq::eval::alias_identity::active() =>
+            {
+                let (base, base_table) = entry_alias.as_ref().expect("checked");
+                let rest = &exprs[1..];
+                let rest_whole = PipeWhole::rebuilt();
+                fold_cursor_elements::<S, V, _>(cs, |c: V::Cursor| {
+                    let mut g = crate::jq::eval::alias_identity::PipeGuard::new();
+                    descend_alias_guard_to_cursor(&mut g, base_table, &c, base);
+                    eval_single_pipe::<S, _>(rest, &rest_whole, c.value(), optional, Some(c))
+                })
+            }
+            other => fold_pipe_stages::<S, V>(other, &exprs[1..], optional),
+        };
         if S::TAG == EvalTag::Yq && loaded_alias_guard.transitioned() {
             if generic_result_produced_value(&out) {
                 crate::jq::eval::alias_identity::publish_current_if_accepting_empty();
