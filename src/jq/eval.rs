@@ -2834,8 +2834,7 @@ pub mod alias_identity {
     /// An anchor's pristine position, and where a variable bound to an alias of it looks for what
     /// the anchor holds now ([`LiveAlias`], #9201).
     type Followed = (Vec<OwnedValue>, Weak<RefCell<Option<OwnedValue>>>);
-    /// Pristine anchor path, its surviving document home(s) after its alias group lost all peers,
-    /// and whether those homes are alias nodes rather than the anchor definition (#9201).
+    /// Pristine anchor path, surviving home(s) after peers vanished, and whether homes are aliases (#9201).
     type SoloAnchor = (Vec<OwnedValue>, Vec<Vec<OwnedValue>>, bool);
 
     /// One alias-sensitive write's view of which positions share a node.
@@ -2988,18 +2987,13 @@ pub mod alias_identity {
             }
         }
 
-        fn is_followed(&self, orig_def: &[OwnedValue]) -> bool {
+        fn is_followed(&self, od: &[OwnedValue]) -> bool {
             self.followed
                 .borrow()
                 .iter()
-                .any(|(d, w)| d == orig_def && w.strong_count() > 0)
-                || position_key(orig_def).is_some_and(|k| {
-                    self.followed_origs
-                        .0
-                        .borrow()
-                        .iter()
-                        .any(|(ok, _)| ok == &k)
-                })
+                .any(|(d, w)| d == od && w.strong_count() > 0)
+                || position_key(od)
+                    .is_some_and(|k| self.followed_origs.0.borrow().iter().any(|e| e.0 == k))
         }
 
         fn solo_alias_at(&self, path: &[OwnedValue]) -> bool {
@@ -3025,18 +3019,13 @@ pub mod alias_identity {
                 let Some(live) = live.upgrade() else {
                     continue;
                 };
-                let value = self
+                let home = self
                     .orig_defs
                     .iter()
                     .position(|at| at == def)
-                    .and_then(|idx| get_value_at_path(doc, &self.groups[idx].0))
-                    .or_else(|| {
-                        self.solo_anchors
-                            .iter()
-                            .find(|(at, _, _)| at == def)
-                            .and_then(|(_, hs, _)| get_value_at_path(doc, hs.first()?))
-                    });
-                if let Some(value) = value {
+                    .map(|i| &self.groups[i].0)
+                    .or_else(|| self.solo_anchors.iter().find(|a| a.0 == *def)?.1.first());
+                if let Some(value) = home.and_then(|p| get_value_at_path(doc, p)) {
                     *live.borrow_mut() = Some(value);
                 }
             }
@@ -5632,11 +5621,7 @@ pub mod alias_identity {
             })
         });
         let solo_gone = |h: &[OwnedValue], ia: bool| {
-            if ia {
-                is_replaced_at_or_above(h)
-            } else {
-                is_replaced_above(h)
-            }
+            (ia && is_replaced_at_or_above(h)) || (!ia && is_replaced_above(h))
         };
         if !group_replaced.contains(&true)
             && !ext_affected.contains(&true)
@@ -5849,11 +5834,8 @@ pub mod alias_identity {
             match &new_homes.anchors[at] {
                 Some(def) if aliases.is_empty() => {
                     if inside_another[at] && table.is_followed(&table.orig_defs[at]) {
-                        new_solo_anchors.push((
-                            table.orig_defs[at].clone(),
-                            vec![def.clone()],
-                            false,
-                        ));
+                        let od = table.orig_defs[at].clone();
+                        new_solo_anchors.push((od, vec![def.clone()], false));
                     }
                 }
                 Some(def) if inside_another[at] => {
@@ -7569,14 +7551,10 @@ pub mod alias_identity {
 
     fn bound_aliases_of_link(link: &BoundLink) -> Option<Cow<'_, [BoundAlias]>> {
         match link {
-            BoundLink::Subtree(sub, _) | BoundLink::Computed(_, Some((sub, _))) => {
-                Some(Cow::Borrowed(sub.as_ref()))
-            }
-            BoundLink::Alias(def, _) => Some(Cow::Owned(vec![(Vec::new(), def.clone(), false)])),
-            BoundLink::Unknown
-            | BoundLink::Followed(_)
-            | BoundLink::FollowedSubtree(..)
-            | BoundLink::Computed(_, None) => None,
+            BoundLink::Subtree(b) if !b.2 => Some(Cow::Borrowed(b.0.as_ref())),
+            BoundLink::Computed(b) => b.1.as_ref().map(|(sub, _)| Cow::Borrowed(sub.as_ref())),
+            BoundLink::Alias(b) => Some(Cow::Owned(vec![(Vec::new(), b.0.clone(), false)])),
+            _ => None,
         }
     }
 
@@ -7702,7 +7680,7 @@ pub mod alias_identity {
     fn stamp_subtree(out: Vec<BoundAlias>) -> Option<BindStamp> {
         (!out.is_empty()).then(|| BindStamp {
             writes: write_count(),
-            link: BoundLink::Subtree(Rc::from(out), None),
+            link: BoundLink::Subtree(Box::new((Rc::from(out), None, false))),
         })
     }
     #[cold]
@@ -7810,25 +7788,22 @@ pub mod alias_identity {
         if tail.iter().all(|&st| is_pass(unwrap_paren(st))) {
             return base.unwrap_or(BoundLink::Unknown);
         }
-        let (of, mut cur_alias, mut cur_inner) =
-            match base.unwrap_or_else(|| bound_link(&[], false)) {
-                BoundLink::Computed(of, sub) => {
-                    (*of, None, sub.map_or_else(Vec::new, |(s, _)| s.to_vec()))
-                }
-                BoundLink::Alias(o, _) => (
-                    BoundLink::Alias(o.clone(), LiveAlias::default()),
-                    Some(o),
-                    Vec::new(),
-                ),
-                BoundLink::Subtree(sub, _) => (
-                    BoundLink::Subtree(Rc::clone(&sub), None),
-                    None,
-                    sub.to_vec(),
-                ),
-                BoundLink::Unknown | BoundLink::Followed(_) | BoundLink::FollowedSubtree(..) => {
-                    (BoundLink::Unknown, None, Vec::new())
-                }
-            };
+        let (of, mut cur_alias, mut cur_inner) = match base
+            .unwrap_or_else(|| bound_link(&[], false))
+        {
+            BoundLink::Computed(b) => (b.0, None, b.1.map_or_else(Vec::new, |(s, _)| s.to_vec())),
+            BoundLink::Alias(b) => (
+                BoundLink::Alias(Box::new((b.0.clone(), LiveAlias::default()))),
+                Some(b.0),
+                Vec::new(),
+            ),
+            BoundLink::Subtree(b) if !b.2 => (
+                BoundLink::Subtree(Box::new((Rc::clone(&b.0), None, false))),
+                None,
+                b.0.to_vec(),
+            ),
+            _ => (BoundLink::Unknown, None, Vec::new()),
+        };
         for s in tail
             .iter()
             .map(|st| unwrap_paren(st))
@@ -7862,10 +7837,10 @@ pub mod alias_identity {
                 }
             }
         }
-        BoundLink::Computed(
-            Box::new(of),
+        BoundLink::Computed(Box::new((
+            of,
             (!cur_inner.is_empty()).then(|| (Rc::from(cur_inner), None)),
-        )
+        )))
     }
 
     #[cold]
@@ -8030,43 +8005,67 @@ pub mod alias_identity {
             Expr::Pipe(vec![w, super::substitute_var_expr_yq(body, var, head)].into())
         }))
     }
+    fn same_val(a: &OwnedValue, b: &OwnedValue) -> bool {
+        match (a, b) {
+            (OwnedValue::Object(x), OwnedValue::Object(y)) => {
+                x.len() == y.len()
+                    && x.iter()
+                        .zip(y.iter())
+                        .all(|((kx, vx), (ky, vy))| kx == ky && same_val(vx, vy))
+            }
+            (OwnedValue::Array(x), OwnedValue::Array(y)) => {
+                x.len() == y.len() && x.iter().zip(y.iter()).all(|(vx, vy)| same_val(vx, vy))
+            }
+            _ => core::mem::discriminant(a) == core::mem::discriminant(b) && a == b,
+        }
+    }
+
     fn patch_origs(
         base: &OwnedValue,
         bound: &[BoundAlias],
         origs: &[OrigEntry],
     ) -> Option<OwnedValue> {
         let get = |o: &[u8]| origs.iter().find(|(k, _)| k.as_slice() == o)?.1.as_ref();
-        bound.iter().any(|(_, o, _)| get(o).is_some()).then(|| {
-            let (mut seen, mut out) = (HashSet::new(), base.clone());
-            let mut entries: Vec<_> = bound.iter().collect();
-            entries.sort_by_key(|e| e.0.len());
-            for (rel, orig, is_m) in entries {
-                let covered = (0..rel.len())
-                    .any(|d| position_key(&rel[..d]).is_some_and(|k| seen.contains(&k)));
-                let Some(fv) = (!covered).then(|| get(orig)).flatten() else {
-                    continue;
-                };
-                let val = if *is_m {
-                    rel.last()
-                        .and_then(|k| get_value_at_path(fv, core::slice::from_ref(k)))
-                } else {
-                    Some(fv.clone())
-                };
-                if let Some(val) = val {
-                    if rel.is_empty() {
-                        out = val;
-                    } else {
-                        replace_existing_at_path(&mut out, rel, val);
+        if !bound.iter().any(|(_, o, _)| get(o).is_some()) {
+            return None;
+        }
+        let (mut seen, mut out, mut changed) = (HashSet::new(), base.clone(), false);
+        let mut entries: Vec<_> = bound.iter().collect();
+        entries.sort_by_key(|e| e.0.len());
+        for (rel, orig, is_m) in entries {
+            let covered =
+                (0..rel.len()).any(|d| position_key(&rel[..d]).is_some_and(|k| seen.contains(&k)));
+            let Some(fv) = (!covered).then(|| get(orig)).flatten() else {
+                continue;
+            };
+            let val = if *is_m {
+                rel.last()
+                    .and_then(|k| get_value_at_path(fv, core::slice::from_ref(k)))
+            } else {
+                Some(fv.clone())
+            };
+            match val {
+                Some(v) if rel.is_empty() => {
+                    changed |= !same_val(&out, &v);
+                    out = v;
+                }
+                Some(v) => {
+                    if !get_value_at_path(&out, rel).is_some_and(|cur| same_val(&cur, &v)) {
+                        replace_existing_at_path(&mut out, rel, v);
+                        changed = true;
                     }
                     if !*is_m {
                         seen.extend(position_key(rel));
                     }
-                } else if *is_m {
-                    remove_existing_at_path(&mut out, rel);
                 }
+                None if *is_m && get_value_at_path(&out, rel).is_some() => {
+                    remove_existing_at_path(&mut out, rel);
+                    changed = true;
+                }
+                None => {}
             }
-            out
-        })
+        }
+        changed.then_some(out)
     }
 
     /// What a variable bound to an alias (or a node holding aliases) reads now (#9201).
@@ -8074,15 +8073,19 @@ pub mod alias_identity {
     #[inline(never)]
     pub(crate) fn followed_value(tv: &super::Tracked) -> Option<OwnedValue> {
         let st = tv.yq_bind_slot.as_ref()?.stamp()?;
-        match &st.link {
-            BoundLink::Alias(_, live) | BoundLink::Followed(live) => live.0.borrow().clone(),
-            BoundLink::Subtree(sub, Some(origs))
-            | BoundLink::Computed(_, Some((sub, Some(origs))))
-            | BoundLink::FollowedSubtree(sub, origs) => {
-                patch_origs(&tv.value, sub, &origs.0.borrow())
+        let live = match &st.link {
+            BoundLink::Alias(b) => &b.1,
+            BoundLink::Followed(live) => live,
+            BoundLink::Subtree(b) => {
+                return patch_origs(&tv.value, &b.0, &b.1.as_ref()?.0.borrow());
             }
-            _ => None,
-        }
+            BoundLink::Computed(b) => {
+                let (sub, origs) = b.1.as_ref()?;
+                return patch_origs(&tv.value, sub, &origs.as_ref()?.0.borrow());
+            }
+            BoundLink::Unknown => return None,
+        };
+        live.0.borrow().clone()
     }
 
     #[cold]
@@ -8090,16 +8093,13 @@ pub mod alias_identity {
     pub(crate) fn follow_slot(slot: &mut YqBindSlot) {
         let Some(st) = slot
             .stamp_mut()
-            .filter(|s| !matches!(s.link, BoundLink::Alias(..) | BoundLink::Followed(_)))
+            .filter(|s| !matches!(s.link, BoundLink::Alias(_) | BoundLink::Followed(_)))
         else {
             return;
         };
-        let Some(bound) = bound_aliases_of_link(&st.link) else {
+        let Some(bound) = bound_aliases_of_link(&st.link).filter(|b| !b.is_empty()) else {
             return;
         };
-        if bound.is_empty() {
-            return;
-        }
         if let Some(origs) = with_table(|tbl| {
             let mut map = tbl.followed_origs.0.borrow_mut();
             for (_, orig, _) in bound.iter() {
@@ -8110,8 +8110,12 @@ pub mod alias_identity {
             tbl.followed_origs.clone()
         }) {
             match &mut st.link {
-                BoundLink::Subtree(_, slot_origs)
-                | BoundLink::Computed(_, Some((_, slot_origs))) => *slot_origs = Some(origs),
+                BoundLink::Subtree(b) => b.1 = Some(origs),
+                BoundLink::Computed(b) => {
+                    if let Some((_, slot_origs)) = &mut b.1 {
+                        *slot_origs = Some(origs);
+                    }
+                }
                 _ => {}
             }
         }
@@ -10015,20 +10019,16 @@ pub mod alias_identity {
                 }
                 // Otherwise the node's link as the binding saw it, which no later write changes:
                 // an alias stays one while its anchor still holds the bound value (#9051).
-                let link = if let BoundLink::Computed(of, _) = &stamp.link {
-                    of.as_ref()
+                let link = if let BoundLink::Computed(b) = &stamp.link {
+                    &b.0
                 } else {
                     &stamp.link
                 };
                 match link {
-                    BoundLink::Unknown
-                    | BoundLink::Followed(_)
-                    | BoundLink::FollowedSubtree(..)
-                    | BoundLink::Computed(..) => ValueSource::Read(None),
-                    BoundLink::Alias(def, _) => table
+                    BoundLink::Alias(b) => table
                         .orig_defs
                         .iter()
-                        .position(|at| position_key(at).as_ref() == Some(def))
+                        .position(|at| position_key(at).as_ref() == Some(&b.0))
                         .filter(|&idx| {
                             get_value_at_path(step.source_doc, &table.groups[idx].0).as_ref()
                                 == Some(bound)
@@ -10036,10 +10036,11 @@ pub mod alias_identity {
                         .map_or(ValueSource::Read(None), |idx| {
                             ValueSource::Linked(AliasLink::Group(idx))
                         }),
-                    BoundLink::Subtree(sub, _) if sub.is_empty() => {
+                    BoundLink::Subtree(b) if !b.2 && b.0.is_empty() => {
                         ValueSource::Read(bound_anchor(table, steps, bound))
                     }
-                    BoundLink::Subtree(..) => ValueSource::Built,
+                    BoundLink::Subtree(b) if !b.2 => ValueSource::Built,
+                    _ => ValueSource::Read(None),
                 }
             };
             let source_of = |rhs: &Expr| {
@@ -10325,7 +10326,7 @@ pub mod alias_identity {
                 if is_node {
                     table.follow(def, &live);
                 }
-                return position_key(def).map(|key| BoundLink::Alias(key, live));
+                return position_key(def).map(|key| BoundLink::Alias(Box::new((key, live))));
             }
             let mut out = Vec::new();
             extract_path_aliases(table, &[], &path, &mut out, 0);
@@ -10333,7 +10334,8 @@ pub mod alias_identity {
             // alias may have moved into the anchor's position (#9135).
             let is_anchor =
                 || !table.wrote.get() && table.groups.iter().any(|(def, _)| *def == path);
-            (!out.is_empty() || is_anchor()).then(|| BoundLink::Subtree(Rc::from(out), None))
+            (!out.is_empty() || is_anchor())
+                .then(|| BoundLink::Subtree(Box::new((Rc::from(out), None, false))))
         })
         .flatten()
         .unwrap_or(BoundLink::Unknown)
