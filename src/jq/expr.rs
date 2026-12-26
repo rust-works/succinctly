@@ -215,6 +215,17 @@ impl YqBindSlot {
         }
     }
 
+    /// Whether the bound node was an alias.
+    #[inline(never)]
+    pub(crate) fn is_alias(&self) -> bool {
+        self.stamp().is_some_and(|stamp| match &stamp.link {
+            BoundLink::Alias(_) | BoundLink::Followed(_) => true,
+            BoundLink::Subtree(b) => b.1.is_some(),
+            BoundLink::Computed(b) => b.1.as_ref().is_some_and(|s| s.1.is_some()),
+            BoundLink::Unknown => false,
+        })
+    }
+
     /// Whether this slot carries a live path or scope-relative stamp that rebasing or detachment
     /// needs to update (#8454, #9201).
     pub(crate) fn needs_rebase(&self) -> bool {

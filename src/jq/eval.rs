@@ -7111,7 +7111,8 @@ pub mod alias_identity {
     fn followed_push_slow(probe: bool) -> u32 {
         let entry = if probe {
             let saved = FOLLOWED_SNAPS.with(|s| {
-                let Some((false, Some(snap))) = s.borrow().last() else {
+                let snaps = s.borrow();
+                let Some((false, Some(snap))) = snaps.last() else {
                     return None;
                 };
                 let saved = FollowedState::snapshot_from(snap);
