@@ -45941,6 +45941,16 @@ fn builtin_reverse<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // #2327: to_owned_vec_or_suppress!, not a bare match -- see
         // `builtin_del`'s doc comment for the shared reasoning.
         StandardJson::Array(elements) => {
+            if S::TAG == EvalTag::Yq && super::presentation_bridge::active() {
+                if let Ok((mut items, mut srcs)) = collect_bridged_elements::<W>(elements) {
+                    items.reverse();
+                    srcs.reverse();
+                    return QueryResult::Owned(super::eval_generic::with_elem_sources(
+                        OwnedValue::array_from(items),
+                        srcs,
+                    ));
+                }
+            }
             let mut items = to_owned_vec_or_suppress!(elements, optional);
             items.reverse();
             QueryResult::Owned(OwnedValue::array_from(items))

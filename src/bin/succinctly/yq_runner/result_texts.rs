@@ -78,15 +78,13 @@ impl<'a> ResultTexts<'a> {
         expr: &Expr,
         place: usize,
     ) -> bool {
-        if cursor.index().has_aliases()
-            || succinctly::yaml::may_hold_merge_keys(cursor)
-            || (self.config.output_format == OutputFormat::Json
-                && DocumentCursor::document_may_hold_bad_int(&cursor))
-        {
+        if cursor.index().has_aliases() || succinctly::yaml::may_hold_merge_keys(cursor) {
             return false;
         }
         let is_yaml = self.config.output_format == OutputFormat::Yaml;
         let yaml_comments = is_yaml && !cursor.canonicalize_numbers();
+        let bad_int_json = self.config.output_format == OutputFormat::Json
+            && DocumentCursor::document_may_hold_bad_int(&cursor);
         let flags = DocFlags {
             is_yaml,
             yaml_comments,
@@ -94,7 +92,7 @@ impl<'a> ResultTexts<'a> {
         };
         let _tostring_style = jq::tostring_style::enter();
         let _no_wrapped_empty_line = NoWrappedEmptyLineGuard::enter(self.later);
-        let _presentation_gate = yaml_comments
+        let _presentation_gate = (yaml_comments || bad_int_json)
             .then(|| jq::presentation_src::enter(DocumentCursor::document_token(&cursor)));
         let mut out = DocOut::default();
         let mut written = true;
@@ -123,7 +121,14 @@ impl<'a> ResultTexts<'a> {
         out: &mut DocOut,
     ) -> bool {
         match result {
-            GenericResult::Owned(value) => self.write_owned(&value, cursor, flags, out),
+            GenericResult::Owned(value) => {
+                if self.config.output_format == OutputFormat::Json
+                    && succinctly::jq::yq_owned_json_int_error_msg(&value, cursor, 1).is_some()
+                {
+                    return false;
+                }
+                self.write_owned(&value, cursor, flags, out)
+            }
             GenericResult::OneCursor(node) => {
                 if !flags.is_yaml
                     && succinctly::jq::yq_cursor_json_int_error(&node.value(), Some(&node))
@@ -175,6 +180,9 @@ impl<'a> ResultTexts<'a> {
                     };
                     self.write_yaml_value(&value, &mut tree, flags, out)
                 } else if self.config.output_format == OutputFormat::Json {
+                    if DocumentCursor::document_may_hold_bad_int(cursor) {
+                        return false;
+                    }
                     match succinctly::jq::yq_materialize_lazy_seq_checked(*seq, true) {
                         Ok(value) => self.write_owned(&value, cursor, flags, out),
                         Err(_) => false,

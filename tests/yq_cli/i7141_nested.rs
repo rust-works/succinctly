@@ -54,10 +54,10 @@ fn nested_and_container_constructed_bad_int_and_float_7141() -> Result<()> {
         (dec, ".a as $x | [[$x]]", jf, mj(3, pi_d)), (dec, ".k as $x | {\"m\": $x}", jf, mj(3, pi_d)), (seq, "map([.a])", jf, mj(3, pi_d)),
         (seq, "map([.a]) | to_json", &[], mj(3, pi_d)), (seq, "map({\"k\": .a})", jf, mj(3, pi_d)), (seq, "map({\"k\": .a}) | to_json", &[], mj(3, pi_d)),
         (seq, "map({\"m\": .k})", jf, mj(4, pi_d)), (seq, "map({\"m\": .k}) | to_json", &[], mj(4, pi_d)), (seq, ".[] | [{\"k\": .a}]", jf, mj(3, pi_d)),
-        (hex, "{\"m\": .k}", jf, mj(3, pi_h)), (hex, "[[.a]]", jf, mj(3, pi_h)), (oct, "[[.a]]", jf, mj(3, pi_o)),
-        (bin, "[[.a]]", jf, mj(3, pi_b)), (abc, "{\"m\": .k}", jf, mj(3, pi_a)), (abc, "[{\"k\": .a}] | to_json", &[], mj(3, pi_a)),
-        (uf, "{\"m\": .k}", jf, mj(3, pf_u)), (uf, "[[.a]] | to_json", &[], mj(3, pf_u)), (ali, "{\"m\": .m}", jf, mj(3, pi_d)),
-        (ali, "[[.b]]", jf, mj(3, pi_d)), (ali, "[{\"k\": .b}] | to_json", &[], mj(3, pi_d)),
+        (seq, ".[] | [1, [.a]]", jf, mj(3, pi_d)), (seq, ".[] | {\"k\": .a}", jf, mj(2, pi_d)), (hex, "{\"m\": .k}", jf, mj(3, pi_h)), (hex, "[[.a]]", jf, mj(3, pi_h)),
+        (oct, "[[.a]]", jf, mj(3, pi_o)), (bin, "[[.a]]", jf, mj(3, pi_b)), (abc, "{\"m\": .k}", jf, mj(3, pi_a)),
+        (abc, "[{\"k\": .a}] | to_json", &[], mj(3, pi_a)), (uf, "{\"m\": .k}", jf, mj(3, pf_u)), (uf, "[[.a]] | to_json", &[], mj(3, pf_u)),
+        (ali, "{\"m\": .m}", jf, mj(3, pi_d)), (ali, "[[.b]]", jf, mj(3, pi_d)), (ali, "[{\"k\": .b}] | to_json", &[], mj(3, pi_d)),
     ];
     for (doc, filter, flags, want) in errs {
         let (_, err, code) = run_yq_stdin_with_stderr(filter, doc, flags)?;
