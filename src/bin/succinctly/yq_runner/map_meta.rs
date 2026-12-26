@@ -204,15 +204,20 @@ pub(super) fn evaluate_map_meta_assign<W: AsRef<[u64]> + Clone>(
                 }
                 out_docs.push((val, tree));
             }
-            MapMetaTarget::UpdateBody { path, body } => match AliasedMap::run_update(
-                (&mut val, &mut tree),
-                (path, body),
-                (sink, start, keep_style),
-            )? {
-                Some(true) => out_docs.push((val, tree)),
-                Some(false) => return Ok(Some(Vec::new())),
-                None => return Ok(None),
-            },
+            MapMetaTarget::UpdateBody { path, body } => {
+                if !aliased {
+                    return Ok(None);
+                }
+                match AliasedMap::run_update(
+                    (&mut val, &mut tree),
+                    (path, body),
+                    (sink, start, keep_style),
+                )? {
+                    Some(true) => out_docs.push((val, tree)),
+                    Some(false) => return Ok(Some(Vec::new())),
+                    None => return Ok(None),
+                }
+            }
         }
     }
     if !tail.is_empty() {
@@ -842,6 +847,12 @@ impl<'a> AliasedMap<'a> {
                     return Ok(None);
                 }
                 let mut nm = nt.meta_mut();
+                if matches!(nv, OwnedValue::Object(_) | OwnedValue::Array(_))
+                    && nm.anchor.is_none()
+                    && old.style != nm.style
+                {
+                    return Ok(None);
+                }
                 let (oh, of) = (old.head_comment(), old.foot_comment());
                 let (nh, nf) = (nm.head_comment(), nm.foot_comment());
                 if (!oh.is_empty() && !nh.is_empty()) || (!of.is_empty() && !nf.is_empty()) {

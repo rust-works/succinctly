@@ -34,7 +34,7 @@ const YAML: &[(&str, &str)] = &[
     (".m |= (.a | . style = \"flow\" | . tag = \"!!str\")", "x: &x {p: 1, q: 2}\nrefs: [*x, {p: 5}, *x]\nm: *x\n"),
     (".m |= (.a | explode(.))", "x: &x {p: 1, q: 2}\nrefs: [*x, {p: 5}, *x]\nm: {p: 1, q: 2}\n"),
     (".m |= ((.a.p, .e.p) style = \"double\" | .e)", "x: &x {p: \"1\", q: 2}\nrefs: [*x, {p: 5}, *x]\nm: {p: \"3\"}\n"),
-    (".m |= (.a.p style = \"double\" | .a.p style = select(false))", "x: &x {p: 1, q: 2}\nrefs: [*x, {p: 5}, *x]\nm: {a: *x, e: {p: 3}}\n"),
+    (".m |= (.a | .p style = \"double\" | .p style = select(false))", "x: &x {p: 1, q: 2}\nrefs: [*x, {p: 5}, *x]\nm: *x\n"),
     (".m |= (select(true, true) | .a.p tag = \"!!str\" | .a.q += 1)", "x: &x {p: \"1\", q: 3}\nrefs: [*x, {p: 5}, *x]\nm: {a: *x, e: {p: 3}}\n"),
     (".m |= (select(.e.p == 99) | .e.p as $v | .a.p line_comment = $v)", "x: &x {p: 1, q: 2}\nrefs: [*x, {p: 5}, *x]\nm: {a: *x, e: {p: 3}}\n"),
     (".m |= (.a.p tag = \"!!str\" | .e.p + 1 | select(false))", "x: &x {p: \"1\", q: 2}\nrefs: [*x, {p: 5}, *x]\nm: {a: *x, e: {p: 3}}\n"),
@@ -60,7 +60,7 @@ const JSON: &[(&str, &str)] = &[
     (".m |= (.a.p style = \"double\" | select(.e.p == 3) | .e.p = 9)", "{\"x\":{\"p\":1,\"q\":2},\"refs\":[{\"p\":1,\"q\":2},{\"p\":5},{\"p\":1,\"q\":2}],\"m\":{\"a\":{\"p\":1,\"q\":2},\"e\":{\"p\":9}}}\n"),
     (".m |= (.a.p style = \"double\" | .e.p tag = \"!!str\" | (.a.p | style))", "{\"x\":{\"p\":1,\"q\":2},\"refs\":[{\"p\":1,\"q\":2},{\"p\":5},{\"p\":1,\"q\":2}],\"m\":\"double\"}\n"),
     (".m |= (.a.p style = \"double\" | .a.p style |= \"single\" | (.a.p | style))", "{\"x\":{\"p\":1,\"q\":2},\"refs\":[{\"p\":1,\"q\":2},{\"p\":5},{\"p\":1,\"q\":2}],\"m\":\"single\"}\n"),
-    (".m |= (.e.p style = \"double\" | to_yaml)", "{\"x\":{\"p\":1,\"q\":2},\"refs\":[{\"p\":1,\"q\":2},{\"p\":5},{\"p\":1,\"q\":2}],\"m\":\"{a: *x, e: {p: \\\"3\\\"}}\\n\"}\n"),
+    (".m |= (.e.p style = \"double\" | .e | to_yaml)", "{\"x\":{\"p\":1,\"q\":2},\"refs\":[{\"p\":1,\"q\":2},{\"p\":5},{\"p\":1,\"q\":2}],\"m\":\"{p: \\\"3\\\"}\\n\"}\n"),
     (".m |= (.e.p style = \"double\" | .e | tostring)", "{\"x\":{\"p\":1,\"q\":2},\"refs\":[{\"p\":1,\"q\":2},{\"p\":5},{\"p\":1,\"q\":2}],\"m\":\"{p: \\\"3\\\"}\"}\n"),
     (".m |= (.a | .p style = \"double\") | .x.p | style", "\"double\"\n"),
     (".missing |= (.p style = \"double\") | .x | key", "\"x\"\n"),
@@ -133,8 +133,7 @@ fn moving_or_retyped_meta_update_bodies_stay_refused_9455() -> Result<()> {
         (DOC, ".m |= ((.a.p = 9) as $v | .a.p tag = \"!!str\")"),
         (DOC, ".m |= (((1, 2) as $v | .a.p tag = \"!!str\" | .a.q += $v) | .e.p += 1)"),
         (DOC, ".m |= ((1, 2) as $v | .a.p tag = \"!!str\" | (.e.p + $v | select(. == 4)))"),
-        (DOC, "debug | .m |= (.a | .p tag = \"!!str\")"),
-        (DOC, ".m |= (select(debug | true) | .a | .p tag = \"!!str\")"),
+        (DOC, ".m |= (.e | . style = \"\")"),
         (DOC, "(.m, .x) |= (.p tag = \"!!str\")"),
         ("x: &x {p: 1, q: 2}\nm: &m {a: *x, e: {p: 3}}\nn: *m\n", ".m |= (.a.p tag = \"!!str\" | .e)"),
         ("x: &x {p: 1, q: 2}\nm: {a: *x, e: {p: \"hi\"}}\n", ".m |= ((.e | .p) as $v | .a.p = $v | .a.q tag = \"!!str\")"),
@@ -143,6 +142,17 @@ fn moving_or_retyped_meta_update_bodies_stay_refused_9455() -> Result<()> {
     ];
     for (doc, filter) in refused {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
+        assert_eq!((stdout.as_str(), code), ("", 1), "{filter}");
+        assert!(
+            stderr.contains("only supported as a pipe stage"),
+            "{filter}: {stderr}"
+        );
+    }
+    for filter in [
+        "debug | .m |= (.a | .p tag = \"!!str\")",
+        ".m |= (select(debug | true) | .a | .p tag = \"!!str\")",
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, DOC, &["--jq-extensions"])?;
         assert_eq!((stdout.as_str(), code), ("", 1), "{filter}");
         assert!(
             stderr.contains("only supported as a pipe stage"),
