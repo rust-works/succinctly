@@ -2835,13 +2835,14 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                         )?;
                         if i == last_index {
                             let value_cursor = field.value_cursor();
+                            let key_cursor = field.key_cursor();
                             let comment = value_cursor.line_comment_raw().or_else(|| {
                                 if value_cursor.is_container()
-                                    || field.key_cursor().collection_key_container().is_some()
+                                    || key_cursor.collection_key_container().is_some()
                                 {
                                     None
                                 } else {
-                                    field.key_cursor().line_comments_raw().next()
+                                    key_cursor.line_comments_raw().next()
                                 }
                             });
                             write_flow_last_item_comment(out, comment, indent)?;
