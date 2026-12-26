@@ -3781,7 +3781,7 @@ fn align_by_value_matches_nan_5431() {
     let nan = OwnedValue::Float(f64::NAN);
     let nest = OwnedValue::Array(vec![nan.clone(), OwnedValue::Int(1)].into());
     assert_eq!(
-        align_by_value(std::slice::from_ref(&nan), &[nan.clone(), nan]),
+        align_by_value(std::slice::from_ref(&nan), &[nan.clone(), nan.clone()]),
         vec![Some(0), None]
     );
     let (p, r) = (
