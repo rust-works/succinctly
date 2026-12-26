@@ -64265,7 +64265,7 @@ fn yq_lazy_object_generic<V: DocumentValue>(
     optional: bool,
     cursor: Option<V::Cursor>,
 ) -> Option<GenericResult<V>> {
-    if cursor.map_or(true, |c| c.canonicalize_numbers())
+    if cursor.is_none_or(|c| c.canonicalize_numbers())
         || entries.is_empty()
         || !entries.iter().all(|e| {
             literal_object_key(e).is_some()
