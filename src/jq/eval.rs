@@ -7334,6 +7334,7 @@ pub mod alias_identity {
                             | Builtin::DelPaths(_)
                             | Builtin::SetPath(_, _)
                             | Builtin::SortKeys(_)
+                            | Builtin::EvalExpr(..)
                     )
             )
         })
