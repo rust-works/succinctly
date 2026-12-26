@@ -2704,6 +2704,28 @@ impl SrcRef {
     }
 }
 
+/// Per-entry mapping metadata alongside [`NodeSource::elems`] (ADR-0030 P2, #6933).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EntrySource {
+    pub key: Option<SrcRef>,
+    pub key_right: Option<SrcRef>,
+    pub mul_overwritten: bool,
+    pub unflow: bool,
+}
+
+impl EntrySource {
+    #[inline]
+    pub const fn new(key: Option<SrcRef>, unflow: bool) -> Self {
+        Self {
+            key,
+            key_right: None,
+            mul_overwritten: false,
+            unflow,
+        }
+    }
+}
+
 /// Source-document origin and optional presentation handles carried beside
 /// an owned container ([`ArrayOf`] or [`ObjectMapOf`]) in yq mode (ADR-0030,
 /// #7243).
@@ -2733,6 +2755,8 @@ pub struct NodeSource {
     /// mutation clears the handle with the table, so a table never outlives
     /// the elements it describes.
     pub elems: Option<alloc::rc::Rc<[Option<SrcRef>]>>,
+    /// Per-entry mapping metadata alongside [`elems`](Self::elems) (ADR-0030 P2, #6933).
+    pub entry_meta: Option<alloc::rc::Rc<[EntrySource]>>,
     /// Where the window's handles start in [`elems`](Self::elems) (ADR-0030 P2 decision 4,
     /// #5429): a slice of an array with a table shares the table and moves this, so element `i`
     /// of the slice is `elems[elems_start + i]`. It accumulates across the copy a slice makes
@@ -2763,6 +2787,7 @@ impl NodeSource {
             file_index,
             node: None,
             elems: None,
+            entry_meta: None,
             elems_start: 0,
             elems_len: 0,
             text: None,
@@ -2795,6 +2820,20 @@ impl NodeSource {
         self
     }
 
+    /// Attaches per-entry mapping metadata and returns the updated source metadata.
+    #[inline]
+    pub fn with_entry_meta(mut self, entry_meta: alloc::rc::Rc<[EntrySource]>) -> Self {
+        self.entry_meta = Some(entry_meta);
+        self
+    }
+
+    /// The per-entry mapping metadata for a `len`-entry mapping, or `None` when none was attached
+    /// or its length does not match.
+    #[inline]
+    pub fn entry_meta(&self, len: usize) -> Option<&[EntrySource]> {
+        self.entry_meta.as_deref().filter(|meta| meta.len() == len)
+    }
+
     /// The handles of the `len` elements (or entries) of the window this source sits beside, one
     /// for each, or `None` where it carries no table or was made for a window of another length.
     #[inline]
@@ -2820,6 +2859,7 @@ impl NodeSource {
             file_index: 0,
             node: None,
             elems: Some(alloc::rc::Rc::clone(elems)),
+            entry_meta: None,
             elems_start: u32::try_from(self.elems_start as usize + from).ok()?,
             elems_len: u32::try_from(len).ok()?,
             text: None,

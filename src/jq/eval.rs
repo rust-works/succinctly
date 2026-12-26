@@ -38716,7 +38716,10 @@ fn merge_object_fields(
     flags: MergeFlags,
     depth: usize,
 ) -> ObjectMap {
-    let names_nodes = |map: &ObjectMap| map.source().is_some_and(|src| src.elems.is_some());
+    let names_nodes = |map: &ObjectMap| {
+        map.source()
+            .is_some_and(|src| src.elems.is_some() || src.entry_meta.is_some())
+    };
     let sourced = names_nodes(&left) || names_nodes(&right);
     if sourced && flags == MergeFlags::default() {
         return merge_sourced_fields(left, right, depth);

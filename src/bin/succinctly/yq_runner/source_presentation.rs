@@ -14,11 +14,15 @@
 //! anchor soundness pass that runs over every printed tree then still drops an `*alias` the
 //! document cannot resolve.
 
-use super::reshape_presentation;
+use super::{copied_presentation, reshape_presentation};
 use super::{CommentTree, IndexMap, NodeMeta, OwnedValue};
-use succinctly::jq::document::DocumentCursor;
+use succinctly::jq::document::{DocumentCursor, DocumentValue};
+use succinctly::jq::eval_generic::{KeyMeta, KEY_STYLE_STRING};
 pub(super) use succinctly::jq::presentation_src::same_scalar;
-use succinctly::jq::{presentation_src, SrcRef, MAX_VALUE_TREE_DEPTH};
+use succinctly::jq::{
+    presentation_src, EntrySource, KeyNote, ScalarKind, SrcRef, MAX_VALUE_TREE_DEPTH,
+};
+use succinctly::yaml::{go_yaml_resolved_tag, is_non_specific_tag};
 
 /// The presentation tree of `value`, a result of the evaluation the gate of `root`'s document was
 /// open for, or `None` where none of its arrays or mappings carries a handle that resolves. They
@@ -27,9 +31,13 @@ pub(super) fn tree_of<C: DocumentCursor>(value: &OwnedValue, root: &C) -> Option
     if !presentation_src::stamped() {
         return None;
     }
+    let key_entry = |entry, key: &str, item: &OwnedValue, note: Option<&KeyNote>| {
+        resolve_key_entry(entry, key, item, note, root)
+    };
     tree_at(
         value,
         &|src, item, as_root| node_tree(src, item, root, as_root),
+        Some(&key_entry),
         0,
     )
 }
@@ -43,12 +51,20 @@ pub(super) fn tree_with(
     if !presentation_src::stamped() {
         return None;
     }
-    tree_at(value, &|src, item, _| node_tree(src, item), 0)
+    tree_at(value, &|src, item, _| node_tree(src, item), None, 0)
 }
 
 type NodeTree<'a> = &'a dyn Fn(SrcRef, &OwnedValue, bool) -> Option<CommentTree>;
+type KeyParts = (Vec<String>, Vec<String>, Option<KeyMeta>);
+type KeyEntry<'a> =
+    &'a dyn Fn(EntrySource, &str, &OwnedValue, Option<&KeyNote>) -> Option<KeyParts>;
 
-fn tree_at(value: &OwnedValue, node_tree: NodeTree<'_>, depth: usize) -> Option<CommentTree> {
+fn tree_at(
+    value: &OwnedValue,
+    node_tree: NodeTree<'_>,
+    key_entry: Option<KeyEntry<'_>>,
+    depth: usize,
+) -> Option<CommentTree> {
     if depth >= MAX_VALUE_TREE_DEPTH {
         return None;
     }
@@ -71,18 +87,40 @@ fn tree_at(value: &OwnedValue, node_tree: NodeTree<'_>, depth: usize) -> Option<
         // cannot tell the occurrences apart.
         OwnedValue::Object(map) if !map.has_shadows() => {
             let entries = map.source().and_then(|src| src.elem_refs(map.len()));
+            let entry_meta = map.source().and_then(|src| src.entry_meta(map.len()));
             // Allocated at the first entry with a tree, so that a mapping with none (a copy, or
             // a construction over plain nodes) costs the walk only.
             let mut trees: Option<IndexMap<String, CommentTree>> = None;
+            let mut keys: IndexMap<String, KeyMeta> = IndexMap::new();
             for (at, (key, item)) in map.iter().enumerate() {
-                let tree = entries
+                let pos = usize::from(entry_meta.map_or(at > 0, |meta| meta[at].unflow));
+                let mut tree = entries
                     .and_then(|entries| entries[at])
                     .and_then(|src| node_tree(src, item, false))
                     .map(|mut tree| {
-                        reshape_presentation::as_mapping_entry(at, item, &mut tree);
+                        reshape_presentation::as_mapping_entry(pos, item, &mut tree);
                         tree
                     })
-                    .or_else(|| tree_at(item, node_tree, depth + 1));
+                    .or_else(|| tree_at(item, node_tree, key_entry, depth + 1));
+                if let Some((head, mut foot, meta)) = key_entry
+                    .zip(entry_meta.map(|meta| meta[at]))
+                    .filter(|(_, entry)| entry.key.is_some())
+                    .and_then(|(resolve, entry)| resolve(entry, key, item, map.key_note(key)))
+                {
+                    if !head.is_empty() || !foot.is_empty() {
+                        let slot = tree.get_or_insert_with(CommentTree::empty);
+                        let head = if head.is_empty() {
+                            slot.meta().head_comment().to_vec()
+                        } else {
+                            head
+                        };
+                        foot.extend(slot.meta().foot_comment().iter().cloned());
+                        *slot.meta_mut() = slot.meta().with_head_foot(head, foot);
+                    }
+                    if let Some(meta) = meta {
+                        keys.insert(key.to_string(), meta);
+                    }
+                }
                 if let Some(trees) = trees.as_mut() {
                     trees.insert(key.to_string(), tree.unwrap_or_else(CommentTree::empty));
                 } else if let Some(tree) = tree {
@@ -94,7 +132,7 @@ fn tree_at(value: &OwnedValue, node_tree: NodeTree<'_>, depth: usize) -> Option<
                     trees = Some(first);
                 }
             }
-            if trees.is_none() && !own_flow {
+            if trees.is_none() && keys.is_empty() && !own_flow {
                 return None;
             }
             let meta = if own_flow {
@@ -102,11 +140,7 @@ fn tree_at(value: &OwnedValue, node_tree: NodeTree<'_>, depth: usize) -> Option<
             } else {
                 NodeMeta::empty()
             };
-            return Some(CommentTree::object(
-                meta,
-                trees.unwrap_or_default(),
-                IndexMap::new(),
-            ));
+            return Some(CommentTree::object(meta, trees.unwrap_or_default(), keys));
         }
         _ => return None,
     };
@@ -118,7 +152,7 @@ fn tree_at(value: &OwnedValue, node_tree: NodeTree<'_>, depth: usize) -> Option<
         let tree = elems
             .and_then(|elems| elems[at])
             .and_then(|src| node_tree(src, item, false))
-            .or_else(|| tree_at(item, node_tree, depth + 1));
+            .or_else(|| tree_at(item, node_tree, key_entry, depth + 1));
         if let Some(trees) = trees.as_mut() {
             trees.push(tree.unwrap_or_else(CommentTree::empty));
         } else if let Some(tree) = tree {
@@ -137,6 +171,91 @@ fn tree_at(value: &OwnedValue, node_tree: NodeTree<'_>, depth: usize) -> Option<
         NodeMeta::empty()
     };
     Some(CommentTree::array(meta, trees.unwrap_or_default()))
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_key_entry<C: DocumentCursor>(
+    entry: EntrySource,
+    key: &str,
+    item: &OwnedValue,
+    key_note: Option<&KeyNote>,
+    root: &C,
+) -> Option<KeyParts> {
+    let at = |src| {
+        root.at_node_id(presentation_src::resolve(src, root.document_token())?)
+            .filter(|n| {
+                !n.is_container()
+                    && !n.is_alias()
+                    && n.value().as_str().is_none_or(|text| text == key)
+            })
+    };
+    let parts = |n: &C| {
+        let (h, f) = if n.document_has_standalone_comments() {
+            (n.head_comment_raw(), n.foot_comment_raw())
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        (
+            h,
+            f,
+            n.joined_line_comments_raw(),
+            if n.style_less() { "" } else { n.style() },
+            n.explicit_tag_of_non_alias().map(str::to_string),
+            n.anchor().map(str::to_string),
+        )
+    };
+    let left = at(entry.key?)?;
+    let (lh, lf, lc, ls, lt, la) = parts(&left);
+    let (head, foot, comment, style, tag, anchor) = if entry.mul_overwritten {
+        let fallback_style = if matches!(key_note, Some(KeyNote::Plain)) {
+            ""
+        } else {
+            KEY_STYLE_STRING
+        };
+        let (rh, rf, rc, rs, rt, ra) = entry.key_right.and_then(at).map_or(
+            (Vec::new(), Vec::new(), None, fallback_style, None, None),
+            |r| parts(&r),
+        );
+        let custom = |t: &str| !t.starts_with("!!") && !is_non_specific_tag(t);
+        let type_of = |s: &str, t: Option<&str>| match t {
+            Some(t) if t.starts_with("!!") => t,
+            _ if matches!(s, "single" | "double" | KEY_STYLE_STRING) => "!!str",
+            _ => go_yaml_resolved_tag(key),
+        };
+        let plain =
+            matches!(ls, "" | KEY_STYLE_STRING) && lt.as_deref().is_none_or(is_non_specific_tag);
+        let takes = copied_presentation::copy_takes_style(
+            plain,
+            type_of(ls, lt.as_deref()),
+            type_of(rs, rt.as_deref()),
+        );
+        let tag = copied_presentation::copied_tag(
+            lt.as_deref().filter(|t| custom(t)),
+            rt.as_deref(),
+            lt.as_deref(),
+            takes,
+        )
+        .map(str::to_string);
+        let mut style = if takes { rs } else { ls };
+        if style == KEY_STYLE_STRING && tag.as_deref().is_some_and(custom) {
+            style = "";
+        }
+        (
+            if rh.is_empty() { lh } else { rh },
+            if rf.is_empty() { lf } else { rf },
+            rc.or(lc),
+            style,
+            tag,
+            ra,
+        )
+    } else {
+        (lh, lf, lc, ls, lt, la)
+    };
+    let absent = comment.is_some()
+        && matches!(item, OwnedValue::SpelledScalar(ScalarKind::Null, text) if text.is_empty());
+    let meta = KeyMeta::with_properties(comment, absent, style, anchor, tag);
+    (!head.is_empty() || !foot.is_empty() || meta.is_some()).then_some((head, foot, meta))
 }
 
 /// The node a container is itself a copy of, when one is named beside it.
