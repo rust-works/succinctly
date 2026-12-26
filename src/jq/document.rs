@@ -513,6 +513,12 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         true
     }
 
+    /// Whether this document may hold a #7141 `!!int`/`!!float` parse failure.
+    #[inline]
+    fn document_may_hold_bad_int(&self) -> bool {
+        false
+    }
+
     /// Whether this format has delimiter checks to run at all (#2640).
     ///
     /// `true` for a format that overrides any of

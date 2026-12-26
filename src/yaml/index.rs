@@ -182,6 +182,8 @@ pub struct YamlIndex<W = Vec<u64>> {
     may_have_merge_keys: OnceCell<bool>,
     /// Memo for [`Self::may_have_long_key`].
     may_have_long_key: OnceCell<bool>,
+    /// Memo for [`Self::may_hold_bad_int`].
+    may_hold_bad_int: OnceCell<bool>,
     /// The BP position of every document's content node, in document order, measured once on
     /// first use (#4871); see [`Self::document_starts`].
     document_starts: OnceCell<Vec<usize>>,
@@ -596,6 +598,7 @@ impl YamlIndex<Vec<u64>> {
             text_is_ascii: OnceCell::new(),
             may_have_merge_keys: OnceCell::new(),
             may_have_long_key: OnceCell::new(),
+            may_hold_bad_int: OnceCell::new(),
             document_starts: OnceCell::new(),
             yq_preamble: OnceCell::new(),
             unicode_break_ends: OnceCell::new(),
@@ -687,6 +690,7 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
             text_is_ascii: OnceCell::new(),
             may_have_merge_keys: OnceCell::new(),
             may_have_long_key: OnceCell::new(),
+            may_hold_bad_int: OnceCell::new(),
             document_starts: OnceCell::new(),
             yq_preamble: OnceCell::new(),
             unicode_break_ends: OnceCell::new(),
@@ -1839,6 +1843,19 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
                 || text
                     .chunks_exact(64)
                     .any(|block| !block.contains(&b'\n') && !block.contains(&b'\r'))
+        })
+    }
+
+    /// Whether `text` may hold a #7141 `!!int`/`!!float` parse failure (cached per index).
+    #[must_use]
+    pub(crate) fn may_hold_bad_int(&self, text: &[u8]) -> bool {
+        *self.may_hold_bad_int.get_or_init(|| {
+            self.has_explicit_tags()
+                || text.contains(&b'_')
+                || text.chunks_exact(8).any(|b| {
+                    b.iter()
+                        .all(|c| c.is_ascii_hexdigit() || matches!(c, b'x' | b'X' | b'o' | b'O'))
+                })
         })
     }
 

@@ -11852,6 +11852,11 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
     }
 
     #[inline]
+    fn document_may_hold_bad_int(&self) -> bool {
+        !self.index.canonicalize_numbers() && self.index.may_hold_bad_int(self.text)
+    }
+
+    #[inline]
     fn line(&self) -> usize {
         self.key_wrapper_parent().unwrap_or(*self).yq_line()
     }

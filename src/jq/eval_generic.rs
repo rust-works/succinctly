@@ -4326,7 +4326,6 @@ pub fn yq_materialize_lazy_seq_checked<V: DocumentValue>(
     seq: LazySeq<V>,
     for_json: bool,
 ) -> Result<OwnedValue, Control> {
-    let bits = seq.yq_map_meta();
     let items = seq.drain_atomic()?;
     let err = if for_json {
         yq_elems_json_int_error(&items)
@@ -4339,15 +4338,7 @@ pub fn yq_materialize_lazy_seq_checked<V: DocumentValue>(
     if let Some(err) = err {
         return Err(Control::Error(err));
     }
-    let mut settled = LazySeq::from_mixed(items);
-    settled.instructions = (bits != 0).then(|| {
-        Rc::new(alloc::vec![Instruction {
-            f: Rc::new(Expr::Identity),
-            run: identity_stage::<V>,
-            yq_map_meta: bits,
-        }])
-    });
-    settled.materialize_atomic::<YqSemantics>()
+    LazySeq::from_mixed(items).materialize_atomic::<YqSemantics>()
 }
 
 /// Checks a yq `LazyObject`'s cursor members for a `!!int`/`!!float` JSON parse failure (#7141).
@@ -64275,7 +64266,7 @@ fn yq_lazy_object_generic<V: DocumentValue>(
     optional: bool,
     cursor: Option<V::Cursor>,
 ) -> Option<GenericResult<V>> {
-    if cursor.is_none_or(|c| c.kind().is_none() || c.canonicalize_numbers())
+    if cursor.is_none_or(|c| !c.document_may_hold_bad_int())
         || entries.is_empty()
         || node_origin::tracking_active()
         || !entries.iter().all(|e| {
