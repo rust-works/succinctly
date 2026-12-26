@@ -12693,9 +12693,19 @@ pub mod alias_identity {
             | Expr::Compare { .. }
             | Expr::Negate(_)
             | Expr::StringInterpolation(_)
-            | Expr::Error(_)
-            | Expr::Builtin(B::Line | B::Column | B::Anchor | B::Alias | B::Key)
-            | Expr::Builtin(B::PathNoArg | B::Path(_) | B::Tag | B::Style) => false,
+            | Expr::Error(_) => false,
+            Expr::Builtin(b) => !matches!(
+                b,
+                B::Line
+                    | B::Column
+                    | B::Anchor
+                    | B::Alias
+                    | B::Key
+                    | B::PathNoArg
+                    | B::Path(_)
+                    | B::Tag
+                    | B::Style
+            ),
             Expr::Object(es) => es.iter().any(|e| r(&e.value, root)),
             Expr::Array(inner) => r(inner, root),
             Expr::Comma(es) => es.iter().any(|e| r(e, root)),
