@@ -65128,12 +65128,11 @@ fn yq_create_empty_iter_nav(nav: &[&Expr], doc: &OwnedValue) -> Option<OwnedValu
     steps.push(Expr::Builtin(Builtin::Select(Box::new(Expr::Literal(
         Literal::Bool(false),
     )))));
-    Some(
-        match yq_filtered_target_creation::<YqSemantics>(&Expr::pipe(steps), doc)? {
-            FilteredCreation::Created(doc) => doc,
-            FilteredCreation::Unchanged => doc.clone(),
-        },
-    )
+    let created = yq_filtered_target_creation::<YqSemantics>(&Expr::pipe(steps), doc)?;
+    Some(match created {
+        FilteredCreation::Created(doc) => doc,
+        FilteredCreation::Unchanged => doc.clone(),
+    })
 }
 
 /// The document yq leaves where resolving a `..` target raised because `NAV` iterates nothing.
@@ -65180,7 +65179,11 @@ pub(crate) fn yq_readonly_empty_lhs(path_expr: &Expr, doc: &OwnedValue) -> bool 
     }
     let mut stages = Vec::new();
     flatten_pipe_parens(path_expr, &mut stages);
-    walk(doc, &stages)
+    // Only iterating/descending/filtered paths; plain field writes keep their route (#2643/#8439).
+    let dynamic = stages
+        .iter()
+        .any(|s| is_descent(s) || matches!(s, Expr::Iterate | Expr::Builtin(Builtin::Select(_))));
+    dynamic && walk(doc, &stages)
 }
 
 /// For `eval_owned_identity_stages` (#8199): when the active scope allows skipping a right side

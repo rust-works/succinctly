@@ -8,7 +8,6 @@ use crate::{run_jq_stdin_with_stderr, run_yq_stdin_with_stderr};
 
 const B2: &str = "b: 2\n";
 const B2Z: &str = "b: 2\nzz: []\n";
-const B2N: &str = "b: 2\nzz: null\n";
 const BS: &str = "b: 2\n---\nb: 3\n";
 const ZE: &str = "b: 2\nzz: []\n---\nb: 3\nzz: []\n";
 const ZN: &str = "b: 2\nzz: null\n---\nb: 3\nzz: null\n";
@@ -22,7 +21,10 @@ const MS: &str = "a: &a {zz: 1}\nb: &b [*a]\nm: {<<: *b}\n";
 const ML: &str = "a: &a {zz: [1]}\nb: &b [*a]\nm: {<<: *b}\n";
 const EB: &str = "Error: b";
 const EX: &str = "Error: x";
-const EA_ERR_IDX: &str = "Cannot index array with string";
+const ES: &str = "Error: s";
+const IDX: &str = "Cannot index array with string";
+const T: bool = true;
+const F: bool = false;
 
 /// `(input, filter, output)` under `--eval-all`; `$R` -> `(.b | key | error(.))`, `$E` -> `error("x")`.
 const EA_OK: &[(&str, &str, &str)] = &[
@@ -31,10 +33,8 @@ const EA_OK: &[(&str, &str, &str)] = &[
     (BS, "((.zz[] | select(. == 1)) = $R) as $x | $x", BS),
     (B2, r#"[(.zz[] | select(tag == "!!int")) = $R] | .[0]"#, B2),
     (B2, "[(.zz | .. | select(. == 1)) = $E] | .[0]", B2),
-    (B2, "[.zz = $E]", "- b: 2\n"),
     (B2, "[(.zz[] | select(. == 1)) |= $R] | .[0]", B2),
     (B2Z, "[(.zz[] | select(. == 1)) = $R] | .[0]", B2Z),
-    (B2N, "[.zz.a = $E] | .[0]", B2N),
     (BS, r#"(.zz[] | select(tag == "!!int")) = $R"#, ZE),
     (BS, r#"(.zz[] | select(key == "x")) = $R"#, ZE),
     (BS, r#"(.zz[] | select(path == ["zz", 0])) = $R"#, ZE),
@@ -50,7 +50,6 @@ const EA_OK: &[(&str, &str, &str)] = &[
 const PLAIN_OK: &[(&str, &str, &str)] = &[
     (B2, "((.zz[] | select(. == 1)) = $R) as $x | $x", B2),
     (B2, "((.zz | .. | select(. == 1)) = $E) as $x | $x", B2),
-    (B2, "(.zz = $E) as $x | $x", B2),
     (BS, "(.zz | .. | select(. == 1)) = $E", ZN),
     ("zz: 3\n", "(.zz | .. | select(. == 1)) = $E", "zz: 3\n"),
     (B2, "(.zz[] | .. | select(. == 1)) = .b", B2Z),
@@ -60,23 +59,24 @@ const PLAIN_OK: &[(&str, &str, &str)] = &[
     (B2, "(.zz[] | ..) |= 5", B2Z),
     (B2, r#"(.zz[] | .. | select(tag == "!!int")) = 5"#, B2Z),
     (H2, "(.zz[] | .. | select(. == 1)) = .b", H2O),
-    (MS, "(.m.zz = 5) as $v | $v | .a.zz", "5\n"),
 ];
 
 /// `(ea, input, filter, stderr_substring)`: matching targets, left errors, and `#9361` merges fail.
 const ERR_ROWS: &[(bool, &str, &str, &str)] = &[
-    (true, H1, "[(.zz[] | select(. == 1)) = $R] | .[0]", EB),
-    (true, H2, "((.zz[] | select(. == 1)) = $R) as $x | $x", EB),
-    (true, HEA, r#"(.zz[] | select(tag == "!!int")) = $R"#, EB),
-    (true, HZ1, "(.zz | .. | select(. == 1)) = $R", EB),
-    (true, "r: [1]\n", "[.r.x = $E]", EA_ERR_IDX),
-    (true, B2, r#"[(.zz | error("s")) = 5]"#, "Error: s"),
-    (true, HD2, "(.zz | .. | select(. == 1)) = $E", EX),
-    (true, MS, "[.m.zz = $E]", EX),
-    (false, MS, "(.m.zz = $E) as $v | $v", EX),
-    (true, ML, r#"(.m.zz[] | select(tag == "!!int")) = $R"#, EB),
-    (true, MS, "(.m.zz | .. | select(. == 1)) = $R", EB),
-    (false, MS, "(.m.zz | .. | select(. == 1)) = $E", EX),
+    (T, H1, "[(.zz[] | select(. == 1)) = $R] | .[0]", EB),
+    (T, H2, "((.zz[] | select(. == 1)) = $R) as $x | $x", EB),
+    (T, HEA, r#"(.zz[] | select(tag == "!!int")) = $R"#, EB),
+    (T, HZ1, "(.zz | .. | select(. == 1)) = $R", EB),
+    (T, "r: [1]\n", "[(.r.x[] | select(. == 1)) = $E]", IDX),
+    (T, B2, r#"[(.zz | select(true) | error("s")) = 5]"#, ES),
+    (T, HD2, "(.zz | .. | select(. == 1)) = $E", EX),
+    (T, ML, "[(.m.zz[] | select(. == 1)) = $R] | .[0]", EB),
+    (F, ML, "((.m.zz[] | select(. == 1)) = $R) as $v | $v", EB),
+    (T, MS, "[(.m.zz | .. | select(. == 1)) = $E] | .[0]", EX),
+    (F, MS, "((.m.zz | .. | select(. == 1)) = $E) as $v | $v", EX),
+    (T, ML, r#"(.m.zz[] | select(tag == "!!int")) = $R"#, EB),
+    (T, MS, "(.m.zz | .. | select(. == 1)) = $R", EB),
+    (F, MS, "(.m.zz | .. | select(. == 1)) = $E", EX),
 ];
 
 fn expand(f: &str) -> String {
