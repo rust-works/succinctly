@@ -78,7 +78,11 @@ impl<'a> ResultTexts<'a> {
         expr: &Expr,
         place: usize,
     ) -> bool {
-        if cursor.index().has_aliases() || succinctly::yaml::may_hold_merge_keys(cursor) {
+        if cursor.index().has_aliases()
+            || succinctly::yaml::may_hold_merge_keys(cursor)
+            || (self.config.output_format == OutputFormat::Json
+                && DocumentCursor::document_may_hold_bad_int(&cursor))
+        {
             return false;
         }
         let is_yaml = self.config.output_format == OutputFormat::Yaml;

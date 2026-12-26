@@ -4257,17 +4257,15 @@ pub fn yq_cursor_json_int_error<V: DocumentValue>(
 
 #[cold]
 #[inline(never)]
-fn yq_cursor_json_int_error_at_depth<V: DocumentValue>(
+fn yq_cursor_json_int_error_msg_at_depth<V: DocumentValue>(
     c: &V::Cursor,
     base_depth: usize,
-) -> Option<EvalError> {
+) -> Option<String> {
     if c.canonicalize_numbers() {
         return None;
     }
     let root = c.alias_target_cursor().unwrap_or(*c);
-    let wrap = |depth: usize, msg: &str| {
-        EvalError::decode_failure(format!("{}{msg}", YQ_MARSHAL_JSON_WRAP.repeat(depth)))
-    };
+    let wrap = |depth: usize, msg: &str| format!("{}{msg}", YQ_MARSHAL_JSON_WRAP.repeat(depth));
     if !root.is_container() {
         let fail = yq_cursor_int_failure(&root.value(), Some(&root))?;
         return Some(wrap(base_depth, &fail.parse_int));
@@ -4286,6 +4284,8 @@ fn yq_cursor_json_int_error_at_depth<V: DocumentValue>(
             if let Some(fail) = yq_cursor_int_failure(&nv, Some(&node)) {
                 return Some(wrap(depth, &fail.parse_int));
             }
+        } else if is_null_tagged_container::<V>(&nv, Some(&node)) {
+            continue;
         } else if let Some(arr) = nv.as_array() {
             stack.extend(
                 arr.collect_cursors()
@@ -4308,15 +4308,123 @@ fn yq_cursor_json_int_error_at_depth<V: DocumentValue>(
     None
 }
 
+#[cold]
+#[inline(never)]
+fn yq_cursor_json_int_error_at_depth<V: DocumentValue>(
+    c: &V::Cursor,
+    base_depth: usize,
+) -> Option<EvalError> {
+    yq_cursor_json_int_error_msg_at_depth::<V>(c, base_depth).map(EvalError::decode_failure)
+}
+
+#[cold]
+#[inline(never)]
+fn yq_src_ref_json_int_error<V: DocumentValue>(
+    src: SrcRef,
+    val: &OwnedValue,
+    root: &V::Cursor,
+    depth: usize,
+) -> Option<Option<String>> {
+    let id = crate::jq::presentation_src::resolve(src, root.document_token())?;
+    let node = root.at_node_id(id)?;
+    let target = node.alias_target_cursor().unwrap_or(node);
+    match (val, target.is_container()) {
+        (OwnedValue::Array(_), true) if target.value().as_array().is_some() => {
+            Some(yq_cursor_json_int_error_msg_at_depth::<V>(&node, depth))
+        }
+        (OwnedValue::Object(_), true) if target.value().as_object().is_some() => {
+            Some(yq_cursor_json_int_error_msg_at_depth::<V>(&node, depth))
+        }
+        (scalar, false) if !matches!(scalar, OwnedValue::Array(_) | OwnedValue::Object(_)) => {
+            let Some(fail) = yq_cursor_int_failure(&target.value(), Some(&target)) else {
+                return Some(None);
+            };
+            // STYLE-0012: best-effort match against the stamped source node; decode failure declines.
+            let decoded = to_owned_cursor::<YqSemantics, _>(&node).ok()?;
+            crate::jq::presentation_src::same_scalar(scalar, &decoded).then(|| {
+                Some(format!(
+                    "{}{}",
+                    YQ_MARSHAL_JSON_WRAP.repeat(depth),
+                    fail.parse_int
+                ))
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Walks an [`OwnedValue`] whose containers carry `presentation_src` handles (`NodeSource`) for a
+/// `#7141` `!!int`/`!!float` JSON parse failure, wrapping `MarshalJSON` from `base_depth` (#7141).
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn yq_owned_json_int_error_msg<V: DocumentValue>(
+    value: &OwnedValue,
+    root: &V::Cursor,
+    base_depth: usize,
+) -> Option<String> {
+    if root.canonicalize_numbers()
+        || !crate::jq::presentation_src::stamped()
+        || !matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
+    {
+        return None;
+    }
+    let mut stack: Vec<(usize, &OwnedValue, Option<SrcRef>)> =
+        alloc::vec![(base_depth, value, None)];
+    while let Some((depth, val, slot_src)) = stack.pop() {
+        let src = slot_src.or_else(|| match val {
+            OwnedValue::Array(a) => a.source()?.node,
+            OwnedValue::Object(m) => m.source()?.node,
+            _ => None,
+        });
+        if let Some(src) = src {
+            if let Some(checked) = yq_src_ref_json_int_error::<V>(src, val, root, depth) {
+                if checked.is_some() {
+                    return checked;
+                }
+                continue;
+            }
+        }
+        if depth < MAX_PATH_WALK_DEPTH {
+            match val {
+                OwnedValue::Array(arr) => {
+                    let refs = arr.source().and_then(|s| s.elem_refs(arr.len()));
+                    for i in (0..arr.len()).rev() {
+                        stack.push((depth + 1, &arr[i], refs.and_then(|r| r[i])));
+                    }
+                }
+                OwnedValue::Object(map) => {
+                    let refs = (!map.has_shadows())
+                        .then(|| map.source().and_then(|s| s.elem_refs(map.len())))
+                        .flatten();
+                    let start = stack.len();
+                    for (i, (_, v)) in map.iter().enumerate() {
+                        stack.push((depth + 1, v, refs.and_then(|r| r[i])));
+                    }
+                    stack[start..].reverse();
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn yq_lazy_elem_json_int_error<V: DocumentValue>(elem: &LazyElem<V>) -> Option<EvalError> {
+    match elem {
+        LazyElem::Cursor(c) => yq_cursor_json_int_error_at_depth::<V>(c, 2),
+        LazyElem::Owned(v) => {
+            crate::jq::presentation_src::json_int_error(v, 2).map(EvalError::decode_failure)
+        }
+    }
+}
+
 /// Checks drained yq `LazySeq` elements for a `!!int`/`!!float` JSON parse failure (#7141).
 #[doc(hidden)]
 #[cold]
 #[inline(never)]
 pub fn yq_elems_json_int_error<V: DocumentValue>(elems: &[LazyElem<V>]) -> Option<EvalError> {
-    elems.iter().find_map(|elem| match elem {
-        LazyElem::Cursor(c) => yq_cursor_json_int_error_at_depth::<V>(c, 2),
-        LazyElem::Owned(_) => None,
-    })
+    elems.iter().find_map(yq_lazy_elem_json_int_error)
 }
 
 /// Drains and materializes a yq `LazySeq`, checking `!!int`/`!!float` JSON or sort errors (#7141).
@@ -4342,15 +4450,14 @@ pub fn yq_materialize_lazy_seq_checked<V: DocumentValue>(
     LazySeq::from_mixed(items).materialize_atomic::<YqSemantics>()
 }
 
-/// Checks a yq `LazyObject`'s cursor members for a `!!int`/`!!float` JSON parse failure (#7141).
+/// Checks a yq `LazyObject`'s members for a `!!int`/`!!float` JSON parse failure (#7141).
 #[doc(hidden)]
 #[cold]
 #[inline(never)]
 pub fn yq_lazy_object_json_int_error<V: DocumentValue>(obj: &LazyObject<V>) -> Option<EvalError> {
-    obj.entries.iter().find_map(|(_, elem)| match elem {
-        LazyElem::Cursor(c) => yq_cursor_json_int_error_at_depth::<V>(c, 2),
-        LazyElem::Owned(_) => None,
-    })
+    obj.entries
+        .iter()
+        .find_map(|(_, elem)| yq_lazy_elem_json_int_error(elem))
 }
 
 /// Checks a document array in yq `sort`/`min`/`max` for a `!!int`/`!!float` parse failure (#7141).
@@ -4560,7 +4667,7 @@ fn yq_int_fanout_push<V: DocumentValue, S: EvalSemantics>(
     match res {
         Ok(v) => {
             let _left = left_snap.enter_with(result_detached, result_at_root);
-            sink.push(if mul_alias_right {
+            sink.push(if mul_alias_right || li.is_some() {
                 GenericItem::Owned(v)
             } else {
                 fanout_result::<V, S>(rules, left_node, outer_val, v, false)
@@ -8970,7 +9077,9 @@ const PER_NODE_PRESENTATION_MAX: usize = 64;
 /// of handles is built. Only asked of an array longer than [`PER_NODE_PRESENTATION_MAX`].
 fn plain_document<C: DocumentCursor>(len: usize, first: Option<&C>) -> bool {
     len > PER_NODE_PRESENTATION_MAX
-        && first.is_some_and(|cursor| !cursor.document_may_hold_presentation())
+        && first.is_some_and(|cursor| {
+            !cursor.document_may_hold_presentation() && !cursor.document_may_hold_bad_int()
+        })
 }
 
 /// The first element of `elems` that is a document node.
@@ -8987,7 +9096,7 @@ fn stamp_cursor_with<C: DocumentCursor>(cursor: &C, known_present: bool) -> Opti
             return Some(src);
         }
     }
-    if !known_present && !cursor.may_hold_presentation() {
+    if !known_present && !cursor.may_hold_presentation() && !cursor.document_may_hold_bad_int() {
         return None;
     }
     crate::jq::presentation_src::stamp(cursor.document_token(), cursor.node_id())
@@ -9393,6 +9502,7 @@ impl<const ON: bool> EntryStamps<ON> {
 fn stamp_construction<C: DocumentCursor>(cursor: &C) -> bool {
     if crate::jq::presentation_src::count_construction_stamp() <= PER_NODE_PRESENTATION_MAX
         || cursor.document_may_hold_presentation()
+        || cursor.document_may_hold_bad_int()
     {
         return true;
     }
@@ -10666,7 +10776,7 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
     // `NumberLiteral` -- jq mode's `"null"`/`DBL_MAX`-text substitution
     // (#1075) or yq mode's `.nan`/`.inf`/`-.inf` -- with no dependence on
     // having passed through a JSON round-trip first.
-    if let Expr::Format(format_type) = expr {
+    if let Expr::Format(format_type) = strip_parens(expr) {
         return format_result::<S, _>(format_type, &owned, optional);
     }
 
@@ -10709,6 +10819,11 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
     // `tojson` in jq mode formats any owned value directly without serializing
     // and reindexing it (including strings, booleans, and null; yq mode's
     // `tojson` is `to_json` with its own indentation and refusal rules, #6158).
+    if S::TAG == EvalTag::Yq && matches!(strip_parens(expr), Expr::Builtin(Builtin::ToJson)) {
+        if let Some(msg) = super::presentation_src::json_int_error(&owned, 1) {
+            return GenericResult::Error(EvalError::decode_failure(msg));
+        }
+    }
     if S::TAG != EvalTag::Yq && matches!(strip_parens(expr), Expr::Builtin(Builtin::ToJson)) {
         return GenericResult::Owned(OwnedValue::String(
             crate::jq::eval::owned_value_to_json::<S>(&owned).into(),
@@ -64728,8 +64843,8 @@ fn object_value_names_one_node(expr: &Expr) -> bool {
     }
 }
 
-/// Evaluates a pure literal-keyed yq object once, returning [`GenericResult::LazyObject`] when a
-/// scalar/scalar-alias member holds a #7141 failure and materializing directly otherwise (#7141).
+/// Evaluates a pure yq object construction once, returning [`GenericResult::LazyObject`] when a
+/// member holds a #7141 failure (scalar, alias, or container) and materializing directly otherwise (#7141).
 #[inline(never)]
 fn yq_lazy_object_generic<V: DocumentValue>(
     entries: &[ObjectEntry],
@@ -64737,48 +64852,78 @@ fn yq_lazy_object_generic<V: DocumentValue>(
     optional: bool,
     cursor: Option<V::Cursor>,
 ) -> Option<GenericResult<V>> {
+    let key_ok = |k: &ObjectKey| {
+        matches!(k, ObjectKey::Literal(_))
+            || matches!(
+                k,
+                ObjectKey::Expr(e)
+                    if matches!(unwrap_paren(e), Expr::Literal(_))
+                        || object_value_names_one_node(e)
+            )
+    };
     if cursor.is_none_or(|c| !c.document_may_hold_bad_int())
         || entries.is_empty()
         || node_origin::tracking_active()
         || !entries.iter().all(|e| {
-            literal_object_key(e).is_some()
+            key_ok(&e.key)
                 && (matches!(e.value, Expr::Literal(_)) || object_value_names_one_node(&e.value))
         })
     {
         return None;
     }
-    let bad_scalar = |c: &V::Cursor| {
+    let bad_node = |c: &V::Cursor| {
         let t = c.alias_target_cursor().unwrap_or(*c);
-        !t.is_container() && yq_has_cursor_int_failure(&t.value(), &t)
+        if t.is_container() {
+            yq_cursor_json_int_error_msg_at_depth::<V>(&t, 1).is_some()
+        } else {
+            yq_has_cursor_int_failure(&t.value(), &t)
+        }
     };
     let is_cont = |e: &LazyElem<V>| matches!(e, LazyElem::Cursor(c) if c.alias_target_cursor().unwrap_or(*c).is_container());
     let mut members: Vec<(SharableString, LazyElem<V>)> = vec_with_capacity(entries.len());
     let (mut holds_bad_int, mut has_dup) = (false, false);
     for entry in entries {
-        let name = literal_object_key(entry)?;
+        let name: SharableString = if let ObjectKey::Expr(ke) = &entry.key {
+            match eval_single::<YqSemantics, V>(ke, value.clone(), optional, cursor) {
+                GenericResult::Owned(OwnedValue::String(s)) => s,
+                GenericResult::OneCursor(c) => {
+                    // STYLE-0012: on decode failure or non-string key, decline to `build_object_entries_stamped`.
+                    match to_owned_cursor::<YqSemantics, _>(&c).ok()? {
+                        OwnedValue::String(s) => s,
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
+        } else {
+            SharableString::from(literal_object_key(entry)?)
+        };
         let elem =
             match eval_single::<YqSemantics, V>(&entry.value, value.clone(), optional, cursor) {
                 GenericResult::OneCursor(c) => {
-                    holds_bad_int = holds_bad_int || bad_scalar(&c);
+                    holds_bad_int = holds_bad_int || bad_node(&c);
                     LazyElem::Cursor(c)
                 }
                 GenericResult::Owned(o) => LazyElem::Owned(o),
                 _ => return None,
             };
-        if let Some(slot) = members.iter_mut().find(|(k, _)| k.as_str() == name) {
+        if let Some(slot) = members
+            .iter_mut()
+            .find(|(k, _)| k.as_str() == name.as_str())
+        {
             if is_cont(&slot.1) && is_cont(&elem) {
                 return None;
             }
             slot.1 = elem;
             has_dup = true;
         } else {
-            members.push((SharableString::from(name), elem));
+            members.push((name, elem));
         }
     }
     if has_dup {
         holds_bad_int = members
             .iter()
-            .any(|(_, e)| matches!(e, LazyElem::Cursor(c) if bad_scalar(c)));
+            .any(|(_, e)| matches!(e, LazyElem::Cursor(c) if bad_node(c)));
     }
     let obj = LazyObject { entries: members };
     if holds_bad_int {

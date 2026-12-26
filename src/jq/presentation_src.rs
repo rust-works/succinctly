@@ -590,10 +590,17 @@ mod imp {
         tokens: std::collections::HashMap<usize, u32>,
     }
 
-    /// The formatter's second argument is `Some((indent, trailing_newline))` for YAML text and
-    /// `None` for properties text.
+    /// What the active thread-local source formatter is asked to produce (#6933, #7141).
+    #[doc(hidden)]
+    #[derive(Clone, Copy)]
+    pub enum SourceFormat {
+        Yaml(usize, bool),
+        Props,
+        JsonIntError(usize),
+    }
+
     type YamlFormatterCall =
-        unsafe fn(*const (), &super::OwnedValue, Option<(usize, bool)>) -> Option<String>;
+        unsafe fn(*const (), &super::OwnedValue, SourceFormat) -> Option<String>;
     type YamlFormatterSlot = (*const (), YamlFormatterCall);
 
     thread_local! {
@@ -616,17 +623,17 @@ mod imp {
     #[allow(unsafe_code)] // erases `&F` to `*const ()` while `ResetGuard` keeps the slot live
     pub fn with_yaml_formatter<F, R>(formatter: &F, f: impl FnOnce() -> R) -> R
     where
-        F: Fn(&super::OwnedValue, Option<(usize, bool)>) -> Option<String>,
+        F: Fn(&super::OwnedValue, SourceFormat) -> Option<String>,
     {
-        unsafe fn call<F: Fn(&super::OwnedValue, Option<(usize, bool)>) -> Option<String>>(
+        unsafe fn call<F: Fn(&super::OwnedValue, SourceFormat) -> Option<String>>(
             data: *const (),
             value: &super::OwnedValue,
-            yaml: Option<(usize, bool)>,
+            fmt: SourceFormat,
         ) -> Option<String> {
             // SAFETY: `ResetGuard` restores the previous slot before `formatter` goes out of
             // scope, and the slot is thread-local so only this thread can observe `data`.
             let formatter = unsafe { &*data.cast::<F>() };
-            formatter(value, yaml)
+            formatter(value, fmt)
         }
         struct ResetGuard(Option<YamlFormatterSlot>);
         impl Drop for ResetGuard {
@@ -649,7 +656,7 @@ mod imp {
         if !stamped() {
             return None;
         }
-        format_cold(value, Some((indent, trailing_newline)))
+        format_cold(value, SourceFormat::Yaml(indent, trailing_newline))
     }
 
     /// [`format_yaml`] for yq's `@props` / `to_props`, which writes the sources' comments (#6933).
@@ -658,16 +665,25 @@ mod imp {
         if !stamped() {
             return None;
         }
-        format_cold(value, None)
+        format_cold(value, SourceFormat::Props)
+    }
+
+    /// Checks `value`'s stamped source handles for a `#7141` `!!int`/`!!float` JSON parse error.
+    #[inline]
+    pub(crate) fn json_int_error(value: &super::OwnedValue, base_depth: usize) -> Option<String> {
+        if !stamped() {
+            return None;
+        }
+        format_cold(value, SourceFormat::JsonIntError(base_depth))
     }
 
     #[cold]
     #[inline(never)]
     #[allow(unsafe_code)] // invokes the live slot installed by `with_yaml_formatter`
-    fn format_cold(value: &super::OwnedValue, yaml: Option<(usize, bool)>) -> Option<String> {
+    fn format_cold(value: &super::OwnedValue, fmt: SourceFormat) -> Option<String> {
         let (data, call) = YAML_FORMATTER.with(Cell::get)?;
         // SAFETY: `ResetGuard` in `with_yaml_formatter` guarantees `data` is live for this call.
-        unsafe { call(data, value, yaml) }
+        unsafe { call(data, value, fmt) }
     }
 
     /// Closes the gate [`enter`] opened, restoring the one it replaced.
@@ -1031,6 +1047,14 @@ mod imp {
     pub(crate) fn format_props(_value: &super::OwnedValue) -> Option<alloc::string::String> {
         None
     }
+
+    #[inline]
+    pub(crate) fn json_int_error(
+        _value: &super::OwnedValue,
+        _base_depth: usize,
+    ) -> Option<alloc::string::String> {
+        None
+    }
 }
 
 /// Whether `expr` contains a yq operator that writes its input's presentation (`to_yaml`,
@@ -1051,14 +1075,26 @@ pub fn expr_encodes_yaml(expr: &super::Expr) -> bool {
     })
 }
 
+/// Whether `expr` contains a yq JSON encoder (`to_json`, `to_json(N)`, `tojson`, `@json`, or
+/// `format(...)`) anywhere inside it (#7141).
+pub fn expr_encodes_json(expr: &super::Expr) -> bool {
+    super::walk::any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            super::Expr::Builtin(super::Builtin::ToJson | super::Builtin::Format(_))
+                | super::Expr::Format(super::FormatType::Json | super::FormatType::YqJson(_))
+        )
+    })
+}
+
 /// The indent width `tostring` uses for containers, matching the run's `-I` (#9029, #6933).
 pub fn tostring_indent() -> usize {
     super::eval::yq_tostring_indent()
 }
 
+pub(crate) use imp::{format_props, format_yaml, json_int_error};
 #[cfg(feature = "std")]
-pub use imp::with_yaml_formatter;
-pub(crate) use imp::{format_props, format_yaml};
+pub use imp::{with_yaml_formatter, SourceFormat};
 
 pub use imp::{
     count_construction_stamp, count_scalar_presentation_check, enter, enter_documents, has_flow,

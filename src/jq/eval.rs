@@ -47866,6 +47866,9 @@ fn yq_json_refusal<S: EvalSemantics>(value: &OwnedValue) -> Option<EvalError> {
     if S::TAG != EvalTag::Yq {
         return None;
     }
+    if let Some(msg) = super::presentation_src::json_int_error(value, 1) {
+        return Some(EvalError::decode_failure(msg));
+    }
     value.yq_non_finite_json_error(false).map(EvalError::new)
 }
 
@@ -48054,9 +48057,9 @@ pub(crate) fn format_owned<S: EvalSemantics>(
             Ok(text)
         }
         FormatType::YqJson(indent) => {
-            // #6887: yq's JSON encoder refuses a non-finite number.
-            if let Some(message) = owned.yq_non_finite_json_error(false) {
-                return Err(EvalError::new(message));
+            // #6887 / #7141: yq's JSON encoder refuses non-finite numbers and bad `!!int`/`!!float` scalars.
+            if let Some(error) = yq_json_refusal::<S>(owned) {
+                return Err(error);
             }
             Ok(super::stream::owned_value_to_yq_json_string(owned, *indent))
         }
