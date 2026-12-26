@@ -38414,12 +38414,15 @@ fn cursor_rel_steps<C: DocumentCursor>(item: &C, base: &C) -> Option<Vec<OwnedVa
 #[inline(never)]
 fn descend_alias_guard_to_cursor<C: DocumentCursor>(
     guard: &mut crate::jq::eval::alias_identity::PipeGuard,
+    base_table: &Rc<crate::jq::eval::alias_identity::AliasTable>,
     item: &C,
     base: Option<C>,
 ) {
-    if guard.transitioned() && !crate::jq::eval::alias_identity::active() {
-        if let Some(steps) = base.and_then(|b| cursor_rel_steps(item, &b)) {
-            crate::jq::eval::alias_identity::descend_guard_by_rel(guard, &steps);
+    if let Some(steps) = base.and_then(|b| cursor_rel_steps(item, &b)) {
+        if let crate::jq::eval::alias_identity::LoadedTable::Table(next) =
+            crate::jq::eval::alias_identity::descend_table_by_rel(base_table, &steps)
+        {
+            guard.replace(Some(next));
         }
     }
 }
@@ -38870,6 +38873,13 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
     #[cfg(feature = "std")]
     let yq_write_first = S::TAG == EvalTag::Yq
         && crate::jq::eval::alias_stage_may_refuse_after_write(first, rest.stages());
+    #[cfg(feature = "std")]
+    let entry_alias_table =
+        if need_alias_step && cursor.is_some() && crate::jq::eval::edits_no_node(first) {
+            crate::jq::eval::alias_identity::snapshot()
+        } else {
+            None
+        };
     let upstream = {
         let mut driver = forward_budget(outer_budget, |item: GenericItem<V>| -> Demand {
             #[cfg(feature = "std")]
@@ -38886,14 +38896,15 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                 )
             };
             #[cfg(feature = "std")]
-            if need_alias_step && !crate::jq::eval::alias_identity::active() {
+            if let Some(base_table) = entry_alias_table
+                .as_ref()
+                .filter(|_| !crate::jq::eval::alias_identity::active())
+            {
                 if let GenericItem::OneCursor(c)
                 | GenericItem::OneCursorValue(c, _)
                 | GenericItem::OneCursorOwned(c, _) = &item
                 {
-                    if crate::jq::eval::edits_no_node(first) {
-                        descend_alias_guard_to_cursor(&mut loaded_alias_guard, c, cursor);
-                    }
+                    descend_alias_guard_to_cursor(&mut loaded_alias_guard, base_table, c, cursor);
                 }
             }
             #[cfg(feature = "std")]

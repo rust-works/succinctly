@@ -669,7 +669,11 @@ fn own_merge_entry_matches(entry: &MergeEntryRecord, merge_tree: &CommentTree) -
 ///   also expands, matching yq's in-place explosion of `&mid` before `a[0]` merges it.
 /// - A mapping's own `!!merge <<` entry kept by `MergeView::Rendering` only because its merge
 ///   source(s) are empty (`base: &b {}` / `m: {<<: *b, z: 3}`, #9354) drops in JSON rendering.
-fn should_expand_double_lt_for_json(tree: &CommentTree, anchors: &DeclaredAnchorMeta) -> bool {
+fn should_expand_double_lt_for_json(
+    map: &ObjectMap,
+    tree: &CommentTree,
+    anchors: &DeclaredAnchorMeta,
+) -> bool {
     if !matches!(tree, CommentTree::Object(..)) {
         return false;
     }
@@ -678,12 +682,13 @@ fn should_expand_double_lt_for_json(tree: &CommentTree, anchors: &DeclaredAnchor
     }
     let merge_tree = tree.field("<<");
     if tree.meta().merge_record().is_none() {
-        // #8193: own inline `!!merge <<` kept by `MergeView::Rendering` drops in JSON rendering.
+        // #8193: own inline `!!merge <<` kept by `MergeView::Rendering` drops in JSON rendering;
+        // a copied nested `<<` (`has_copied_merge`) stays visible per #9015 / #9121.
         let own_or_declared = match tree.alias_name() {
             Some(a) => anchors.contains_key(a),
             None => true,
         };
-        return own_or_declared && merge_tree.alias_name().is_none();
+        return !map.has_copied_merge() && own_or_declared && merge_tree.alias_name().is_none();
     }
     tree.meta().merge_record().is_some_and(|record| {
         record.slots.iter().any(|slot| match slot {
@@ -708,7 +713,7 @@ pub(super) fn explode_default_merges_for_json(
 ) -> Result<(), EvalError> {
     match value {
         OwnedValue::Object(map) => {
-            if should_expand_double_lt_for_json(tree, anchors) {
+            if should_expand_double_lt_for_json(map, tree, anchors) {
                 if let Some(merge_val) = map.get("<<") {
                     let merge_tree = tree.field("<<");
                     let sources = collect_default_merge_sources(merge_val, merge_tree, anchors)?;

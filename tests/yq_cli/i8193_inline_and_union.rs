@@ -73,7 +73,7 @@ const ROWS: &[(&str, &str, &[&str], &str)] = &[
     (DOC, ".m.a | (. *? null)", J, "{\"b\":9}\n"),
     (DOC, r#"(.m | parent) | (. *? {"m": {"a": {"b": 5}}})"#, J, "{\"x\":{\"b\":9},\"m\":{\"a\":{},\"k\":1},\"n\":{\"a\":{\"b\":9},\"k\":2}}\n"),
     (DOC, "(first, .m) | (. *? null)", J, "\"x\"\n{\"a\":{\"b\":9},\"k\":1}\n"),
-    (DOC, r#"(.m | parent | .n) | (. *? {"k": 9})"#, J, "{\"a\":{\"b\":9},\"k\":9}\n"),
+    (DOC, r#"(.m | parent | .n) | (. *? {"a": {"b": 5}})"#, J, "{\"a\":{},\"k\":2}\n"),
 ];
 
 /// `(doc, filter, expected stderr substring)` verified live against yq v4.53.3.

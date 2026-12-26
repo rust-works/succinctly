@@ -8447,23 +8447,6 @@ pub mod alias_identity {
         guard
     }
 
-    /// Descends `guard`'s saved pre-stage table by relative `steps` when `guard` cleared it (#8193).
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn descend_guard_by_rel(guard: &mut PipeGuard, steps: &[OwnedValue]) {
-        let saved = PIPE_SAVED_STACK.with(|s| s.borrow().get(guard.0 as usize).cloned().flatten());
-        let next = saved.and_then(|saved| {
-            if steps.is_empty() {
-                Some(saved)
-            } else {
-                saved.descend_prefix(steps, None).map(Rc::new)
-            }
-        });
-        if next.is_some() {
-            guard.replace(next);
-        }
-    }
-
     /// Descends `table` by relative `steps` from its root (#8193).
     #[cold]
     #[inline(never)]
