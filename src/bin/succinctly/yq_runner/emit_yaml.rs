@@ -694,7 +694,7 @@ pub(super) fn emit_yaml_value_at_depth(
                             Some(anchor) => format!("&{anchor} {item}"),
                             None => item,
                         };
-                        flow_item(item, v, elem_comments)
+                        flow_item(item, v, elem_comments, None)
                     })
                     .collect();
                 // #8783, #9045: a flow sequence below its mapping key embeds its head comments inside `[`.
@@ -934,7 +934,17 @@ pub(super) fn emit_yaml_value_at_depth(
                     );
                     // `{x: &y 1, z: *y}` (#763).
                     let anchor = anchor_decl_prefix(field_comments);
-                    flow_item(format!("{key}:{anchor} {val}"), v, field_comments)
+                    let key_comment = if matches!(note, Some(KeyNote::Collection(_))) {
+                        None
+                    } else {
+                        kc.key_comment(k)
+                    };
+                    flow_item(
+                        format!("{key}:{anchor} {val}"),
+                        v,
+                        field_comments,
+                        key_comment,
+                    )
                 };
                 let mut entries: Vec<_> = match validated_merge {
                     Some(record) => collect_folded_emit_items(obj, record, config.sort_keys)
@@ -1566,13 +1576,23 @@ pub(super) fn can_single_quote(s: &str) -> bool {
 }
 
 /// A flow collection's element, with the line comment it carries (#2708): the text is the
-/// element as the emitter wrote it.
-fn flow_item(text: String, value: &OwnedValue, comments: &CommentTree) -> FlowItem {
+/// element as the emitter wrote it. For a mapping entry whose value is not a collection,
+/// `key_comment` supplies the fallback line comment when the value has none (#6334).
+fn flow_item(
+    text: String,
+    value: &OwnedValue,
+    comments: &CommentTree,
+    key_comment: Option<&str>,
+) -> FlowItem {
     let container = comments.alias_name().is_none()
         && matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_));
+    let comment = comments
+        .own()
+        .or_else(|| key_comment.filter(|_| !container))
+        .map(str::to_string);
     FlowItem {
         text,
-        comment: comments.own().map(str::to_string),
+        comment,
         container,
         mapping: comments.alias_name().is_none()
             && matches!(value, OwnedValue::Object(o) if !o.is_empty() || comments.meta().has_validated_merge()),

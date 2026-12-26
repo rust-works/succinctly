@@ -593,10 +593,19 @@ fn test_flow_comment_after_a_single_pair_or_an_empty_value_6334() -> Result<()> 
             "v: [{a: &z null}, b, # c\n]\n",
         ),
         ("v: [a: &z , b]\n", ".", &[], "v: [{a: &z null}, b]\n"),
-        // Not yq's `# c` / blank / `# e`: a comment after the closing bracket is the collection's,
-        // and the deferred one is dropped.
-        ("v: {a: , # c\n  } # e\n", ".", &[], "v: {a: null} # e\n"),
-        ("v: [a: , # c\n  ] # e\n", ".", &[], "v: [{a: null}] # e\n"),
+        // A comment deferred to a closing collection is kept ahead of one after its closing bracket.
+        (
+            "v: {a: , # c\n  } # e\n",
+            ".",
+            &[],
+            "v: {a: null} # c\n\n# e\n",
+        ),
+        (
+            "v: [a: , # c\n  ] # e\n",
+            ".",
+            &[],
+            "v: [{a: null}] # c\n\n# e\n",
+        ),
         // Own-line comments after a single pair's trailing comma stay; a comment on that
         // comma's line appends inside its braces.
         (
@@ -605,13 +614,12 @@ fn test_flow_comment_after_a_single_pair_or_an_empty_value_6334() -> Result<()> 
             &[],
             "v: [{}, true, \"q\", # c1\n  {k3: \"q\", # c2\n    # o3\n    # c4\n}]\n",
         ),
-        // Not yq's `a: # k` / blank / `# y` / `b:`: the key keeps its own comment and the later one
-        // is not given to its empty value, which would move the key's.
+        // Both the key's comment and a later comma-line comment stay on the key.
         (
             "v: {a # k\n  , # y\n  b}\n",
             ".",
             &["-P"],
-            "v:\n  a: # k\n  b:\n",
+            "v:\n  a: # k\n  # y\n  b:\n",
         ),
         ("v: [a: 1, # c\n  b]\n", ".", &[], "v: [{a: 1, # c\n}, b]\n"),
         ("v: [a: 1, # c\n  ]\n", ".", &[], "v: [{a: 1, # c\n}]\n"),
