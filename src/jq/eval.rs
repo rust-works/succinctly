@@ -4467,13 +4467,13 @@ pub mod alias_identity {
             && has_merge_nodes(true)
             && super::edits_no_node(filter)
             && any_subexpr(filter, &mut mul);
-        if let Some(sub) = ok
+        match ok
             .then(|| descend_active_table_for_stage(path, Some(doc)))
             .flatten()
         {
-            return (Some(enter_rc(sub)), None);
+            Some(sub) => (Some(enter_rc(sub)), None),
+            None => (None, Some(enter_update_body())),
         }
-        (None, Some(enter_update_body()))
     }
 
     /// Whether a table is installed for the current evaluation, and the position it names is the
@@ -8361,6 +8361,18 @@ pub mod alias_identity {
         let mut guard = PipeGuard::new();
         apply_stage_transition_pre(&mut guard, loaded, stage, pre_descend);
         (pause, guard)
+    }
+
+    /// Descends the active alias table across navigational `stages` for a positioned pipe tail (#8193).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn descend_pipe_guard(stages: &[Expr]) -> PipeGuard {
+        let mut guard = PipeGuard::new();
+        if !stages.is_empty() && !stages.iter().all(stage_keeps_alias_root) {
+            let pipe = Expr::Pipe(stages.to_vec().into());
+            guard.replace(descend_active_table_for_stage(&pipe, None));
+        }
+        guard
     }
 
     fn apply_stage_transition_pre(
@@ -12667,6 +12679,7 @@ pub mod alias_identity {
     }
 
     fn rhs_may_hold_alias(table: &AliasTable, doc: &OwnedValue, expr: &Expr, root: bool) -> bool {
+        use Builtin as B;
         let r = |e: &Expr, at: bool| rhs_may_hold_alias(table, doc, e, at);
         match unwrap_paren(expr) {
             Expr::Arithmetic {
@@ -12681,17 +12694,8 @@ pub mod alias_identity {
             | Expr::Negate(_)
             | Expr::StringInterpolation(_)
             | Expr::Error(_)
-            | Expr::Builtin(
-                Builtin::Line
-                | Builtin::Column
-                | Builtin::Anchor
-                | Builtin::Alias
-                | Builtin::Key
-                | Builtin::PathNoArg
-                | Builtin::Path(_)
-                | Builtin::Tag
-                | Builtin::Style,
-            ) => false,
+            | Expr::Builtin(B::Line | B::Column | B::Anchor | B::Alias | B::Key)
+            | Expr::Builtin(B::PathNoArg | B::Path(_) | B::Tag | B::Style) => false,
             Expr::Object(es) => es.iter().any(|e| r(&e.value, root)),
             Expr::Array(inner) => r(inner, root),
             Expr::Comma(es) => es.iter().any(|e| r(e, root)),
@@ -12766,9 +12770,8 @@ pub mod alias_identity {
         {
             return None;
         }
-        let target = concrete_steps(left, &doc)?;
+        let (target, table) = (concrete_steps(left, &doc)?, snapshot()?);
         let key = position_key(&target)?;
-        let table = snapshot()?;
         if is_live_alias(&table, &doc, None, &target, &key)
             || table.merged_by_member.contains_key(&key)
             || table.external_merged.iter().any(|p| path_eq(p, &target))
@@ -12779,16 +12782,15 @@ pub mod alias_identity {
             && !flags.only_new
             && !table.exploded.get()
             && !rhs_may_hold_alias(&table, &doc, right, true);
-        if !allow_shells && table.merged.is_empty() && table.external_merged.is_empty() {
-            return None;
-        }
-        Some(Box::new(MulRead {
-            table,
-            doc,
-            target,
-            flags,
-            allow_shells,
-        }))
+        (allow_shells || !table.merged.is_empty() || !table.external_merged.is_empty()).then(|| {
+            Box::new(MulRead {
+                table,
+                doc,
+                target,
+                flags,
+                allow_shells,
+            })
+        })
     }
 
     impl MulRead {
@@ -12812,10 +12814,8 @@ pub mod alias_identity {
             };
             let view = merge_view(&mut walk, &mut pos, &left, &rhs, 0);
             let base = self.target.len();
-            if !walk.append_conflict {
-                for at in &walk.shelled {
-                    replace_existing_at_path(&mut left, &at[base..], OwnedValue::Null);
-                }
+            for at in walk.shelled.iter().filter(|_| !walk.append_conflict) {
+                replace_existing_at_path(&mut left, &at[base..], OwnedValue::Null);
             }
             for member in &walk.owned {
                 remove_existing_at_path(&mut left, &member[base..]);
@@ -23133,17 +23133,19 @@ fn eval_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             right,
             optional,
             binary_fanout_rules::<S>(EmptyOperandOp::Arith(*op)),
-            |left_val, right_val| {
+            {
                 #[cfg(feature = "std")]
-                if S::TAG == EvalTag::Yq {
-                    alias_identity::clear_pending_loaded();
-                    if let Some(mr) =
-                        alias_identity::mul_read_json::<W, S>(*op, left, right, &value)
-                    {
-                        return mr.combine(left_val, right_val);
+                let mul_read = alias_identity::mul_read_json::<W, S>(*op, left, right, &value);
+                move |left_val, right_val| {
+                    #[cfg(feature = "std")]
+                    if S::TAG == EvalTag::Yq {
+                        alias_identity::clear_pending_loaded();
+                        if let Some(mr) = mul_read.as_deref() {
+                            return mr.combine(left_val, right_val);
+                        }
                     }
+                    arith_combine::<S>(*op, left_val, right_val)
                 }
-                arith_combine::<S>(*op, left_val, right_val)
             },
             sink,
         ),

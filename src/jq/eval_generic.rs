@@ -32506,6 +32506,16 @@ fn eval_arithmetic_each_generic<S: EvalSemantics, V: DocumentValue>(
             return flow;
         }
     }
+    #[cfg(feature = "std")]
+    let mul_read = match op {
+        ArithOp::Mul(flags)
+            if S::TAG == EvalTag::Yq
+                && crate::jq::eval::alias_identity::has_merge_nodes(flags.only_existing) =>
+        {
+            prepare_mul_read_cursor(flags, left, right, cursor.as_ref())
+        }
+        _ => None,
+    };
     binary_fanout_each_generic::<V, S>(
         |operand, operand_sink| {
             eval_each_generic::<S, V>(operand, value.clone(), false, cursor, operand_sink)
@@ -32525,14 +32535,8 @@ fn eval_arithmetic_each_generic<S: EvalSemantics, V: DocumentValue>(
                 (inner_val, outer_val.clone())
             };
             #[cfg(feature = "std")]
-            if let ArithOp::Mul(flags) = op {
-                if S::TAG == EvalTag::Yq
-                    && crate::jq::eval::alias_identity::has_merge_nodes(flags.only_existing)
-                {
-                    if let Some(mr) = prepare_mul_read_cursor(flags, left, right, cursor.as_ref()) {
-                        return mr.combine(left_val, right_val);
-                    }
-                }
+            if let Some(mr) = mul_read.as_deref() {
+                return mr.combine(left_val, right_val);
             }
             arith_combine::<S>(op, left_val, right_val)
         },
@@ -70369,6 +70373,9 @@ fn eval_absent_head_and_rest<S: EvalSemantics, V: DocumentValue>(
     let rest_is_cursor_native = !path_context_needs_owned_position(rest);
     let mut downstream_flow = None;
     let stepped = path_context_step_pipe_each::<S, V>(head, root_pos, &mut |pos| {
+        #[cfg(feature = "std")]
+        let _alias_descend = (S::TAG == EvalTag::Yq && crate::jq::eval::alias_identity::active())
+            .then(|| crate::jq::eval::alias_identity::descend_pipe_guard(head));
         let flow = eval_pos_absent_rest::<S, V>(
             &pos,
             rest,

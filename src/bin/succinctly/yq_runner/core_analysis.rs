@@ -41,21 +41,14 @@ impl AliasContext {
 /// Whether `expr` contains a `*` merge that can reach aliases or `<<` merged members (#8193).
 pub(super) fn has_merge_mul(expr: &Expr, has_merges: bool, any_flag: bool) -> bool {
     jq::walk::any_subexpr(expr, &mut |e| {
-        let Expr::Arithmetic {
-            op: ArithOp::Mul(f),
-            right,
-            ..
-        } = e
-        else {
-            return false;
-        };
-        f.only_existing
+        matches!(e, Expr::Arithmetic { op: ArithOp::Mul(f), right, .. }
+        if f.only_existing
             || (any_flag && *f != MergeFlags::default())
             || (has_merges
                 && !matches!(
                     strip_parens(right),
                     Expr::Literal(Literal::Int(_) | Literal::Float(_))
-                ))
+                )))
     })
 }
 
