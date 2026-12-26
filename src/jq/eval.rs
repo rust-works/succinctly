@@ -68119,7 +68119,9 @@ fn eval_update_default_step<S: EvalSemantics>(
     if let Some(prev) = pre.as_mut().filter(|_| {
         S::TAG == EvalTag::Yq
             && !wrote_paths.is_empty()
-            && alias_operand::may_read_alias(filter_expr)
+            && (alias_operand::may_read_alias(filter_expr)
+                || (alias_operand::may_check_alias(filter_expr)
+                    && !writes_only_below_target(filter_expr)))
     }) {
         flush_alias_update_range(
             prev,

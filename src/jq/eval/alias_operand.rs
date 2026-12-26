@@ -427,27 +427,22 @@ mod write {
         })
     }
 
-    /// Whether `expr` holds a `+`/`-`/`+=`/`-=` with a non-literal right operand (#9511).
     fn may_refuse_add_sub(expr: &Expr) -> bool {
-        any_subexpr(expr, &mut |e| {
-            let r = match e {
-                Expr::Arithmetic {
-                    op: ArithOp::Add | ArithOp::Sub,
-                    right,
-                    ..
-                } => right,
-                Expr::CompoundAssign {
-                    op: AssignOp::Add | AssignOp::Sub,
-                    value,
-                    ..
-                } => value,
-                _ => return false,
-            };
-            !matches!(unwrap_paren(r), Expr::Literal(_))
+        any_subexpr(expr, &mut |e| match e {
+            Expr::Arithmetic {
+                op: ArithOp::Add | ArithOp::Sub,
+                right: r,
+                ..
+            }
+            | Expr::CompoundAssign {
+                op: AssignOp::Add | AssignOp::Sub,
+                value: r,
+                ..
+            } => !matches!(unwrap_paren(r), Expr::Literal(_)),
+            _ => false,
         })
     }
 
-    /// Whether `first` is a direct write stage whose trailing stages may refuse an alias (#9511).
     pub(crate) fn stage_may_refuse_after_write(mut first: &Expr, rest: &[Expr]) -> bool {
         if yq_alias_operands() != AliasOperands::InWrites || !rest.iter().any(may_refuse_add_sub) {
             return false;
@@ -491,8 +486,9 @@ mod write {
             .then(|| {
                 let mut steps = Vec::new();
                 push_path_components(&mut steps, path);
-                let out = with_first(first_write, || eval_expr(filter, &steps, doc));
-                out.err().flatten()
+                with_first(first_write, || eval_expr(filter, &steps, doc))
+                    .err()
+                    .flatten()
             })
             .flatten()
     }
