@@ -32,22 +32,20 @@ pub(crate) fn alias_operand_error(op: ArithOp, left: &OwnedValue) -> Option<Eval
 pub(super) use write::{may_read_alias, read_as_yq, read_as_yq_at_target, refused};
 
 #[cfg(not(feature = "std"))]
-pub(super) use no_std::{may_read_alias, read_as_yq, read_as_yq_at_target};
-
+use super::Expr as NoStdE;
 #[cfg(not(feature = "std"))]
-mod no_std {
-    use super::super::{Expr, OwnedValue};
-    use alloc::boxed::Box;
-    type E = Option<Box<Expr>>;
-    pub(in super::super) const fn read_as_yq(_: bool, _: Option<&OwnedValue>, _: &Expr) -> E {
-        None
-    }
-    pub(in super::super) const fn read_as_yq_at_target(_: &Expr, _: &OwnedValue, _: &Expr) -> E {
-        None
-    }
-    pub(in super::super) const fn may_read_alias(_: &Expr) -> bool {
-        false
-    }
+type OptE = Option<alloc::boxed::Box<NoStdE>>;
+#[cfg(not(feature = "std"))]
+pub(super) const fn read_as_yq(_: bool, _: Option<&OwnedValue>, _: &NoStdE) -> OptE {
+    None
+}
+#[cfg(not(feature = "std"))]
+pub(super) const fn read_as_yq_at_target(_: &NoStdE, _: &OwnedValue, _: &NoStdE) -> OptE {
+    None
+}
+#[cfg(not(feature = "std"))]
+pub(super) const fn may_read_alias(_: &NoStdE) -> bool {
+    false
 }
 
 #[cfg(feature = "std")]
@@ -56,12 +54,11 @@ mod write {
         has_merge_at, is_live_alias_at, is_static_nav_stage, resolve_step_for_container,
         shows_what_yq_reads,
     };
-    use super::super::edits_no_node;
     use super::super::{
-        arith_combine, input_free_operand, literal_to_owned, push_path_components, unwrap_paren,
-        unwrap_path_component, yq_empty_left_skips_right, yq_together_rhs, yq_write_rhs, ArithOp,
-        ArrayVec, Builtin, EmptyOperandOp, EvalError, Expr, Literal, ObjectKey, ObjectMap,
-        OwnedValue, YqAssignTargets, YqSemantics,
+        arith_combine, edits_no_node, input_free_operand, literal_to_owned, push_path_components,
+        unwrap_paren, unwrap_path_component, yq_empty_left_skips_right, yq_together_rhs,
+        yq_write_rhs, ArithOp, ArrayVec, Builtin, CompareOp, EmptyOperandOp, EvalError, Expr,
+        Literal, ObjectKey, ObjectMap, OwnedValue, YqAssignTargets, YqSemantics,
     };
     use super::alias_operand_error;
     use crate::jq::eval_generic::{yq_alias_operands, AliasOperands};
@@ -135,11 +132,7 @@ mod write {
         any_subexpr(expr, &mut |e| alias_read_of(e).is_some())
     }
 
-    /// The right side of a yq write with each slice, `length`, `tag`, `type`, `kind`, and
-    /// `has` of an alias node as yq answers it.
-    ///
-    /// Those are `[]`, `0`, `""`, `"alias"`, and `false`, since the alias node itself has no
-    /// members (#8519). `None` where the right side has no such read.
+    /// Rewrite alias-node reads (`slice`, `length`, `tag`, `type`, `kind`, `has`) on a write RHS (#8519).
     #[cold]
     #[inline(never)]
     pub(in super::super) fn read_as_yq(
@@ -147,10 +140,9 @@ mod write {
         doc: Option<&OwnedValue>,
         value: &Expr,
     ) -> Option<Box<Expr>> {
-        if !table_tells(first_write) || !may_read_alias(value) {
-            return None;
-        }
-        with_alias_reads(value, &[], doc?).map(Box::new)
+        (table_tells(first_write) && may_read_alias(value))
+            .then(|| with_alias_reads(value, &[], doc?).map(Box::new))
+            .flatten()
     }
 
     /// Like [`read_as_yq`], for an update body (`|=`, `with`) running at `path` (#8519).
@@ -317,26 +309,61 @@ mod write {
             };
             false
         });
-        let (mut child_steps, mut any, mut branches) = (steps.to_vec(), false, Vec::new());
+        let sel = match tail {
+            [f, r @ ..] if !r.is_empty() => match unwrap_paren(f) {
+                Expr::Builtin(Builtin::Select(c)) => Some((&**c, r)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let mut branches = Vec::new();
+        let (mut cs, mut any) = (steps.to_vec(), false);
         for child in children? {
-            child_steps.push(child.clone());
-            let read = stages_with_alias_reads(tail, &child_steps, doc);
-            child_steps.pop();
-            any |= read.is_some();
+            cs.push(child.clone());
+            let read = match sel {
+                Some((cond, rest)) => {
+                    let c = with_alias_reads(cond, &cs, doc);
+                    let r = stages_with_alias_reads(rest, &cs, doc);
+                    any |= c.is_some() || r.is_some();
+                    Some(Expr::If {
+                        cond: Box::new(c.unwrap_or_else(|| cond.clone())),
+                        then_branch: Box::new(r.unwrap_or_else(|| Expr::pipe(rest.to_vec()))),
+                        else_branch: Box::new(Expr::Builtin(Builtin::Empty)),
+                    })
+                }
+                None => stages_with_alias_reads(tail, &cs, doc).inspect(|_| any = true),
+            };
+            cs.pop();
             branches.push(match read {
                 Some(r) if input_free_operand(&r) => r,
                 read => {
                     let mut out = steps[base_len..].to_vec();
                     out.push(child);
-                    match read {
-                        Some(r) => out.push(r),
-                        None => out.extend(tail.iter().cloned()),
-                    }
+                    out.extend(read.map_or_else(|| tail.to_vec(), |r| vec![r]));
                     Expr::pipe(out)
                 }
             });
         }
-        any.then_some(Expr::Comma(branches))
+        let comma = any.then_some(Expr::Comma(branches))?;
+        let Some((_, rest)) = sel else {
+            return Some(comma);
+        };
+        let mut fb = vec![Expr::Builtin(Builtin::Select(Box::new(Expr::Literal(
+            Literal::Bool(false),
+        ))))];
+        fb.extend_from_slice(rest);
+        Some(Expr::pipe(vec![
+            Expr::Array(Box::new(comma)),
+            Expr::If {
+                cond: Box::new(Expr::Compare {
+                    op: CompareOp::Gt,
+                    left: Box::new(Expr::Builtin(Builtin::Length)),
+                    right: Box::new(Expr::Literal(Literal::Int(0))),
+                }),
+                then_branch: Box::new(Expr::Iterate),
+                else_branch: Box::new(Expr::pipe(fb)),
+            },
+        ]))
     }
 
     /// yq's refusal of an alias node in a yq write: the right side itself, for the `op` of an `op=`,

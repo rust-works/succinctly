@@ -10278,28 +10278,24 @@ pub mod alias_identity {
         }
     }
 
-    /// Whether `flat` ends with a fresh built value, including chained/nested built arithmetic
-    /// (`(.b | length | . + 1 | . + 1)`, #8519).
     fn pipe_builds(
         flat: &[&Expr],
         doc: &OwnedValue,
         slots: &dyn Fn(&[YqBindStep], &BindStamp, &OwnedValue) -> ValueSource,
     ) -> bool {
-        fn preserves(
-            expr: &Expr,
-            doc: &OwnedValue,
-            slots: &dyn Fn(&[YqBindStep], &BindStamp, &OwnedValue) -> ValueSource,
+        fn keeps(
+            e: &Expr,
+            d: &OwnedValue,
+            s: &dyn Fn(&[YqBindStep], &BindStamp, &OwnedValue) -> ValueSource,
         ) -> bool {
-            match unwrap_paren(expr) {
+            match unwrap_paren(e) {
                 Expr::Identity => true,
-                Expr::Arithmetic { left, right, .. } => {
-                    preserves(left, doc, slots) && preserves(right, doc, slots)
-                }
-                other => builds(other, doc, slots),
+                Expr::Arithmetic { left, right, .. } => keeps(left, d, s) && keeps(right, d, s),
+                other => builds(other, d, s),
             }
         }
-        flat.iter().fold(false, |built, &s| {
-            builds(s, doc, slots) || (built && preserves(s, doc, slots))
+        flat.iter().fold(false, |b, &s| {
+            builds(s, doc, slots) || (b && keeps(s, doc, slots))
         })
     }
 
@@ -67273,7 +67269,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             Err(escape) => return escape.into(),
         }
     }
-    if let Some(pre) = pre.as_ref().filter(|_| !wrote_paths.is_empty()) {
+    if let Some(pre) = &pre {
         flush_alias_update_range(
             pre,
             &mut result,
