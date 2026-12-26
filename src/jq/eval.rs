@@ -32791,14 +32791,12 @@ fn owned_select_door<S: EvalSemantics>(
     if optional || reentry != Reentry::REBUILT || super::eval_generic::embed_table_active() {
         return None;
     }
-    let mut stages = match unwrap_paren(expr) {
-        Expr::Pipe(stages) => {
-            if S::TAG == EvalTag::Yq && super::eval_generic::reemit_declined(stages) {
-                return None;
-            }
-            skip_identity_stages(stages)
-        }
-        single => core::slice::from_ref(single),
+    let (declined, mut stages) = match unwrap_paren(expr) {
+        Expr::Pipe(stages) => (
+            S::TAG == EvalTag::Yq && super::eval_generic::reemit_declined(stages),
+            skip_identity_stages(stages),
+        ),
+        single => (false, core::slice::from_ref(single)),
     };
     // Each leading `select` is settled here in turn -- a loop, not a recursion
     // per stage, so a long `select | select | ...` chain neither clones the
@@ -32834,7 +32832,13 @@ fn owned_select_door<S: EvalSemantics>(
     // on `null` is empty through the bridge and `null` through the
     // re-entry. Declined outright, as `projection_peel` declines it (#3213),
     // so the whole pipe takes the bridge exactly as before.
-    if stages.iter().any(needs_path_context) {
+    if stages.iter().any(needs_path_context)
+        || (declined
+            && (stages.len() > 1
+                || stages
+                    .first()
+                    .is_some_and(|s| matches!(unwrap_paren(s), Expr::Pipe(_)))))
+    {
         return None;
     }
     if stages.is_empty() {
@@ -32985,11 +32989,7 @@ fn projection_peel<S: EvalSemantics>(
     let Expr::Pipe(stages) = unwrap_paren(expr) else {
         return None;
     };
-    // #9181: peeling a declined yq pipe into an unowned `RestPipe::new(rest)` would lose its
-    // `ReemitDeclined` mark and let a multi-stage tail re-emit per entry.
-    if S::TAG == EvalTag::Yq && super::eval_generic::reemit_declined(stages) {
-        return None;
-    }
+    let declined = S::TAG == EvalTag::Yq && super::eval_generic::reemit_declined(stages);
     let [first, rest @ ..] = skip_identity_stages(stages) else {
         return None;
     };
@@ -33027,9 +33027,23 @@ fn projection_peel<S: EvalSemantics>(
         }
         let mut flat = inner.clone();
         flat.make_mut().extend_from_slice(rest);
+        let _declined = declined
+            .then(|| super::eval_generic::ReemitDeclined::carry(&flat))
+            .flatten();
         return projection_peel::<S>(&Expr::Pipe(flat), input, optional, reentry, sink);
     }
     if rest.is_empty() {
+        return None;
+    }
+    // #9181: peeling a declined yq pipe into an unowned `RestPipe::new(rest)` would lose its
+    // `ReemitDeclined` mark when `rest` still holds a multi-stage tail (or nested pipe) that can
+    // re-emit per entry; a single non-pipe stage cannot, so zero-reindex doors (#5712) stay open.
+    if declined
+        && (rest.len() > 1
+            || rest
+                .first()
+                .is_some_and(|s| matches!(unwrap_paren(s), Expr::Pipe(_))))
+    {
         return None;
     }
     // #4286: a computed slice and the read after it step to the one value the read names, then
