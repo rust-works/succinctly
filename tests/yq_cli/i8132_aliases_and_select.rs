@@ -51,6 +51,9 @@ const ALIAS_ROWS: &[(&str, &str, &[&str], &str)] = &[
     // Created key whose string name reads as another type stays quoted on both `ea` and plain `yq`.
     ("(.m.zz | key) = \"01\"", "m:\n  a: 1 # a\n", &["ea"], "m:\n  a: 1 # a\n  \"01\": null\n"),
     ("(.m.zz | key) = \"01\"", "m:\n  a: 1 # a\n", &[], "m:\n  a: 1 # a\n  \"01\": null\n"),
+    ("(.m.zz | key) = 1", "m:\n  a: 1 # a\n", &["ea"], "m:\n  a: 1 # a\n  1: null\n"),
+    ("(.s.z | key) = \"01\"", "s: {}\n", &["ea"], "s:\n  \"01\": null\n"),
+    ("(.m.zz.yy | key) = \"q\"", "m:\n  a: 1 # a\n", &["ea"], "m:\n  a: 1 # a\n  zz:\n    q: null\n"),
 ];
 
 /// `(filter, input, flags, stdout)`: `select(...)` and `.. | select(...)` targets keep comments,
