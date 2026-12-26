@@ -122,25 +122,29 @@ fn a_node_that_is_no_alias_is_read_as_before_8519() -> Result<()> {
 }
 
 /// Where the alias table does not tell what yq reads, the anchor's value is still read: after
-/// a scoped write, where a target may replace the alias, and through `<<`. yq answers `[]` and `0`.
+/// a scoped write and through `<<`. yq answers `[]` and `0`.
 #[test]
 fn what_is_not_read_as_yq_yet_8519() -> Result<()> {
     assert_answers(&[
         // Top-level multi-stage writes now match yq (#9511).
         (".i = 1 | .c = .b[1:] | .c", "[]"),
         (".i = 1 | .c = (.b | kind) | .c", "\"alias\""),
-        // Scoped writes, alias targets, and computed `has` still read the anchor's value.
+        // Scoped writes and nested multi-target update assignments still read the anchor's value.
         ("(.i = 1) as $q | .c = .b[1:] | .c", "[2,3]"),
-        ("(.b, .c) = .b[1:] | .b", "[2,3]"),
-        (".c = (.b | has(0 + 0)) | .c", "true"),
+        (".m |= ((.z, .k) = (.k | kind)) | .m.z", "\"seq\""),
     ])?;
-    // An untouched `<<` elsewhere no longer suppresses `.b`, while stepping through `<<` still
-    // reads the anchor's value (#9511).
+    // An untouched `<<` elsewhere no longer suppresses `.b`, while stepping through `<<` or a
+    // wildcard-spelled mapping key still reads the anchor's value (#9511, #8519).
     let merged = "a: &x [1, 2]\nb: *x\nm: &m {j: *x}\nn: {<<: *m}\n";
     let (out, _) = run_yq_stdin(".c = (.b | length) | .c", merged, JSON)?;
     assert_eq!(out, "0\n");
     let (out, _) = run_yq_stdin(".c = (.n.j | length) | .c", merged, JSON)?;
     assert_eq!(out, "2\n");
+    let (out, _) = run_yq_stdin(".n |= (.j | length) | .n", merged, JSON)?;
+    assert_eq!(out, "2\n");
+    let glob = "a: &x [1, 2]\nm: {\"a*\": *x, b: 1}\n";
+    let (out, _) = run_yq_stdin(".c = [.m[] | kind] | .c", glob, JSON)?;
+    assert_eq!(out, "[\"seq\",\"scalar\"]\n");
     Ok(())
 }
 
@@ -454,4 +458,90 @@ fn update_body_reads_alias_node_8519() -> Result<()> {
         assert_eq!((out.as_str(), code), (want, 0), "{filter}");
     }
     Ok(())
+}
+
+/// Nested alias reads in non-alias update targets, `.[]`/`select` and computed `has` on write
+/// RHS, and multi-target `=`/`op=` over alias or container targets (#8519).
+#[test]
+fn nested_updates_iterate_computed_has_and_multi_target_8519() -> Result<()> {
+    let run_rows = |doc: &str, rows: &str| -> Result<()> {
+        for line in rows.trim().lines() {
+            let (f, want) = line.split_once(" => ").expect("row");
+            let (out, err, code) = run_yq_stdin_with_stderr(f, doc, JSON)?;
+            if want.starts_with("Error:") {
+                assert_eq!(
+                    (out.as_str(), err.lines().next(), code),
+                    ("", Some(want), 1),
+                    "{f}"
+                );
+            } else {
+                assert_eq!((out.trim_end(), err.as_str(), code), (want, "", 0), "{f}");
+            }
+        }
+        Ok(())
+    };
+    run_rows(
+        DOC,
+        r#"
+.c = (. | .b | kind) | .c => "alias"
+.c = (.b | has(0 + 0)) | .c => false
+.c = (.b | has(select(false))) | .c => false
+.c = [.m.l[] | kind] | .c => ["alias","scalar"]
+.c = [.m.l[] | [length, .[1:], tag, has(0)]] | .c => [[0,[],"",false],[1,[],"!!int",false]]
+.c = [.m[] | kind] | .c => ["alias","seq"]
+.c = [.i[] | length] | .c => []
+.c = [(.a[]), (.b | length)] | .c => [1,2,3,0]
+.c = [.m.l[] | select(kind == "alias")] | .c => [[1,2,3]]
+.c = [.m.l[] | select(kind == "alias") | [length, .[0]]] | .c => [[0,1]]
+.c = (.b | select(true) | length) | .c => 0
+.c = (.b | select(kind == "seq") | length) | .c => "z"
+.c = [.a[] | select(kind == "alias")] | .c => []
+(.b, .c) = .b[1:] | [.a, .b, .c] => [[1,2,3],[],[]]
+(.b, .c) = (.b | length) | [.b, .c] => [0,1]
+(.b, .c) = (.b | kind) | [.b, .c] => ["alias","scalar"]
+(.c, .b) = (.b | kind) | [.b, .c] => ["alias","alias"]
+(.a, .c) = (.b | kind) | [.a, .b, .c] => ["alias","alias","alias"]
+(.m, .c) = (.m.k | kind) | [.m, .c] => ["alias","z"]
+(.a, .i) += (.b | length) | [.a, .i] => [[1,2,3,0],5]
+.m |= (.k | [length, .[1:], tag, type, kind, has(0 + 0)]) | .m => [0,[],"","","alias",false]
+.m |= (.l[0] = (.k | kind)) | .m.l[0] => "alias"
+with(.m; . |= (.k | kind)) | .m => "alias"
+with(.m; .z = (.k | length)) | .m.z => 0
+. |= (.b | kind) => "alias"
+. |= (.b = 1, .c = (.b | kind)) | [.b, .c] => [1,"scalar"]
+.b |= (select(false) | length) | .b |= kind | .b => "alias"
+(.a, .b) |= (select(false) | length) | .b |= kind | .b => "alias"
+.c = (.b | has(.[1:] | .[-1])) => Error: index [-1] out of range, array size is 0
+.c = (.b | has(.[-99])) => Error: index [-99] out of range, array size is 3
+.c = (.b | has(0, error("boom"))) => Error: boom
+.c = ((.q | has(0 + 0)) + .q) => Error:  () cannot be added to a !!bool ()
+.c = ((.q | has(error("boom"))) + .q) => Error: boom
+"#,
+    )?;
+    let d = "a: &x [1, 2, 3]\nb: *x\no: &o {p: 1, k: *x}\nq: *o\nm: {k: *x, alias: 9, n: 2, l: [1, *x], sub: {r: *o}}\nm2: {k: [9, 8], n: 3}\nc: z\n";
+    run_rows(
+        d,
+        r#"
+.c = (.m | has(.k | kind)) | .c => true
+.q |= (.p = (.k | kind)) | .o.p => "alias"
+.m |= (.sub.r |= kind) | .m.sub.r => "alias"
+.m |= (.n += (.k | length)) | .m.n => 2
+.m |= (.k = 1, .n = (.k | length)) | .m.n => 1
+(.m, .m2) |= (.n = (.k | kind)) | [.m.n, .m2.n] => ["alias","seq"]
+(.m.k, .m) |= (select(kind == "map") | .k | kind) | .m => "alias"
+explode(.) | .m |= (.k | kind) | .m => "seq"
+.m.k = [9, 8] | .m |= (.k | kind) | .m => "seq"
+explode(.) | .c = [.m.l[] | kind] | .c => ["scalar","seq"]
+.m.l[1] = [9, 8] | .c = [.m.l[] | kind] | .c => ["scalar","seq"]
+"#,
+    )?;
+    run_rows(
+        "a: &x 0\nb: *x\nd: &y 2\ne: *y\nc: z\n",
+        r#"
+(.b, .c) = (.b | length) | [.b, .c] => [0,1]
+(.b, .c) |= length | .b |= kind | [.b, .c] => ["scalar",1]
+(.e, .c) = (.e | length | . + 1 | . + 1) | [.e, .c] => [2,3]
+(.e, .c) = (.e | length | . + 1 + 1) | [.e, .c] => [2,3]
+"#,
+    )
 }
