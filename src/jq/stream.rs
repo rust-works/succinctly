@@ -1492,7 +1492,7 @@ fn stream_yaml_key_value<W: core::fmt::Write>(
 #[cold]
 #[inline(never)]
 fn write_yaml_key_block_scalar(
-    out: &mut dyn core::fmt::Write,
+    mut out: &mut dyn core::fmt::Write,
     text: &str,
     folded: bool,
     indent: Option<&str>,
@@ -1502,7 +1502,7 @@ fn write_yaml_key_block_scalar(
     let Some(block) =
         indent.and_then(|ind| go_yaml_block_scalar(text, folded, ind, ind.chars().count()))
     else {
-        return write_go_yaml_double_quoted(out, text);
+        return write_go_yaml_double_quoted(&mut out, text);
     };
     if let Some((first, (header, body))) = first_comment.zip(block.split_once('\n')) {
         *wrote_comment = true;
