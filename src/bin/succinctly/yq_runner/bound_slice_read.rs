@@ -395,9 +395,9 @@ fn split_bound_slice_read(expr: &Expr) -> Option<BoundSliceRead> {
 
 /// Whether the slice reads the same after the writes as before them.
 ///
-/// Its elements are copies, which no write reaches; but an alias in one still names the document's
-/// own anchored node, so where the sequence holds an alias, no write may change, replace, remove or
-/// move an aliased anchor.
+/// Its elements are copies, which no write reaches; but an alias or `<<` merge key inside one
+/// still names the document's own anchored node, so no write may change, replace, remove or move
+/// any anchor or merge source reachable from the bound node or slice (#9141, #9172).
 fn slice_outlives_writes<W: AsRef<[u64]> + Clone>(
     split: &BoundSliceRead,
     cursor: YamlCursor<'_, W>,
@@ -409,34 +409,49 @@ fn slice_outlives_writes<W: AsRef<[u64]> + Clone>(
     let (merged, merged_mappings) = succinctly::yaml::collect_merge_info(cursor);
     let overlaps =
         |p: &[OwnedValue], q: &[OwnedValue]| path_starts_with(p, q) || path_starts_with(q, p);
-    let holds_alias = groups
-        .iter()
-        .any(|(_, aliases)| aliases.iter().any(|alias| overlaps(alias, &split.base)));
-    // A `<<` merge key inside (or reached through an alias inside) `split.base` still reflects
-    // later writes to its merge source in yq; conservatively decline when one is present (#9172).
-    if !merged_mappings.is_empty()
-        && (holds_alias
-            || merged_mappings
-                .iter()
-                .any(|m| overlaps(&m.mapping, &split.base))
-            || merged.iter().any(|m| overlaps(&m.member, &split.base)))
-    {
-        return false;
+    let mut roots: Vec<&[OwnedValue]> = vec![split.base.as_slice()];
+    let mut idx = 0;
+    while idx < roots.len() {
+        let root = roots[idx];
+        idx += 1;
+        for p in groups
+            .iter()
+            .filter(|(_, al)| al.iter().any(|a| overlaps(a, root)))
+            .map(|(anc, _)| anc.as_slice())
+            .chain(
+                merged_mappings
+                    .iter()
+                    .filter(|m| overlaps(&m.mapping, root))
+                    .flat_map(|mm| {
+                        mm.list_alias.as_deref().into_iter().chain(
+                            mm.slots
+                                .iter()
+                                .filter_map(|s| match s {
+                                    jq::MergedSlot::Merge(ms) => Some(ms),
+                                    jq::MergedSlot::Own(_) => None,
+                                })
+                                .flatten()
+                                .filter_map(|s| s.path.as_deref()),
+                        )
+                    }),
+            )
+        {
+            if !roots[1..].iter().any(|w| path_eq(w, p)) {
+                roots.push(p);
+            }
+        }
     }
-    if !holds_alias {
+    if roots.len() == 1 {
         return true;
     }
     let targets = split.targets.redirect(&groups, &merged);
-    groups
-        .iter()
-        .filter(|(_, aliases)| !aliases.is_empty())
-        .all(|(anchor, _)| {
-            !targets.writes.iter().any(|w| overlaps(w, anchor))
-                && !targets
-                    .dels
-                    .iter()
-                    .any(|del| path_invalidated_by_del(anchor, del))
-        })
+    roots[1..].iter().all(|anchor| {
+        !targets.writes.iter().any(|w| overlaps(w, anchor))
+            && !targets
+                .dels
+                .iter()
+                .any(|del| path_invalidated_by_del(anchor, del))
+    })
 }
 
 /// `.a[1:] as $s | .b = 1 | $s` / `.a[1:] as $s | .b = 1 | $s[0] | path` (#9141, #9172).
