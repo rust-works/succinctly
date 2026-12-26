@@ -39,17 +39,18 @@ const RAISES: &[(&str, &str)] = &[
         "select(.z) | .b line_comment = .c | .d line_comment = error(\"x\")",
         "x",
     ),
-];
-
-/// `(filter, message)`: raises over the empty list under `--eval-all`, and without it answers
-/// nothing, as before #8164 (recorded in `docs/compliance/yq/limitations.md`; yq raises there too).
-const RAISES_TOGETHER: &[(&str, &str)] = &[
     ("select(.z) | .b line_comment = (\"y\", error(\"x\"))", "x"),
     (
         "select(.z) | .b line_comment = (select(false) | error(\"x\"))",
         "x",
     ),
+    ("select(.z) | .b line_comment = error(\"x\") | 1", "x"),
 ];
+
+/// `(filter, message)`: raises over the empty list under `--eval-all`, and without it answers
+/// nothing, as before #8164 (recorded in `docs/compliance/yq/limitations.md`; yq raises there too).
+const RAISES_TOGETHER: &[(&str, &str)] =
+    &[("select(.z) | .b line_comment = (\"a\" | error(\"x\"))", "x")];
 
 #[test]
 fn an_eval_all_metadata_write_over_an_empty_list_raises_any_error_call_8164() -> Result<()> {
@@ -234,19 +235,13 @@ fn an_in_place_metadata_write_over_an_empty_list_keeps_the_file_8164() -> Result
 
 /// `(filter, stdout without --eval-all, stdout with it)`: still answered here where yq raises `x`,
 /// as before #8164 (recorded in `docs/compliance/yq/limitations.md`): a write inside a collect, a
-/// stage after the write without `--eval-all` (that route keeps no comments, so its writes are not
-/// resolved), a right side the empty-list rule does not build (`error("x") + .b`), and a union
-/// branch over the empty list.
+/// right side the empty-list rule does not build (`error("x") + .b`), and a union branch over the
+/// empty list.
 const STILL_ANSWERS: &[(&str, &str, &str)] = &[
     (
         "[select(.z) | .b line_comment = error(\"x\")]",
         "[]\n[]\n",
         "[]\n",
-    ),
-    (
-        "select(.z) | .b line_comment = error(\"x\") | 1",
-        "1\n1\n",
-        "Error: x",
     ),
     ("select(.z) | .b line_comment = error(\"x\") + .b", "", ""),
     (
@@ -408,9 +403,8 @@ fn a_write_behind_a_stage_that_answered_twice_before_the_empty_one_8164() -> Res
 type Answer = std::result::Result<&'static str, &'static str>;
 
 /// `(filter, answer without --eval-all, answer with it)`: a key rename right after the empty stage,
-/// with a metadata write behind it. The rename raises nothing, as in yq. yq raises `x` for the last
-/// two rows in both modes; here the middle one does (without `--eval-all` since #8180), and the
-/// last answers nothing (and `-i` empties the file), as before #8164.
+/// with a metadata write behind it. The rename raises nothing, as in yq; both rows with a raising
+/// metadata write behind it raise `x` in both modes since #8180.
 const RENAME_FIRST: &[(&str, Answer, Answer)] = &[
     // As in yq, both modes.
     (
@@ -425,8 +419,8 @@ const RENAME_FIRST: &[(&str, Answer, Answer)] = &[
     ),
     (
         "select(.z) | (.b | key) = error(\"r\") | .c line_comment = error(\"x\")",
-        Ok(""),
-        Ok(""),
+        Err("x"),
+        Err("x"),
     ),
 ];
 

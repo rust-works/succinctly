@@ -40689,6 +40689,7 @@ fn yq_meta_chain_may_raise(stages: &[Expr]) -> bool {
                 | Expr::Assign { .. }
                 | Expr::Update { .. }
                 | Expr::CompoundAssign { .. }
+                | Expr::Builtin(Builtin::Del(_))
         )
     ) {
         return false;
@@ -40697,11 +40698,75 @@ fn yq_meta_chain_may_raise(stages: &[Expr]) -> bool {
         if yq_meta_write_may_raise(stage) {
             return true;
         }
-        if !yq_keeps_empty_list(stage) {
+        if !yq_keeps_empty_after_empty(stage) {
             return false;
         }
     }
     false
+}
+
+/// Whether a pipe stage evaluated over an *already empty* context list in yq leaves it empty,
+/// terminates without side effects, and raises nothing (#8180).
+///
+/// Not a supported entry point.
+#[doc(hidden)]
+#[must_use]
+pub fn yq_keeps_empty_after_empty(stage: &Expr) -> bool {
+    match unwrap_paren(stage) {
+        Expr::Builtin(Builtin::Select(_)) => true,
+        Expr::Builtin(Builtin::Del(path)) => yq_navigates_only(path),
+        Expr::Pipe(stages) => stages.iter().all(yq_keeps_empty_after_empty),
+        Expr::Assign { path, .. }
+        | Expr::CompoundAssign { path, .. }
+        | Expr::Update { path, .. } => yq_navigates_only(path),
+        Expr::MetaAssign {
+            target,
+            slot: MetaSlot::KeyName,
+            ..
+        } => target
+            .key_node_prefix()
+            .is_some_and(|path| yq_navigates_only(&path)),
+        Expr::MetaAssign {
+            target,
+            is_update: true,
+            ..
+        } => yq_navigates_only(target),
+        Expr::MetaAssign {
+            target,
+            slot: MetaSlot::Style,
+            value,
+            is_update: false,
+        } => {
+            const VALID: &[&str] = &[
+                "", "tagged", "double", "single", "literal", "folded", "flow",
+            ];
+            yq_navigates_only(target)
+                && matches!(unwrap_paren(value), Expr::Literal(Literal::String(s)) if VALID.contains(&s.as_str()))
+        }
+        Expr::MetaAssign {
+            target,
+            value,
+            is_update: false,
+            ..
+        } => yq_navigates_only(target) && yq_empty_rhs_harmless(value),
+        other => yq_navigates_only(other),
+    }
+}
+
+/// Whether a metadata write's right side over an empty list terminates without raising (#8180).
+///
+/// Not a supported entry point.
+#[doc(hidden)]
+#[must_use]
+pub fn yq_empty_rhs_harmless(expr: &Expr) -> bool {
+    match unwrap_paren(expr) {
+        Expr::Literal(_) | Expr::Builtin(Builtin::Empty | Builtin::Select(_)) => true,
+        Expr::Pipe(stages) => stages.split_last().is_some_and(|(last, init)| {
+            init.iter().all(yq_keeps_empty_after_empty) && yq_empty_rhs_harmless(last)
+        }),
+        Expr::Comma(items) => items.iter().all(yq_empty_rhs_harmless),
+        other => yq_navigates_only(other),
+    }
 }
 
 /// Whether a pipe stage leaves an empty context list empty in yq and runs nothing that could fail
@@ -41053,6 +41118,19 @@ fn yq_list_stage_over(
                     break;
                 }
                 _ => {}
+            }
+            // #8180: on a `together` list a write whose right side is a literal (`.b line_comment
+            // = "q"`) is not picked as `Assign`, so a navigation before a later raising write
+            // (`select(.z) | .b line_comment = "q" | .c | .d line_comment = error("x")`) would
+            // drop `together` before that write is reached.
+            if documents
+                && i > 0
+                && yq_meta_chain_may_raise(&stages[i..])
+                && stages[..i].iter().all(yq_stage_keeps_position)
+                && !stages.iter().any(needs_path_context)
+            {
+                found = Some((i, YqListStage::MetaEmpty));
+                break;
             }
             together = yq_stage_preserves_node(stage);
         }
@@ -41410,7 +41488,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             while let Some(stage) = stages.get(next).map(unwrap_paren) {
                 let Expr::MetaAssign { value: rhs, .. } = stage else {
                     // #8180: a stage that keeps the empty list empty is run over it for nothing.
-                    if yq_keeps_empty_list(stage) {
+                    if yq_keeps_empty_after_empty(stage) {
                         next += 1;
                         continue;
                     }
