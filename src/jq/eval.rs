@@ -8005,23 +8005,23 @@ pub mod alias_identity {
             Expr::Pipe(vec![w, super::substitute_var_expr_yq(body, var, head)].into())
         }))
     }
-    fn same_val(a: &OwnedValue, b: &OwnedValue) -> bool {
+    fn same_val(lhs: &OwnedValue, rhs: &OwnedValue) -> bool {
         use OwnedValue as V;
-        match (a, b) {
+        match (lhs, rhs) {
             (V::Object(x), V::Object(y)) => {
                 x.occurrence_len() == y.occurrence_len()
                     && x.occurrences()
                         .zip(y.occurrences())
-                        .all(|((k, u), (l, v))| k == l && same_val(u, v))
+                        .all(|((lk, lv), (rk, rv))| lk == rk && same_val(lv, rv))
             }
             (V::Array(x), V::Array(y)) => {
-                x.len() == y.len() && x.iter().zip(y.iter()).all(|(u, v)| same_val(u, v))
+                x.len() == y.len() && x.iter().zip(y.iter()).all(|(lv, rv)| same_val(lv, rv))
             }
-            (V::Int(n), V::NumberLiteral(NumberRepr::Int(m), t))
-            | (V::NumberLiteral(NumberRepr::Int(m), t), V::Int(n)) => {
-                n == m && super::is_canonical_int_text(*n, t)
+            (V::Int(int_val), V::NumberLiteral(NumberRepr::Int(lit_val), text))
+            | (V::NumberLiteral(NumberRepr::Int(lit_val), text), V::Int(int_val)) => {
+                int_val == lit_val && super::is_canonical_int_text(*int_val, text)
             }
-            _ => a.identical(b),
+            _ => lhs.identical(rhs),
         }
     }
 
