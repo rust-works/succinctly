@@ -85769,13 +85769,17 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 ) =>
                 {
                     let run = |emit: &mut dyn FnMut(OwnedValue) -> Demand| {
-                        eval_each_owned::<S>(
-                            stage_expr,
-                            &value,
-                            optional,
-                            Reentry::Against(id.root_witness()),
-                            emit,
-                        )
+                        let reentry = Reentry::Against(id.root_witness());
+                        if S::TAG == EvalTag::Yq
+                            && stage_needs_ext
+                            && matches!(strip_parens(stage), Expr::CompoundAssign { .. })
+                        {
+                            super::eval::eval_each_owned_positioned(
+                                stage_expr, stage, &value, optional, reentry, emit,
+                            )
+                        } else {
+                            eval_each_owned::<S>(stage_expr, &value, optional, reentry, emit)
+                        }
                     };
                     let outer = AmbientUpdateBase::capture();
                     let mut emit = |value: OwnedValue| outer.restored(|| emit(value));
