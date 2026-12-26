@@ -144,15 +144,79 @@ fn a_constant_binary_chain_9176() -> Result<()> {
     ])
 }
 
+/// Bracket constructions (`[min().b]`), wildcards (`min().*`), computed keys (`min().[.k]`,
+/// `min()[.k]`), and outer-input binary chains (`min().b + .c`) hoisted ahead of `min()` / `max()`.
+#[test]
+fn constructions_wildcards_and_outer_chains_9176() -> Result<()> {
+    answers(&[
+        (".a | [min().b]", "[1]\n"),
+        (".a | [max().b]", "[3]\n"),
+        (".a | [[min().b]]", "[[1]]\n"),
+        (".a | [(min().b)]", "[1]\n"),
+        (".a | ([min().b])", "[1]\n"),
+        (".a | [min().b, 7]", "[1,7]\n"),
+        (".a | [min().b, .[0]]", "[1,3]\n"),
+        (".a | [min().b | . + 1]", "[2]\n"),
+        (".a | [min().b + [0]]", "[0]\n"),
+        (".a | [min().b][0]", "1\n"),
+        (".a | [min().b] + [9]", "[1,9]\n"),
+        (".q = (.a | [min().b]) | .q", "[1]\n"),
+        (".a | min().*", "1\n[7,5]\n"),
+        (".a | max().*", "3\n[7,5]\n"),
+        (".a | min().b*", "1\n"),
+        (".a | min().\"b*\"", "1\n"),
+        (".a | min().[\"b*\"]", "1\n"),
+        (".a | [min().*]", "[1]\n[[7,5]]\n[]\n"),
+        (".a | min().[.s]", ""),
+        (".a | min().b + .c.b", "1\n"),
+        (".a | min().b == .c.b", ""),
+        (".a | min().b // .c.b", "1\n"),
+        (".a | min().nope // .a.c.b", "5\n"),
+        (".a | max().b + .a.c.b", "7\n"),
+        (".a | min().b + length", "1\n"),
+        ("1 as $j | .a | min().b[$j:]", "1\n"),
+        (".a | min().b[(length - 1):]", "2\n"),
+    ])?;
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(".a | min().b + [1, .s]", DOC, &[])?;
+    assert_eq!((stdout.as_str(), code), ("", 1), "{stderr}");
+    assert!(
+        stderr.contains("arrays not yet supported for comparison"),
+        "{stderr}"
+    );
+    let ctx = concat!(
+        "k: \"r\"\ni: 0\nv: [-1]\n",
+        "x:\n  k: \"x\"\n  i: 1\n  v: [-2]\n",
+        "  a: {k: \"a\", v: [-3], r: [10, 11], x: [20, 21, 22], a: [30, 31, 32, 33], b: [5, 6]}\n",
+        "  arr: [{m: {el: [30, 40]}, k: \"el\"}, {m: {el: [7, 8]}, k: \"el\"}]\n",
+    );
+    for (filter, expected) in [
+        (".x.a | min()[.k]", "10\n"),
+        (".x | .a | min()[.k]", "20\n"),
+        (".x.a | . | min()[.k]", "30\n"),
+        (".x.a | min().[.k]", "30\n"),
+        (".x | .a | min().[.k]", "30\n"),
+        (".x | .arr | min()[.i].m[.k]", "7\n"),
+        (".x.arr | min()[.i].m[.k]", "30\n"),
+        (".x.a | min().b + .v", "-1\n"),
+        (".x | .a | min().b + .v", "-2\n"),
+        (".x.a | . | min().b + .v", "-3\n"),
+        (".x | .a | min().[.k] + .v", "-2\n"),
+        (".x | .a | (min().b + .v, .[0])", "-2\n5\n"),
+        (".x | .a | [min().b + .v, .[0]]", "[-2,5]\n"),
+        (".x | .a | min().b + [2] - .v", "2\n"),
+        (".q = (.x | .a | min().b + .v) | .q", "-2\n"),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, ctx, &["-o=json", "-I=0"])?;
+        assert_eq!((stdout.as_str(), code), (expected, 0), "{filter}: {stderr}");
+    }
+    Ok(())
+}
+
 #[test]
 fn elsewhere_the_traversal_is_refused_9176() -> Result<()> {
     for filter in [
-        // Read another way by yq, which evaluates non-constant RHSs on the outer input or binds
-        // assignments / `as` inside `min`.
-        ".a | min().b + .c.b",
-        ".a | min().b + [1, .s]",
-        ".a | min().b == .c.b",
-        ".a | min().b // .c.b",
+        // Read another way by yq, which binds assignments / `as` inside `min`, or refuses
+        // unparenthesised `min`/`max`/`first` as a binary RHS.
         ".a | min().b as $x | $x",
         ".a | min().b = 5",
         ".a | min().b |= 5",
@@ -162,18 +226,23 @@ fn elsewhere_the_traversal_is_refused_9176() -> Result<()> {
         "(.a | min().b + [0]) = 5",
         "del(.a | min().b + [0])",
         ".a | min().b style = \"double\"",
-        // No operand before it, or one from outside the enclosing brackets.
+        ".a | min().b + min",
+        ".a | min().b + max",
+        ".a | min().b + first",
+        ".a | min().b + min + [1]",
+        ".a | min().b + max + [1]",
+        ".a | min().b // min + [1]",
+        ".a | min().b + max().c.b",
+        // No operand before it, or one from outside the enclosing brackets / comma member.
         "min().b",
         ".a, min().b",
         ".a | .c, min().b",
         ".a | (.c, min().b)",
-        ".a | [min().b]",
+        ".a | [min().b, max().b]",
+        ".a | {\"k\": min().b}",
         "{\"k\": min().b}",
         ".s | map(min().b)",
         ".a as $v | min().b",
-        // A key that is computed.
-        ".a | min().[.s]",
-        ".a | min().*",
         // yq writes through these, and a write through `min` is dropped here.
         "(.a | min().b) = 9",
         "(.a | max().b) |= 9",
@@ -187,6 +256,7 @@ fn elsewhere_the_traversal_is_refused_9176() -> Result<()> {
         // Refused by yq too.
         ".a | min().",
         ".a | min()..",
+        ".a | min()...",
         ".a | min(). b",
         ".a | min.b",
     ] {
