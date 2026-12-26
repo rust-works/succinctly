@@ -3455,8 +3455,7 @@ pub mod alias_identity {
                 || self.merged_mappings.iter().any(|mm| {
                     mm.slots.iter().any(|s| {
                         matches!(s, super::MergedSlot::Merge(vs) if vs.iter().any(|v| v.inline && !v.keys.is_empty()))
-                    }) && position_key(&mm.mapping)
-                        .is_some_and(|mk| mk.starts_with(key) || key.starts_with(&mk))
+                    }) && position_key(&mm.mapping).is_some_and(|mk| mk.starts_with(key))
                 })
         }
 
@@ -3799,10 +3798,14 @@ pub mod alias_identity {
                 .any(|slot| matches!(slot, super::MergedSlot::Own(key) if key == name.as_str()))
         }
 
-        /// Whether any merging mapping holds an inline `<<: {...}` source (#8193).
-        fn has_inline_merged(&self) -> bool {
-            self.merged_mappings.iter().flat_map(|m| &m.slots).any(|s| {
-                matches!(s, super::MergedSlot::Merge(vs) if vs.iter().any(|v| v.inline && !v.keys.is_empty()))
+        /// Whether any merging mapping at or below `prefix` holds an inline `<<: {...}` source
+        /// (#8193).
+        fn has_inline_merged_under(&self, prefix: &[OwnedValue]) -> bool {
+            self.merged_mappings.iter().any(|mm| {
+                path_starts_with(&mm.mapping, prefix)
+                    && mm.slots.iter().any(|s| {
+                        matches!(s, super::MergedSlot::Merge(vs) if vs.iter().any(|v| v.inline && !v.keys.is_empty()))
+                    })
             })
         }
 
@@ -11062,6 +11065,7 @@ pub mod alias_identity {
                 position.push(step);
             }
             table.has_merged_under(&position)
+                || table.has_inline_merged_under(&position)
                 || (aliases
                     && !table.exploded.get()
                     && position_key(&position)
@@ -12674,7 +12678,7 @@ pub mod alias_identity {
             && with_table(|table| {
                 !table.merged.is_empty()
                     || !table.external_merged.is_empty()
-                    || table.has_inline_merged()
+                    || table.has_inline_merged_under(&[])
                     || (shells
                         && !table.exploded.get()
                         && (!table.alias_group.is_empty() || !table.external_by_member.is_empty()))
@@ -12922,7 +12926,7 @@ pub mod alias_identity {
             || drop_alias_seq
             || !table.merged.is_empty()
             || !table.external_merged.is_empty()
-            || table.has_inline_merged())
+            || table.has_inline_merged_under(&[]))
         .then(|| {
             Box::new(MulRead {
                 table,
