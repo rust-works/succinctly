@@ -2677,9 +2677,17 @@ fn updated_container_meta(
         let mut meta = old_meta.with_style("");
         meta.comment = None;
         meta
-    } else if is_map(filter) && mapped_nonempty && old_meta.tag().is_some_and(|t| !is_custom_tag(t))
-    {
-        old_meta.clone().with_tag(Some("!!seq".to_string()))
+    } else if is_map(filter) && mapped_nonempty {
+        if matches!(old_meta.anchor, Some(AnchorMark::Aliases(_))) {
+            NodeMeta::empty().with_head_foot(
+                old_meta.head_comment().to_vec(),
+                old_meta.foot_comment().to_vec(),
+            )
+        } else if old_meta.tag().is_some_and(|t| !is_custom_tag(t)) {
+            old_meta.clone().with_tag(Some("!!seq".to_string()))
+        } else {
+            old_meta.clone()
+        }
     } else {
         old_meta.clone()
     }
@@ -4191,9 +4199,6 @@ fn trace_at_depth(
                         _ => None,
                     })?;
             if is_entries && !matches!(old_val, OwnedValue::Array(_)) {
-                return reconcile_write_pair(expr, input, active_groups);
-            }
-            if is_map(filter) && old_tree.alias_name().is_some() {
                 return reconcile_write_pair(expr, input, active_groups);
             }
             let (grouped_val, mut grouped_tree) =
