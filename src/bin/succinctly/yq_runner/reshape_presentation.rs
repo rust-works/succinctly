@@ -2508,7 +2508,7 @@ pub(super) fn computed_key_construction(expr: &Expr) -> bool {
     };
     entries.iter().any(|e| matches!(e.key, ObjectKey::Expr(_)))
         && entries.iter().all(|e| {
-            static_path(&e.value)
+            (static_path(&e.value) || is_closed_literal(&e.value))
                 && match &e.key {
                     ObjectKey::Literal(_) => true,
                     ObjectKey::Expr(key) => static_path(key),
@@ -2544,7 +2544,11 @@ pub(super) fn trace_computed_key_construction<C: DocumentCursor>(
     let mut trees = IndexMap::new();
     let mut keys = IndexMap::new();
     for (position, entry) in entries.iter().enumerate() {
-        let (value, mut tree) = landed_pair(&land_at(&entry.value)?)?;
+        let (value, mut tree) = if is_closed_literal(&entry.value) {
+            closed_literal_pair(&entry.value)?
+        } else {
+            landed_pair(&land_at(&entry.value)?)?
+        };
         as_mapping_entry(position, &value, &mut tree);
         let is_block = tree.alias_name().is_none()
             && tree.style() != "flow"
@@ -2580,11 +2584,9 @@ pub(super) fn trace_computed_key_construction<C: DocumentCursor>(
                 let key_comment = if is_block {
                     key_meta.comment.clone()
                 } else {
-                    // A block scalar value keeps its own header line.
                     if is_scalar(&value)
                         && tree.alias_name().is_none()
                         && tree.meta().comment.is_none()
-                        && !matches!(tree.meta().style, "literal" | "folded")
                     {
                         tree.meta_mut().comment.clone_from(&key_meta.comment);
                     }
@@ -4338,7 +4340,23 @@ fn trace_at_depth(
             Some((result, with_node_at(&base, &names, grouped_tree)?))
         }
         Expr::Update { path, filter } if is_nested_update_filter(filter) => {
-            trace_nested_update(expr, path, filter, input, active_groups, depth)
+            trace_nested_update(expr, path, filter, input, active_groups, depth).or_else(|| {
+                // Non-shifting updates on an alias (`load("map.yaml") | .c |= (.d = 2)`, #8281)
+                // reconcile in place; shifting deletes/reorders under aliases decline soundly.
+                let shifts = succinctly::jq::walk::any_subexpr(filter, &mut |e| {
+                    matches!(
+                        e,
+                        Expr::Builtin(
+                            Builtin::Del(_) | Builtin::DelPaths(_) | Builtin::SortKeys(_)
+                        )
+                    )
+                });
+                if shifts {
+                    None
+                } else {
+                    reconcile_write_pair(expr, input, active_groups)
+                }
+            })
         }
         Expr::Assign { .. } | Expr::Update { .. } => {
             reconcile_write_pair(expr, input, active_groups)

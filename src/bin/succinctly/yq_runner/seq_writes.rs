@@ -831,6 +831,20 @@ pub(super) fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
     let Some(split) = split_leading_seq_then_write(expr) else {
         return Ok(None);
     };
+    // Root `. += [.[0]]` (and other non-literal root compound writes on a built sequence) replay
+    // copied element presentation through `reshape_presentation` (#9171).
+    if split.binds.is_empty()
+        && split.nav_tail.is_none()
+        && places_held_comments
+        && matches!(
+            strip_parens(&split.write_tail),
+            Expr::CompoundAssign { path, value, .. }
+                if matches!(strip_parens(path), Expr::Identity) && !is_closed_literal(value)
+        )
+        && reshape_presentation::needed(expr)
+    {
+        return Ok(None);
+    }
     let (prefix, write_tail, nav_tail) = if split.binds.is_empty() {
         (split.prefix, split.write_tail, split.nav_tail)
     } else {
