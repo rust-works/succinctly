@@ -10,9 +10,23 @@ use super::*;
 /// The most stages a pipe is written as: each is evaluated and reconciled on its own.
 const MOST_STAGES: usize = 32;
 
+/// Update window whose intermediate value-making step emptied `path` (#5431).
+pub(super) struct KeepFlowWindow {
+    pub(super) first_stage: usize,
+    pub(super) last_stage: usize,
+    pub(super) path: Vec<PathStep>,
+}
+
+/// The rewritten pipe of [`name_writes_beside_moves`] and any flow-preserving update windows.
+pub(super) struct MovedWrites {
+    pub(super) expr: Expr,
+    pub(super) keep_flow: Vec<KeepFlowWindow>,
+}
+
 /// The stages found so far, and the document they leave.
 struct FixedWrites<'d> {
     stages: Vec<Expr>,
+    keep_flow: Vec<KeepFlowWindow>,
     /// The document after the first `applied` of `stages`.
     doc: std::borrow::Cow<'d, OwnedValue>,
     applied: usize,
@@ -28,7 +42,7 @@ pub(super) fn name_writes_beside_moves(
     expr: &Expr,
     root: &OwnedValue,
     tree: &CommentTree,
-) -> Option<Expr> {
+) -> Option<MovedWrites> {
     let mut moves_items = |e: &Expr| match e {
         Expr::Slice { .. }
         | Expr::Builtin(
@@ -38,6 +52,7 @@ pub(super) fn name_writes_beside_moves(
             | Builtin::Unique
             | Builtin::UniqueBy(_),
         ) => true,
+        Expr::Builtin(Builtin::Map(_) | Builtin::Filter(_)) => filters_items(e),
         Expr::Arithmetic { left, .. } => matches!(strip_parens(left), Expr::Array(_)),
         _ => false,
     };
@@ -57,13 +72,17 @@ pub(super) fn name_writes_beside_moves(
     }
     let mut writes = FixedWrites {
         stages: Vec::new(),
+        keep_flow: Vec::new(),
         doc: std::borrow::Cow::Borrowed(root),
         applied: 0,
     };
     for stage in stages {
         writes.push(stage)?;
     }
-    Some(Expr::pipe(writes.stages))
+    Some(MovedWrites {
+        expr: Expr::pipe(writes.stages),
+        keep_flow: writes.keep_flow,
+    })
 }
 
 /// The parts of `expr`, out of their parentheses and nested pipes, without the `.` among them.
@@ -189,21 +208,42 @@ impl FixedWrites<'_> {
         })
     }
 
-    /// Add each of `parts`, which run one after the other on the nodes at `path`.
-    ///
-    /// A part that is no write (`.[1:]`, `reverse`) makes a new value, and only the last one's is
-    /// stored: in `.arr |= (.[1:] | . + ["n"])` yq's `arr` is never empty and keeps its style and
-    /// comment. As stages of their own the parts would empty it, so `None` where one does.
+    /// Add each of `parts`, recording any path emptied midway after a value-making step (#5431).
     fn push_parts(&mut self, path: &Expr, parts: &[&Expr]) -> Option<()> {
-        let mut makes_value = false;
+        let (mut first_value_stage, mut emptied) = (None, Vec::new());
+        let is_empty = |v: &OwnedValue| matches!(v, OwnedValue::Array(items) if items.is_empty());
         for (at, part) in parts.iter().enumerate() {
+            if first_value_stage.is_none() && written_path(part).is_none() {
+                first_value_stage = Some(self.stages.len());
+            }
             self.push(&below(path, part)?)?;
-            makes_value |= written_path(part).is_none();
-            if makes_value && at + 1 < parts.len() {
-                let nodes = evaluate_input_quiet(self.document()?, path)?;
-                let is_empty = |node: &OwnedValue| matches!(node, OwnedValue::Array(items) if items.is_empty());
-                if nodes.iter().any(is_empty) {
-                    return None;
+            if first_value_stage.is_some()
+                && at + 1 < parts.len()
+                && evaluate_input_quiet(self.document()?, path)?
+                    .iter()
+                    .any(is_empty)
+            {
+                for target in self.targets(path)? {
+                    let mut steps = Vec::new();
+                    if static_path_steps(&target, &mut steps)
+                        && read_owned_at(self.document()?, &steps).is_some_and(is_empty)
+                        && !emptied.contains(&steps)
+                    {
+                        emptied.push(steps);
+                    }
+                }
+            }
+        }
+        if let (Some(first_stage), Some(last_stage)) =
+            (first_value_stage, self.stages.len().checked_sub(1))
+        {
+            if last_stage >= first_stage {
+                for path in emptied {
+                    self.keep_flow.push(KeepFlowWindow {
+                        first_stage,
+                        last_stage,
+                        path,
+                    });
                 }
             }
         }

@@ -273,7 +273,7 @@ pub(super) fn array_sources(
             if let Some(sources) = array_shape.sources(p_items.len()) {
                 if sources.len() == r_items.len()
                     && sources.iter().zip(r_items).all(|(src, r)| match src {
-                        Some(p) => *r == p_items[*p],
+                        Some(p) => values_align_eq(r, &p_items[*p]),
                         None => r.is_null(),
                     })
                 {
@@ -382,14 +382,40 @@ pub(super) fn align_by_value(p_items: &[OwnedValue], r_items: &[OwnedValue]) -> 
         .iter()
         .map(|r_v| {
             let candidates = buckets.get_mut(&owned_value_align_hash(r_v))?;
-            // The hash only narrows: equal values always share a bucket,
-            // but a bucket can hold unequal ones (two i64 that round to the
-            // same f64), and a NaN element equals nothing at all — so the
-            // match is still decided by `==`.
-            let pos = candidates.iter().position(|&p| p_items[p] == *r_v)?;
+            // The hash only narrows: equal values share a bucket, while unequal
+            // ones can collide — so `values_align_eq` decides the match.
+            let pos = candidates
+                .iter()
+                .position(|&p| values_align_eq(&p_items[p], r_v))?;
             candidates.remove(pos)
         })
         .collect()
+}
+
+/// Value equality for presentation alignment, matching NaN with NaN (#5431).
+fn values_align_eq(a: &OwnedValue, b: &OwnedValue) -> bool {
+    fn eq_at(a: &OwnedValue, b: &OwnedValue, depth: usize) -> bool {
+        assert_value_tree_depth(depth);
+        match (a, b) {
+            (OwnedValue::SpelledScalar(k, _), o) | (o, OwnedValue::SpelledScalar(k, _)) => {
+                eq_at(&k.canonical(), o, depth)
+            }
+            (OwnedValue::Array(xs), OwnedValue::Array(ys)) => {
+                xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| eq_at(x, y, depth + 1))
+            }
+            (OwnedValue::Object(xs), OwnedValue::Object(ys)) => {
+                xs.len() == ys.len()
+                    && xs
+                        .iter()
+                        .all(|(k, x)| ys.get(k).is_some_and(|y| eq_at(x, y, depth + 1)))
+            }
+            _ => {
+                a == b
+                    || (a.as_f64().is_some_and(f64::is_nan) && b.as_f64().is_some_and(f64::is_nan))
+            }
+        }
+    }
+    eq_at(a, b, 0)
 }
 
 /// Hash an [`OwnedValue`] consistently with its own `PartialEq`, for
@@ -406,12 +432,18 @@ pub(super) fn align_by_value(p_items: &[OwnedValue], r_items: &[OwnedValue]) -> 
 ///    fields are combined with a commutative fold rather than in order.
 ///
 /// The converse is not required: unequal values may collide freely, since
-/// [`align_by_value`] confirms every candidate with `==` anyway. NaN, which
-/// equals nothing, therefore needs no special case here.
+/// [`align_by_value`] confirms every candidate with [`values_align_eq`] anyway.
 pub(super) fn owned_value_align_hash(value: &OwnedValue) -> u64 {
     fn number_bits(n: f64) -> u64 {
-        // `+0.0` and `-0.0` are equal but differently encoded.
-        if n == 0.0 { 0.0_f64 } else { n }.to_bits()
+        // `+0.0` and `-0.0` are equal; every NaN hashes to one bucket (#5431).
+        if n.is_nan() {
+            f64::NAN
+        } else if n == 0.0 {
+            0.0_f64
+        } else {
+            n
+        }
+        .to_bits()
     }
 
     fn hash_at_depth(value: &OwnedValue, depth: usize) -> u64 {
@@ -1617,7 +1649,7 @@ pub(super) fn reconcile_presentation_by_stage(
         sync_staged_stage_spellings(stage, copy_state, &value, &next, &mut tree);
         value = next;
     }
-    (value == *result_value).then_some(tree)
+    values_align_eq(&value, result_value).then_some(tree)
 }
 
 /// The static target path of a non-fresh wholesale `=` or `|=` write that reads that same path
@@ -1701,7 +1733,89 @@ fn writes_scalars_in_place(
             let step = std::slice::from_ref(step);
             writes_scalars_in_place(read_owned_at(held, step), read_owned_at(now, step), rest)
         }
-        _ => held == now || (is_scalar(held) && is_scalar(now)),
+        _ => values_align_eq(held, now) || (is_scalar(held) && is_scalar(now)),
+    }
+}
+
+/// Whether `filter` selects items by a pure value predicate (`map(select(c))` / `filter(c)`) (#5431).
+#[cold]
+#[inline(never)]
+pub(super) fn filters_items(filter: &Expr) -> bool {
+    use Builtin as B;
+    use Expr as E;
+    let pure_cond = |cond: &Expr| {
+        let mut impure = |e: &Expr| {
+            matches!(
+                e,
+                E::Comma(_)
+                    | E::Iterate
+                    | E::RecursiveDescent
+                    | E::RecursiveDescentWithKeys
+                    | E::MetaAssign { .. }
+                    | E::Var(_)
+                    | E::Builtin(
+                        B::Key
+                            | B::Path(_)
+                            | B::PathNoArg
+                            | B::IsKey
+                            | B::Empty
+                            | B::Parent
+                            | B::ParentN(_)
+                            | B::Select(_)
+                            | B::Type
+                            | B::SortKeys(_)
+                    )
+            )
+        };
+        !rereads_differently(cond)
+            && !holds_a_write(cond)
+            && !jq::walk::any_subexpr(cond, &mut impure)
+    };
+    match strip_parens(filter) {
+        E::Builtin(B::Map(inner)) => {
+            matches!(strip_parens(inner), E::Builtin(B::Select(c)) if pure_cond(c))
+        }
+        E::Builtin(B::Filter(inner)) => matches!(
+            strip_parens(inner),
+            E::Array(body) if matches!(
+                strip_parens(body),
+                E::Pipe(p) if matches!(p.as_slice(), [E::Iterate, E::Builtin(B::Select(c))] if pure_cond(c))
+            )
+        ),
+        _ => false,
+    }
+}
+
+/// Pure scalar transform allow-list (#5431). `string_only` requires the result to be a string
+/// builtin (rejects containers on static `P |= f`); fan-out `Q[] |= f` also checks
+/// [`writes_scalars_in_place`].
+#[cold]
+#[inline(never)]
+fn is_scalar_transform(expr: &Expr, string_only: bool) -> bool {
+    use Builtin as B;
+    let sub = |e: &Expr| is_scalar_transform(e, false);
+    match strip_parens(expr) {
+        Expr::Identity | Expr::Literal(_) | Expr::Not => !string_only,
+        Expr::Arithmetic {
+            left: a, right: b, ..
+        }
+        | Expr::Compare {
+            left: a, right: b, ..
+        }
+        | Expr::And(a, b)
+        | Expr::Or(a, b)
+        | Expr::Alternative(a, b) => !string_only && sub(a) && sub(b),
+        Expr::Pipe(s) => {
+            !s.is_empty()
+                && s.iter().all(sub)
+                && (!string_only || s.last().is_some_and(|e| is_scalar_transform(e, true)))
+        }
+        Expr::Builtin(b) => match b {
+            B::Upcase | B::Downcase | B::AsciiUpcase | B::AsciiDowncase | B::Trim => true,
+            B::Sub(a, b) | B::Gsub(a, b) => sub(a) && sub(b),
+            _ => false,
+        },
+        _ => false,
     }
 }
 
@@ -1715,7 +1829,7 @@ fn writes_scalars_in_place(
 ///   `P += [LITERALS]` and `P = LITERAL`;
 /// - `P op= LITERAL` and `Q[] op= LITERAL`, `Q[] |= . op LITERAL`;
 /// - `Q[] = LITERAL` and `Q[] |= LITERAL` with a scalar literal;
-/// - `del(P)`.
+/// - `del(P)`, plus pure `map(select(..))`/`filter(..)`, scalar transforms and `map` key writes.
 ///
 /// `P` is a static path. Anything else may wrap, unwrap or copy the items (`map([.])`,
 /// `[P[1], P[0]]`), which only the whole query at once can match with the document's own.
@@ -1723,6 +1837,9 @@ pub(super) fn keeps_items(stage: &Expr) -> bool {
     fn steps_of(path: &Expr) -> Option<Vec<PathStep>> {
         let mut steps = Vec::new();
         static_path_steps(path, &mut steps).then_some(steps)
+    }
+    fn key_path(path: &Expr) -> Option<Vec<PathStep>> {
+        steps_of(path).filter(|steps| steps.iter().all(|s| matches!(s, PathStep::Key(_))))
     }
     fn is_scalar_literal(expr: &Expr) -> bool {
         matches!(strip_parens(expr), Expr::Literal(_))
@@ -1743,13 +1860,30 @@ pub(super) fn keeps_items(stage: &Expr) -> bool {
                 )
         )
     }
-    // `. op LITERAL`
+    // Left-anchored `. op LITERAL`
     fn computes(filter: &Expr) -> bool {
         matches!(
             strip_parens(filter),
             Expr::Arithmetic { left, right, .. }
-                if matches!(strip_parens(left), Expr::Identity) && is_scalar_literal(right)
+                if (matches!(strip_parens(left), Expr::Identity) || computes(left))
+                    && is_scalar_literal(right)
         )
+    }
+    fn map_updates_in_place(filter: &Expr) -> bool {
+        computes(filter)
+            || match strip_parens(filter) {
+                Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. } => {
+                    is_scalar_literal(value) && key_path(path).is_some()
+                }
+                Expr::Update { path, filter } => {
+                    key_path(path).is_some()
+                        && (is_scalar_literal(filter)
+                            || computes(filter)
+                            || is_scalar_transform(filter, true))
+                }
+                Expr::Builtin(Builtin::Del(path)) => key_path(path).is_some_and(|s| !s.is_empty()),
+                _ => false,
+            }
     }
     // `P + [LITERALS]` or `[LITERALS] + P`
     fn extends(value: &Expr, path: &[PathStep]) -> bool {
@@ -1765,12 +1899,14 @@ pub(super) fn keeps_items(stage: &Expr) -> bool {
         Expr::Update { path, filter } if steps_of(path).is_some() => {
             is_scalar_literal(filter)
                 || rearranges(filter)
+                || filters_items(filter)
                 || computes(filter)
                 || extends(filter, &[])
-                || matches!(strip_parens(filter), Expr::Builtin(Builtin::Map(f)) if computes(f))
+                || is_scalar_transform(filter, true)
+                || matches!(strip_parens(filter), Expr::Builtin(Builtin::Map(f)) if map_updates_in_place(f))
         }
         Expr::Update { filter, .. } => {
-            (computes(filter) || is_scalar_literal(filter)) && fan_out_write_steps(stage).is_some()
+            is_scalar_transform(filter, false) && fan_out_write_steps(stage).is_some()
         }
         Expr::CompoundAssign { path, op, value } => {
             if steps_of(path).is_some() {
@@ -1787,7 +1923,7 @@ pub(super) fn keeps_items(stage: &Expr) -> bool {
                 || matches!(strip_parens(value), Expr::Pipe(parts)
                 if parts.split_last().is_some_and(|(last, read)| {
                     let mut source = Vec::new();
-                    rearranges(last)
+                    (rearranges(last) || filters_items(last))
                         && read.iter().all(|s| static_path_steps(s, &mut source))
                         && source == written
                 }))
@@ -1798,19 +1934,26 @@ pub(super) fn keeps_items(stage: &Expr) -> bool {
 }
 
 /// The static path of the array whose items `stage`, one that [`keeps_items`] names, puts at other
-/// slots: `reverse`, a sort, a `unique`, a slice or a prepend (#5431).
+/// slots: `reverse`, a sort, a `unique`, a slice, `map(select(..))`/`filter(..)`, or a prepend (#5431).
 fn moved_items_path(stage: &Expr) -> Option<Vec<PathStep>> {
-    let (path, rhs) = match strip_parens(stage) {
-        Expr::Assign { path, value } => (path, value),
-        Expr::Update { path, filter } => (path, filter),
+    use Builtin as B;
+    let (path, rhs, is_assign) = match strip_parens(stage) {
+        Expr::Assign { path, value } => (path, value, true),
+        Expr::Update { path, filter } => (path, filter, false),
         _ => return None,
     };
     let moves = match strip_parens(rhs) {
         // `[LITERALS] + P`; an append, `P + [LITERALS]`, moves nothing.
         Expr::Arithmetic { left, .. } => matches!(strip_parens(left), Expr::Array(_)),
         // `P = (P | f)`
-        Expr::Pipe(_) | Expr::Slice { .. } => true,
-        Expr::Builtin(builtin) => !matches!(builtin, Builtin::Map(_)),
+        Expr::Pipe(_) => is_assign,
+        Expr::Slice { .. } => true,
+        Expr::Builtin(b) => {
+            matches!(
+                b,
+                B::Reverse | B::Sort | B::SortBy(_) | B::Unique | B::UniqueBy(_)
+            ) || filters_items(rhs)
+        }
         _ => false,
     };
     let mut steps = Vec::new();
@@ -2057,10 +2200,12 @@ fn reconcile_array_prepend_at(
     ) else {
         return None;
     };
-    let offset = r_items
-        .len()
-        .checked_sub(p_items.len())
-        .filter(|&o| r_items[o..] == p_items[..])?;
+    let offset = r_items.len().checked_sub(p_items.len()).filter(|&o| {
+        r_items[o..]
+            .iter()
+            .zip(p_items)
+            .all(|(r, p)| values_align_eq(r, p))
+    })?;
     let (mut items, left_is_flow, left_comment) =
         prepend_prefix_trees(left, is_update, &steps, offset, cur_val, cur_tree);
     let old_node = comment_tree_at_path_mut(cur_tree, &steps)?;
@@ -2097,6 +2242,7 @@ pub(super) fn reconcile_array_rewrites_by_stage(
     pristine_tree: &CommentTree,
     result_value: &OwnedValue,
     stages: &[&Expr],
+    keep_flow: &[KeepFlowWindow],
     int_keys: &[Vec<OwnedValue>],
 ) -> Option<CommentTree> {
     let mut cur_val = pristine_value.clone();
@@ -2104,7 +2250,16 @@ pub(super) fn reconcile_array_rewrites_by_stage(
     let mut live_int_keys: Vec<Vec<OwnedValue>> = int_keys.to_vec();
     let mut saw_array_rewrite = false;
     let all_keep_items = stages.iter().all(|s| keeps_items(s));
+    let mut was_flow = vec![false; keep_flow.len()];
+    let non_empty_array = |v: &OwnedValue, p: &[PathStep]| matches!(read_owned_at(v, p), Some(OwnedValue::Array(items)) if !items.is_empty());
     for (idx, stage) in stages.iter().enumerate() {
+        for (slot, w) in keep_flow.iter().enumerate() {
+            if w.first_stage == idx && non_empty_array(&cur_val, &w.path) {
+                was_flow[slot] = resolved_tree_steps(&cur_val, &w.path)
+                    .and_then(|s| comment_tree_at_path(&cur_tree, &s))
+                    .is_some_and(|n| n.style() == "flow");
+            }
+        }
         let [next_val] =
             <[OwnedValue; 1]>::try_from(evaluate_input_quiet(&cur_val, stage)?).ok()?;
         if !saw_array_rewrite {
@@ -2175,8 +2330,17 @@ pub(super) fn reconcile_array_rewrites_by_stage(
             cur_tree = next_tree;
         }
         cur_val = next_val;
+        for (slot, w) in keep_flow.iter().enumerate() {
+            if w.last_stage == idx && was_flow[slot] && non_empty_array(&cur_val, &w.path) {
+                if let Some(n) = resolved_tree_steps(&cur_val, &w.path)
+                    .and_then(|s| comment_tree_at_path_mut(&mut cur_tree, &s))
+                {
+                    *n.meta_mut() = n.meta().with_style("flow");
+                }
+            }
+        }
     }
-    (saw_array_rewrite && cur_val == *result_value).then_some(cur_tree)
+    (saw_array_rewrite && values_align_eq(&cur_val, result_value)).then_some(cur_tree)
 }
 
 /// Sync scalar spellings and mis-tagged text for one replayed [`ChainStage`] (#9215).
