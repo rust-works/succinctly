@@ -27333,6 +27333,92 @@ pub(crate) fn eval_placed_update_body<S: EvalSemantics>(
     run_owned_identity_over::<S>(owned_identity_body_stages(body), input, id, false, sink)
 }
 
+/// Navigated position from [`eval_placed_update_body_pairs`] (#9421).
+pub(crate) struct PlacedStep {
+    pub(crate) value: OwnedValue,
+    pub(crate) ancestors: (AncestorChain, Option<Rc<AncestorChain>>),
+    id: OwnedIdentity<crate::json::light::StandardJson<'static, Vec<u64>>>,
+}
+
+impl PlacedStep {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn resolve(&self, expr: &Expr) -> Result<(Expr, Vec<OwnedValue>), EvalError> {
+        type Doc = crate::json::light::StandardJson<'static, Vec<u64>>;
+        let _wp = self
+            .id
+            .pos_tree
+            .is_some()
+            .then(update_pos::enter_write_pos_check);
+        let (key, path, at_key) = (
+            self.id.key::<YqSemantics>()?,
+            self.id.path_of::<YqSemantics>(&self.value)?,
+            self.id.is_key_node()?,
+        );
+        let parent_of = |n: usize| -> Result<Option<OwnedValue>, EvalError> {
+            Ok(
+                match owned_identity_ancestor::<YqSemantics, Doc>(&self.value, &self.id, n)? {
+                    OwnedAncestor::Owned(v, _) => Some(v),
+                    _ => None,
+                },
+            )
+        };
+        let node_meta =
+            |b: &Builtin| yq_eval_node_meta_at::<YqSemantics, Doc>(b, &self.value, &self.id);
+        let resolved = path_context_resolve_constants::<YqSemantics>(
+            expr,
+            &PathContextAt {
+                key: key.as_ref(),
+                path: &|| Cow::Borrowed(path.as_slice()),
+                at_key,
+                parent_of: Some(&parent_of),
+                prefetch: None,
+                prefetch_fold: None,
+                prefetch_escaped: None,
+                prefetch_catch_break: None,
+                jq_meta: Some(&node_meta),
+                resolving: None,
+                key_as: KeyAs::LiteralOutsideUnions,
+            },
+        )?;
+        Ok((resolved, path))
+    }
+}
+
+/// Like [`eval_placed_update_body`], yielding each navigated [`PlacedStep`] (#9421).
+#[cold]
+#[inline(never)]
+pub(crate) fn eval_placed_update_body_pairs(
+    stages: &[Expr],
+    input: &OwnedValue,
+    (ancestors, alias_home): &(AncestorChain, Option<Rc<AncestorChain>>),
+    needs_pos: bool,
+    on_step: &mut dyn FnMut(PlacedStep) -> Flow,
+) -> Flow {
+    type Doc = crate::json::light::StandardJson<'static, Vec<u64>>;
+    let mut id =
+        OwnedIdentity::<Doc>::detached().with_update_pos::<YqSemantics>(META_POS | META_CHILD);
+    let _wp = needs_pos.then(|| {
+        id.pos_tree = update_pos::current_tree();
+        update_pos::enter_write_pos_check()
+    });
+    id.ancestors.clone_from(ancestors);
+    id.alias_home.clone_from(alias_home);
+    eval_owned_identity_stages::<YqSemantics, Doc>(
+        stages,
+        Cow::Borrowed(input),
+        id,
+        false,
+        OwnedIdentityTail::Pairs(&mut |v, id| {
+            on_step(PlacedStep {
+                value: v.into_owned(),
+                ancestors: (id.ancestors.clone(), id.alias_home.clone()),
+                id,
+            })
+        }),
+    )
+}
+
 /// [`owned_identity_bind_door`] for the eager re-entries: every output
 /// collected, with the escape that ended the pipe, if any.
 pub(crate) fn owned_identity_bind_door_collect<S: EvalSemantics>(
