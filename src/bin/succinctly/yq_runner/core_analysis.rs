@@ -38,6 +38,27 @@ impl AliasContext {
     }
 }
 
+/// Whether `expr` contains a `*` merge that can reach aliases or `<<` merged members (#8193).
+pub(super) fn has_merge_mul(expr: &Expr, has_merges: bool, any_flag: bool) -> bool {
+    jq::walk::any_subexpr(expr, &mut |e| {
+        let Expr::Arithmetic {
+            op: ArithOp::Mul(f),
+            right,
+            ..
+        } = e
+        else {
+            return false;
+        };
+        f.only_existing
+            || (any_flag && *f != MergeFlags::default())
+            || (has_merges
+                && !matches!(
+                    strip_parens(right),
+                    Expr::Literal(Literal::Int(_) | Literal::Float(_))
+                ))
+    })
+}
+
 /// Whether evaluating `expr` can write through an alias, so that it needs an [`AliasContext`].
 pub(super) fn needs_alias_context<W: AsRef<[u64]> + Clone>(
     expr: &Expr,
@@ -51,6 +72,7 @@ pub(super) fn needs_alias_context<W: AsRef<[u64]> + Clone>(
         && !before_reads
         && (alias_identity::is_branching_alias_write(expr)
             || navigated_write_may_share(expr, cursor)
+            || has_merge_mul(expr, succinctly::yaml::may_hold_merge_keys(cursor), false)
             || alias_identity::copied_or_bound_alias_write(expr)
                 .is_some_and(|src| src.is_none_or(|s| answers_hold_an_alias(s, cursor, true))))
         && aliases_expand_within_bounds(&cursor);

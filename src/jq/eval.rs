@@ -1948,6 +1948,8 @@ pub(crate) fn replace_yq_alias_target(is_alias: bool) -> bool {
 #[inline]
 fn yq_in_child<S: EvalSemantics, R>(f: impl FnOnce() -> R) -> R {
     let _alias = (S::TAG == EvalTag::Yq).then(|| yq_update_target_is_alias::enter(false));
+    #[cfg(feature = "std")]
+    let _no_mul = (S::TAG == EvalTag::Yq).then(alias_identity::suspend_mul_read);
     yq_owned_at_doc_root::with(false, f)
 }
 
@@ -2915,6 +2917,8 @@ pub mod alias_identity {
         external_merged: Vec<Vec<OwnedValue>>,
         /// Whether the navigated subtree root `[]` itself is an untouched alias node (#4223).
         root_is_alias: bool,
+        /// Depth from the document root to this table's root (`0` at document root, #8193).
+        root_depth: usize,
         /// The anchors that variables follow through an alias, shared by the tables a write makes
         /// of this one (#9201).
         followed: Rc<RefCell<Vec<Followed>>>,
@@ -2982,6 +2986,7 @@ pub mod alias_identity {
                 external_written: RefCell::new(Vec::new()),
                 external_merged: Vec::new(),
                 root_is_alias: false,
+                root_depth: 0,
                 followed: Rc::default(),
                 followed_origs: LiveOrigs::default(),
                 solo_anchors: Vec::new(),
@@ -3094,6 +3099,7 @@ pub mod alias_identity {
                 external_written: RefCell::new(next.external_written),
                 external_merged: self.external_merged.clone(),
                 root_is_alias: self.root_is_alias,
+                root_depth: self.root_depth,
                 followed: Rc::clone(&self.followed),
                 followed_origs: self.followed_origs.clone(),
                 solo_anchors: next.solo_anchors,
@@ -3321,6 +3327,7 @@ pub mod alias_identity {
                 .filter_map(|p| rebase_path(p, ops))
                 .collect();
             table.root_is_alias = self.root_is_alias;
+            table.root_depth = self.root_depth;
             table.followed = Rc::clone(&self.followed);
             table.followed_origs = self.followed_origs.clone();
             table.solo_anchors = new_solo_anchors;
@@ -4023,6 +4030,16 @@ pub mod alias_identity {
                         redirected = Some(next);
                         break;
                     }
+                    if let Some(home) = (!self.is_rebuilt(&resolved[..cut]))
+                        .then(|| position_key(&resolved[..cut]))
+                        .flatten()
+                        .and_then(|k| self.merged_by_member.get(&k))
+                        .map(|&i| self.merged[i].render_home.as_slice())
+                        .filter(|h| doc_check.is_none_or(|d| same_node(d, &resolved[..cut], h)))
+                    {
+                        redirected = Some([home, &resolved[cut..]].concat());
+                        break;
+                    }
                 }
                 match redirected {
                     Some(next) => resolved = next,
@@ -4192,6 +4209,7 @@ pub mod alias_identity {
             table.orig_defs = new_orig_defs;
             table.external_merged = new_external_merged;
             table.root_is_alias = root_is_alias;
+            table.root_depth = self.root_depth + resolved.len();
             if !table.groups.is_empty() || !new_solo_anchors.is_empty() {
                 table.followed = Rc::clone(&self.followed);
                 table.followed_origs = self.followed_origs.clone();
@@ -4338,6 +4356,25 @@ pub mod alias_identity {
         /// Per-document alias tables for the active `--eval-all` evaluation (#9458).
         static EVAL_ALL_TABLES: RefCell<Vec<Option<Rc<AliasTable>>>> =
             const { RefCell::new(Vec::new()) };
+        static MUL_READ_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    #[must_use]
+    pub(crate) struct MulReadGuard;
+
+    impl Drop for MulReadGuard {
+        fn drop(&mut self) {
+            MUL_READ_DEPTH.with(|d| d.set(d.get() - 1));
+        }
+    }
+
+    pub(crate) fn suspend_mul_read() -> MulReadGuard {
+        MUL_READ_DEPTH.with(|d| d.set(d.get() + 1));
+        MulReadGuard
+    }
+
+    pub(crate) fn table_root_depth() -> usize {
+        with_table(|t| t.root_depth).unwrap_or(0)
     }
 
     /// Restores `--eval-all` per-document alias tables on drop (#9458).
@@ -4409,6 +4446,34 @@ pub mod alias_identity {
     pub(crate) fn enter_update_body() -> BodyGuard {
         BODY_DEPTH.with(|d| d.set(d.get() + 1));
         BodyGuard
+    }
+
+    pub(crate) fn enter_update_body_for(
+        path: &Expr,
+        doc: &OwnedValue,
+        filter: &Expr,
+        allow: bool,
+    ) -> (Option<Guard>, Option<BodyGuard>) {
+        let mut mul = |e: &Expr| {
+            matches!(
+                e,
+                Expr::Arithmetic {
+                    op: ArithOp::Mul(_),
+                    ..
+                }
+            )
+        };
+        let ok = allow
+            && has_merge_nodes(true)
+            && super::edits_no_node(filter)
+            && any_subexpr(filter, &mut mul);
+        if let Some(sub) = ok
+            .then(|| descend_active_table_for_stage(path, Some(doc)))
+            .flatten()
+        {
+            return (Some(enter_rc(sub)), None);
+        }
+        (None, Some(enter_update_body()))
     }
 
     /// Whether a table is installed for the current evaluation, and the position it names is the
@@ -4763,6 +4828,10 @@ pub mod alias_identity {
 
     fn path_starts_with(path: &[OwnedValue], prefix: &[OwnedValue]) -> bool {
         path.len() >= prefix.len() && path.iter().zip(prefix).all(|(step, p)| step.identical(p))
+    }
+
+    fn path_eq(a: &[OwnedValue], b: &[OwnedValue]) -> bool {
+        a.len() == b.len() && path_starts_with(a, b)
     }
 
     impl RehomeMap {
@@ -12475,6 +12544,7 @@ pub mod alias_identity {
         active()
             && with_table(|table| {
                 !table.merged.is_empty()
+                    || !table.external_merged.is_empty()
                     || (shells
                         && !table.exploded.get()
                         && (!table.alias_group.is_empty() || !table.external_by_member.is_empty()))
@@ -12537,6 +12607,7 @@ pub mod alias_identity {
             let key = position_key(&pos)?;
             if is_live_alias(table, doc, pre, &pos, &key)
                 || table.merged_by_member.contains_key(&key)
+                || table.external_merged.iter().any(|p| path_eq(p, &pos))
             {
                 return None;
             }
@@ -12586,6 +12657,173 @@ pub mod alias_identity {
         NodeMerge { view, relaid }
     }
 
+    /// Prepared read-form `*` merge context over a snapshotted [`AliasTable`] (#8193, #9394).
+    pub(crate) struct MulRead {
+        table: Rc<AliasTable>,
+        doc: OwnedValue,
+        target: Vec<OwnedValue>,
+        flags: MergeFlags,
+        allow_shells: bool,
+    }
+
+    fn rhs_may_hold_alias(table: &AliasTable, doc: &OwnedValue, expr: &Expr, root: bool) -> bool {
+        let r = |e: &Expr, at: bool| rhs_may_hold_alias(table, doc, e, at);
+        match unwrap_paren(expr) {
+            Expr::Arithmetic {
+                op: ArithOp::Mul(_),
+                left,
+                right,
+                ..
+            } => r(left, root) || r(right, root),
+            Expr::Literal(_)
+            | Expr::Arithmetic { .. }
+            | Expr::Compare { .. }
+            | Expr::Negate(_)
+            | Expr::StringInterpolation(_)
+            | Expr::Error(_)
+            | Expr::Builtin(
+                Builtin::Line
+                | Builtin::Column
+                | Builtin::Anchor
+                | Builtin::Alias
+                | Builtin::Key
+                | Builtin::PathNoArg
+                | Builtin::Path(_)
+                | Builtin::Tag
+                | Builtin::Style,
+            ) => false,
+            Expr::Object(es) => es.iter().any(|e| r(&e.value, root)),
+            Expr::Array(inner) => r(inner, root),
+            Expr::Comma(es) => es.iter().any(|e| r(e, root)),
+            other if root && (matches!(other, Expr::Identity) || is_static_nav_stage(other)) => {
+                concrete_steps(other, doc).is_none_or(|s| {
+                    position_key(&s).is_none_or(|k| {
+                        table.alias_prefixes.contains(&k)
+                            || table.alias_group.contains_key(&k)
+                            || table.external_by_member.contains_key(&k)
+                            || table
+                                .external_groups
+                                .iter()
+                                .flatten()
+                                .any(|m| path_starts_with(m, &s))
+                    })
+                })
+            }
+            Expr::Pipe(ss) => {
+                let nav = root
+                    && ss.first().is_some_and(|s| !r(s, true))
+                    && ss[1..].iter().all(is_static_nav_stage);
+                !nav && ss.last().is_none_or(|s| r(s, false))
+            }
+            _ => true,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn mul_read_json<W: Clone + AsRef<[u64]>, S: super::EvalSemantics>(
+        op: ArithOp,
+        left: &Expr,
+        right: &Expr,
+        value: &super::StandardJson<'_, W>,
+    ) -> Option<Box<MulRead>> {
+        match op {
+            ArithOp::Mul(f) if S::TAG == super::EvalTag::Yq && has_merge_nodes(f.only_existing) => {
+                prepare_mul_read_json(f, left, right, value)
+            }
+            _ => None,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prepare_mul_read_json<W: Clone + AsRef<[u64]>>(
+        flags: MergeFlags,
+        left: &Expr,
+        right: &Expr,
+        value: &super::StandardJson<'_, W>,
+    ) -> Option<Box<MulRead>> {
+        // STYLE-0012: decode failure falls through to normal fanout which reports/suppresses it.
+        prepare_mul_read(
+            flags,
+            left,
+            right,
+            super::to_owned::<YqSemantics, _>(value).ok()?,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn prepare_mul_read(
+        flags: MergeFlags,
+        left: &Expr,
+        right: &Expr,
+        doc: OwnedValue,
+    ) -> Option<Box<MulRead>> {
+        if MUL_READ_DEPTH.with(std::cell::Cell::get) > 0
+            || super::yq_together_rhs::from_several_documents()
+            || !super::edits_no_node(left)
+            || !super::edits_no_node(right)
+        {
+            return None;
+        }
+        let target = concrete_steps(left, &doc)?;
+        let key = position_key(&target)?;
+        let table = snapshot()?;
+        if is_live_alias(&table, &doc, None, &target, &key)
+            || table.merged_by_member.contains_key(&key)
+            || table.external_merged.iter().any(|p| path_eq(p, &target))
+        {
+            return None;
+        }
+        let allow_shells = flags.only_existing
+            && !flags.only_new
+            && !table.exploded.get()
+            && !rhs_may_hold_alias(&table, &doc, right, true);
+        if !allow_shells && table.merged.is_empty() && table.external_merged.is_empty() {
+            return None;
+        }
+        Some(Box::new(MulRead {
+            table,
+            doc,
+            target,
+            flags,
+            allow_shells,
+        }))
+    }
+
+    impl MulRead {
+        #[cold]
+        #[inline(never)]
+        pub(crate) fn combine(
+            &self,
+            mut left: OwnedValue,
+            rhs: OwnedValue,
+        ) -> Result<OwnedValue, super::EvalError> {
+            let mut pos = self.target.clone();
+            let mut walk = MergeWalk {
+                table: &self.table,
+                doc: &self.doc,
+                pre: None,
+                flags: self.flags,
+                shells: self.allow_shells,
+                append_conflict: false,
+                shelled: Vec::new(),
+                owned: Vec::new(),
+            };
+            let view = merge_view(&mut walk, &mut pos, &left, &rhs, 0);
+            let base = self.target.len();
+            if !walk.append_conflict {
+                for at in &walk.shelled {
+                    replace_existing_at_path(&mut left, &at[base..], OwnedValue::Null);
+                }
+            }
+            for member in &walk.owned {
+                remove_existing_at_path(&mut left, &member[base..]);
+            }
+            super::arith_combine::<YqSemantics>(ArithOp::Mul(self.flags), left, view.unwrap_or(rhs))
+        }
+    }
+
     /// Make each of `members` a key of its mapping's own: recorded in the mapping's layout, and no
     /// longer following a source.
     fn own_members(members: &[Vec<OwnedValue>]) {
@@ -12612,6 +12850,7 @@ pub mod alias_identity {
             }
             let mut merged = core::mem::take(&mut next.merged);
             merged.retain(|m| !members.contains(&m.member));
+            next.external_merged.retain(|p| !members.contains(p));
             next.merged_by_member.clear();
             next.merged_prefixes.clear();
             next = next.with_merged(merged);
@@ -12685,6 +12924,12 @@ pub mod alias_identity {
             } else {
                 HeldNode::Plain
             };
+        }
+        if table.external_merged.iter().any(|p| path_eq(p, pos))
+            && !table.is_rebuilt(pos)
+            && (flags.only_existing || !table.lists_own_key(pos))
+        {
+            return HeldNode::Member;
         }
         if !is_live_alias(table, walk.doc, walk.pre, pos, &key) {
             return HeldNode::Plain;
@@ -14166,6 +14411,10 @@ pub mod alias_identity {
     pub(crate) struct BodyGuard;
 
     pub(crate) fn enter_update_body() -> BodyGuard {
+        BodyGuard
+    }
+
+    pub(crate) fn enter_update_body_for(_: &Expr, _: &OwnedValue, _: &Expr, _: bool) -> BodyGuard {
         BodyGuard
     }
 
@@ -22888,6 +23137,11 @@ fn eval_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 #[cfg(feature = "std")]
                 if S::TAG == EvalTag::Yq {
                     alias_identity::clear_pending_loaded();
+                    if let Some(mr) =
+                        alias_identity::mul_read_json::<W, S>(*op, left, right, &value)
+                    {
+                        return mr.combine(left_val, right_val);
+                    }
                 }
                 arith_combine::<S>(*op, left_val, right_val)
             },
@@ -32275,7 +32529,7 @@ fn with_entries_owned<S: EvalSemantics>(
     let f = demote_for_reentry(f, &RootWitness::Owned);
     let mut transformed = Vec::new();
     for entry in entries {
-        let flow = yq_owned_at_doc_root::with(false, || {
+        let flow = yq_in_child::<S, _>(|| {
             eval_each_owned::<S>(&f, &entry, false, Reentry::Proven, &mut |out| {
                 transformed.push(out);
                 Demand::Continue
@@ -37994,6 +38248,8 @@ fn eval_arithmetic<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value: StandardJson<'a, W>,
     optional: bool,
 ) -> QueryResult<'a, W> {
+    #[cfg(feature = "std")]
+    let mul_read = alias_identity::mul_read_json::<W, S>(op, left, right, &value);
     #[cfg_attr(not(feature = "std"), allow(clippy::let_and_return))]
     // STYLE-0004: std clears any pending loaded table before returning `res`
     let res = eval_binary_fanout::<W, S>(
@@ -38002,7 +38258,13 @@ fn eval_arithmetic<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         value,
         optional,
         binary_fanout_rules::<S>(EmptyOperandOp::Arith(op)),
-        |left_val, right_val| arith_combine::<S>(op, left_val, right_val),
+        |left_val, right_val| {
+            #[cfg(feature = "std")]
+            if let Some(mr) = mul_read.as_deref() {
+                return mr.combine(left_val, right_val);
+            }
+            arith_combine::<S>(op, left_val, right_val)
+        },
     );
     #[cfg(feature = "std")]
     if S::TAG == EvalTag::Yq {
@@ -43501,7 +43763,7 @@ pub(crate) fn any_all_probe_element_notifying<S: EvalSemantics>(
     on_decisive: &mut dyn FnMut(),
 ) -> Result<ElementProbe, Control> {
     let mut decided: Option<(usize, u64)> = None;
-    let flow = yq_owned_at_doc_root::with(false, || {
+    let flow = yq_in_child::<S, _>(|| {
         eval_each_owned::<S>(cond, elem, false, Reentry::REBUILT, &mut |out| {
             if out.is_truthy() == target_truthy {
                 // Before the snapshot, so what the consumer does with the answer (it may
@@ -67073,8 +67335,15 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     || get_value_at_path(&result, &steps)
                         .is_some_and(|value| !matches!(value, OwnedValue::Null)))
         });
+    let merge_chain_on_doc = S::TAG == EvalTag::Yq
+        && alias_identity::active()
+        && body_is_merge_write_chain(filter_expr)
+        && !reads_parent_or_eval(filter_expr)
+        && !super::eval_generic::update_order_is_seen(filter_expr);
     let body_on_document = S::TAG == EvalTag::Yq
-        && (reads_on_document || (alias_identity::active() && body_runs_on_document(filter_expr)))
+        && (reads_on_document
+            || (alias_identity::active()
+                && (body_runs_on_document(filter_expr) || merge_chain_on_doc)))
         // Only aliases can make a node hold itself; without one, `.m = parent` copies a value.
         && !(alias_identity::active()
             && body_copies_a_node_into_itself(&paths, filter_expr, &result));
@@ -67082,7 +67351,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let writes_in_place =
         S::TAG == EvalTag::Yq && positioned && body_is_write_chain(filter_expr, false);
     let update_redirect = alias_identity::Redirect {
-        through_terminal: body_on_document
+        through_terminal: (body_on_document && !merge_chain_on_doc)
             || writes_in_place
             || (is_alias_sensitive_assign(filter_expr) && !assigns_to_its_own_target(filter_expr))
             || (S::TAG == EvalTag::Yq && yq_body_updates_children_in_place(filter_expr)),
@@ -67349,7 +67618,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         target_was_alias.reverse();
         alias_targets.reverse();
     }
-    if body_on_document {
+    if body_on_document && !merge_chain_on_doc {
         match eval_update_body_for_all::<S>(&result, &paths, filter_expr) {
             Ok(Some(done)) => return QueryResult::Owned(done),
             Ok(None) => {}
@@ -67391,6 +67660,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 || (replaces_members
                     && !is_root_path(&paths[idx])
                     && body_replaces_merged_members(&paths[idx], filter_expr, &result));
+            let on_document = on_document && !(merge_chain_on_doc && target_was_alias[idx]);
             match eval_update_body_for_one::<S>(
                 &mut result,
                 &mut pre,
@@ -68096,7 +68366,10 @@ fn eval_update_default_step<S: EvalSemantics>(
     // #6839: the body's own writes are relative to this target, not to the root. Only an update
     // that has a table (`pre`) has anything to switch off, and a root path that comes after an
     // earlier write (`(.a, .) |= f`) has a body whose paths are the document's.
-    let _body = (pre.is_some() && !root_path).then(alias_identity::enter_update_body);
+    let _body = (pre.is_some() && !root_path).then(|| {
+        let allow = !target_is_alias && matches!(filter, Cow::Borrowed(_));
+        alias_identity::enter_update_body_for(path, result, filter_expr, allow)
+    });
     let _suspend_log = (S::TAG == EvalTag::Yq && !root_path).then(yq_self_delete_log::suspend);
     let _not_root =
         (S::TAG == EvalTag::Yq && !root_path).then(|| yq_owned_at_doc_root::enter(false));
@@ -68323,6 +68596,28 @@ fn body_runs_on_document(body: &Expr) -> bool {
         && !super::eval_generic::update_order_is_seen(body)
 }
 
+fn body_is_merge_write_chain(body: &Expr) -> bool {
+    fn walk(body: &Expr, is_last: bool, saw: &mut bool) -> bool {
+        match body {
+            Expr::Paren(inner) => walk(inner, is_last, saw),
+            Expr::Pipe(ss) => ss
+                .iter()
+                .enumerate()
+                .all(|(i, s)| walk(s, is_last && i + 1 == ss.len(), saw)),
+            other
+                if update_node_merge_parts(other)
+                    .is_some_and(|(_, r, cmp)| (cmp || is_last) && edits_no_node(r)) =>
+            {
+                *saw = true;
+                true
+            }
+            other => body_is_write_chain(other, false),
+        }
+    }
+    let mut saw = false;
+    update_node_merge_parts(body).is_none() && walk(body, true, &mut saw) && saw
+}
+
 /// Whether `body` is writes, `select`s, `if`s and discarded stages of them, each write to a path
 /// below the target, or to the target itself where `at_target` allows it.
 fn body_is_write_chain(body: &Expr, at_target: bool) -> bool {
@@ -68375,12 +68670,19 @@ fn body_replaces_merged_members(target: &Expr, body: &Expr, doc: &OwnedValue) ->
         }
         Expr::Update { path, filter } => {
             if is_alias_sensitive_assign(filter) && !assigns_to_its_own_target(filter) {
-                body_runs_on_document(filter)
+                (body_runs_on_document(filter) || body_is_merge_write_chain(filter))
                     && body_replaces_merged_members(&path_below(target, path), filter, doc)
+            } else if let Some((flags, _, false)) = update_node_merge_parts(filter) {
+                replaces(path, flags.only_existing && !flags.only_new)
             } else {
                 replaces(path, false)
             }
         }
+        Expr::Arithmetic {
+            op: ArithOp::Mul(flags),
+            left,
+            ..
+        } if is_root_path(left) => replaces(left, flags.only_existing && !flags.only_new),
         Expr::CompoundAssign {
             op: AssignOp::Mul(flags),
             path,
@@ -68890,6 +69192,14 @@ fn stage_on_document(targets: &[Expr], alias: Option<&Expr>, stage: &Expr) -> Op
         Expr::Update { path, filter } => Expr::Update {
             path: at(path),
             filter: filter.clone(),
+        },
+        Expr::Arithmetic {
+            op: ArithOp::Mul(_),
+            left,
+            ..
+        } if is_root_path(left) => Expr::Update {
+            path: at(&Expr::Identity),
+            filter: Box::new(stage.clone()),
         },
         Expr::Builtin(Builtin::Del(path)) => Expr::Builtin(Builtin::Del(at(path))),
         _ => return None,
@@ -114032,6 +114342,8 @@ pub(crate) fn each_recurse_walk<S: EvalSemantics>(
     }
     // Judged on the caller's own `f`, before `reroot` rewrites it.
     let cap = recurse_item_cap(f);
+    #[cfg(feature = "std")]
+    let _no_mul = (S::TAG == EvalTag::Yq).then(alias_identity::suspend_mul_read);
     let f = reentry.reroot::<S>(f);
     let demoted_f = demote_for_reentry(&f, &RootWitness::Owned);
     let demoted_cond = cond.map(|c| demote_for_reentry(c, &RootWitness::Owned));
@@ -126945,6 +127257,12 @@ fn owned_arith_accumulator_shape<S: EvalSemantics>(expr: &Expr) -> Option<(Arith
     if !matches!(left.as_ref(), Expr::Identity) {
         return None;
     }
+    #[cfg(feature = "std")]
+    if S::TAG == EvalTag::Yq
+        && matches!(op, ArithOp::Mul(flags) if alias_identity::has_merge_nodes(flags.only_existing))
+    {
+        return None;
+    }
     // #6802: the right operand of yq's arithmetic is read-only (`yq_read_only_context`), so a key
     // it reads off a literal that is not there is no output, not `null`: `. + [$i.a]` over an
     // absent `a` adds `[]`, not `[null]`. The closed walk then declines and the evaluator answers.
@@ -127203,6 +127521,8 @@ fn fold_step_each<S: EvalSemantics>(
     drains: bool,
     on_update: &mut dyn FnMut(OwnedValue) -> Demand,
 ) -> Flow {
+    #[cfg(feature = "std")]
+    let _no_mul = (S::TAG == EvalTag::Yq).then(alias_identity::suspend_mul_read);
     // #3036/#3122: `reentry` is `Proven` because `reduce_forks`/
     // `foreach_forks` ran [`demote_for_reentry`] on the fold's own UPDATE
     // once, against `Owned`, before any element was substituted into it
@@ -135544,6 +135864,8 @@ fn reduce_list_yq<S: EvalSemantics>(
         }
         let mut step_failure: Option<Control> = None;
         let sets_flow = each_pattern_binding_set::<S>(pattern, &element, false, &mut |bindings| {
+            #[cfg(feature = "std")]
+            let _no_mul = (S::TAG == EvalTag::Yq).then(alias_identity::suspend_mul_read);
             let current = core::mem::take(&mut accumulators);
             let stepped: Result<Vec<OwnedValue>, Control> = if current.len() == 1 {
                 // The list's own allocation takes the outputs, so a step that answers once
@@ -136625,6 +136947,8 @@ fn until_step<S: EvalSemantics>(
     // step was a full `any_subexpr` scan per iteration of what can be a
     // many-thousand-step loop, not per loop.
     let mut ambient = ambient;
+    #[cfg(feature = "std")]
+    let _no_mul = (S::TAG == EvalTag::Yq).then(alias_identity::suspend_mul_read);
     loop {
         budget.charge("until")?;
 
@@ -136817,6 +137141,8 @@ fn while_step<S: EvalSemantics>(
     // computed once by `eval_while` rather than re-walked every round --
     // see `until_step`.
     let mut ambient = ambient;
+    #[cfg(feature = "std")]
+    let _no_mul = (S::TAG == EvalTag::Yq).then(alias_identity::suspend_mul_read);
     loop {
         budget.charge("while")?;
 
@@ -138490,7 +138816,7 @@ fn each_walk<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Ok(v) => v,
         Err(e) => return drain_result(suppress_or_raise(e, optional), sink),
     };
-    let flow = yq_owned_at_doc_root::with(false, || {
+    let flow = yq_in_child::<S, _>(|| {
         let members = if walk_members_take_first::<S>(f) {
             walk_members_out_of_line::<S, true>(f, owned, optional, 0)
         } else {
