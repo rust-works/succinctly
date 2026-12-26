@@ -502,6 +502,7 @@ pub use scalar::{
 };
 pub(crate) use scalar::{spelled_int_value, underscored_float_value};
 pub use yq_header::glue_after_leading_marker_text;
+pub(crate) use yq_header::slurped_header_end;
 
 #[cfg(test)]
 mod tests {
