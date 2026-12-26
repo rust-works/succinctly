@@ -73615,7 +73615,7 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                 // origin and rootness are the input's (`map(.) | document_index` over a later
                 // document's `[]` is that document's number), as for an empty mapping below.
                 if S::TAG == EvalTag::Yq && elements.is_empty() {
-                    return GenericResult::One(value);
+                    return cursor.map_or(GenericResult::One(value), GenericResult::OneCursor);
                 }
                 lazy_map_seq::<S, V>(LazySource::Elements(elements, None), f, cursor.as_ref())
             } else if let Some(fields) = value.as_object() {
@@ -73627,7 +73627,7 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                 // #5918: yq's `map(f)` over an empty mapping is that mapping, not an empty
                 // sequence (`f` never runs, and `map(.) | tag` is `!!map`).
                 if S::TAG == EvalTag::Yq && fields.is_empty() {
-                    return GenericResult::One(value);
+                    return cursor.map_or(GenericResult::One(value), GenericResult::OneCursor);
                 }
                 // `.[]` collapses a repeated key to its first position but
                 // last-seen value in both modes (#1398), which needs every

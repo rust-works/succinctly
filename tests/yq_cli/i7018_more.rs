@@ -56,13 +56,9 @@ const ROWS: &[(&str, &[&str], &str, &str)] = &[
 
 #[test]
 fn map_flow_style_and_seq_tag_more_7018() -> Result<()> {
-    for &(filter, args, doc, expected) in ROWS {
-        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, args)?;
-        assert_eq!(
-            (stdout.as_str(), stderr.as_str(), code),
-            (expected, "", 0),
-            "{filter} {args:?}"
-        );
+    for &(f, a, d, e) in ROWS {
+        let (o, err, c) = run_yq_stdin_with_stderr(f, d, a)?;
+        assert_eq!((o.as_str(), err.as_str(), c), (e, "", 0), "{f} {a:?}");
     }
     Ok(())
 }
