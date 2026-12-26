@@ -14665,24 +14665,32 @@ fn lies_in_first_document_lead(text: &[u8], at: usize) -> bool {
     true
 }
 
-/// Whether the line just above the one `at` is on is blank -- empty or only blanks (#4093).
+/// Whether the line just above the one `at` is on is blank -- empty or only blanks (#4093), or a
+/// standalone CRLF comment line, which go-yaml reads as followed by a blank line (#5053).
 /// A block that starts at the very top of the text has no line above it.
 fn blank_line_before(text: &[u8], at: usize) -> bool {
     let line_start = text[..at.min(text.len())]
         .iter()
-        .rposition(|&b| b == b'\n')
+        .rposition(|&b| is_line_break(b))
         .map_or(0, |i| i + 1);
     if line_start == 0 {
         return false;
     }
     let above_end = line_start - 1;
-    let above_start = text[..above_end]
+    let above_text_end =
+        if above_end > 0 && text[above_end] == b'\n' && text[above_end - 1] == b'\r' {
+            above_end - 1
+        } else {
+            above_end
+        };
+    let above_start = text[..above_text_end]
         .iter()
-        .rposition(|&b| b == b'\n')
+        .rposition(|&b| is_line_break(b))
         .map_or(0, |i| i + 1);
-    text[above_start..above_end]
+    text[above_start..above_text_end]
         .iter()
-        .all(|b| matches!(b, b' ' | b'\t' | b'\r'))
+        .all(|b| matches!(b, b' ' | b'\t'))
+        || crlf_comment_blank_between(text, above_start, line_start)
 }
 
 /// Whether the line just above the one `at` is on is a column-0 mapping key with no value on its line
@@ -14713,28 +14721,7 @@ fn valueless_key_above(text: &[u8], at: usize) -> bool {
     {
         return false;
     }
-    let mut last = None;
-    let mut bare_end = 0;
-    let mut offset = 0;
-    for token in line.split(u8::is_ascii_whitespace) {
-        let start = offset;
-        offset += token.len() + 1;
-        if token.is_empty() {
-            continue;
-        }
-        if token[0] == b'#' {
-            break;
-        }
-        bare_end = start + token.len();
-        if !matches!(token[0], b'&' | b'!') {
-            last = Some(token);
-        }
-    }
-    // Nothing but a comment after the colon: the line, comment cut off, ends in it.
-    if line[..bare_end].ends_with(b":") {
-        return true;
-    }
-    last.is_some_and(|token| token.ends_with(b":")) && is_first_key_line(&text[..above_start])
+    super::parser::is_valueless_key_line(line, is_first_key_line(&text[..above_start]))
 }
 
 /// Whether `before`, the text above a line, holds nothing a key can follow: blank lines, comment lines,
