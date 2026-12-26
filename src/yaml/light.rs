@@ -9316,9 +9316,13 @@ pub fn collect_merge_info<W: AsRef<[u64]> + Clone>(
                     PendingSlot::Own(k) => crate::jq::MergedSlot::Own(k),
                     PendingSlot::Merge(srcs) => crate::jq::MergedSlot::Merge(
                         srcs.into_iter()
-                            .map(|src| crate::jq::MergedSource {
-                                path: homes.get(&src.bp_pos).cloned(),
-                                keys: src.keys,
+                            .map(|src| {
+                                let path = homes.get(&src.bp_pos).cloned();
+                                crate::jq::MergedSource {
+                                    inline: path.is_none(),
+                                    path,
+                                    keys: src.keys,
+                                }
                             })
                             .collect(),
                     ),

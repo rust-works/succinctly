@@ -2740,6 +2740,9 @@ pub struct MergedSource {
     /// The source mapping's key order as last seen in the document, used when `path` is detached
     /// (`del(.a, .m.k)`, `del(.a) | del(.b.k)`).
     pub keys: Vec<String>,
+    /// Whether this source was written inline (`<<: {k: 1}`) rather than referenced by an alias
+    /// whose target was later detached (#8193).
+    pub inline: bool,
 }
 
 /// One slot in a merging mapping's raw YAML layout (#8482).
@@ -3300,6 +3303,7 @@ pub mod alias_identity {
                                 rebased_sources.push(MergedSource {
                                     path: new_path,
                                     keys,
+                                    inline: src.inline,
                                 });
                             }
                             new_slots.push(MergedSlot::Merge(rebased_sources));
@@ -3450,6 +3454,11 @@ pub mod alias_identity {
                     p.split_last()
                         .and_then(|(_, parent)| position_key(parent))
                         .is_some_and(|pk| pk.starts_with(key))
+                })
+                || self.merged_mappings.iter().any(|mm| {
+                    mm.slots.iter().any(|s| {
+                        matches!(s, super::MergedSlot::Merge(vs) if vs.iter().any(|v| v.inline && !v.keys.is_empty()))
+                    }) && position_key(&mm.mapping).is_some_and(|mk| mk.starts_with(key))
                 })
         }
 
@@ -3790,6 +3799,37 @@ pub mod alias_identity {
                 .filter(|mm| mm.mapping == mapping)
                 .flat_map(|mm| &mm.slots)
                 .any(|slot| matches!(slot, super::MergedSlot::Own(key) if key == name.as_str()))
+        }
+
+        /// Whether any merging mapping at or below `prefix` holds an inline `<<: {...}` source
+        /// (#8193).
+        fn has_inline_merged_under(&self, prefix: &[OwnedValue]) -> bool {
+            self.merged_mappings.iter().any(|mm| {
+                path_starts_with(&mm.mapping, prefix)
+                    && mm.slots.iter().any(|s| {
+                        matches!(s, super::MergedSlot::Merge(vs) if vs.iter().any(|v| v.inline && !v.keys.is_empty()))
+                    })
+            })
+        }
+
+        /// Whether `member` is brought in only by an inline `<<: {...}` source (#8193).
+        fn is_inline_merged(&self, member: &[OwnedValue]) -> bool {
+            let Some((OwnedValue::String(name), mapping)) = member.split_last() else {
+                return false;
+            };
+            self.merged_mappings
+                .iter()
+                .filter(|mm| mm.mapping == mapping)
+                .any(|mm| {
+                    !mm.slots
+                        .iter()
+                        .any(|s| matches!(s, super::MergedSlot::Own(k) if k == name.as_str()))
+                        && mm.slots.iter().any(|s| {
+                            matches!(s, super::MergedSlot::Merge(vs) if vs.iter().any(|v| {
+                                v.inline && v.keys.iter().any(|k| k == name.as_str())
+                            }))
+                        })
+                })
         }
 
         /// Whether any merged member lies strictly below `prefix`.
@@ -4208,6 +4248,7 @@ pub mod alias_identity {
                                         .as_deref()
                                         .and_then(|p| strip_prefix(p, &resolved)),
                                     keys: src.keys.clone(),
+                                    inline: src.inline,
                                 })
                                 .collect();
                             slots.push(MergedSlot::Merge(new_sources));
@@ -8585,6 +8626,36 @@ pub mod alias_identity {
         guard
     }
 
+    /// Descends `table` by relative `steps` from its root (#8193).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn descend_table_by_rel(
+        table: &Rc<AliasTable>,
+        steps: &[OwnedValue],
+    ) -> LoadedTable {
+        if steps.is_empty() {
+            return LoadedTable::Table(Rc::clone(table));
+        }
+        table
+            .descend_prefix(steps, None)
+            .map_or(LoadedTable::Cleared, |sub| LoadedTable::Table(Rc::new(sub)))
+    }
+
+    /// Whether any stage in `stages` contains a `*` merge operator (#8193).
+    pub(crate) fn stages_have_mul(stages: &[Expr]) -> bool {
+        stages.iter().any(|s| {
+            any_subexpr(s, &mut |e| {
+                matches!(
+                    e,
+                    Expr::Arithmetic {
+                        op: ArithOp::Mul(_),
+                        ..
+                    }
+                )
+            })
+        })
+    }
+
     fn apply_stage_transition_pre(
         guard: &mut PipeGuard,
         loaded: LoadedTable,
@@ -10011,6 +10082,7 @@ pub mod alias_identity {
         let mk = |p, o: &ObjectMap| MergedSource {
             path: Some(p),
             keys: o.keys().map(str::to_owned).collect(),
+            inline: false,
         };
         let mut srcs = Vec::new();
         match get_value_at_path(doc, &lp) {
@@ -11155,6 +11227,7 @@ pub mod alias_identity {
                 position.push(step);
             }
             table.has_merged_under(&position)
+                || table.has_inline_merged_under(&position)
                 || (aliases
                     && !table.exploded.get()
                     && position_key(&position)
@@ -12761,12 +12834,13 @@ pub mod alias_identity {
     }
 
     /// Whether the table has anything [`merge_over_nodes`] can act on: a merged member, or
-    /// (`shells`) a live alias for `?`.
+    /// (`shells`) a live alias for `?` / `+`.
     pub(crate) fn has_merge_nodes(shells: bool) -> bool {
         active()
             && with_table(|table| {
                 !table.merged.is_empty()
                     || !table.external_merged.is_empty()
+                    || table.has_inline_merged_under(&[])
                     || (shells
                         && !table.exploded.get()
                         && (!table.alias_group.is_empty() || !table.external_by_member.is_empty()))
@@ -12796,7 +12870,8 @@ pub mod alias_identity {
                                 (Some(cur), Some(orig)) if cur.identical(&orig)
                             )
                     })
-            }) || (table.external_by_member.contains_key(key) && !table.is_rebuilt(pos)))
+            }) || (table.external_by_member.contains_key(key) && !table.is_rebuilt(pos))
+                || (pos.is_empty() && table.root_is_alias && !table.is_rebuilt(pos)))
     }
 
     /// Ready a `*=` / `|=` merge of `rhs` into the document at `target` to write what yq's merge
@@ -12834,7 +12909,9 @@ pub mod alias_identity {
                 return None;
             }
             let left = get_value_at_path(doc, &pos)?;
-            let shells = flags.only_existing && !flags.only_new && !table.exploded.get();
+            let shells = (flags.only_existing || flags.append_arrays)
+                && !flags.only_new
+                && !table.exploded.get();
             let mut walk = MergeWalk {
                 table,
                 doc: &*doc,
@@ -12848,12 +12925,13 @@ pub mod alias_identity {
             let view = merge_view(&mut walk, &mut pos, &left, rhs, 0);
             let MergeWalk {
                 mut shelled,
-                owned,
+                mut owned,
                 append_conflict,
                 ..
             } = walk;
             if append_conflict {
                 shelled.clear();
+                owned.clear();
             }
             let view = (view.is_some() || !shelled.is_empty())
                 .then(|| view.unwrap_or_else(|| rhs.clone()));
@@ -12951,7 +13029,10 @@ pub mod alias_identity {
         value: &super::StandardJson<'_, W>,
     ) -> Option<Box<MulRead>> {
         match op {
-            ArithOp::Mul(f) if S::TAG == super::EvalTag::Yq && has_merge_nodes(f.only_existing) => {
+            ArithOp::Mul(f)
+                if S::TAG == super::EvalTag::Yq
+                    && has_merge_nodes(f.only_existing || f.append_arrays) =>
+            {
                 prepare_mul_read_json(f, left, right, value)
             }
             _ => None,
@@ -12998,11 +13079,17 @@ pub mod alias_identity {
         {
             return None;
         }
-        let allow_shells = flags.only_existing
+        let allow_shells = (flags.only_existing || flags.append_arrays)
             && !flags.only_new
             && !table.exploded.get()
             && !rhs_may_hold_alias(&table, &doc, right, true);
-        (allow_shells || !table.merged.is_empty() || !table.external_merged.is_empty()).then(|| {
+        let drop_alias_seq = flags.append_arrays && !table.exploded.get();
+        (allow_shells
+            || drop_alias_seq
+            || !table.merged.is_empty()
+            || !table.external_merged.is_empty()
+            || table.has_inline_merged_under(&[]))
+        .then(|| {
             Box::new(MulRead {
                 table,
                 doc,
@@ -13034,11 +13121,13 @@ pub mod alias_identity {
             };
             let view = merge_view(&mut walk, &mut pos, &left, &rhs, 0);
             let base = self.target.len();
-            for at in walk.shelled.iter().filter(|_| !walk.append_conflict) {
-                replace_existing_at_path(&mut left, &at[base..], OwnedValue::Null);
-            }
-            for member in &walk.owned {
-                remove_existing_at_path(&mut left, &member[base..]);
+            if !walk.append_conflict {
+                for at in &walk.shelled {
+                    replace_existing_at_path(&mut left, &at[base..], OwnedValue::Null);
+                }
+                for member in &walk.owned {
+                    remove_existing_at_path(&mut left, &member[base..]);
+                }
             }
             super::arith_combine::<YqSemantics>(ArithOp::Mul(self.flags), left, view.unwrap_or(rhs))
         }
@@ -13145,9 +13234,10 @@ pub mod alias_identity {
                 HeldNode::Plain
             };
         }
-        if table.external_merged.iter().any(|p| path_eq(p, pos))
-            && !table.is_rebuilt(pos)
-            && (flags.only_existing || !table.lists_own_key(pos))
+        if !table.is_rebuilt(pos)
+            && ((table.external_merged.iter().any(|p| path_eq(p, pos))
+                && (flags.only_existing || !table.lists_own_key(pos)))
+                || table.is_inline_merged(pos))
         {
             return HeldNode::Member;
         }
@@ -13193,11 +13283,17 @@ pub mod alias_identity {
                             walk.shelled.push(pos.clone());
                             None
                         }
+                        HeldNode::Alias
+                            if walk.flags.append_arrays
+                                && matches!(value, OwnedValue::Array(_)) =>
+                        {
+                            Some(None)
+                        }
                         HeldNode::Alias => None,
                         HeldNode::Plain => {
                             if walk.flags.append_arrays
                                 && matches!(value, OwnedValue::Array(_))
-                                && !matches!(below, OwnedValue::Array(_) | OwnedValue::Null)
+                                && !matches!(below, owned_null!(OwnedValue::Array(_)))
                             {
                                 walk.append_conflict = true;
                                 None
@@ -39149,7 +39245,16 @@ pub(super) fn arith_mul<S: EvalSemantics>(
         // as a concrete value, so `n`-gating must consider it (see
         // merge_existing) — unlike the null-derived-empty-container arms
         // below, which merge_values still handles unconditionally.
-        (a @ OwnedValue::Object(_), b @ OwnedValue::Object(_)) => Ok(merge_existing(a, b, flags)),
+        (OwnedValue::Object(a), OwnedValue::Object(b)) => {
+            if flags.append_arrays {
+                check_append_array_conflict(&a, &b)?;
+            }
+            Ok(merge_existing(
+                OwnedValue::Object(a),
+                OwnedValue::Object(b),
+                flags,
+            ))
+        }
         // Array merge is yq-only: real jq has no array-merge concept and
         // errors here too (falls through to the generic error arm below).
         // Unflagged: rhs replaces lhs wholesale. `+`/`d` flags change that
@@ -39379,6 +39484,40 @@ fn string_repeat_would_exceed_cap(s_len: usize, n: i64, max: u128) -> EvalError 
     EvalError::new(format!(
         "result of repeating string ({s_len} bytes) by {n} would exceed {max} bytes"
     ))
+}
+
+/// Under yq's `*+` / `*=+` (`append_arrays`), merging a sequence onto an existing non-sequence,
+/// non-null key raises `!!seq (<path>) cannot be added to a <tag> (<path>)` (#8193).
+#[cold]
+#[inline(never)]
+fn check_append_array_conflict(left: &ObjectMap, right: &ObjectMap) -> Result<(), EvalError> {
+    fn walk<'a>(
+        left: &ObjectMap,
+        right: &'a ObjectMap,
+        path: &mut Vec<&'a str>,
+        depth: usize,
+    ) -> Result<(), EvalError> {
+        assert_value_tree_depth(depth);
+        for (key, rv) in right {
+            let Some(lv) = left.get(key) else { continue };
+            path.push(key);
+            if matches!(rv, OwnedValue::Array(_))
+                && !matches!(lv, owned_null!(OwnedValue::Array(_)))
+            {
+                let p = path.join(".");
+                return Err(EvalError::new(format!(
+                    "!!seq ({p}) cannot be added to a {} ({p})",
+                    yq_operand_tag(lv)
+                )));
+            }
+            if let (OwnedValue::Object(la), OwnedValue::Object(rb)) = (lv, rv) {
+                walk(la, rb, path, depth + 1)?;
+            }
+            path.pop();
+        }
+        Ok(())
+    }
+    walk(left, right, &mut Vec::new(), 0)
 }
 
 /// Merge two values for `*`/`*=` where `right` merges into a position
@@ -69154,7 +69293,9 @@ fn prepare_update_node_merge(
     rhs_expr: &Expr,
     is_compound: bool,
 ) -> Option<(Expr, Vec<Vec<OwnedValue>>)> {
-    if !alias_identity::has_merge_nodes(flags.only_existing) || !edits_no_node(rhs_expr) {
+    if !alias_identity::has_merge_nodes(flags.only_existing || flags.append_arrays)
+        || !edits_no_node(rhs_expr)
+    {
         return None;
     }
     let steps = alias_identity::concrete_steps(path, doc)?;
@@ -75760,8 +75901,9 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     };
     // #8193, #9394: live aliases under `?` and merged members under every `*=` are tracked by the
     // alias table across writes, targets, and right sides.
-    let node_merge =
-        node_merge.filter(|flags| alias_identity::has_merge_nodes(flags.only_existing));
+    let node_merge = node_merge.filter(|flags| {
+        alias_identity::has_merge_nodes(flags.only_existing || flags.append_arrays)
+    });
 
     let pre_doc =
         (node_merge.is_some() && paths.len() > 1 && original.is_none()).then(|| pristine.clone());
@@ -80087,7 +80229,7 @@ fn contains_del(stage: &Expr) -> bool {
 /// Whether `expr`, read as the right side of a write, leaves every node it reads as it was
 /// (#9000): it holds no write, and no call that might hold one. What such a right side puts at a
 /// path is a new node there, not an edit of the one that stood at it.
-fn edits_no_node(expr: &Expr) -> bool {
+pub(crate) fn edits_no_node(expr: &Expr) -> bool {
     !any_subexpr(expr, &mut |e| {
         is_assignment_expr(e)
             || matches!(
@@ -128018,7 +128160,11 @@ fn owned_arith_accumulator_shape<S: EvalSemantics>(expr: &Expr) -> Option<(Arith
     }
     #[cfg(feature = "std")]
     if S::TAG == EvalTag::Yq
-        && matches!(op, ArithOp::Mul(flags) if alias_identity::has_merge_nodes(flags.only_existing))
+        && matches!(
+            op,
+            ArithOp::Mul(flags)
+                if alias_identity::has_merge_nodes(flags.only_existing || flags.append_arrays)
+        )
     {
         return None;
     }
