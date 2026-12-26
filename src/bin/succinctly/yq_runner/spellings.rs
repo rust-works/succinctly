@@ -1200,7 +1200,7 @@ fn drop_replaced_tagged_text_walk(expr: &Expr, tree: &mut CommentTree, mode: Tex
         }
         Expr::Identity | Expr::MetaAssign { .. } | Expr::Builtin(Builtin::Del(_)) => {}
         Expr::Builtin(Builtin::SortKeys(arg))
-            if arg.as_deref().map_or(true, |e| !holds_a_write(e)) => {}
+            if arg.as_deref().is_none_or(|e| !holds_a_write(e)) => {}
         read if static_nav_steps(read).is_some() => {}
         _ => drop_tagged_text(tree),
     }
