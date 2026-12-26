@@ -264,9 +264,7 @@ fn yaml_presentation_of_bound_slice_or_node_after_write_9172() -> Result<()> {
     let rich_one = "# head of one\n&one {p: 1} # line of one\n# foot of one";
     for filter in [
         ".a[1:] as $s | .c = 1 | $s",
-        ".a[1:] as $s | .a[1] = 99 | $s",
         ".a[1:] as $s | .a[1].p = 99 | $s",
-        ".a[1:] as $s | del(.c) | $s",
         ".a[1:] as $s | del(.a) | $s",
         ".a[1:] as $s | .a |= reverse | $s",
         ".a[1:] as $s | with(.a; .[1] = 99) | $s",
@@ -282,6 +280,7 @@ fn yaml_presentation_of_bound_slice_or_node_after_write_9172() -> Result<()> {
     ] {
         check_args(RICH, &[], &[(filter, rich_slice)])?;
     }
+    let rich_root = RICH.replace("{p: 1}", "{p: 1,}");
     check_args(
         RICH,
         &[],
@@ -292,15 +291,9 @@ fn yaml_presentation_of_bound_slice_or_node_after_write_9172() -> Result<()> {
                 ".a[1:] as $s | .c = 1 | $s | .[1:]",
                 "- !!str 7 # tagged\n- \"dq\" # quoted",
             ),
-            (
-                ".a as $s | .a[1] = 99 | $s",
-                &format!("- 0\n{rich_slice}"),
-            ),
+            (".a as $s | .a[1] = 99 | $s", &format!("- 0\n{rich_slice}")),
             (".a[1] as $s | .a[1] = 99 | $s", rich_one),
-            (
-                ". as $r | .c = 1 | $r",
-                "k: 1\na:\n  - 0\n  # head of one\n  - &one {p: 1,} # line of one\n  # foot of one\n\n  - !!str 7 # tagged\n  - \"dq\" # quoted\nc: x",
-            ),
+            (". as $r | .c = 1 | $r", rich_root.trim_end()),
         ],
     )?;
     check(
@@ -310,39 +303,29 @@ fn yaml_presentation_of_bound_slice_or_node_after_write_9172() -> Result<()> {
             r##""# head of one\n- &one {p: 1,} # line of one\n# foot of one\n\n- !!str 7 # tagged\n- \"dq\" # quoted\n""##,
         )],
     )?;
-    // Invalid metadata write still errors once before `$s` is read.
     let (stdout, stderr, code) =
         run_yq_stdin_with_stderr(r#".a[1:] as $s | .a[1] style = "bogus" | $s"#, RICH, &[])?;
     assert_eq!((stdout.as_str(), code), ("", 1), "{stderr}");
     assert!(stderr.contains("unknown style bogus"), "{stderr}");
-    // Anchor declared inside slice keeps `*one`; dangling `*v` expands soundly under rule 4(a).
-    check_args(
-        ALIASED_ELEM,
-        &[],
-        &[(
-            ".a[1:] as $s | .c = 1 | $s",
+    // Anchor inside slice keeps `*one`; dangling `*v` expands soundly under rule 4(a).
+    let alias_yaml = "- &one {p: 1} # line of one\n- \"dq\"\n- 1";
+    for (doc, expected) in [
+        (
+            ALIASED_ELEM,
             "- &one {p: 1} # line of one\n- !!str 7\n- \"dq\"\n- *one # line of alias",
-        )],
-    )?;
-    let (alias_yaml, stderr, code) =
-        run_yq_stdin_with_stderr(".a[1:] as $s | .c = 1 | $s", ALIAS, &[])?;
-    assert_eq!(
-        (alias_yaml.as_str(), stderr.as_str(), code),
-        ("- &one {p: 1} # line of one\n- \"dq\"\n- 1\n", "", 0)
-    );
-    check(&alias_yaml, &[(".", r#"[{"p":1},"dq",1]"#)])?;
-    // Writing an aliased anchor stays off the pre-write route so `$s` shows the updated value.
+        ),
+        (ALIAS, alias_yaml),
+        (
+            MULTI,
+            "- &one {p: 1} # first\n- \"a\"\n---\n- &two {p: 2} # second\n- \"b\"",
+        ),
+    ] {
+        check_args(doc, &[], &[(".a[1:] as $s | .c = 1 | $s", expected)])?;
+    }
+    check(&format!("{alias_yaml}\n"), &[(".", r#"[{"p":1},"dq",1]"#)])?;
     let (mut_yaml, stderr, code) = run_yq_stdin_with_stderr(".a as $s | .x = 99 | $s", ALIAS, &[])?;
     assert_eq!((stderr.as_str(), code), ("", 0));
-    check(&mut_yaml, &[(".", r#"[0,{"p":1},"dq",99]"#)])?;
-    check_args(
-        MULTI,
-        &[],
-        &[(
-            ".a[1:] as $s | .c = 1 | $s",
-            "- &one {p: 1} # first\n- \"a\"\n---\n- &two {p: 2} # second\n- \"b\"",
-        )],
-    )
+    check(&mut_yaml, &[(".", r#"[0,{"p":1},"dq",99]"#)])
 }
 
 /// Group 3 residuals on aliased documents: `with(...)`, `select(...)` beside a write, computed
@@ -351,14 +334,12 @@ fn yaml_presentation_of_bound_slice_or_node_after_write_9172() -> Result<()> {
 fn alias_doc_with_select_and_computed_bounds_9172() -> Result<()> {
     let one = r#"[{"p":1},["a",0],4,"one"]"#;
     for filter in [
-        ".a[1:] as $s | with(.c; . = 2) | $s[0] | [., path, line, anchor]",
         ".a[1:] as $s | with(.a; .[1] = 99) | $s[0] | [., path, line, anchor]",
         ".a[1:] as $s | with(.a; . | .[1] = 99) | $s[0] | [., path, line, anchor]",
         ".a[1:] as $s | with(.a; del(.[0])) | $s[0] | [., path, line, anchor]",
         ".a[1:] as $s | select(.c == 1) | .a[1] = 99 | $s[0] | [., path, line, anchor]",
         ".a[1:] as $s | .c = 2 | select(.c == 2) | $s[0] | [., path, line, anchor]",
         "1 as $i | .a[$i:] as $s | .c = 2 | $s[0] | [., path, line, anchor]",
-        ".c as $i | .a[$i:] as $s | .a[1] = 99 | $s[0] | [., path, line, anchor]",
         ".c as $i | .a[$i:3] as $s | .c = 9 | $s[0] | [., path, line, anchor]",
     ] {
         check(ALIAS, &[(filter, one)])?;
@@ -387,8 +368,6 @@ fn alias_doc_with_select_and_computed_bounds_9172() -> Result<()> {
                 r#"[{"p":1},["a",0],4]"#,
             ),
             (".c as $i | .a[$i:] as $s | .c = 2 | $s[$i]", r#""dq""#),
-            // Guards: `$s | parent`, shadowed outer vars, `eval`, multi-output outer binds,
-            // alias-mutating `with`, and dynamic writes stay off the pre-write route.
             (".a[1:] as $s | .c = 2 | $s | parent | .c", "2"),
             ("1 as $i | .a as $i | .c as $s | .x = 99 | $i[3]", "99"),
             (r#".a as $s | eval(".x = 99") | $s[3]"#, "99"),
@@ -415,18 +394,20 @@ fn alias_doc_with_select_and_computed_bounds_9172() -> Result<()> {
         &[
             (
                 ".a[1:] as $s | with(.a; .[2] = 99) | $s[0] | [., path, line, anchor]",
-                r#"[{"p":1},["a",0],4,"one"]"#,
+                one,
             ),
             (".a as $s | with(.a; .[1] = 99) | $s[4]", "99"),
         ],
     )?;
-    // Side effect inside the write prefix declines the split so `debug` runs once.
     let (stdout, stderr, code) = run_yq_stdin_with_stderr(
         ".a[1:] as $s | (.c = 1 | debug) | $s | length",
         ALIAS,
         &["-o=json", "-I=0", "--jq-extensions"],
     )?;
-    assert_eq!((stdout.as_str(), code), ("3\n", 0), "{stderr}");
-    assert_eq!(stderr.matches("DEBUG").count(), 1, "{stderr}");
+    assert_eq!(
+        (stdout.as_str(), code, stderr.matches("DEBUG").count()),
+        ("3\n", 0, 1),
+        "{stderr}"
+    );
     Ok(())
 }

@@ -95,14 +95,12 @@ fn an_error_before_the_variable_stage_still_raises_6821() -> Result<()> {
     Ok(())
 }
 
-/// YAML output prints the one node, in block style where yq keeps the flow style of its source.
+/// YAML output prints the one node, keeping its flow style as yq does (#9172).
 #[test]
 fn the_one_node_prints_as_yaml_6821() -> Result<()> {
     let (stdout, code) = run_yq_stdin(".m as $v | .x[] | $v", DOC, &[])?;
     assert_eq!(code, 0);
-    // yq prints `{a: 1}`: the node keeps its flow style there. The stage that runs the prefix builds a
-    // new value here, so the style is lost (the data is the same).
-    assert_eq!(stdout, "a: 1\n");
+    assert_eq!(stdout, "{a: 1}\n");
     Ok(())
 }
 

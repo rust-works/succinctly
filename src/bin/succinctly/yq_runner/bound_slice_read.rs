@@ -264,21 +264,41 @@ fn try_split_bind(
     let base = sliced_base(source)?;
     let mut stages = Vec::new();
     flatten_plain_pipe(body, &mut stages);
-    if stages.len() < 2
-        || reads_only_the_slice(&pipe_of(&stages), var, literal_vars, Place::Document).is_some()
-    {
-        return None;
-    }
-    let split = (1..stages.len()).find(|&at| {
-        reads_only_the_slice(&pipe_of(&stages[at..]), var, literal_vars, Place::Document).is_some()
-    })?;
-    let writes = pipe_of(&stages[..split]);
+    let only_slice = |s: &[&Expr]| {
+        reads_only_the_slice(&pipe_of(s), var, literal_vars, Place::Document).is_some()
+    };
+    let (writes, read_stages) = match stages.as_slice() {
+        [Expr::Reduce {
+            input,
+            init,
+            update,
+            ..
+        }, Expr::If {
+            cond, then_branch, ..
+        }, rest @ ..]
+            if matches!(**init, Expr::Literal(Literal::Bool(false)))
+                && matches!(**update, Expr::Literal(Literal::Bool(true)))
+                && matches!(**cond, Expr::Identity) =>
+        {
+            let mut read = vec![then_branch.as_ref()];
+            read.extend_from_slice(rest);
+            if !only_slice(&read) {
+                return None;
+            }
+            ((**input).clone(), read)
+        }
+        _ if stages.len() < 2 || only_slice(&stages) => return None,
+        _ => {
+            let split = (1..stages.len()).find(|&at| only_slice(&stages[at..]))?;
+            (pipe_of(&stages[..split]), stages[split..].to_vec())
+        }
+    };
     let targets = collect_write_targets(&writes)?;
-    let wrap = |inner_stages: &[&Expr]| {
+    let wrap = |inner: Expr| {
         let mut built = Expr::As {
             expr: Box::new(source.clone()),
             var: var.to_string(),
-            body: Box::new(pipe_of(inner_stages)),
+            body: Box::new(inner),
         };
         for &(outer_src, outer_var) in outer.iter().rev() {
             built = Expr::As {
@@ -292,8 +312,8 @@ fn try_split_bind(
     Some(BoundSliceRead {
         base,
         targets,
-        write: wrap(&stages[..split]),
-        read: wrap(&stages[split..]),
+        write: wrap(writes),
+        read: wrap(pipe_of(&read_stages)),
     })
 }
 
@@ -395,9 +415,14 @@ pub(super) fn evaluate_bound_slice_read<W: AsRef<[u64]> + Clone>(
         return Ok(None);
     };
     let reports_start = sink.report_count();
-    let has_meta =
-        jq::walk::any_subexpr(&split.write, &mut |e| matches!(e, Expr::MetaAssign { .. }));
-    let write_comments = has_meta && is_alias_sensitive_assign(&split.write);
+    let has_raising_meta = jq::walk::any_subexpr(&split.write, &mut |e| {
+        matches!(
+            e,
+            Expr::MetaAssign { slot, value, .. }
+                if *slot == MetaSlot::Style || !matches!(strip_parens(value), Expr::Literal(_))
+        )
+    });
+    let write_comments = has_raising_meta && is_alias_sensitive_assign(&split.write);
     let written =
         evaluate_yaml_cursor_in_document(cursor, &split.write, sink, write_comments, false, false)?;
     if sink.report_count() != reports_start {

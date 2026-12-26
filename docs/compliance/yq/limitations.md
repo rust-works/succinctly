@@ -1813,7 +1813,7 @@ Three things differ.
   The stage that runs the prefix builds a new value, so the variable is read as a value too, not as a cursor of the document.
   Its node getters find the node from the binding since [#9172](https://github.com/rust-works/succinctly/issues/9172): `.n as $v | .x[] | $v | line` is `2` (and `column` is `4`) in both.
   An `if` that passes `.` on keeps the position, and leaves the path register at the root, so a write through it (`(. as $x | any | $x) = 5`) replaces the whole document, which the #3758 pins refuse.
-  The node's presentation is still lost: `.m as $v | .x[] | $v` over `m: {a: 1}` prints `a: 1` here where yq prints `{a: 1}`, with the same data.
+  The node's presentation is preserved too since [#9172](https://github.com/rust-works/succinctly/issues/9172): `.m as $v | .x[] | $v` over `m: {a: 1}` prints `{a: 1}` in both.
   A prefix of single-valued navigation is not rewritten, so `.n as $v | .x | $v | line` is `2` and its flow style is kept.
 - **A path expression.**
   The argument of `path(f)` (a `--jq-extensions` form, yq's `path` being nullary) keeps its per-node reading, as it had no oracle.
