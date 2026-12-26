@@ -468,19 +468,24 @@ mod write {
     }
     #[cold]
     #[inline(never)]
-    pub(super) fn refused_after_write(s: &[Expr], d: &OwnedValue) -> Option<EvalError> {
+    pub(in super::super) fn refused_after_write(s: &[Expr], d: &OwnedValue) -> Option<EvalError> {
         table_tells(false)
             .then(|| eval_pipe(s, &[], d).err().flatten())
             .flatten()
     }
     #[cold]
     #[inline(never)]
-    pub(super) fn refuse_at(fw: bool, p: &Expr, d: &OwnedValue, f: &Expr) -> Option<EvalError> {
-        (table_tells(fw) && may_refuse_add_sub(f))
+    pub(in super::super) fn refuse_at(
+        f: bool,
+        p: &Expr,
+        d: &OwnedValue,
+        e: &Expr,
+    ) -> Option<EvalError> {
+        (table_tells(f) && may_refuse_add_sub(e))
             .then(|| {
                 let mut steps = Vec::new();
                 push_path_components(&mut steps, p);
-                with_first(fw, || eval_expr(f, &steps, d)).err().flatten()
+                with_first(f, || eval_expr(e, &steps, d)).err().flatten()
             })
             .flatten()
     }
