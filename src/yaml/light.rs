@@ -12468,11 +12468,11 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
                 } else {
                     let from = last_end as usize;
                     let mut end = self.blank_lines_end(from, pos);
-                    // An anchor or tag ahead of the node ends the blank lines under the block
-                    // (#8635). Outside the first document's verbatim header, a `%` directive or
-                    // `---`/`...` marker line ahead of the node is not a blank line either
-                    // (#8788); inside the first header, a `--- # m` cut is preserved as pinned by
-                    // #7099.
+                    // An anchor, tag, or flow comma ahead of the node ends the blank lines under
+                    // the block (#8635, #6334). Outside the first document's verbatim header, a
+                    // `%` directive or `---`/`...` marker line ahead of the node is not a blank
+                    // line either (#8788); inside the first header, a `--- # m` cut is preserved
+                    // as pinned by #7099.
                     if let Some(at) = self.text[from..end]
                         .iter()
                         .position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
@@ -12480,7 +12480,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
                         let rest = &self.text[from + at..end];
                         let is_marker = (rest.starts_with(b"---") || rest.starts_with(b"..."))
                             && matches!(rest.get(3), None | Some(b' ' | b'\t' | b'\r' | b'\n'));
-                        if matches!(rest[0], b'&' | b'!')
+                        if matches!(rest[0], b'&' | b'!' | b',')
                             || (!in_header && (rest[0] == b'%' || is_marker))
                         {
                             end = from + at;
