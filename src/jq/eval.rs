@@ -2812,7 +2812,7 @@ pub mod alias_identity {
         vec_with_capacity, Expr, MergeFlags, MergedMapping, MergedMember, MergedSlot, MergedSource,
         NumberRepr, ObjectMap, OwnedValue, RemovalOp, YqBindSlot, YqBindStep,
     };
-    use crate::jq::expr::{BindStamp, BoundAlias, BoundLink, LiveAlias};
+    use crate::jq::expr::{BindStamp, BoundAlias, BoundLink, LiveAlias, LiveOrigs, OrigEntry};
     use alloc::borrow::Cow;
     use alloc::boxed::Box;
     use alloc::rc::{Rc, Weak};
@@ -2833,8 +2833,10 @@ pub mod alias_identity {
 
     /// An anchor's pristine position, and where a variable bound to an alias of it looks for what
     /// the anchor holds now ([`LiveAlias`], #9201).
-    type Followed = (Vec<OwnedValue>, Weak<RefCell<Option<(u32, OwnedValue)>>>);
-    type FollowedOrigs = HashMap<Vec<u8>, Option<(u32, OwnedValue)>>;
+    type Followed = (Vec<OwnedValue>, Weak<RefCell<Option<OwnedValue>>>);
+    /// Pristine anchor path, its surviving document home(s) after its alias group lost all peers,
+    /// and whether those homes are alias nodes rather than the anchor definition (#9201).
+    type SoloAnchor = (Vec<OwnedValue>, Vec<Vec<OwnedValue>>, bool);
 
     /// One alias-sensitive write's view of which positions share a node.
     #[derive(Debug, Clone)]
@@ -2914,10 +2916,12 @@ pub mod alias_identity {
         /// Whether the navigated subtree root `[]` itself is an untouched alias node (#4223).
         root_is_alias: bool,
         /// The anchors that variables follow through an alias, shared by the tables a write makes
-        /// of this one (#9201). A table of a subtree starts with none.
+        /// of this one (#9201).
         followed: Rc<RefCell<Vec<Followed>>>,
         /// Anchors referenced inside `Subtree`/`Computed` bindings, noted after writes (#9657).
-        followed_origs: Rc<RefCell<FollowedOrigs>>,
+        followed_origs: LiveOrigs,
+        /// Live homes of followed anchors whose alias groups have no in-document peers left (#9201).
+        solo_anchors: Vec<SoloAnchor>,
     }
 
     impl AliasTable {
@@ -2979,8 +2983,29 @@ pub mod alias_identity {
                 external_merged: Vec::new(),
                 root_is_alias: false,
                 followed: Rc::default(),
-                followed_origs: Rc::default(),
+                followed_origs: LiveOrigs::default(),
+                solo_anchors: Vec::new(),
             }
+        }
+
+        fn is_followed(&self, orig_def: &[OwnedValue]) -> bool {
+            self.followed
+                .borrow()
+                .iter()
+                .any(|(d, w)| d == orig_def && w.strong_count() > 0)
+                || position_key(orig_def).is_some_and(|k| {
+                    self.followed_origs
+                        .0
+                        .borrow()
+                        .iter()
+                        .any(|(ok, _)| ok == &k)
+                })
+        }
+
+        fn solo_alias_at(&self, path: &[OwnedValue]) -> bool {
+            self.solo_anchors
+                .iter()
+                .any(|(_, hs, ia)| *ia && hs.iter().any(|h| h == path))
         }
 
         /// Keeps `live` at what the anchor first read at `def` holds, for as long as a variable
@@ -3000,22 +3025,30 @@ pub mod alias_identity {
                 let Some(live) = live.upgrade() else {
                     continue;
                 };
-                let group = self.orig_defs.iter().position(|at| at == def);
-                if let Some(value) =
-                    group.and_then(|idx| get_value_at_path(doc, &self.groups[idx].0))
-                {
-                    *live.borrow_mut() = Some((write_count(), value));
+                let value = self
+                    .orig_defs
+                    .iter()
+                    .position(|at| at == def)
+                    .and_then(|idx| get_value_at_path(doc, &self.groups[idx].0))
+                    .or_else(|| {
+                        self.solo_anchors
+                            .iter()
+                            .find(|(at, _, _)| at == def)
+                            .and_then(|(_, hs, _)| get_value_at_path(doc, hs.first()?))
+                    });
+                if let Some(value) = value {
+                    *live.borrow_mut() = Some(value);
                 }
             }
-            let mut origs = self.followed_origs.borrow_mut();
+            let mut origs = self.followed_origs.0.borrow_mut();
             if !origs.is_empty() {
-                let (bases, w) = (self.live_base_map(), write_count());
+                let bases = self.live_base_map();
                 for (orig, slot) in origs.iter_mut() {
                     if let Some(v) = bases
                         .get(orig.as_slice())
                         .and_then(|b| get_value_at_path(doc, b))
                     {
-                        *slot = Some((w, v));
+                        *slot = Some(v);
                     }
                 }
             }
@@ -3072,7 +3105,8 @@ pub mod alias_identity {
                 external_merged: self.external_merged.clone(),
                 root_is_alias: self.root_is_alias,
                 followed: Rc::clone(&self.followed),
-                followed_origs: Rc::clone(&self.followed_origs),
+                followed_origs: self.followed_origs.clone(),
+                solo_anchors: next.solo_anchors,
                 ..table
             }
         }
@@ -3084,6 +3118,14 @@ pub mod alias_identity {
         fn rebase(&self, ops: &RemovalIndex<'_>, pre: &OwnedValue, post: &OwnedValue) -> Self {
             let mut new_groups = vec_with_capacity(self.groups.len());
             let mut new_orig_defs = vec_with_capacity(self.groups.len());
+            let mut new_solo_anchors: Vec<SoloAnchor> = Vec::new();
+            for (orig_def, homes, is_alias) in &self.solo_anchors {
+                let kept: Vec<Vec<OwnedValue>> =
+                    homes.iter().filter_map(|h| rebase_path(h, ops)).collect();
+                if !kept.is_empty() {
+                    new_solo_anchors.push((orig_def.clone(), kept, *is_alias));
+                }
+            }
             for (orig_def, (def, aliases)) in self.orig_defs.iter().zip(&self.groups) {
                 let Some(new_def) = rebase_path(def, ops) else {
                     continue;
@@ -3095,6 +3137,10 @@ pub mod alias_identity {
                 if !new_aliases.is_empty() {
                     new_groups.push((new_def, new_aliases));
                     new_orig_defs.push(orig_def.clone());
+                } else if self.is_followed(orig_def)
+                    && !new_solo_anchors.iter().any(|(d, _, _)| d == orig_def)
+                {
+                    new_solo_anchors.push((orig_def.clone(), vec![new_def], false));
                 }
             }
             let mut new_merged = vec_with_capacity(self.merged.len());
@@ -3286,7 +3332,8 @@ pub mod alias_identity {
                 .collect();
             table.root_is_alias = self.root_is_alias;
             table.followed = Rc::clone(&self.followed);
-            table.followed_origs = Rc::clone(&self.followed_origs);
+            table.followed_origs = self.followed_origs.clone();
+            table.solo_anchors = new_solo_anchors;
             table.wrote.set(true);
             table.exploded.set(self.exploded.get());
             table.rebased = true;
@@ -3499,6 +3546,14 @@ pub mod alias_identity {
                 }
             };
             let mut orig_defs = Vec::new();
+            let mut solo_anchors: Vec<SoloAnchor> = self
+                .solo_anchors
+                .iter()
+                .filter_map(|(od, hs, ia)| {
+                    let hs = if *ia { kept(hs) } else { hs.clone() };
+                    (!hs.is_empty()).then(|| (od.clone(), hs, *ia))
+                })
+                .collect();
             for (idx, (orig_def, (def, aliases))) in
                 self.orig_defs.iter().zip(&self.groups).enumerate()
             {
@@ -3507,6 +3562,10 @@ pub mod alias_identity {
                 if !aliases.is_empty() {
                     groups.push((def.clone(), aliases));
                     orig_defs.push(orig_def.clone());
+                } else if self.is_followed(orig_def)
+                    && !solo_anchors.iter().any(|(d, _, _)| d == orig_def)
+                {
+                    solo_anchors.push((orig_def.clone(), vec![def.clone()], false));
                 }
             }
             let external = self
@@ -3523,6 +3582,10 @@ pub mod alias_identity {
             let mut next = self.clone();
             next.groups = fresh.groups;
             next.orig_defs = orig_defs;
+            next.solo_anchors = solo_anchors;
+            if cut.contains(&Vec::new()) {
+                next.root_is_alias = false;
+            }
             next.alias_group = fresh.alias_group;
             next.alias_prefixes = fresh.alias_prefixes;
             next.alias_count = fresh.alias_count;
@@ -3995,7 +4058,8 @@ pub mod alias_identity {
             let rehomed = rehomed_table(self, pre.or(self.pristine.as_ref()), &replaced, None);
             let src = rehomed.as_ref().unwrap_or(self);
 
-            let (mut new_groups, mut new_orig_defs) = (Vec::new(), Vec::new());
+            let (mut new_groups, mut new_orig_defs, mut new_solo_anchors) =
+                (Vec::new(), Vec::new(), Vec::new());
             for (orig_def, (def, aliases)) in src.orig_defs.iter().zip(&src.groups) {
                 if let Some(new_def) = strip_prefix(def, &resolved) {
                     let new_aliases: Vec<Vec<OwnedValue>> = aliases
@@ -4005,7 +4069,20 @@ pub mod alias_identity {
                     if !new_aliases.is_empty() {
                         new_groups.push((new_def, new_aliases));
                         new_orig_defs.push(orig_def.clone());
+                    } else if self.is_followed(orig_def) {
+                        let is_alias = new_def.is_empty() && root_is_alias;
+                        new_solo_anchors.push((orig_def.clone(), vec![new_def], is_alias));
                     }
+                }
+            }
+            for (orig_def, homes, is_alias) in &src.solo_anchors {
+                let kept: Vec<_> = homes
+                    .iter()
+                    .filter_map(|h| strip_prefix(h, &resolved))
+                    .collect();
+                if !kept.is_empty() {
+                    let root_alias = *is_alias || (kept.iter().any(Vec::is_empty) && root_is_alias);
+                    new_solo_anchors.push((orig_def.clone(), kept, root_alias));
                 }
             }
             let mut new_external_groups = Vec::new();
@@ -4113,6 +4190,7 @@ pub mod alias_identity {
                 && new_merged.is_empty()
                 && new_external_merged.is_empty()
                 && new_mappings.is_empty()
+                && new_solo_anchors.is_empty()
                 && !root_is_alias
             {
                 return None;
@@ -4124,6 +4202,11 @@ pub mod alias_identity {
             table.orig_defs = new_orig_defs;
             table.external_merged = new_external_merged;
             table.root_is_alias = root_is_alias;
+            if !table.groups.is_empty() || !new_solo_anchors.is_empty() {
+                table.followed = Rc::clone(&self.followed);
+                table.followed_origs = self.followed_origs.clone();
+            }
+            table.solo_anchors = new_solo_anchors;
             if !table.merged.is_empty() {
                 table.lent = src
                     .lent
@@ -4181,6 +4264,11 @@ pub mod alias_identity {
             };
             for (d, (g, _)) in self.orig_defs.iter().zip(&self.groups) {
                 add(d, g.as_slice());
+            }
+            for (d, homes, _) in &self.solo_anchors {
+                if let Some(h) = homes.first() {
+                    add(d, h.as_slice());
+                }
             }
             for p in self.external_groups.iter().filter_map(|m| m.first()) {
                 add(p, p.as_slice());
@@ -4397,7 +4485,12 @@ pub mod alias_identity {
                         .iter()
                         .any(|step| push_step_key(&mut key, step).is_some() && at.contains(&key))
             };
-            let (cut, link) = table.exploded_links(exploded);
+            let (mut cut, link) = table.exploded_links(exploded);
+            for h in table.solo_anchors.iter().filter(|a| a.2).flat_map(|a| &a.1) {
+                if exploded(h) {
+                    cut.extend(position_key(h));
+                }
+            }
             let mut next = table.relinked(&cut, &link);
             if exploded(&[]) {
                 next.root_is_alias = false;
@@ -4592,6 +4685,7 @@ pub mod alias_identity {
         merged_mappings: Vec<MergedMapping>,
         lent: Vec<Vec<OwnedValue>>,
         external_written: Vec<(usize, Vec<OwnedValue>)>,
+        solo_anchors: Vec<SoloAnchor>,
     }
 
     /// One anchor's definition path and the paths of its aliases.
@@ -5537,7 +5631,20 @@ pub mod alias_identity {
                 )
             })
         });
-        if !group_replaced.contains(&true) && !ext_affected.contains(&true) && !any_merged_affected
+        let solo_gone = |h: &[OwnedValue], ia: bool| {
+            if ia {
+                is_replaced_at_or_above(h)
+            } else {
+                is_replaced_above(h)
+            }
+        };
+        if !group_replaced.contains(&true)
+            && !ext_affected.contains(&true)
+            && !any_merged_affected
+            && !table
+                .solo_anchors
+                .iter()
+                .any(|(_, hs, ia)| hs.iter().any(|h| solo_gone(h, *ia)))
         {
             return None;
         }
@@ -5722,11 +5829,33 @@ pub mod alias_identity {
                 new_orig_defs.push(table.orig_defs[at].clone());
             }
         }
+        let mut new_solo_anchors: Vec<SoloAnchor> = Vec::new();
+        for (orig_def, homes, is_alias) in &table.solo_anchors {
+            let mut kept: Vec<_> = homes
+                .iter()
+                .filter(|h| !solo_gone(h, *is_alias))
+                .cloned()
+                .collect();
+            for moved in homes.iter().filter_map(|h| new_homes.of(h, false)) {
+                push_uniq(&mut kept, moved);
+            }
+            if !kept.is_empty() {
+                new_solo_anchors.push((orig_def.clone(), kept, *is_alias));
+            }
+        }
         let mut anchor_homes: Vec<Vec<Vec<OwnedValue>>> = vec![Vec::new(); table.groups.len()];
         for &at in &replaced_order {
             let aliases = [&kept_aliases[at][..], &moved_aliases[at]].concat();
             match &new_homes.anchors[at] {
-                Some(_) if aliases.is_empty() => {}
+                Some(def) if aliases.is_empty() => {
+                    if inside_another[at] && table.is_followed(&table.orig_defs[at]) {
+                        new_solo_anchors.push((
+                            table.orig_defs[at].clone(),
+                            vec![def.clone()],
+                            false,
+                        ));
+                    }
+                }
                 Some(def) if inside_another[at] => {
                     anchor_homes[at].clone_from(&rehomed_all_homes[at]);
                     for pos in core::iter::once(def).chain(&aliases) {
@@ -5738,6 +5867,9 @@ pub mod alias_identity {
                     new_orig_defs.push(table.orig_defs[at].clone());
                 }
                 Some(_) => {
+                    if table.is_followed(&table.orig_defs[at]) {
+                        new_solo_anchors.push((table.orig_defs[at].clone(), aliases.clone(), true));
+                    }
                     anchor_homes[at].clone_from(&aliases);
                     final_external_groups.push(aliases);
                 }
@@ -5978,6 +6110,7 @@ pub mod alias_identity {
             merged_mappings: new_merged_mappings,
             lent: now_lent,
             external_written: new_external_written,
+            solo_anchors: new_solo_anchors,
         }))
     }
 
@@ -7281,6 +7414,16 @@ pub mod alias_identity {
             }
         }
         stages.iter().any(|stage| {
+            if let Expr::As { expr, body, .. } | Expr::AsPattern { expr, body, .. } =
+                unwrap_paren(stage)
+            {
+                let mut is_exp = super::rhs_writes::is_explode;
+                return any_subexpr(expr, &mut is_exp)
+                    || match unwrap_paren(body) {
+                        Expr::Pipe(inner) => explodes_unrecorded(inner),
+                        other => explodes_unrecorded(core::slice::from_ref(other)),
+                    };
+            }
             let mut explodes = 0;
             any_subexpr(stage, &mut |e| {
                 explodes += usize::from(super::rhs_writes::is_explode(e));
@@ -7430,7 +7573,10 @@ pub mod alias_identity {
                 Some(Cow::Borrowed(sub.as_ref()))
             }
             BoundLink::Alias(def, _) => Some(Cow::Owned(vec![(Vec::new(), def.clone(), false)])),
-            BoundLink::Unknown | BoundLink::Followed(_) | BoundLink::Computed(_, None) => None,
+            BoundLink::Unknown
+            | BoundLink::Followed(_)
+            | BoundLink::FollowedSubtree(_)
+            | BoundLink::Computed(_, None) => None,
         }
     }
 
@@ -7557,6 +7703,7 @@ pub mod alias_identity {
         (!out.is_empty()).then(|| BindStamp {
             writes: write_count(),
             link: BoundLink::Subtree(Rc::from(out)),
+            origs: None,
         })
     }
     #[cold]
@@ -7674,7 +7821,9 @@ pub mod alias_identity {
                 Vec::new(),
             ),
             BoundLink::Subtree(sub) => (BoundLink::Subtree(Rc::clone(&sub)), None, sub.to_vec()),
-            BoundLink::Unknown | BoundLink::Followed(_) => (BoundLink::Unknown, None, Vec::new()),
+            BoundLink::Unknown | BoundLink::Followed(_) | BoundLink::FollowedSubtree(_) => {
+                (BoundLink::Unknown, None, Vec::new())
+            }
         };
         for s in tail
             .iter()
@@ -7877,26 +8026,66 @@ pub mod alias_identity {
             Expr::Pipe(vec![w, super::substitute_var_expr_yq(body, var, head)].into())
         }))
     }
-    /// What a variable bound to an alias reads now: its anchor's value, noted by the last write
-    /// (#9201). `None` where no write noted one, or one ran since that did not.
+    fn patch_origs(
+        base: &OwnedValue,
+        bound: &[BoundAlias],
+        origs: &[OrigEntry],
+    ) -> Option<OwnedValue> {
+        let get = |o: &[u8]| origs.iter().find(|(k, _)| k.as_slice() == o)?.1.as_ref();
+        bound.iter().any(|(_, o, _)| get(o).is_some()).then(|| {
+            let (mut seen, mut out) = (HashSet::new(), base.clone());
+            let mut entries: Vec<_> = bound.iter().collect();
+            entries.sort_by_key(|e| e.0.len());
+            for (rel, orig, is_m) in entries {
+                let covered = (0..rel.len())
+                    .any(|d| position_key(&rel[..d]).is_some_and(|k| seen.contains(&k)));
+                let Some(fv) = (!covered).then(|| get(orig)).flatten() else {
+                    continue;
+                };
+                let val = if *is_m {
+                    rel.last()
+                        .and_then(|k| get_value_at_path(fv, core::slice::from_ref(k)))
+                } else {
+                    Some(fv.clone())
+                };
+                if let Some(val) = val {
+                    if rel.is_empty() {
+                        out = val;
+                    } else {
+                        replace_existing_at_path(&mut out, rel, val);
+                    }
+                    if !*is_m {
+                        seen.extend(position_key(rel));
+                    }
+                } else if *is_m {
+                    remove_existing_at_path(&mut out, rel);
+                }
+            }
+            out
+        })
+    }
+
+    /// What a variable bound to an alias (or a node holding aliases) reads now (#9201).
     #[cold]
     #[inline(never)]
     pub(crate) fn followed_value(tv: &super::Tracked) -> Option<OwnedValue> {
-        let (BoundLink::Alias(_, live) | BoundLink::Followed(live)) =
-            &tv.yq_bind_slot.as_ref()?.stamp()?.link
-        else {
-            return None;
-        };
-        let noted = live.0.borrow();
-        let (writes, value) = noted.as_ref()?;
-        (*writes == write_count()).then(|| value.clone())
+        let st = tv.yq_bind_slot.as_ref()?.stamp()?;
+        match &st.link {
+            BoundLink::Alias(_, live) | BoundLink::Followed(live) => live.0.borrow().clone(),
+            BoundLink::Subtree(sub)
+            | BoundLink::Computed(_, Some(sub))
+            | BoundLink::FollowedSubtree(sub) => {
+                patch_origs(&tv.value, sub, &st.origs.as_ref()?.0.borrow())
+            }
+            _ => None,
+        }
     }
 
     #[cold]
     #[inline(never)]
-    pub(crate) fn follow_slot(slot: &YqBindSlot) {
+    pub(crate) fn follow_slot(slot: &mut YqBindSlot) {
         let Some(st) = slot
-            .stamp()
+            .stamp_mut()
             .filter(|s| !matches!(s.link, BoundLink::Alias(..) | BoundLink::Followed(_)))
         else {
             return;
@@ -7904,13 +8093,19 @@ pub mod alias_identity {
         let Some(bound) = bound_aliases_of_link(&st.link) else {
             return;
         };
-        if !bound.is_empty() {
-            with_table(|tbl| {
-                let mut origs = tbl.followed_origs.borrow_mut();
-                for (_, orig, _) in bound.iter() {
-                    origs.entry(orig.clone()).or_insert(None);
+        if bound.is_empty() {
+            return;
+        }
+        if let Some(origs) = with_table(|tbl| {
+            let mut map = tbl.followed_origs.0.borrow_mut();
+            for (_, orig, _) in bound.iter() {
+                if !map.iter().any(|(k, _)| k == orig) {
+                    map.push((orig.clone(), None));
                 }
-            });
+            }
+            tbl.followed_origs.clone()
+        }) {
+            st.origs = Some(origs);
         }
     }
 
@@ -7927,7 +8122,7 @@ pub mod alias_identity {
         with_table(|tbl| {
             let (bases, mut seen, mut out) =
                 (tbl.live_base_map(), HashSet::new(), tv.value.clone());
-            let (origs, w) = (tbl.followed_origs.borrow(), write_count());
+            let origs = tbl.followed_origs.0.borrow();
             let mut entries: Vec<_> = bound.iter().collect();
             entries.sort_by_key(|e| e.0.len());
             for (rel, orig, is_m) in entries {
@@ -7939,10 +8134,10 @@ pub mod alias_identity {
                         _ => base.to_vec(),
                     };
                     let val = get_value_at_path(doc, &path).or_else(|| {
-                        let (at, fv) = origs.get(orig.as_slice())?.as_ref()?;
+                        let fv = origs.iter().find(|(k, _)| k == orig)?.1.as_ref()?;
                         let k = is_m.then_some(rel.last()).flatten();
                         let sub = k.map_or(&[][..], core::slice::from_ref);
-                        (*at == w).then(|| get_value_at_path(fv, sub)).flatten()
+                        get_value_at_path(fv, sub)
                     });
                     if let Some(val) = val {
                         replace_existing_at_path(&mut out, rel, val);
@@ -9818,9 +10013,10 @@ pub mod alias_identity {
                     &stamp.link
                 };
                 match link {
-                    BoundLink::Unknown | BoundLink::Followed(_) | BoundLink::Computed(..) => {
-                        ValueSource::Read(None)
-                    }
+                    BoundLink::Unknown
+                    | BoundLink::Followed(_)
+                    | BoundLink::FollowedSubtree(_)
+                    | BoundLink::Computed(..) => ValueSource::Read(None),
                     BoundLink::Alias(def, _) => table
                         .orig_defs
                         .iter()
@@ -9929,13 +10125,13 @@ pub mod alias_identity {
                         }
                     }
                 }
-                if current != effect {
+                if current != effect || (effect.is_none() && table.solo_alias_at(&steps)) {
                     if let Some(to) = effect.filter(
                         |to| !matches!(to, AliasLink::Group(idx) if table.groups[*idx].0 == steps),
                     ) {
                         link.push((to, steps.clone()));
                     }
-                    if current.is_some() {
+                    if current.is_some() || table.solo_alias_at(&steps) {
                         cut.insert(key);
                     }
                 }
@@ -13188,6 +13384,12 @@ pub mod alias_identity {
             orph.into_iter()
                 .filter_map(|(_, buf)| (buf.len() >= 2).then_some(buf)),
         );
+        for (g, od) in gs.iter().zip(&ods) {
+            if g.1.is_empty() && tbl.is_followed(od) && !nx.solo_anchors.iter().any(|a| &a.0 == od)
+            {
+                nx.solo_anchors.push((od.clone(), vec![g.0.clone()], false));
+            }
+        }
         let (kg, ko): (Vec<_>, Vec<_>) = gs
             .into_iter()
             .zip(ods)
@@ -13888,7 +14090,7 @@ pub mod alias_identity {
     pub(crate) fn rewrite_var_rebind(_: &Expr, _: &str, _: &Expr) -> Option<Box<Expr>> {
         None
     }
-    pub(crate) fn follow_slot(_: &super::YqBindSlot) {}
+    pub(crate) fn follow_slot(_: &mut super::YqBindSlot) {}
     pub(crate) fn followed_value(_: &Tracked) -> Option<OwnedValue> {
         None
     }
@@ -84894,24 +85096,22 @@ fn yq_static_steps_of_path(path: &Expr) -> Option<Vec<YqBindStep>> {
 ///   sibling) becomes `Detached`: its parent is outside the current subtree, so deleting it leaves
 ///   the current subtree untouched without acting as a parentless stop.
 fn detach_followed(stamp: &BindStamp) -> Option<BindStamp> {
-    match &stamp.link {
-        BoundLink::Alias(_, live) | BoundLink::Followed(live) => Some(BindStamp {
-            writes: alias_identity::UNKNOWN_WRITES,
-            link: BoundLink::Followed(live.clone()),
-        }),
-        _ => None,
-    }
+    let mut scoped = stamp.in_scope();
+    (!matches!(scoped.link, BoundLink::Unknown)).then(|| {
+        scoped.writes = alias_identity::UNKNOWN_WRITES;
+        scoped
+    })
 }
 
 fn clear_yq_bind_stamp(slot: &YqBindSlot) -> Option<YqBindSlot> {
+    if !slot.needs_rebase() {
+        return None;
+    }
     match slot {
-        YqBindSlot::Live(_, stamp) => Some(YqBindSlot::Detached(detach_followed(stamp))),
-        YqBindSlot::Detached(Some(stamp)) if !matches!(stamp.link, BoundLink::Followed(_)) => {
+        YqBindSlot::Live(_, stamp) | YqBindSlot::Detached(Some(stamp)) => {
             Some(YqBindSlot::Detached(detach_followed(stamp)))
         }
-        YqBindSlot::Built(Some(stamp)) if !matches!(stamp.link, BoundLink::Followed(_)) => {
-            Some(YqBindSlot::Built(detach_followed(stamp)))
-        }
+        YqBindSlot::Built(Some(stamp)) => Some(YqBindSlot::Built(detach_followed(stamp))),
         _ => None,
     }
 }
@@ -124394,12 +124594,12 @@ pub(crate) fn substitute_bound_var_from_with_yq_slot_and_doc<S: EvalSemantics>(
             && is_construction(bind_expr))
         .then(|| YqBindSlot::Built(alias_identity::bound_stamp_for_expr(bind_expr)))
     });
-    let yq_bind_slot = yq_bind_slot.map(|slot| {
+    let yq_bind_slot = yq_bind_slot.map(|mut slot| {
         if slot.is_alias() && yq_reads_var_before_a_write(body, var_name) {
             slot.computed()
         } else {
             if alias_identity::active() && !yq_reads_var_before_a_write(body, var_name) {
-                alias_identity::follow_slot(&slot);
+                alias_identity::follow_slot(&mut slot);
             }
             slot
         }
@@ -147135,6 +147335,7 @@ fn yq_bind_slot_from_del_node(node: &YqDelNode) -> Option<YqBindSlot> {
                     BindStamp {
                         writes: alias_identity::UNKNOWN_WRITES,
                         link: BoundLink::Unknown,
+                        origs: None,
                     },
                 )
             }))

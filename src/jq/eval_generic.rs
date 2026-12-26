@@ -64951,6 +64951,7 @@ fn yq_detached_child_stamp(
     let init = YqBindSlot::Detached(Some(super::expr::BindStamp {
         writes: crate::jq::eval::alias_identity::write_count(),
         link: crate::jq::eval::alias_identity::bound_link(&nav, false),
+        origs: None,
     }));
     yq_walk_bind_stages(Some(init), &stages[start..]).and_then(|s| s.stamp().cloned())
 }
@@ -64978,6 +64979,7 @@ fn live_yq_bind_slot(source: &Expr, steps: Vec<YqBindStep>) -> Option<YqBindSlot
     let stamp = super::expr::BindStamp {
         writes: crate::jq::eval::alias_identity::write_count(),
         link,
+        origs: None,
     };
     Some(if at_root {
         YqBindSlot::Built(Some(stamp))
