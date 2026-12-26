@@ -25,6 +25,8 @@ struct BoundSliceRead {
     write: Expr,
     /// `SLICE as $var | READ`.
     read: Expr,
+    /// True for a `#6821` null-drain, which runs `read` once for any output count of `write`.
+    always_once: bool,
 }
 
 /// Where `expr`, run at `at`, leaves a read of the slice bound to `$var`.
@@ -277,7 +279,7 @@ fn try_split_bind(
         else {
             return None;
         };
-        let read = match (&**init, &**update, &stages[at + 1..]) {
+        let (read, always_once) = match (&**init, &**update, &stages[at + 1..]) {
             (
                 Expr::Literal(Literal::Bool(false)),
                 Expr::Literal(Literal::Bool(true)),
@@ -287,25 +289,25 @@ fn try_split_bind(
             ) if matches!(**cond, Expr::Identity) => {
                 let mut r = vec![then_branch.as_ref()];
                 r.extend_from_slice(rest);
-                r
+                (r, false)
             }
             (Expr::Literal(Literal::Null), Expr::Literal(Literal::Null), rest)
                 if !rest.is_empty() =>
             {
-                rest.to_vec()
+                (rest.to_vec(), true)
             }
             _ => return None,
         };
         let mut prefix = stages[..at].to_vec();
         prefix.push(input.as_ref());
-        only_slice(&read).then(|| (pipe_of(&prefix), read))
+        only_slice(&read).then(|| (pipe_of(&prefix), read, always_once))
     });
-    let (writes, read_stages) = match once_split {
+    let (writes, read_stages, always_once) = match once_split {
         Some(found) => found,
         None if stages.len() < 2 || only_slice(&stages) => return None,
         None => {
             let split = (1..stages.len()).find(|&at| only_slice(&stages[at..]))?;
-            (pipe_of(&stages[..split]), stages[split..].to_vec())
+            (pipe_of(&stages[..split]), stages[split..].to_vec(), false)
         }
     };
     let targets = collect_write_targets(&writes)?;
@@ -329,6 +331,7 @@ fn try_split_bind(
         targets,
         write: wrap(writes),
         read: wrap(pipe_of(&read_stages)),
+        always_once,
     })
 }
 
@@ -445,7 +448,7 @@ pub(super) fn evaluate_bound_slice_read<W: AsRef<[u64]> + Clone>(
     }
     // The origin filed for the written document is not the read's.
     clear_last_dom_origins();
-    if written.len() != 1 {
+    if !split.always_once && written.len() != 1 {
         return Ok(None);
     }
     evaluate_yaml_cursor_in_document(
