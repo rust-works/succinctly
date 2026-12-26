@@ -63469,10 +63469,12 @@ mod alias_identity_tests_1351 {
                     MergedSource {
                         path: Some(vec![s("b")]),
                         keys: vec!["k".into(), "j".into()],
+                        inline: false,
                     },
                     MergedSource {
                         path: Some(vec![s("a")]),
                         keys: vec!["k".into(), "arr".into()],
+                        inline: false,
                     },
                 ]),
                 MergedSlot::Own("z".into()),

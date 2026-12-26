@@ -32653,7 +32653,9 @@ fn eval_arithmetic_each_generic<S: EvalSemantics, V: DocumentValue>(
     let mul_read = match op {
         ArithOp::Mul(flags)
             if S::TAG == EvalTag::Yq
-                && crate::jq::eval::alias_identity::has_merge_nodes(flags.only_existing) =>
+                && crate::jq::eval::alias_identity::has_merge_nodes(
+                    flags.only_existing || flags.append_arrays,
+                ) =>
         {
             prepare_mul_read_cursor(flags, left, right, cursor.as_ref())
         }
@@ -38384,6 +38386,71 @@ fn peel_leading_nav_jq<V: DocumentValue>(
     stepped.then_some((tail, Some(cur_cursor)))
 }
 
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn cursor_rel_steps<C: DocumentCursor>(item: &C, base: &C) -> Option<Vec<OwnedValue>> {
+    if item.document_token() != base.document_token() {
+        return None; // patchcov: coverage tolerate-line reason="defensive: guard cross-document bp_pos collision (#8193)"
+    }
+    let mut rev_steps = Vec::new();
+    let mut cur = *item;
+    while !cur.same_node(base) {
+        let (parent, slot) = cursor_parent_and_slot(&cur).ok()??;
+        let step = match slot {
+            CursorSlot::Value { key, .. } => key,
+            CursorSlot::Element(idx) => OwnedValue::Int(idx),
+            CursorSlot::Key(_) => return None,
+        };
+        rev_steps.push(step);
+        cur = parent;
+    }
+    rev_steps.reverse();
+    Some(rev_steps)
+}
+
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn descend_alias_guard_to_cursor<C: DocumentCursor>(
+    guard: &mut crate::jq::eval::alias_identity::PipeGuard,
+    item: &C,
+    base: Option<C>,
+) {
+    if guard.transitioned() && !crate::jq::eval::alias_identity::active() {
+        if let Some(steps) = base.and_then(|b| cursor_rel_steps(item, &b)) {
+            crate::jq::eval::alias_identity::descend_guard_by_rel(guard, &steps);
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn fill_cursor_branch_aliases<V: DocumentValue>(
+    items: &mut [YqContextItem<V>],
+    anchor: Option<V::Cursor>,
+) {
+    let Some((ambient, anchor)) = crate::jq::eval::alias_identity::snapshot().zip(anchor) else {
+        return;
+    };
+    for item in items {
+        if matches!(
+            item.alias_table,
+            crate::jq::eval::alias_identity::LoadedTable::None
+        ) {
+            if let Some(c) = item.cursor() {
+                item.alias_table = match cursor_rel_steps(&c, &anchor) {
+                    Some(steps) => {
+                        crate::jq::eval::alias_identity::descend_table_by_rel(&ambient, &steps)
+                    }
+                    None => crate::jq::eval::alias_identity::LoadedTable::Cleared,
+                };
+            }
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn continue_owned_pipe_null_generic<S: EvalSemantics, V: DocumentValue>(
@@ -38806,7 +38873,7 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
     let upstream = {
         let mut driver = forward_budget(outer_budget, |item: GenericItem<V>| -> Demand {
             #[cfg(feature = "std")]
-            let (_capture_pause, loaded_alias_guard) = if need_alias_step {
+            let (_capture_pause, mut loaded_alias_guard) = if need_alias_step {
                 crate::jq::eval::alias_identity::pause_and_transition(
                     &loaded_capture,
                     first,
@@ -38818,6 +38885,17 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                     crate::jq::eval::alias_identity::PipeGuard::new(),
                 )
             };
+            #[cfg(feature = "std")]
+            if need_alias_step && !crate::jq::eval::alias_identity::active() {
+                if let GenericItem::OneCursor(c)
+                | GenericItem::OneCursorValue(c, _)
+                | GenericItem::OneCursorOwned(c, _) = &item
+                {
+                    if crate::jq::eval::edits_no_node(first) {
+                        descend_alias_guard_to_cursor(&mut loaded_alias_guard, c, cursor);
+                    }
+                }
+            }
             #[cfg(feature = "std")]
             let export_loaded = need_alias_step && loaded_alias_guard.transitioned();
             #[cfg(feature = "std")]
@@ -42103,6 +42181,9 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                             crate::jq::eval::alias_identity::LoadedTable::Table(_)
                         )
                     }));
+            #[cfg(feature = "std")]
+            let rest_has_mul =
+                alias_context_active && crate::jq::eval::alias_identity::stages_have_mul(rest);
             let mut united: Vec<YqContextItem<V>> = Vec::new();
             for (i, branch) in branches.iter().enumerate() {
                 let mut flat: Vec<Expr> = Vec::new();
@@ -42226,6 +42307,9 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                                         item.alias_table = branch_alias.clone();
                                     }
                                 }
+                            }
+                            if rest_has_mul && crate::jq::eval::edits_no_node(branch) {
+                                fill_cursor_branch_aliases(&mut branch_items, cur.primary_anchor());
                             }
                         }
                         united.extend(branch_items);
@@ -70629,7 +70713,15 @@ fn eval_absent_head_and_rest<S: EvalSemantics, V: DocumentValue>(
     let stepped = path_context_step_pipe_each::<S, V>(head, root_pos, &mut |pos| {
         #[cfg(feature = "std")]
         let _alias_descend = (S::TAG == EvalTag::Yq && crate::jq::eval::alias_identity::active())
-            .then(|| crate::jq::eval::alias_identity::descend_pipe_guard(head));
+            .then(|| {
+                let mut g = crate::jq::eval::alias_identity::descend_pipe_guard(head);
+                if let (PathNode::At(c), PathNode::At(base)) = (&pos.node, &root_pos.node) {
+                    if head.iter().all(crate::jq::eval::edits_no_node) {
+                        descend_alias_guard_to_cursor(&mut g, c, Some(*base));
+                    }
+                }
+                g
+            });
         let flow = eval_pos_absent_rest::<S, V>(
             &pos,
             rest,

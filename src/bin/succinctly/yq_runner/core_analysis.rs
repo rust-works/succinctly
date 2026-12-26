@@ -43,6 +43,7 @@ pub(super) fn has_merge_mul(expr: &Expr, has_merges: bool, any_flag: bool) -> bo
     jq::walk::any_subexpr(expr, &mut |e| {
         matches!(e, Expr::Arithmetic { op: ArithOp::Mul(f), right, .. }
         if f.only_existing
+            || f.append_arrays
             || (any_flag && *f != MergeFlags::default())
             || (has_merges
                 && !matches!(
@@ -59,17 +60,31 @@ pub(super) fn needs_alias_context<W: AsRef<[u64]> + Clone>(
     has_aliases: bool,
     alias_sensitive: bool,
 ) -> bool {
-    let before_reads = has_aliases && !alias_sensitive && writes_before_reads(expr);
-    let branching_alias_write = has_aliases
-        && !alias_sensitive
+    let has_merges = succinctly::yaml::may_hold_merge_keys(cursor);
+    if !has_aliases {
+        return has_merges
+            && (has_merge_mul(expr, true, false)
+                || jq::walk::any_subexpr(expr, &mut |e| {
+                    matches!(
+                        e,
+                        Expr::CompoundAssign {
+                            op: AssignOp::Mul(_),
+                            ..
+                        }
+                    )
+                }))
+            && aliases_expand_within_bounds(&cursor);
+    }
+    let before_reads = !alias_sensitive && writes_before_reads(expr);
+    let branching_alias_write = !alias_sensitive
         && !before_reads
         && (alias_identity::is_branching_alias_write(expr)
             || navigated_write_may_share(expr, cursor)
-            || has_merge_mul(expr, succinctly::yaml::may_hold_merge_keys(cursor), false)
+            || has_merge_mul(expr, has_merges, false)
             || alias_identity::copied_or_bound_alias_write(expr)
                 .is_some_and(|src| src.is_none_or(|s| answers_hold_an_alias(s, cursor, true))))
         && aliases_expand_within_bounds(&cursor);
-    has_aliases && (alias_sensitive || before_reads || branching_alias_write)
+    alias_sensitive || before_reads || branching_alias_write
 }
 
 /// What the evaluation did to the alias table.

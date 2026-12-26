@@ -180,17 +180,12 @@ fn the_edges_of_the_alias_rule_8193() -> Result<()> {
             ISSUE,
             "x: &x\n  b: 9\nm:\n  a: *x\n  k: 1\nzz: {}\n",
         ),
-        // `+` with a sequence on an absent key now matches yq (`a: {}`); only a sequence that
-        // collides with a non-sequence, non-null key (where yq raises) leaves aliases as before.
+        // `+` with a sequence on an absent key matches yq (`a: {}`); a collision with a
+        // non-sequence, non-null key raises below.
         (
             r#".m *=?+ {"a": {"b": 1}, "q": [5]}"#,
             ISSUE,
             "x: &x\n  b: 9\nm:\n  a: {}\n  k: 1\n",
-        ),
-        (
-            r#".m *=?+ {"a": {"b": 1}, "k": [5]}"#,
-            ISSUE,
-            "x: &x\n  b: 9\nm:\n  a:\n    b: 1\n  k:\n    - 5\n",
         ),
         // A target that is itself an alias keeps the earlier answer; yq raises
         // `cannot multiply  with !!map`.
@@ -207,6 +202,13 @@ fn the_edges_of_the_alias_rule_8193() -> Result<()> {
             "{filter} over {input:?}"
         );
     }
+    let (stdout, stderr, code) =
+        crate::run_yq_stdin_with_stderr(r#".m *=?+ {"a": {"b": 1}, "k": [5]}"#, ISSUE, &[])?;
+    assert_eq!((stdout.as_str(), code), ("", 1));
+    assert!(
+        stderr.contains("!!seq (k) cannot be added to a !!int"),
+        "{stderr}"
+    );
     // A merged member inside a sequence item under `d` is not created either (read as JSON, the
     // merge being printed expanded here).
     let (stdout, code) = run_yq_stdin(
