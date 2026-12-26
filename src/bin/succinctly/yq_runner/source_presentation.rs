@@ -173,6 +173,14 @@ fn tree_at(
     Some(CommentTree::array(meta, trees.unwrap_or_default()))
 }
 
+fn key_type<'a>(key: &str, style: &str, tag: Option<&'a str>) -> &'a str {
+    match tag {
+        Some(t) if t.starts_with("!!") => t,
+        _ if matches!(style, "single" | "double" | KEY_STYLE_STRING) => "!!str",
+        _ => go_yaml_resolved_tag(key),
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn resolve_key_entry<C: DocumentCursor>(
@@ -218,17 +226,12 @@ fn resolve_key_entry<C: DocumentCursor>(
             |r| parts(&r),
         );
         let custom = |t: &str| !t.starts_with("!!") && !is_non_specific_tag(t);
-        let type_of = |s: &str, t: Option<&str>| match t {
-            Some(t) if t.starts_with("!!") => t,
-            _ if matches!(s, "single" | "double" | KEY_STYLE_STRING) => "!!str",
-            _ => go_yaml_resolved_tag(key),
-        };
         let plain =
             matches!(ls, "" | KEY_STYLE_STRING) && lt.as_deref().is_none_or(is_non_specific_tag);
         let takes = copied_presentation::copy_takes_style(
             plain,
-            type_of(ls, lt.as_deref()),
-            type_of(rs, rt.as_deref()),
+            key_type(key, ls, lt.as_deref()),
+            key_type(key, rs, rt.as_deref()),
         );
         let tag = copied_presentation::copied_tag(
             lt.as_deref().filter(|t| custom(t)),
