@@ -3775,12 +3775,20 @@ fn owned_value_align_hash_distinguishes_array_order_870() {
     }
 }
 
-/// NaN equals nothing, itself included, so it can never be matched —
-/// whatever it hashes to, the `==` confirmation rejects it.
+/// NaN aligns with NaN so `.nan` elements keep their comments across reorders (#5431).
 #[test]
-fn align_by_value_never_matches_nan_870() {
-    let nan = [OwnedValue::Float(f64::NAN)];
-    assert_eq!(align_by_value(&nan, &nan), vec![None]);
+fn align_by_value_matches_nan_5431() {
+    let nan = OwnedValue::Float(f64::NAN);
+    let nest = OwnedValue::Array(vec![nan.clone(), OwnedValue::Int(1)].into());
+    assert_eq!(
+        align_by_value(&[nan.clone()], &[nan.clone(), nan]),
+        vec![Some(0), None]
+    );
+    let (p, r) = (
+        [nest.clone(), OwnedValue::Int(2)],
+        [OwnedValue::Int(2), nest],
+    );
+    assert_eq!(align_by_value(&p, &r), vec![Some(1), Some(0)]);
 }
 
 /// Each pristine element is claimed at most once, so a result with more

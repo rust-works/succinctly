@@ -195,7 +195,7 @@ pub(super) struct Rewrites<'e> {
     /// [`name_writes_beside_del`], which [`WriteAnalysis`] alone reads (#9672).
     named_writes: Option<Expr>,
     /// [`name_writes_beside_moves`], for the array rewrites of [`WriteAnalysis`] (#5431).
-    moved_writes: Option<Expr>,
+    moved_writes: Option<MovedWrites>,
 }
 
 impl<'e> Rewrites<'e> {
@@ -313,7 +313,7 @@ impl<'e> Rewrites<'e> {
 pub(super) struct WriteAnalysis<'e> {
     pub(super) write_targets: Vec<WriteTarget>,
     pub(super) chained_stages: Option<Vec<ChainStage<'e>>>,
-    pub(super) array_rewrite_stages: Option<Vec<&'e Expr>>,
+    pub(super) array_rewrite_stages: Option<(Vec<&'e Expr>, &'e [KeepFlowWindow])>,
 }
 
 impl<'e> WriteAnalysis<'e> {
@@ -382,9 +382,12 @@ impl<'e> WriteAnalysis<'e> {
             presentation_sync_ctx
                 .filter(|_| !has_aliases)
                 .and_then(|(pristine, tree)| {
-                    let expr = rewrites.moved_writes.as_ref();
-                    let expr = expr.unwrap_or_else(|| rewrites.pass_expr());
+                    let (expr, keep_flow) = match rewrites.moved_writes.as_ref() {
+                        Some(moved) => (&moved.expr, moved.keep_flow.as_slice()),
+                        None => (rewrites.pass_expr(), &[][..]),
+                    };
                     array_rewrite_pipe(expr, pristine, tree, int_keys_slice)
+                        .map(|stages| (stages, keep_flow))
                 });
         Self {
             write_targets,

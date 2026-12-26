@@ -1739,13 +1739,14 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 .as_ref()
                 .map_or_else(CommentTree::empty, |(pristine, tree)| {
                     let by_stage = array_rewrite_stages
-                        .as_deref()
-                        .and_then(|stages| {
+                        .as_ref()
+                        .and_then(|(stages, keep_flow)| {
                             reconcile_array_rewrites_by_stage(
                                 pristine,
                                 tree,
                                 &v,
                                 stages,
+                                keep_flow,
                                 int_keys_slice,
                             )
                         })
