@@ -8161,8 +8161,9 @@ pub mod alias_identity {
                     }
                 }
             }
-            out
+            (!same_val(&out, &tv.value)).then_some(out)
         })
+        .flatten()
     }
     #[cold]
     #[inline(never)]
