@@ -65171,7 +65171,7 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         original.as_ref(),
         yq_assign_detach(value_expr, &reread),
         again,
-        as_yq.is_some(),
+        AliasReread(as_yq.is_some()),
         edits_no_node(value_expr),
         true,
         RebuiltPaths::Track,
@@ -73961,7 +73961,7 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
     // #9395: the right side read again for a target an earlier write may have changed it for.
     mut reread: Option<rhs_reread::RhsReread<'_>>,
     // #8519: the right side rewrote an alias read, so per-step rebind/detach keeps re-reads live.
-    alias_reread: bool,
+    alias_reread: AliasReread,
     // Whether the right side edits no node it reads ([`edits_no_node`], #9000).
     replaces: bool,
     // Whether every write replaces its target's children even on an equal value (`=`/`op=`, not `//=`, #9510).
@@ -73983,7 +73983,7 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
     let saved_table = (rhs_values.len() > 1 && pre.is_some()).then(alias_identity::checkpoint);
     let touches_alias_home =
         pre.is_some() && paths.len() > 1 && alias_identity::any_target_may_detach(paths, &pristine);
-    let per_step_detach = (touches_alias_home || (alias_reread && reread.is_some())) && replaces;
+    let per_step_detach = (touches_alias_home || (alias_reread.0 && reread.is_some())) && replaces;
     // #8142: yq resolved every target before writing any; a path under one an earlier write
     // replaced writes the detached copy instead of the document.
     // The plan is spelled over the input, before any target was created (`original`).
@@ -74164,6 +74164,9 @@ enum DetachOnEqual {
     OnChange,
 }
 
+#[derive(Clone, Copy)]
+struct AliasReread(bool);
+
 #[allow(clippy::too_many_arguments)]
 fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
@@ -74174,7 +74177,7 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value_expr: &Expr,
     of_the_list: bool,
     reread: &rhs_reread::ReadRhs<'_>,
-    alias_reread: bool,
+    alias_reread: AliasReread,
     // A `*=` merge's flags for node-aware alias/merge-key handling (#8193, #9394).
     node_merge: Option<MergeFlags>,
     compound_op: Option<ArithOp>,
@@ -74412,7 +74415,7 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         value_expr,
         of_the_list,
         &reread,
-        as_yq.is_some(),
+        AliasReread(as_yq.is_some()),
         node_merge,
         Some(arith_op),
         edits_no_node(value_expr),
@@ -74500,7 +74503,7 @@ fn eval_alternative_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         value_expr,
         of_the_list,
         &reread,
-        false,
+        AliasReread(false),
         None,
         None,
         edits_no_node(value_expr),
@@ -75330,7 +75333,7 @@ fn eval_key_rename_resolved<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         None,
         Detach::Off,
         None,
-        false,
+        AliasReread(false),
         false,
         false,
         RebuiltPaths::Skip,
