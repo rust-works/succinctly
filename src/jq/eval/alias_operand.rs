@@ -28,9 +28,11 @@ pub(crate) fn alias_operand_error(op: ArithOp, left: &OwnedValue) -> Option<Eval
     }))
 }
 
-#[cfg(feature = "std")]
-pub(super) use write::refused;
 pub(super) use write::{may_read_alias, read_as_yq, read_as_yq_at_target};
+#[cfg(feature = "std")]
+pub(super) use write::{
+    refused, refused_after_write, refused_at_target, stage_may_refuse_after_write,
+};
 
 #[cfg(not(feature = "std"))]
 mod write {
@@ -50,14 +52,15 @@ mod write {
 #[cfg(feature = "std")]
 mod write {
     use super::super::alias_identity::{
-        has_merge_at, is_live_alias_at, is_static_nav_stage, resolve_step_for_container,
-        shows_what_yq_reads,
+        followed_value, has_merge_at, is_live_alias_at, is_static_nav_stage, nothing_written,
+        resolve_step_for_container, shows_what_yq_reads,
     };
     use super::super::{
         arith_combine, edits_no_node, input_free_operand, literal_to_owned, push_path_components,
         unwrap_paren, unwrap_path_component, yq_empty_left_skips_right, yq_together_rhs,
-        yq_write_rhs, ArithOp, ArrayVec, Builtin, CompareOp, EmptyOperandOp, EvalError, Expr,
-        Literal, ObjectKey, ObjectMap, OwnedValue, YqAssignTargets, YqSemantics,
+        yq_write_rhs, ArithOp, ArrayVec, BoundLink, Builtin, CompareOp, EmptyOperandOp, EvalError,
+        Expr, Literal, ObjectKey, ObjectMap, OwnedValue, YqAssignTargets, YqBindSlot, YqBindStep,
+        YqSemantics,
     };
     use super::alias_operand_error;
     use crate::jq::eval_generic::{yq_alias_operands, AliasOperands};
@@ -412,6 +415,53 @@ mod write {
         })
     }
 
+    /// Whether `first` is a direct write stage whose trailing stages may refuse an alias (#9511).
+    pub(in super::super) fn stage_may_refuse_after_write(mut first: &Expr) -> bool {
+        if yq_alias_operands() != AliasOperands::InWrites {
+            return false;
+        }
+        while let Some(last) = match unwrap_paren(first) {
+            Expr::Pipe(inner) => inner.last(),
+            _ => None,
+        } {
+            first = last;
+        }
+        matches!(
+            unwrap_paren(first),
+            Expr::Assign { .. } | Expr::CompoundAssign { .. } | Expr::Update { .. }
+        )
+    }
+
+    /// yq's refusal of an alias node in a read stage after a direct top-level write (#9511).
+    #[cold]
+    #[inline(never)]
+    pub(in super::super) fn refused_after_write(
+        stages: &[Expr],
+        doc: &OwnedValue,
+    ) -> Option<EvalError> {
+        table_tells(false)
+            .then(|| eval_pipe(stages, &[], doc).err().flatten())
+            .flatten()
+    }
+
+    /// Like [`refused`], for an update body (`|=`, `with`) running at `path` (#9511).
+    #[cold]
+    #[inline(never)]
+    pub(in super::super) fn refused_at_target(
+        first_write: bool,
+        path: &Expr,
+        doc: &OwnedValue,
+        filter: &Expr,
+    ) -> Option<EvalError> {
+        table_tells(first_write)
+            .then(|| {
+                let mut steps = Vec::new();
+                push_path_components(&mut steps, path);
+                eval_expr(filter, &steps, doc).err().flatten()
+            })
+            .flatten()
+    }
+
     type Val = (OwnedValue, bool);
     /// `Err(Some(e))` is yq's alias refusal; `Err(None)` bails out where the result is unknown.
     type Out = Result<Vec<Val>, Option<EvalError>>;
@@ -466,6 +516,23 @@ mod write {
             Expr::Arithmetic {
                 op, left, right, ..
             } => eval_arith(*op, left, right, base, doc),
+            Expr::TrackedVar(tv) => {
+                let is_alias = match tv.yq_bind_slot.as_ref().ok_or(None)? {
+                    slot if slot.is_alias_node() => true,
+                    YqBindSlot::Live(_, st) if matches!(st.link, BoundLink::Subtree(_)) => false,
+                    YqBindSlot::Live(steps, st)
+                        if st.writes == 0
+                            && nothing_written()
+                            && matches!(st.link, BoundLink::Unknown)
+                            && pristine_non_alias_at(steps, doc) =>
+                    {
+                        false
+                    }
+                    _ => return Err(None),
+                };
+                let val = followed_value(tv).unwrap_or_else(|| tv.value.clone());
+                Ok(vec![(val, is_alias)])
+            }
             _ => Err(None),
         }
     }
@@ -577,6 +644,26 @@ mod write {
         arith_combine::<YqSemantics>(op, lv.clone(), rv)
             .map(|v| (v, false))
             .map_err(|_| None)
+    }
+
+    /// Whether `steps` in an untouched doc reaches a plain non-alias with no shadows or merges.
+    fn pristine_non_alias_at(steps: &[YqBindStep], doc: &OwnedValue) -> bool {
+        let mut exprs = Vec::with_capacity(steps.len());
+        for s in steps {
+            exprs.push(match s {
+                YqBindStep::Field(k) => Expr::Field(k.clone()),
+                YqBindStep::Index(i) => Expr::index(*i as i64),
+            });
+            if is_live_alias_at(doc, &exprs) {
+                return false;
+            }
+        }
+        let mut hit = false;
+        let ok = walk_nodes(doc, &mut Vec::new(), &exprs, doc, &mut |_, _| {
+            hit = true;
+            true
+        });
+        ok.is_some() && hit
     }
 
     /// `visit`'s first answer over the nodes the fixed steps and `[]` of `path` name in `doc`, each
