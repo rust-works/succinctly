@@ -8057,7 +8057,9 @@ pub mod alias_identity {
                         seen.extend(position_key(rel));
                     }
                 }
-                None if *is_m => remove_existing_at_path(&mut out, rel),
+                None if *is_m => {
+                    remove_existing_at_path(&mut out, rel);
+                }
                 None => {}
             }
         }
