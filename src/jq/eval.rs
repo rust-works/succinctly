@@ -26659,6 +26659,24 @@ mod yq_rhs_reemit {
         }
     }
 
+    impl Positioned {
+        /// Runs `f` with this positioned scope temporarily suspended (#9421).
+        pub(super) fn suspended<R>(&self, f: impl FnOnce() -> R) -> R {
+            #[cfg(feature = "std")]
+            let _restore = {
+                struct Restore;
+                impl Drop for Restore {
+                    fn drop(&mut self) {
+                        POSITIONED.with(|count| count.set(count.get() + 1));
+                    }
+                }
+                POSITIONED.with(|count| count.set(count.get() - 1));
+                Restore
+            };
+            f()
+        }
+    }
+
     /// Runs `f` as if no positioned filter were running, for the filter of an update nested in one:
     /// positioning leaves that filter as it was written, so its pipes read as they stand (#9421).
     pub(super) fn unpositioned<R>(f: impl FnOnce() -> R) -> R {
@@ -31877,6 +31895,31 @@ pub(crate) fn eval_each_owned<S: EvalSemantics>(
         return flow;
     }
     eval_each_owned_past_front_doors::<S>(expr, input, optional, reentry, sink)
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn eval_each_owned_positioned(
+    positioned: &Expr,
+    written: &Expr,
+    input: &OwnedValue,
+    optional: bool,
+    reentry: Reentry,
+    emit: &mut dyn FnMut(OwnedValue) -> Demand,
+) -> Flow {
+    if !yq_rhs_reemit::active(yq_read_only_context::active)
+        || !super::eval_generic::path_context_at_resolvable_past_writes(written)
+        || !any_subexpr(positioned, &mut |e| {
+            matches!(e, Expr::Pipe(ss) if ss.len() > 1) && yq_pipe_may_reemit(e)
+        })
+    {
+        return eval_each_owned::<YqSemantics>(positioned, input, optional, reentry, emit);
+    }
+    let positioned = reroot_positioned_filter::<YqSemantics>(positioned.clone(), input, reentry);
+    let scope = yq_rhs_reemit::enter_positioned(&positioned, written);
+    eval_each_owned::<YqSemantics>(&positioned, input, optional, reentry, &mut |out| {
+        scope.suspended(|| emit(out))
+    })
 }
 
 /// [`eval_each_owned`] for a caller that has a better route than the reindex bridge for a program

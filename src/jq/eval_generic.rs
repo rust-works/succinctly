@@ -85427,13 +85427,16 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                         &mut emit,
                     )
                 }
-                None => eval_each_owned::<S>(
-                    stage_expr,
-                    &value,
-                    optional,
-                    Reentry::Against(id.root_witness()),
-                    &mut emit,
-                ),
+                None => {
+                    let reentry = Reentry::Against(id.root_witness());
+                    if S::TAG == EvalTag::Yq && stage_needs_ext {
+                        super::eval::eval_each_owned_positioned(
+                            stage_expr, stage, &value, optional, reentry, &mut emit,
+                        )
+                    } else {
+                        eval_each_owned::<S>(stage_expr, &value, optional, reentry, &mut emit)
+                    }
+                }
             });
             match downstream.take(&upstream, crate::jq::eval::direct_pattern_retry(stage_expr)) {
                 Some(flow) => flow,
