@@ -215,14 +215,12 @@ fn constructions_wildcards_and_outer_chains_9176() -> Result<()> {
 #[test]
 fn elsewhere_the_traversal_is_refused_9176() -> Result<()> {
     for filter in [
-        // Read another way by yq, which binds assignments / `as` inside `min`, or refuses
+        // Read another way by yq, which binds assignments inside `min`, or refuses
         // unparenthesised `min`/`max`/`first` as a binary RHS.
-        ".a | min().b as $x | $x",
         ".a | min().b = 5",
         ".a | min().b |= 5",
         ".a | min().b + [0] = 5",
         ".a | min().b + [0] |= 5",
-        ".a | min().b + [0] as $x | $x",
         "(.a | min().b + [0]) = 5",
         "del(.a | min().b + [0])",
         ".a | min().b style = \"double\"",
@@ -233,14 +231,8 @@ fn elsewhere_the_traversal_is_refused_9176() -> Result<()> {
         ".a | min().b + max + [1]",
         ".a | min().b // min + [1]",
         ".a | min().b + max().c.b",
-        // No operand before it, or one from outside the enclosing brackets / comma member.
+        // No operand before it, or in a context where the traversal is not hoisted.
         "min().b",
-        ".a, min().b",
-        ".a | .c, min().b",
-        ".a | (.c, min().b)",
-        ".a | [min().b, max().b]",
-        ".a | {\"k\": min().b}",
-        "{\"k\": min().b}",
         ".s | map(min().b)",
         ".a as $v | min().b",
         // yq writes through these, and a write through `min` is dropped here.

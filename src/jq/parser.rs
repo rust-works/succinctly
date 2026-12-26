@@ -3727,38 +3727,105 @@ const YQ_WRITING_WORDS: &[&str] = &[
 ];
 
 /// Whether the yq expression `text` can write to a node: it holds an assignment, each of which is
-/// spelled with an `=`, or one of [`YQ_WRITING_WORDS`]. It reads the text and not the tree, so that
-/// no desugaring can hide a write; one inside a string or a comment counts.
+/// spelled with an `=`, or one of [`YQ_WRITING_WORDS`]. It scans the text lexically (skipping
+/// comments, double-quoted string literals outside `\(... )` interpolations, `.field` names, and
+/// `$var` names) rather than the tree, so no desugaring can hide a write while benign strings,
+/// comments, field names, and variable names are not misclassified (#9176).
 #[cold]
 #[inline(never)]
 fn yq_text_may_write(text: &str) -> bool {
     let bytes = text.as_bytes();
-    let mut at = 0;
-    while let Some(found) = bytes[at..].iter().position(|&b| b == b'=') {
-        let equals = at + found;
-        if bytes.get(equals + 1) == Some(&b'=') {
-            at = equals + 2;
+    let (mut i, mut in_string, mut interp_parens) = (0, false, Vec::<u32>::new());
+    while i < bytes.len() {
+        if in_string {
+            match bytes[i] {
+                b'\\' if bytes.get(i + 1) == Some(&b'(') => {
+                    interp_parens.push(0);
+                    in_string = false;
+                    i += 2;
+                }
+                b'\\' => i += 2,
+                b'"' => {
+                    in_string = false;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
             continue;
         }
-        // `.a<=3` assigns to the key `a<`: `<=` is a comparison where something ended the name.
-        let compares = matches!(
-            bytes[..equals],
-            [.., b'!'] | [.., b' ' | b'\n' | b')', b'<' | b'>']
-        );
-        if !compares {
-            return true;
+        match bytes[i] {
+            b'#' => {
+                i += bytes[i..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(bytes.len() - i, |n| n + 1);
+            }
+            b'"' => {
+                in_string = true;
+                i += 1;
+            }
+            b'(' => {
+                if let Some(depth) = interp_parens.last_mut() {
+                    *depth += 1;
+                }
+                i += 1;
+            }
+            b')' => {
+                if let Some(depth) = interp_parens.last_mut() {
+                    if *depth == 0 {
+                        interp_parens.pop();
+                        in_string = true;
+                    } else {
+                        *depth -= 1;
+                    }
+                }
+                i += 1;
+            }
+            b'=' if bytes.get(i + 1) == Some(&b'=') => i += 2,
+            b'=' => {
+                // `.a<=3` assigns to the key `a<`: `<=` is a comparison where something ended the name.
+                let compares = matches!(
+                    bytes[..i],
+                    [.., b'!'] | [.., b' ' | b'\n' | b')' | b']', b'<' | b'>']
+                );
+                if !compares {
+                    return true;
+                }
+                i += 1;
+            }
+            b'.' if bytes.get(i + 1) == Some(&b'.') => i += 2,
+            b'.' | b'$' => {
+                i += 1;
+                while bytes
+                    .get(i)
+                    .is_some_and(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                {
+                    i += 1;
+                }
+            }
+            b if b.is_ascii_alphanumeric() || b == b'_' => {
+                let start = i;
+                while bytes
+                    .get(i)
+                    .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    i += 1;
+                }
+                if YQ_WRITING_WORDS.iter().any(|writer| {
+                    bytes[start..i]
+                        .iter()
+                        .copied()
+                        .filter(|&b| b != b'_')
+                        .map(|b| b.to_ascii_lowercase())
+                        .eq(writer.bytes())
+                }) {
+                    return true;
+                }
+            }
+            _ => i += 1,
         }
-        at = equals + 1;
     }
-    text.split(|c: char| !is_ident_continue_char(c))
-        .any(|word| {
-            YQ_WRITING_WORDS.iter().any(|writer| {
-                word.bytes()
-                    .filter(|&b| b != b'_')
-                    .map(|b| b.to_ascii_lowercase())
-                    .eq(writer.bytes())
-            })
-        })
+    false
 }
 
 /// Whether a binary chain built by [`Parser::parse_yq_min_max_chain`] has no assignment link
@@ -10092,7 +10159,7 @@ impl<'a> Parser<'a> {
     /// its other spellings of `null` (#8182).
     fn parse_yq_object_entry(&mut self) -> Result<(ObjectEntry, Range<usize>), ParseError> {
         let tildes_before = self.spelled_nulls.len();
-        let first = self.parse_pipe_no_comma_with_booleans()?;
+        let mut first = self.parse_pipe_no_comma_with_booleans()?;
         let tildes = tildes_before..self.spelled_nulls.len();
         self.skip_ws();
         if self.peek() != Some(':') {
@@ -10106,7 +10173,9 @@ impl<'a> Parser<'a> {
         self.skip_yq_space();
         self.skip_ws();
         let claimed = self.claim_yq_minus_owner(YqMinusOwner::Named(":"));
-        let value = self.parse_object_value();
+        let value = self
+            .hoist_yq_traversal_onto(&mut first)
+            .and_then(|()| self.parse_object_value());
         self.release_yq_minus_owner(claimed);
         let value = value?;
         let key = match first {
@@ -16425,7 +16494,8 @@ impl<'a> Parser<'a> {
         &mut self,
         stages: &mut Vec<Expr>,
         last_stage_start: usize,
-    ) -> Result<(), ParseError> {
+        allow_loose_as: bool,
+    ) -> Result<Option<(String, Expr)>, ParseError> {
         let start = self.pos;
         while matches!(self.peek(), Some('(' | '[')) {
             self.next();
@@ -16485,6 +16555,40 @@ impl<'a> Parser<'a> {
                         self.skip_ws();
                     }
                 }
+                // `X | Y | min().b as $v | B` in yq binds `(Y | .b)` to `$v` and passes `X` into
+                // `min | B` because `as` (precedence 40) pops `SHORT_PIPE(Y, b)` before `min`;
+                // comparisons also sit at precedence 40 and right-associate with `as`, which yq
+                // refuses (`must use variable with a pipe`).
+                if loose && allow_loose_as && self.matches_keyword("as") {
+                    if let Some(base) = traversal
+                        .take()
+                        .filter(|t| !matches!(t, Expr::Compare { .. }) && is_yq_min_max_chain_ok(t))
+                    {
+                        self.consume_keyword("as");
+                        self.skip_ws();
+                        if self.peek() == Some('$') {
+                            self.next();
+                            let var = self.parse_variable_name()?;
+                            self.skip_ws();
+                            if self.peek() == Some('|') && self.peek_str(2) != "|=" {
+                                let bound = if replace_prev {
+                                    base
+                                } else {
+                                    let mut lhs_stages = stages[last_stage_start..].to_vec();
+                                    push_pipe_stage(&mut lhs_stages, base, true);
+                                    Expr::pipe(lhs_stages)
+                                };
+                                self.yq_min_max_traversal = (at, self.pos);
+                                if let Some(hoists) = &mut self.yq_min_max_hoists {
+                                    hoists.push(at);
+                                }
+                                stages.truncate(last_stage_start);
+                                self.pos = start;
+                                return Ok(Some((var, bound)));
+                            }
+                        }
+                    }
+                }
                 let ends_the_operand = match self.peek() {
                     None | Some(',' | ')' | ']' | '}' | ';') => true,
                     Some('.' | '+' | '-' | '*' | '/' | '%' | '<' | '>') => !loose,
@@ -16520,6 +16624,24 @@ impl<'a> Parser<'a> {
             }
         }
         self.pos = start;
+        Ok(None)
+    }
+
+    /// yq mode, right after `,` or `:`: when the next operand starts with `min().b`, `max().b`,
+    /// `length()[0]` or a sibling whose traversal/brackets steal the preceding stack item, attach
+    /// that traversal to `prev` (#9176).
+    #[inline(never)]
+    fn hoist_yq_traversal_onto(&mut self, prev: &mut Expr) -> Result<(), ParseError> {
+        if self.yq_min_max_hoists.is_none()
+            || !self
+                .peek()
+                .is_some_and(|c| matches!(c, '(' | '[' | '@') || is_ident_start_char(c))
+        {
+            return Ok(());
+        }
+        let mut stages = vec![core::mem::replace(prev, Expr::Identity)];
+        self.hoist_yq_min_max_traversal(&mut stages, 0, false)?;
+        *prev = Expr::pipe(stages);
         Ok(())
     }
 
@@ -18133,6 +18255,8 @@ impl<'a> Parser<'a> {
         while self.peek() == Some(',') {
             self.next();
             self.skip_ws();
+            let last = exprs.len() - 1;
+            self.hoist_yq_traversal_onto(&mut exprs[last])?;
             exprs.push(self.parse_yq_boolean_expr()?);
             self.skip_ws();
         }
@@ -18645,18 +18769,20 @@ impl<'a> Parser<'a> {
         let yq = self.mode == ParserMode::Yq;
         let mut exprs = Vec::new();
         let mut last_stage_start = 0;
+        let mut pending_as: Vec<(usize, String, Expr)> = Vec::new();
         push_pipe_stage(&mut exprs, first, yq);
         let claimed = self.claim_yq_minus_owner(YqMinusOwner::Named("|"));
 
         while self.peek() == Some('|') {
             self.next();
             self.skip_ws();
+            let mut hoisted_as = None;
             if self.yq_min_max_hoists.is_some()
                 && self
                     .peek()
                     .is_some_and(|c| matches!(c, '(' | '[' | '@') || is_ident_start_char(c))
             {
-                self.hoist_yq_min_max_traversal(&mut exprs, last_stage_start)?;
+                hoisted_as = self.hoist_yq_min_max_traversal(&mut exprs, last_stage_start, true)?;
             }
             let stage = self.parse_binding()?;
             // A traversal pushed as a stage that the operator's reading did not skip.
@@ -18666,6 +18792,9 @@ impl<'a> Parser<'a> {
                     self.yq_min_max_traversal.0,
                 ));
             }
+            if let Some((var, bound)) = hoisted_as {
+                pending_as.push((exprs.len(), var, bound));
+            }
             last_stage_start = exprs.len();
             push_pipe_stage(&mut exprs, stage, yq);
             self.skip_ws();
@@ -18673,6 +18802,14 @@ impl<'a> Parser<'a> {
         self.release_yq_minus_owner(claimed);
 
         if self.mode == ParserMode::Yq {
+            while let Some((at, var, bound)) = pending_as.pop() {
+                let body = self.finish_yq_pipe(exprs.split_off(at));
+                exprs.push(Expr::As {
+                    expr: Box::new(bound),
+                    var,
+                    body: Box::new(body),
+                });
+            }
             let mut contexts = Vec::new();
             yq_first_node_pipe(
                 &mut exprs,
@@ -18681,11 +18818,7 @@ impl<'a> Parser<'a> {
                 self.jq_extensions,
                 self.in_path_arg == 0,
             );
-            let mut expr = if self.in_path_arg == 0 {
-                yq_var_stage_once(yq_assign_after_descent(exprs), self.jq_extensions)
-            } else {
-                Expr::pipe(exprs)
-            };
+            let mut expr = self.finish_yq_pipe(exprs);
             for (var, first) in contexts.into_iter().rev() {
                 expr = Expr::As {
                     expr: Box::new(first),
@@ -18696,6 +18829,15 @@ impl<'a> Parser<'a> {
             return Ok(expr);
         }
         Ok(Expr::pipe(exprs))
+    }
+
+    /// Finalise a yq pipe stage list outside path-argument positions.
+    fn finish_yq_pipe(&self, exprs: Vec<Expr>) -> Expr {
+        if self.in_path_arg == 0 {
+            yq_var_stage_once(yq_assign_after_descent(exprs), self.jq_extensions)
+        } else {
+            Expr::pipe(exprs)
+        }
     }
 
     // =========================================================================
