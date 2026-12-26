@@ -47292,13 +47292,16 @@ fn fanout_operand_into_owned<V: DocumentValue, S: EvalSemantics>(
     rules: &BinaryFanoutRules,
     item: GenericItem<V>,
 ) -> Result<OwnedValue, Control> {
-    if S::TAG == EvalTag::Yq && rules.keeps_left_node {
+    if S::TAG == EvalTag::Yq {
         let add = matches!(rules.empty, Some(EmptyOperandOp::Arith(ArithOp::Add)));
-        let mul = matches!(
-            rules.empty,
-            Some(EmptyOperandOp::Arith(ArithOp::Mul(f))) if f == super::expr::MergeFlags::default()
-        );
-        if add || mul {
+        let mul = rules.keeps_left_node
+            && matches!(
+                rules.empty,
+                Some(EmptyOperandOp::Arith(ArithOp::Mul(f))) if f == super::expr::MergeFlags::default()
+            );
+        if (add && (rules.keeps_left_node || crate::jq::presentation_src::is_open_for_documents()))
+            || mul
+        {
             if let GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) = &item {
                 if let Some(res) = stamped_add_array_cursor::<V>(*c, add, mul) {
                     return res;
@@ -47310,10 +47313,8 @@ fn fanout_operand_into_owned<V: DocumentValue, S: EvalSemantics>(
 }
 
 /// Under yq's open presentation gate, convert a sequence cursor operand of `+` with per-element
-/// handles so [`concat_with_elem_sources`] keeps both operands' presentation (#9171, #7018).
-/// Also accepts `--eval-all` JSON document cursors when `is_open_for_documents()` is active
-/// (bridged JSON cursors decline automatically via `presentation_src::stamp`); declines aliases,
-/// `!!null` sequences, non-arrays, and empty arrays.
+/// handles (#9171, #7018), including `--eval-all` JSON cursors when `is_open_for_documents()`;
+/// declines aliases, `!!null` sequences, non-arrays, and empty arrays.
 #[cold]
 #[inline(never)]
 fn stamped_add_array_cursor<V: DocumentValue>(
