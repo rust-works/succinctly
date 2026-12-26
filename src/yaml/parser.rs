@@ -1662,7 +1662,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 // go-yaml looks for the value, so it is the next sibling's head, not `b`'s foot (#5053).
                 let heads_next_sibling = next
                     .is_some_and(|(_, next_column)| next_column == prev_indent)
-                    && self.follows_valueless_key();
+                    && self.follows_valueless_key(prev, prev_indent);
                 if !heads_first_child
                     && !heads_next_sibling
                     && !self.first_node_takes_no_foot_quirk(prev, prev_indent, next.is_some())
@@ -2397,10 +2397,14 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         self.resolve_pending_block_backward();
     }
 
-    /// Whether the line just above the pending block is a mapping key that has no value on its line: `b:`,
-    /// `b: &x` or `b: !!str` (#5053). Its value, if any, comes on a later line, so a comment directly below
-    /// it is read as part of looking for that value.
-    fn follows_valueless_key(&self) -> bool {
+    /// Whether the line just above the pending block is a mapping key that has no value on its line
+    /// (`b:`, `b: # lc`, or the stream's first key with only a property: `b: &x`, `b: !!str`, #5053).
+    /// Its value, if any, comes on a later line, so a comment directly below it is read while go-yaml
+    /// looks for that value. A later key with only a property after its colon (`x: 1` / `a: &x`) is
+    /// not valueless in yq, so its comment stays that key's foot with a blank line after it (#9213).
+    #[cold]
+    #[inline(never)]
+    fn follows_valueless_key(&self, prev: usize, prev_indent: usize) -> bool {
         let text = self.input;
         let mut line_start = self
             .pending_head_lines
@@ -2416,18 +2420,14 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             prev_start -= 1;
         }
         let line = &text[prev_start..prev_end];
-        let line = String::from_utf8_lossy(line);
-        // The last token that is not a property or a trailing comment must end the key.
-        let mut last = None;
-        for token in line.split_ascii_whitespace() {
-            if token.starts_with('#') {
-                break;
-            }
-            if !(token.starts_with('&') || token.starts_with('!')) {
-                last = Some(token);
-            }
+        let indent = line
+            .iter()
+            .take_while(|&&b| matches!(b, b' ' | b'\t'))
+            .count();
+        if indent > prev_indent {
+            return false;
         }
-        last.is_some_and(|token| token.ends_with(':'))
+        is_valueless_key_line(line, self.first_head_foot_bp == Some(prev))
     }
 
     /// Settle a pending block whose forward attachment is already disproven
@@ -13833,6 +13833,72 @@ fn build_semi_index_impl(input: &[u8], mode: BuildMode) -> Result<SemiIndex, Yam
 fn zero_bytes(x: u64) -> u64 {
     const LOW7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
     !(((x & LOW7) + LOW7) | x | LOW7)
+}
+
+/// Returns `line` up to the first unquoted `#` comment (preceded by whitespace or at start of
+/// line), tracking single-quoted (`''`) and double-quoted (`\\`) scalars (#5053).
+fn strip_unquoted_comment(line: &[u8]) -> &[u8] {
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < line.len() {
+        let b = line[i];
+        match quote {
+            Some(b'\'') => {
+                if b == b'\'' {
+                    if line.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    quote = None;
+                }
+            }
+            Some(b'"') => {
+                if b == b'\\' && i + 1 < line.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    quote = None;
+                }
+            }
+            _ => {
+                if matches!(b, b'\'' | b'"')
+                    && (i == 0 || matches!(line[i - 1], b' ' | b'\t' | b':' | b'[' | b'{' | b','))
+                {
+                    quote = Some(b);
+                } else if b == b'#' && (i == 0 || matches!(line[i - 1], b' ' | b'\t')) {
+                    return &line[..i];
+                }
+            }
+        }
+        i += 1;
+    }
+    line
+}
+
+/// Whether `line` (without its trailing line break) is a mapping key with no value on its line
+/// (`b:`, `b: # lc`, or when `first_key`, `b: &x` / `b: !!str`, #5053, #9213).
+#[cold]
+#[inline(never)]
+pub(crate) fn is_valueless_key_line(line: &[u8], first_key: bool) -> bool {
+    let stripped = strip_unquoted_comment(line).trim_ascii_end();
+    if stripped.ends_with(b":") {
+        return true;
+    }
+    if !first_key {
+        return false;
+    }
+    let leading = stripped.trim_ascii_start();
+    if leading.starts_with(b":") {
+        return false;
+    }
+    let mut last = None;
+    for token in leading.split(u8::is_ascii_whitespace) {
+        if !token.is_empty() && !matches!(token[0], b'&' | b'!') {
+            last = Some(token);
+        }
+    }
+    last.is_some_and(|token| token.ends_with(b":"))
 }
 
 #[cfg(test)]

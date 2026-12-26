@@ -182,8 +182,7 @@ fn test_a_dedented_comment_block_split_by_a_blank_line_is_the_outer_keys_foot_50
 }
 
 /// A comment below a key that has no value yet (`b:`, `b: &x`) is read while go-yaml looks for the value, so it is
-/// the next sibling's head and no blank line follows it, in LF and CRLF alike (yq v4.53.3). The `-P` route still
-/// prints the blank line after an LF `b:` / `# c1` / blank / `h: 1` (limitations.md).
+/// the next sibling's head and no blank line follows it, in LF and CRLF alike (yq v4.53.3).
 const VALUELESS_KEY_ROWS: &[(&str, &str, &[&str], &str)] = &[
     ("b:\n# c1\n\nh: 1\n", ".", &[], "b:\n# c1\nh: 1\n"),
     ("b:\r\n# c1\r\n\r\nh: 1\r\n", ".", &[], "b:\n# c1\nh: 1\n"),
