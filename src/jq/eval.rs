@@ -67408,7 +67408,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         if body_on_document
             && S::TAG == EvalTag::Yq
             && paths.len() > 1
-            && !alias_operand::may_read_alias(filter_expr)
+            && !alias_operand::may_check_alias(filter_expr)
         {
             match alias_identity::eval_linear_body(&result, &paths, &target_aliases, filter_expr) {
                 Ok(Some(done)) => return QueryResult::Owned(done),
@@ -68119,7 +68119,7 @@ fn eval_update_default_step<S: EvalSemantics>(
     if let Some(prev) = pre.as_mut().filter(|_| {
         S::TAG == EvalTag::Yq
             && !wrote_paths.is_empty()
-            && alias_operand::may_read_alias(filter_expr)
+            && alias_operand::may_check_alias(filter_expr)
     }) {
         flush_alias_update_range(
             prev,
@@ -69107,7 +69107,7 @@ fn eval_update_body_for_all<S: EvalSemantics>(
     targets: &[Expr],
     filter_expr: &Expr,
 ) -> Result<Option<OwnedValue>, EvalEscape> {
-    if targets.len() < 2 || (S::TAG == EvalTag::Yq && alias_operand::may_read_alias(filter_expr)) {
+    if targets.len() < 2 || (S::TAG == EvalTag::Yq && alias_operand::may_check_alias(filter_expr)) {
         return Ok(None);
     }
     let (mut selects, mut stages) = (Vec::new(), Vec::new());

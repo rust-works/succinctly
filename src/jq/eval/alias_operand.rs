@@ -30,7 +30,7 @@ pub(crate) fn alias_operand_error(op: ArithOp, left: &OwnedValue) -> Option<Eval
 
 #[cfg(feature = "std")]
 pub(crate) use write::stage_may_refuse_after_write;
-pub(super) use write::{may_read_alias, read_as_yq, read_as_yq_at_target};
+pub(super) use write::{may_check_alias, may_read_alias, read_as_yq, read_as_yq_at_target};
 #[cfg(feature = "std")]
 pub(super) use write::{refused, refused_after_write, refused_at_target};
 
@@ -45,6 +45,9 @@ mod write {
         None
     }
     pub(in super::super) const fn may_read_alias(_: &E) -> bool {
+        false
+    }
+    pub(in super::super) const fn may_check_alias(_: &E) -> bool {
         false
     }
 }
@@ -132,6 +135,13 @@ mod write {
     #[inline(never)]
     pub(in super::super) fn may_read_alias(expr: &Expr) -> bool {
         any_subexpr(expr, &mut |e| alias_read_of(e).is_some())
+    }
+
+    /// Whether `expr` reads or refuses an alias node directly (#8519, #9511).
+    #[cold]
+    #[inline(never)]
+    pub(in super::super) fn may_check_alias(expr: &Expr) -> bool {
+        may_read_alias(expr) || may_refuse_add_sub(expr)
     }
 
     /// Rewrite alias-node reads (`slice`, `length`, `tag`, `type`, `kind`, `has`) on a write RHS (#8519).
@@ -419,10 +429,10 @@ mod write {
 
     /// Whether `expr` holds a `+`/`-` with a non-literal right operand that can be an alias (#9511).
     fn may_refuse_add_sub(expr: &Expr) -> bool {
-        any_subexpr(expr, &mut |e| {
-            matches!(e, Expr::Arithmetic { op: ArithOp::Add | ArithOp::Sub, right, .. }
-                if !matches!(unwrap_paren(right), Expr::Literal(_)))
-        })
+        any_subexpr(
+            expr,
+            &mut |e| matches!(e, Expr::Arithmetic { op: ArithOp::Add | ArithOp::Sub, right, .. } if !matches!(unwrap_paren(right), Expr::Literal(_))),
+        )
     }
 
     /// Whether `first` is a direct write stage whose trailing stages may refuse an alias (#9511).
@@ -430,10 +440,8 @@ mod write {
         if yq_alias_operands() != AliasOperands::InWrites || !rest.iter().any(may_refuse_add_sub) {
             return false;
         }
-        while let Some(last) = match unwrap_paren(first) {
-            Expr::Pipe(inner) => inner.last(),
-            _ => None,
-        } {
+        while let Expr::Pipe(inner) = unwrap_paren(first) {
+            let Some(last) = inner.last() else { break };
             first = last;
         }
         matches!(
