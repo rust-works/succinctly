@@ -63615,7 +63615,12 @@ fn object_construction_generic<S: EvalSemantics, V: DocumentValue>(
     if let Some(object) = lazy_object_generic::<S, V>(entries, &value, optional, cursor) {
         return object;
     }
-    if S::TAG == EvalTag::Yq && route == super::eval::ObjectRoute::Fanout {
+    if S::TAG == EvalTag::Yq
+        && matches!(
+            route,
+            super::eval::ObjectRoute::Fanout | super::eval::ObjectRoute::FanoutThenUnion
+        )
+    {
         if let Some(object) = yq_lazy_object_generic::<V>(entries, &value, optional, cursor) {
             return object;
         }
@@ -63704,7 +63709,12 @@ fn object_construction_sink_generic<S: EvalSemantics, V: DocumentValue>(
     if let Some(object) = lazy_object_generic::<S, V>(entries, &value, optional, cursor) {
         return drain_result_generic::<V>(object, sink);
     }
-    if S::TAG == EvalTag::Yq && route == super::eval::ObjectRoute::Fanout {
+    if S::TAG == EvalTag::Yq
+        && matches!(
+            route,
+            super::eval::ObjectRoute::Fanout | super::eval::ObjectRoute::FanoutThenUnion
+        )
+    {
         if let Some(object) = yq_lazy_object_generic::<V>(entries, &value, optional, cursor) {
             return drain_result_generic::<V>(object, sink);
         }
@@ -64265,8 +64275,9 @@ fn yq_lazy_object_generic<V: DocumentValue>(
     optional: bool,
     cursor: Option<V::Cursor>,
 ) -> Option<GenericResult<V>> {
-    if cursor.is_none_or(|c| c.canonicalize_numbers())
+    if cursor.is_none_or(|c| c.kind().is_none() || c.canonicalize_numbers())
         || entries.is_empty()
+        || node_origin::tracking_active()
         || !entries.iter().all(|e| {
             literal_object_key(e).is_some()
                 && (matches!(e.value, Expr::Literal(_)) || object_value_names_one_node(&e.value))
