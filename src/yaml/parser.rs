@@ -8309,16 +8309,18 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         self.comments.get(&bp).is_some_and(|c| !c.line.is_empty())
     }
 
-    /// Move the first `count` comments from `flow_deferred_comment` onto `bp` as line comments
-    /// (#6334).
+    /// Prepend the first `count` comments from `flow_deferred_comment` onto `bp` as line comments
+    /// in source order, ahead of any trailing comment `bp` already captured (#6334).
     fn push_deferred_to(&mut self, bp: usize, count: usize) {
         if self.last_head_foot_bp.is_some() && self.last_head_foot_bp == self.first_head_foot_bp {
             self.first_node_has_line_comment = true;
         }
         let line = &mut self.comments.entry(bp).or_default().line;
+        let mut at = 0;
         for range in self.flow_deferred_comment.drain(..count) {
             if !line.contains(&range) {
-                line.push(range);
+                line.insert(at, range);
+                at += 1;
             }
         }
     }
@@ -8729,8 +8731,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         self.write_bp_close();
         self.take_flow_nested_foot(key_bp + 1, key_bp);
 
-        // Skip whitespace before possible colon
-        self.skip_flow_whitespace();
+        // Skip whitespace before possible colon, keeping own-line comments for a keyless entry's
+        // foot (`[? a\n# f\n]`) or the value after `:` (#6334).
+        self.skip_flow_whitespace_noting_line_comment(FlowOwner::Nobody, CommaLine::Own);
 
         // Check for colon (explicit value indicator)
         let owner = if self.peek() == Some(b':') {
@@ -8771,9 +8774,13 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             self.give_flow_foot(Some(key_bp));
             self.take_flow_nested_foot(value_bp, key_bp);
             let had_line_comment = self.node_has_line_comment(value_bp);
-            self.take_flow_deferred(value_bp);
-            if from_before_key && !had_line_comment && self.node_has_line_comment(value_bp) {
-                self.flow_inherited_comment = Some(value_bp);
+            if from_before_key && had_line_comment {
+                self.flow_deferred_comment.clear();
+            } else {
+                self.take_flow_deferred(value_bp);
+                if from_before_key && self.node_has_line_comment(value_bp) {
+                    self.flow_inherited_comment = Some(value_bp);
+                }
             }
             return Ok(FlowOwner::Node(value_bp));
         }
@@ -9525,7 +9532,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             self.write_bp_close();
             self.take_flow_nested_foot(key_bp + 1, key_bp);
 
-            self.skip_flow_whitespace();
+            self.skip_flow_whitespace_noting_line_comment(FlowOwner::Nobody, CommaLine::Own);
 
             // Check for colon - if missing, value is implicitly null
             if self.peek() == Some(b':') {
@@ -9559,10 +9566,13 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     self.parse_flow_value_node()?;
                     self.take_flow_nested_foot(value_bp, key_bp);
                     let had_line_comment = self.node_has_line_comment(value_bp);
-                    self.take_flow_deferred(value_bp);
-                    if from_before_key && !had_line_comment && self.node_has_line_comment(value_bp)
-                    {
-                        self.flow_inherited_comment = Some(value_bp);
+                    if from_before_key && had_line_comment {
+                        self.flow_deferred_comment.clear();
+                    } else {
+                        self.take_flow_deferred(value_bp);
+                        if from_before_key && self.node_has_line_comment(value_bp) {
+                            self.flow_inherited_comment = Some(value_bp);
+                        }
                     }
                     prev_value = FlowOwner::Node(value_bp);
                 } else {

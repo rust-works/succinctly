@@ -14514,6 +14514,10 @@ fn write_node_line_comments<Out: core::fmt::Write, W: AsRef<[u64]>>(
     if let Some(first) = comments.next() {
         write_line_comment(out, Some(first))?;
         write_extra_line_comments(out, indent, comments, true)?;
+    } else {
+        // #8585: a trailing comment on a flow-collection mapping key (`? {q: 1} # cmt`) lives on
+        // the inner container cursor, which `line_comment_raw` exposes.
+        write_line_comment(out, cursor.line_comment_raw())?;
     }
     Ok(())
 }
