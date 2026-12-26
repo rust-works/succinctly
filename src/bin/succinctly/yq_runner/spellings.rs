@@ -474,9 +474,14 @@ pub(super) fn drop_replaced_tagged_text(
     pristine: Option<&OwnedValue>,
     tree: &mut CommentTree,
 ) {
-    if !tree_has_any_mistagged_spelling(tree)
-        || (!has_unfollowed_write(original) && is_bare_exact_array_reshape(original, tree))
-    {
+    if !tree_has_any_mistagged_spelling(tree) {
+        return;
+    }
+    if has_unfollowed_write(original) {
+        drop_tagged_text(tree);
+        return;
+    }
+    if is_bare_exact_array_reshape(original, tree) {
         return;
     }
     // What a write replaced is looked up in the result's tree by the write's own path. That finds
@@ -488,7 +493,6 @@ pub(super) fn drop_replaced_tagged_text(
     let precise = !may_move_items(expr)
         && (item_writes < 2 || !has_update_by_writes(expr))
         && !tree_has_anchor_or_alias(tree)
-        && !has_unfollowed_write(original)
         && !jq::walk::any_subexpr(expr, &mut |e| e.spelled_int_bracket().is_some());
     // A lone write whose path names its nodes only when it runs (`.d[.n] = 5`, `.m[] = .z`), an
     // append, or a `P |= . // rhs` update, optionally beside `sort_keys` or inside a static
