@@ -367,8 +367,8 @@ fn a_comment_dropping_pipe_checks_empty_list_writes_soundly_8180() -> Result<()>
     let nav = r#"select(.b) | .b line_comment = "q" | .c | .d line_comment = error("x")"#;
     let (o, e, c) = run_yq_stdin_with_stderr(nav, "b: 2\n", &["--eval-all"])?;
     assert_eq!((o.as_str(), e.as_str(), c), ("d: null\n", "", 0));
-    let tail = r#"select(.z) | .b line_comment = error("x") | 1"#;
-    let (o, e, c) = run_yq_stdin_with_stderr(tail, "5\n", &[])?;
+    let tail = r#".a.b | .c line_comment = error("x") | 1"#;
+    let (o, e, c) = run_yq_stdin_with_stderr(tail, "a: [1]\n", &[])?;
     assert_eq!((o.as_str(), c, e.contains("Error: x")), ("", 1, false));
     Ok(())
 }
