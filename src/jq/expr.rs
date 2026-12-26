@@ -101,9 +101,17 @@ impl BindStamp {
         Self {
             writes: self.writes,
             link: match &self.link {
-                BoundLink::Alias(_, live) | BoundLink::Followed(live) => {
-                    BoundLink::Followed(live.clone())
+                BoundLink::Alias(b) => BoundLink::Followed(b.1.clone()),
+                BoundLink::Followed(live) => BoundLink::Followed(live.clone()),
+                BoundLink::Subtree(b) if !b.0.is_empty() && b.1.is_some() => {
+                    BoundLink::Subtree(Box::new((Rc::clone(&b.0), b.1.clone(), true)))
                 }
+                BoundLink::Computed(b) => match &b.1 {
+                    Some((sub, Some(origs))) if !sub.is_empty() => {
+                        BoundLink::Subtree(Box::new((Rc::clone(sub), Some(origs.clone()), true)))
+                    }
+                    _ => BoundLink::Unknown,
+                },
                 _ => BoundLink::Unknown,
             },
         }
@@ -118,7 +126,7 @@ pub(crate) type BoundAlias = (Vec<OwnedValue>, Vec<u8>, bool);
 /// where the variable is no alias node itself.
 #[cfg_attr(not(feature = "std"), allow(dead_code))]
 #[derive(Debug, Clone, Default)]
-pub(crate) struct LiveAlias(pub(crate) Rc<RefCell<Option<(u32, OwnedValue)>>>);
+pub(crate) struct LiveAlias(pub(crate) Rc<RefCell<Option<OwnedValue>>>);
 
 /// Two links to one anchor are the same link, whatever has been written since.
 impl PartialEq for LiveAlias {
@@ -126,6 +134,22 @@ impl PartialEq for LiveAlias {
         true
     }
 }
+
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
+pub(crate) type OrigEntry = (Vec<u8>, Option<OwnedValue>);
+
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LiveOrigs(pub(crate) Rc<RefCell<Vec<OrigEntry>>>);
+
+impl PartialEq for LiveOrigs {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
+pub(crate) type SubtreeLink = (Rc<[BoundAlias]>, Option<LiveOrigs>);
 
 /// A bound node's alias link as the alias table saw it at the binding (#9051, #9445).
 #[derive(Debug, Clone, PartialEq)]
@@ -137,21 +161,22 @@ pub(crate) enum BoundLink {
     /// An alias of the anchor first read at this position (`alias_identity::position_key` of
     /// its pristine definition, which no rebase moves), and what that anchor holds now.
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
-    Alias(Vec<u8>, LiveAlias),
+    Alias(Box<(Vec<u8>, LiveAlias)>),
     /// An alias node's live anchor cell kept across scope rebasing or detachment, with the
     /// outer table's position key dropped so an inner scope's table cannot match it (#9201).
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
     Followed(LiveAlias),
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
     /// No alias itself, with these aliases and merged members inside it. With none, it is an
-    /// anchor bound before the filter's first write (#9135).
-    Subtree(Rc<[BoundAlias]>),
+    /// anchor bound before the filter's first write (#9135). The flag marks a followed subtree
+    /// kept across scope rebasing or detachment (#9201).
+    Subtree(Box<(Rc<[BoundAlias]>, Option<LiveOrigs>, bool)>),
     /// None: the variable is a value computed from the node there (`$v | length`, `$v[0:1]`,
     /// `($v | [.])`), so no write to that node reaches it and a write of the variable alone
     /// replaces an alias as a literal does, re-registering any internal aliases kept second. An
     /// expression over it is still read by the node's own link, kept first (#9657).
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
-    Computed(Box<Self>, Option<Rc<[BoundAlias]>>),
+    Computed(Box<(Self, Option<SubtreeLink>)>),
 }
 
 /// A bound variable's slot in the document for yq `del($v)` (#8454).
@@ -182,10 +207,22 @@ impl YqBindSlot {
         }
     }
 
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
+    pub(crate) fn stamp_mut(&mut self) -> Option<&mut BindStamp> {
+        match self {
+            Self::Live(_, s) | Self::Detached(Some(s)) | Self::Built(Some(s)) => Some(s),
+            _ => None,
+        }
+    }
+
     /// Whether the bound node was an alias.
+    #[inline(never)]
     pub(crate) fn is_alias(&self) -> bool {
-        self.stamp().is_some_and(|stamp| {
-            matches!(stamp.link, BoundLink::Alias(..) | BoundLink::Followed(_))
+        self.stamp().is_some_and(|stamp| match &stamp.link {
+            BoundLink::Alias(_) | BoundLink::Followed(_) => true,
+            BoundLink::Subtree(b) => b.1.is_some(),
+            BoundLink::Computed(b) => b.1.as_ref().is_some_and(|s| s.1.is_some()),
+            BoundLink::Unknown => false,
         })
     }
 
@@ -194,9 +231,11 @@ impl YqBindSlot {
     pub(crate) fn needs_rebase(&self) -> bool {
         match self {
             Self::Live(..) => true,
-            Self::Detached(Some(s)) | Self::Built(Some(s)) => {
-                !matches!(s.link, BoundLink::Followed(_))
-            }
+            Self::Detached(Some(s)) | Self::Built(Some(s)) => match &s.link {
+                BoundLink::Followed(_) => false,
+                BoundLink::Subtree(b) => !b.2,
+                _ => true,
+            },
             _ => false,
         }
     }
@@ -217,8 +256,17 @@ impl YqBindSlot {
         if let Self::Live(_, stamp) | Self::Detached(Some(stamp)) | Self::Built(Some(stamp)) =
             &mut self
         {
-            if let BoundLink::Alias(_, live) | BoundLink::Followed(live) = &mut stamp.link {
-                *live = LiveAlias::default();
+            match &mut stamp.link {
+                BoundLink::Alias(b) => b.1 = LiveAlias::default(),
+                BoundLink::Followed(live) => *live = LiveAlias::default(),
+                BoundLink::Subtree(b) if b.2 => stamp.link = BoundLink::Unknown,
+                BoundLink::Subtree(b) => b.1 = None,
+                BoundLink::Computed(b) => {
+                    if let Some((_, origs)) = &mut b.1 {
+                        *origs = None;
+                    }
+                }
+                BoundLink::Unknown => {}
             }
         }
         self
