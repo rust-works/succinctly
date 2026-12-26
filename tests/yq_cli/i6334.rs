@@ -767,18 +767,15 @@ fn test_flow_comment_after_a_single_pair_or_an_empty_value_6334() -> Result<()> 
 /// closes one fails here and should replace the row with yq's output.
 #[test]
 fn test_flow_comments_that_still_differ_from_yq_6334() -> Result<()> {
-    for (doc, expected, yq_prints) in [
-        // yq writes an empty line before the first comment of a collection after a sibling mapping with a foot.
-        (
-            "v: [{k: 1\n  # c\n  }, [1,\n  # d\n  2]]\n",
-            "v: [{k: 1,\n    # c\n}, [1,\n    # d\n    2]]\n",
-            "v: [{k: 1,\n    # c\n}, [1,\n\n    # d\n    2]]\n",
-        ),
-    ] {
-        let (stdout, code) = run_yq_stdin(".", doc, &[])?;
-        assert_eq!((stdout.as_str(), code), (expected, 0), "{doc:?}");
-        assert_ne!(stdout, yq_prints, "{doc:?} now matches yq");
-    }
+    // yq writes an empty line before the first comment of a collection after a sibling mapping with a foot.
+    let (doc, expected, yq_prints) = (
+        "v: [{k: 1\n  # c\n  }, [1,\n  # d\n  2]]\n",
+        "v: [{k: 1,\n    # c\n}, [1,\n    # d\n    2]]\n",
+        "v: [{k: 1,\n    # c\n}, [1,\n\n    # d\n    2]]\n",
+    );
+    let (stdout, code) = run_yq_stdin(".", doc, &[])?;
+    assert_eq!((stdout.as_str(), code), (expected, 0), "{doc:?}");
+    assert_ne!(stdout, yq_prints, "{doc:?} now matches yq");
     Ok(())
 }
 
