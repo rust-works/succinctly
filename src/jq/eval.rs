@@ -26966,7 +26966,7 @@ fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         S::TAG == EvalTag::Yq && (loaded_capture.is_active() || alias_identity::active());
     #[cfg(feature = "std")]
     let yq_write_first =
-        S::TAG == EvalTag::Yq && alias_operand::stage_may_refuse_after_write(first);
+        S::TAG == EvalTag::Yq && alias_operand::stage_may_refuse_after_write(first, rest);
     let upstream = {
         let mut item_idx = 0usize;
         let mut driver = |item: Item<'a, W>| -> Demand {
@@ -68077,8 +68077,7 @@ fn eval_update_default_step<S: EvalSemantics>(
     if let Some(prev) = pre.as_mut().filter(|_| {
         S::TAG == EvalTag::Yq
             && !wrote_paths.is_empty()
-            && (alias_operand::may_read_alias(filter_expr)
-                || any_subexpr(filter_expr, &mut |e| matches!(e, Expr::Arithmetic { .. })))
+            && alias_operand::may_read_alias(filter_expr)
     }) {
         flush_alias_update_range(
             prev,

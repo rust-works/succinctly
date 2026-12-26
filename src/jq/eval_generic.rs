@@ -16241,18 +16241,23 @@ fn direct_pipe_writes(stages: &[Expr]) -> bool {
     }
     fn check(stages: &[Expr], seen: &mut bool) -> bool {
         for stage in stages {
-            match unwrap_paren(stage) {
-                Expr::Pipe(inner) if !check(inner, seen) => return false,
-                Expr::Pipe(_) => {}
-                Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. }
-                    if !*seen && !has_write(path) && !has_write(value) => {}
-                Expr::Update { path, filter }
-                    if !*seen && !has_write(path) && direct_pipe_writes(ps(filter)) => {}
-                Expr::As { expr, body, .. }
-                    if !*seen && !has_write(expr) && check(ps(body), seen) => {}
-                s if has_write(s) => return false,
-                s if !is_navigation(s) => *seen = true,
-                _ => {}
+            let ok = match unwrap_paren(stage) {
+                Expr::Pipe(inner) => check(inner, seen),
+                Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. } => {
+                    !*seen && !has_write(path) && !has_write(value)
+                }
+                Expr::Update { path, filter } => {
+                    !*seen && !has_write(path) && direct_pipe_writes(ps(filter))
+                }
+                Expr::As { expr, body, .. } => !*seen && !has_write(expr) && check(ps(body), seen),
+                s if has_write(s) => false,
+                s => {
+                    *seen |= !is_navigation(s);
+                    true
+                }
+            };
+            if !ok {
+                return false;
             }
         }
         true
@@ -32481,7 +32486,7 @@ fn eval_arithmetic_each_generic<S: EvalSemantics, V: DocumentValue>(
         left,
         right,
         optional,
-        arithmetic_fanout_rules::<S>(op, left, cursor.is_some()),
+        arithmetic_fanout_rules::<S>(op, left, cursor.map(|c| c.document_has_aliases())),
         |outer_val, inner_val, outer_is_left| {
             #[cfg(feature = "std")]
             if S::TAG == EvalTag::Yq {
@@ -38612,8 +38617,8 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
     let need_alias_step = S::TAG == EvalTag::Yq
         && (loaded_capture.is_active() || crate::jq::eval::alias_identity::active());
     #[cfg(feature = "std")]
-    let yq_write_first =
-        S::TAG == EvalTag::Yq && crate::jq::eval::alias_stage_may_refuse_after_write(first);
+    let yq_write_first = S::TAG == EvalTag::Yq
+        && crate::jq::eval::alias_stage_may_refuse_after_write(first, rest.stages());
     let upstream = {
         let mut driver = forward_budget(outer_budget, |item: GenericItem<V>| -> Demand {
             #[cfg(feature = "std")]
@@ -47392,15 +47397,16 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
 fn arithmetic_fanout_rules<S: EvalSemantics>(
     op: ArithOp,
     left: &Expr,
-    has_cursor: bool,
+    cursor_aliases: Option<bool>,
 ) -> BinaryFanoutRules {
     let mut rules = binary_fanout_rules::<S>(EmptyOperandOp::Arith(op));
     if S::TAG == EvalTag::Yq {
         rules.keeps_left_node = crate::jq::presentation_src::is_open();
         rules.null_left_keeps_node = !op.yq_null_left_copies_right();
-        rules.alias_after_any = matches!(op, ArithOp::Add | ArithOp::Sub)
+        rules.alias_after_any = cursor_aliases != Some(false)
+            && matches!(op, ArithOp::Add | ArithOp::Sub)
             && yq_alias_operands() == AliasOperands::AfterAny
-            && !expr_may_be_alias(left, true, has_cursor);
+            && !expr_may_be_alias(left, true, cursor_aliases.is_some());
     }
     rules
 }
