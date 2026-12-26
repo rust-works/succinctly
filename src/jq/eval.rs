@@ -5349,13 +5349,14 @@ pub mod alias_identity {
         detach_replaced_core(pre, post, &static_keys, &iter_targets, rehome, at_anchor);
     }
 
-    /// Whether the active table holds any anchor, external group, or merge left to detach (#9012).
+    /// Whether the active table holds any anchor, external group, merge, or solo anchor left to detach (#9012, #9201).
     fn has_detachable_entries() -> bool {
         with_table(|table| {
             !table.groups.is_empty()
                 || !table.external_groups.is_empty()
                 || !table.merged.is_empty()
                 || !table.merged_mappings.is_empty()
+                || !table.solo_anchors.is_empty()
         }) == Some(true)
     }
 
