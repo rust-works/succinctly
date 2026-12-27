@@ -39825,7 +39825,7 @@ fn merge_object_fields(
 ) -> ObjectMap {
     let names_nodes = |map: &ObjectMap| {
         map.source()
-            .is_some_and(|src| src.elems.is_some() || src.entry_meta.is_some())
+            .is_some_and(|src| src.elems.is_some() || src.entry_meta.is_some() || src.flow)
     };
     let sourced = names_nodes(&left) || names_nodes(&right);
     if sourced && flags == MergeFlags::default() {
@@ -39842,7 +39842,7 @@ fn merge_object_fields(
 #[cold]
 #[inline(never)]
 fn merge_sourced_fields(left: ObjectMap, right: ObjectMap, depth: usize) -> ObjectMap {
-    if right.is_empty() {
+    if right.is_empty() && !right.source().is_some_and(|src| src.flow) {
         return left;
     }
     let reorders = left

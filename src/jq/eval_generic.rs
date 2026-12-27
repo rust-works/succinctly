@@ -9372,12 +9372,15 @@ pub(crate) fn added_entry_sources(
             }
         }
     }
+    let a_flow = a.source().is_some_and(|src| src.flow);
+    let b_flow = b.source().is_some_and(|src| src.flow);
+    let flow = !a.is_empty() && (a_flow || (multiplied && b_flow));
     let has_refs = refs.iter().any(Option::is_some);
     let has_keys = meta.iter().any(|entry| entry.key.is_some());
-    if !has_refs && !has_keys {
+    if !has_refs && !has_keys && !flow {
         return None;
     }
-    let mut node_src = NodeSource::origin(0, 0);
+    let mut node_src = NodeSource::origin(0, 0).with_flow(flow);
     if has_refs {
         node_src = node_src.with_elems(refs.into());
     }
@@ -48240,7 +48243,6 @@ fn attach_mapping_cursor_sources<V: DocumentValue>(
     depth: usize,
 ) {
     if depth >= super::value::MAX_VALUE_TREE_DEPTH
-        || map.is_empty()
         || map.len() > 1024
         || map.has_shadows()
         || map.has_copied_merge()
@@ -48275,9 +48277,10 @@ fn attach_mapping_cursor_sources<V: DocumentValue>(
         entry_meta.push(EntrySource::new(key_src, false));
         fields = rest;
     }
+    let is_flow = cursor.style() == "flow";
     let has_vals = val_refs.iter().any(Option::is_some);
     let has_keys = entry_meta.iter().any(|entry| entry.key.is_some());
-    if val_refs.len() != len || (!has_vals && !has_keys) {
+    if val_refs.len() != len || (!has_vals && !has_keys && !is_flow) {
         return;
     }
     for (at, child) in nested {
@@ -48287,9 +48290,16 @@ fn attach_mapping_cursor_sources<V: DocumentValue>(
             attach_mapping_cursor_sources::<V>(m, &child, f, true, depth + 1);
         }
     }
-    let mut src = NodeSource::origin(0, 0).with_entry_meta(entry_meta.into());
+    let mut src = NodeSource::origin(0, 0).with_flow(is_flow);
+    if has_vals || has_keys {
+        src = src.with_entry_meta(entry_meta.into());
+    }
     if has_vals {
         src = src.with_elems(val_refs.into());
+    }
+    if is_flow {
+        crate::jq::presentation_src::mark_flow();
+        crate::jq::presentation_src::mark_stamped();
     }
     map.set_source(Rc::new(src));
 }
