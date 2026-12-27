@@ -417,6 +417,20 @@ fn eval_all_per_document_gate_admits_only_navigation_and_literal_writes_4380() {
         "select(fi == 1) | .a = 5",
         "select(fi != 0) | select(di == 0) | del(.a)",
         "select(1 < fi)",
+        // #4380: explode, entries reshapes, and pure non-indexed `|=` updates.
+        "explode(.)",
+        "explode(.a)",
+        "explode(.a.b)",
+        "to_entries",
+        ".a | to_entries",
+        "to_entries | from_entries",
+        ".a | to_entries | from_entries",
+        "with_entries(.)",
+        "with_entries(.key = \"k_\" + .key)",
+        "with_entries(select(.key == \"a\"))",
+        ".a |= . + 1",
+        ".a |= .b",
+        ".l |= . + [9]",
     ] {
         assert!(eval_all_matches_per_document(&parse(f)), "{f}");
     }
@@ -425,11 +439,19 @@ fn eval_all_per_document_gate_admits_only_navigation_and_literal_writes_4380() {
         ".a, .b",
         "(.a, .b)",
         ".a = .b",
-        ".a |= . + 1",
-        ".a |= .b",
+        ".[0] |= . + 1",
+        ".a |= debug",
+        ".a |= eval(.e)",
+        ".a |= (1, 2)",
         ".n += .m",
         ".a //= .b",
         "keys",
+        "keys | to_entries",
+        "with_entries(debug)",
+        "explode(.a, .b)",
+        "select(fi == 0) | explode(.)",
+        "select(fi == 0) | to_entries",
+        "select(fi == 0) | .a |= . + 1",
         "length",
         ".a | length",
         "select(.a == 1)",
@@ -455,6 +477,38 @@ fn eval_all_per_document_gate_admits_only_navigation_and_literal_writes_4380() {
         ".a | select(fi == 0)",
     ] {
         assert!(!eval_all_matches_per_document(&parse(f)), "{f}");
+    }
+}
+
+/// #4380: pure copy/update writes admitted for single-document `--eval-all`.
+#[test]
+fn eval_all_single_doc_write_gate_4380() {
+    let parse = |f: &str| {
+        succinctly::jq::parse_program_with_mode_and_extensions(
+            f,
+            succinctly::jq::ParserMode::Yq,
+            true,
+        )
+        .expect("parses")
+        .expr
+    };
+    #[rustfmt::skip]
+    let ok = [
+        ".a = .l", ".b = .a", ".a = .l[0]", ".b.c = .a", ".c = .a | .d = .l",
+        ".a = .l | del(.b)", "explode(.) | .a = .l", ".a = .l | .a",
+        ".a += .b", ".a //= .b", ".[0] |= . + 1",
+    ];
+    #[rustfmt::skip]
+    let no = [
+        ".a", "explode(.)", "(.a, .b) = .l", ".a = (7, .a)", ".a = (.l | debug)",
+        ".a = $ENV", ".a = eval(.e)", ".a = .l | del(.a, .b)", ".a = .l | del(.)",
+        ".a = .l | explode(.a, .b)", ".a = .l | keys", ".a = (.l | .b style = \"flow\")",
+    ];
+    for f in ok {
+        assert!(eval_all_single_doc_write_per_document(&parse(f)), "{f}");
+    }
+    for f in no {
+        assert!(!eval_all_single_doc_write_per_document(&parse(f)), "{f}");
     }
 }
 

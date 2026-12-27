@@ -393,14 +393,15 @@ fn body_yields_only_nodes(body: &Expr) -> bool {
 /// document of every file at once; the plain mode evaluates the same filter
 /// with the context set to one file's documents. Measured against yq v4.53.3,
 /// `[.]` collects `ea`'s whole list but only a document in plain mode, `,` runs
-/// its left operand over every document before its right, and `keys`,
-/// `|= . + 1` and `.a = .b` all see the list. Navigation, and a write whose right
-/// side is a literal, touches each document independently -- and the plain route
-/// is the one that keeps comments, anchors and flow/quote style, which the
-/// owned-value route `--eval-all` takes carries none of.
+/// its left operand over every document before its right, and `keys` and
+/// `.a = .b` see the whole list. Navigation, literal writes, `explode(<nav>)`,
+/// `to_entries` / `with_entries` reshapes, and pure non-indexed `|=` updates
+/// touch each document independently -- and the plain route is the one that
+/// keeps comments, anchors and flow/quote style, which the owned-value route
+/// `--eval-all` takes carries none of.
 ///
 /// The set is a deliberate whitelist: anything not named here (a builtin, a
-/// variable, `,`, a collector, an operator, a right side that reads the
+/// variable, `,`, a collector, an operator, a `=` right side that reads the
 /// document) stays on the `--eval-all` route, where a wrong answer is the
 /// presentation loss this issue already records and not a changed value.
 ///
@@ -425,11 +426,15 @@ pub fn eval_all_matches_per_document(expr: &Expr) -> bool {
         }
         if rest > 0 {
             return match &stages[rest..] {
-                [only] => eval_all_matches_per_document(only),
+                [only] => eval_all_stage_matches_per_document(only, true),
                 tail => tail.iter().all(navigates_only),
             };
         }
     }
+    eval_all_stage_matches_per_document(expr, false)
+}
+
+fn eval_all_stage_matches_per_document(expr: &Expr, after_origin: bool) -> bool {
     match expr {
         // #8105: not a `del()` that yq's delete walk answers over the whole list (`.`, `..`): it
         // stops at the last document root and keeps the documents before it, which no document
@@ -441,13 +446,127 @@ pub fn eval_all_matches_per_document(expr: &Expr) -> bool {
             navigates_only(path) && matches!(**value, Expr::Literal(_))
         }
         Expr::Update { path, filter } => {
-            navigates_only(path) && matches!(**filter, Expr::Literal(_))
+            navigates_only(path)
+                && (matches!(**filter, Expr::Literal(_))
+                    || (!after_origin && !has_index_step(path) && is_pure_per_doc_subexpr(filter)))
         }
         Expr::CompoundAssign { path, value, .. } => {
             navigates_only(path) && matches!(**value, Expr::Literal(_))
         }
+        // #4380: `explode(.)`, `explode(.a)`, ... clear anchors/aliases/merges on each document
+        // independently; kept off after an origin `select` because `meta_resolve` rejects `fi`/`di`
+        // before any metadata assignment.
+        Expr::MetaAssign {
+            target,
+            slot: MetaSlot::Explode,
+            ..
+        } if !after_origin => navigates_only(target),
+        read if !after_origin && is_per_document_entries_expr(read) => true,
         read => navigates_only(read),
     }
+}
+
+/// Whether `expr` is a pure write (or pipe of writes, `del`, `explode`, and navigation) whose
+/// single-document `--eval-all` answer matches per-document evaluation (#4380), such as
+/// `.a = .l`, `.b = .a`, `.a = .l[0]`, or `.c = .a | .d = .l`. Multi-document inputs stay on the
+/// list route because `=` reads its right side across the whole document list in `yq ea`.
+pub fn eval_all_single_doc_write_per_document(expr: &Expr) -> bool {
+    let mut stages = Vec::new();
+    flatten_pipe(expr, &mut stages);
+    let mut has_write = false;
+    for stage in stages {
+        match stage {
+            Expr::Assign { path, value: rhs }
+            | Expr::AlternativeAssign { path, value: rhs }
+            | Expr::CompoundAssign {
+                path, value: rhs, ..
+            }
+            | Expr::Update { path, filter: rhs } => {
+                if !navigates_only(path) || !is_pure_per_doc_subexpr(rhs) {
+                    return false;
+                }
+                has_write = true;
+            }
+            Expr::Builtin(Builtin::Del(path)) => {
+                if !navigates_only(path) || succinctly::jq::yq_del_walks_together(path) {
+                    return false;
+                }
+            }
+            Expr::MetaAssign {
+                target,
+                slot: MetaSlot::Explode,
+                ..
+            } => {
+                if !navigates_only(target) {
+                    return false;
+                }
+            }
+            other if navigates_only(other) => {}
+            _ => return false,
+        }
+    }
+    has_write
+}
+
+/// Whether `path` contains an index step (`[0]`, `[0x1]`, or a bracket expression): `yq ea`
+/// repeats index steps across documents, so non-idempotent `|=` updates over an indexed target
+/// stay off the multi-doc per-document gate (#4380).
+fn has_index_step(path: &Expr) -> bool {
+    succinctly::jq::walk::any_subexpr(path, &mut |e| {
+        matches!(e, Expr::Index { .. } | Expr::IndexExpr { .. })
+    })
+}
+
+/// Whether `expr` is a per-document `to_entries` / `with_entries` reshape that `yq ea` answers
+/// the same as per-document evaluation (#4380): `to_entries`, `<nav> | to_entries`,
+/// `to_entries | from_entries`, `<nav> | to_entries | from_entries`, or `with_entries(f)` for a
+/// pure, metadata-write-free `f`.
+fn is_per_document_entries_expr(expr: &Expr) -> bool {
+    let mut stages = Vec::new();
+    flatten_pipe(expr, &mut stages);
+    match stages.as_slice() {
+        [Expr::Builtin(Builtin::WithEntries(f))] => is_pure_per_doc_subexpr(f),
+        [prefix @ .., Expr::Builtin(Builtin::ToEntries)]
+        | [prefix @ .., Expr::Builtin(Builtin::ToEntries), Expr::Builtin(Builtin::FromEntries)] => {
+            prefix.iter().copied().all(navigates_only)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `expr` has no comma, metadata write, user-defined call, `$ENV`, `eval(...)`, or
+/// side-effect / external builtin that would act twice across the `--eval-all` dry run or differ
+/// from per-document evaluation (#4380).
+fn is_pure_per_doc_subexpr(expr: &Expr) -> bool {
+    !succinctly::jq::walk::any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            Expr::Comma(_)
+                | Expr::Env
+                | Expr::MetaAssign { .. }
+                | Expr::FuncCall { .. }
+                | Expr::Builtin(
+                    Builtin::Debug
+                        | Builtin::DebugMsg(_)
+                        | Builtin::Stderr
+                        | Builtin::System(..)
+                        | Builtin::EvalExpr(..)
+                        | Builtin::Halt
+                        | Builtin::HaltError
+                        | Builtin::HaltErrorCode(_)
+                        | Builtin::Input
+                        | Builtin::Inputs
+                        | Builtin::Load(..)
+                        | Builtin::Env
+                        | Builtin::EnvVar(_)
+                        | Builtin::EnvObject(_)
+                        | Builtin::StrEnv(_)
+                        | Builtin::Envsubst(_)
+                        | Builtin::Now
+                        | Builtin::Shuffle
+                )
+        )
+    })
 }
 
 /// Whether `expr` is a key rename — `(PATH | key) = RHS`, `(PATH | key) |= RHS`, or a pipe

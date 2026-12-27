@@ -86,18 +86,22 @@ pub(super) fn gather_and_evaluate(
     // `del`) answers each document on its own too, where the list is not empty and no source holds
     // an aliased/anchored key or a merge key (checked once read, below).
     let key_rename = eval_all_key_rename_per_document(filter_expr);
+    // #4380: a pure write whose right side reads the document (`.a = .l`, `.b = .a`, `.c = .a |
+    // .d = .l`) matches per-document evaluation only when the whole run holds one YAML document.
+    let single_doc_write = eval_all_single_doc_write_per_document(filter_expr);
     // #8054: or a `del()` of its own that selects by node metadata, which the owned value
     // answers with defaults and the per-document route resolves on each document's cursor.
     let by_shape = resolve_run_input_format(args.input_format, input_files) == InputFormat::Yaml
-        && (per_document_by_shape || key_rename || is_lone_write(filter_expr));
+        && (per_document_by_shape || key_rename || single_doc_write || is_lone_write(filter_expr));
     // `-i` writes the one evaluation's results to the first file (#7042). With one file that is the
     // file the per-document route writes back, so a filter of a per-document shape takes the
-    // rewrite too (#8748, #8132); with several files, or another filter, it never does. Every run
-    // without `-i` is read here, whatever its filter, because a list that holds one null document
-    // takes the plain route too (#5721, below); a run that does not hands its sources and its
-    // results on to [`finish`], which evaluates them the same way.
-    let one_file_rewrite =
-        input_files.len() == 1 && by_shape && (per_document_by_shape || key_rename);
+    // rewrite too (#8748, #8132, #4380); with several files, or another filter, it never does.
+    // Every run without `-i` is read here, whatever its filter, because a list that holds one null
+    // document takes the plain route too (#5721, below); a run that does not hands its sources and
+    // its results on to [`finish`], which evaluates them the same way.
+    let one_file_rewrite = input_files.len() == 1
+        && by_shape
+        && (per_document_by_shape || key_rename || single_doc_write);
     let mut run = EvalAllRun {
         reports_before: sink.report_count(),
         ..EvalAllRun::default()
@@ -137,6 +141,10 @@ pub(super) fn gather_and_evaluate(
                 && jq::walk::any_subexpr(expr, &mut |e| matches!(e, Expr::IndexExpr { .. }));
             let per_document_by_list = by_shape
                 && (per_document_by_shape
+                    || (single_doc_write
+                        && all_docs.len() == 1
+                        && args.document.is_none()
+                        && eval_all_presents(args, input_files))
                     || (key_rename
                         && !all_docs.is_empty()
                         && aliases_safe_for_key_rename(&gathered.0))
