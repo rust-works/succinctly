@@ -16617,6 +16617,7 @@ fn alias_operands(program: &Expr) -> AliasOperands {
     };
     let mut writes = 0;
     let mut reads = AliasOperands::AfterAny;
+    let mut write_var_ok = true;
     let mut slices = false;
     let mut inspect = |e: &Expr| match e {
         Expr::Assign { .. } | Expr::CompoundAssign { .. } | Expr::Update { .. } => {
@@ -16626,6 +16627,15 @@ fn alias_operands(program: &Expr) -> AliasOperands {
         Expr::As { expr, .. } => {
             if expr_may_be_alias(expr, true, true) {
                 reads = AliasOperands::AfterNode;
+                write_var_ok &= match unwrap_paren(expr) {
+                    Expr::Var(_) => true,
+                    Expr::Pipe(s) => {
+                        s.first()
+                            .is_some_and(|f| matches!(unwrap_paren(f), Expr::Var(_)))
+                            && s[1..].iter().all(is_navigation)
+                    }
+                    _ => false,
+                };
             }
             false
         }
@@ -16653,10 +16663,8 @@ fn alias_operands(program: &Expr) -> AliasOperands {
     let in_doubt = core.iter().any(|stage| any_subexpr(stage, &mut inspect));
     match writes {
         0 if !in_doubt && !slices => reads,
-        1.. if !in_doubt && reads == AliasOperands::AfterAny && direct_pipe_writes(core) => {
-            AliasOperands::InWrites
-        }
-        1 if !in_doubt && reads == AliasOperands::AfterAny => AliasOperands::InTheWrite,
+        1.. if !in_doubt && write_var_ok && direct_pipe_writes(core) => AliasOperands::InWrites,
+        1 if !in_doubt && write_var_ok => AliasOperands::InTheWrite,
         _ => AliasOperands::Read,
     }
 }
@@ -16682,20 +16690,26 @@ fn direct_pipe_writes(stages: &[Expr]) -> bool {
     fn reorders(e: &Expr) -> bool {
         any_subexpr(e, &mut crate::jq::eval::is_reordering_alias_builtin)
     }
-    fn check(stages: &[Expr], seen: &mut bool) -> bool {
+    fn check(stages: &[Expr], seen: &mut bool, reordered: &mut bool) -> bool {
         for stage in stages {
+            if *reordered {
+                return false;
+            }
             let ok = match unwrap_paren(stage) {
-                Expr::Pipe(inner) => check(inner, seen),
+                Expr::Pipe(inner) => check(inner, seen, reordered),
                 Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. } => {
-                    !*seen && !has_write(path) && !has_write(value) && !reorders(value)
+                    *reordered |= reorders(value);
+                    !*seen && !has_write(path) && !has_write(value)
                 }
                 Expr::Update { path, filter } => {
-                    !*seen
-                        && !has_write(path)
-                        && !reorders(filter)
-                        && direct_pipe_writes(ps(filter))
+                    let mut ir = false;
+                    let ok = !*seen && !has_write(path) && check(ps(filter), &mut false, &mut ir);
+                    *reordered |= ir || reorders(filter);
+                    ok
                 }
-                Expr::As { expr, body, .. } => !*seen && !has_write(expr) && check(ps(body), seen),
+                Expr::As { expr, body, .. } => {
+                    !*seen && !has_write(expr) && check(ps(body), seen, reordered)
+                }
                 s if has_write(s) => false,
                 s => {
                     *seen |= !is_navigation(s);
@@ -16708,7 +16722,7 @@ fn direct_pipe_writes(stages: &[Expr]) -> bool {
         }
         true
     }
-    check(stages, &mut false)
+    check(stages, &mut false, &mut false)
 }
 
 /// Whether `expr` can yield a yq alias (`owned = false`), or a cursorless `Owned` one (`true`).
@@ -36101,18 +36115,7 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
                     if !reads_var.reads {
                         let _body_scope = node_origin::restore_as_scope::<S>(&previous);
                         let _suspend_reemit = yq_empty_reemit::suspend();
-                        let rw = (S::TAG == EvalTag::Yq
-                            && cursor.is_none()
-                            && yq_alias_operands() == AliasOperands::InWrites)
-                            .then(|| post_write_alias_read::<V>(body, &value))
-                            .flatten();
-                        eval_each_generic::<S, V>(
-                            rw.as_deref().unwrap_or(body),
-                            value.clone(),
-                            optional,
-                            cursor,
-                            sink,
-                        )
+                        eval_each_generic::<S, V>(body, value.clone(), optional, cursor, sink)
                     } else if super::eval::as_bind_can_use_lexical_env::<S>(
                         true,
                         origin.as_ref(),
@@ -36176,12 +36179,11 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
                         if S::TAG == EvalTag::Yq {
                             if let Some(c) = cursor.as_ref() {
                                 materialize_yq_update_origins(&mut substituted_body, c);
-                            } else if yq_alias_operands() == AliasOperands::InWrites {
-                                if let Some(rw) =
-                                    post_write_alias_read::<V>(&substituted_body, &value)
-                                {
-                                    substituted_body = *rw;
-                                }
+                            } else {
+                                rewrite_post_write_alias_in_place::<V>(
+                                    &mut substituted_body,
+                                    &value,
+                                );
                             }
                         }
                         // Restore read-only scope, outer origin, and rootness AFTER
@@ -36680,10 +36682,12 @@ fn each_as_empty_source_generic<S: EvalSemantics, V: DocumentValue>(
                 eval_each_generic::<S, V>(&resolved, value, optional, cursor, sink)
             }
             None => {
-                let rw = (S::TAG == EvalTag::Yq
-                    && cursor.is_none()
-                    && yq_alias_operands() == AliasOperands::InWrites)
-                    .then(|| post_write_alias_read::<V>(body, &value))
+                let rw = (S::TAG == EvalTag::Yq && cursor.is_none())
+                    .then(|| {
+                        super::eval::alias_rewrite_expr_after_write(body, &mut || {
+                            to_owned::<YqSemantics, V>(&value).ok()
+                        })
+                    })
                     .flatten();
                 eval_each_generic::<S, V>(
                     rw.as_deref().unwrap_or(body),
@@ -36924,13 +36928,12 @@ fn yq_each_as_computed<S: EvalSemantics, V: DocumentValue>(
 
 #[cold]
 #[inline(never)]
-fn post_write_alias_read<V: DocumentValue>(expr: &Expr, value: &V) -> Option<Box<Expr>> {
-    (super::eval::alias_identity::active() && super::eval::alias_may_read(expr))
-        .then(|| {
-            let doc = to_owned::<YqSemantics, V>(value).ok()?;
-            super::eval::alias_read_expr_after_write(expr, &doc).map(Box::new)
-        })
-        .flatten()
+fn rewrite_post_write_alias_in_place<V: DocumentValue>(expr: &mut Expr, value: &V) {
+    if let Some(rw) = super::eval::alias_rewrite_expr_after_write(expr, &mut || {
+        to_owned::<YqSemantics, V>(value).ok()
+    }) {
+        *expr = *rw;
+    }
 }
 
 #[inline(never)]
@@ -36951,20 +36954,14 @@ fn each_as_mode_ext<S: EvalSemantics, V: DocumentValue>(
             let v = value.clone();
             return Some(eval_each_generic::<S, V>(&r, v, optional, cursor, sink));
         }
-        if cursor.is_none() && !has_outer && yq_alias_operands() == AliasOperands::InWrites {
-            if let Some(rw) = post_write_alias_read::<V>(expr, value) {
-                let next = Expr::As {
-                    expr: rw,
-                    var: var.into(),
-                    body: Box::new(body.clone()),
-                };
-                return Some(eval_each_generic::<S, V>(
-                    &next,
-                    value.clone(),
-                    optional,
-                    None,
-                    sink,
-                ));
+        if cursor.is_none() && !has_outer {
+            if let Some(next) =
+                super::eval::alias_rewrite_as_after_write(expr, var, body, &mut || {
+                    to_owned::<YqSemantics, V>(value).ok()
+                })
+            {
+                let v = value.clone();
+                return Some(eval_each_generic::<S, V>(&next, v, optional, None, sink));
             }
         }
         let root = cursor?;

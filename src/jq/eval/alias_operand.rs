@@ -33,7 +33,7 @@ pub use write::stage_may_read_after_write;
 pub use write::stage_may_refuse_after_write;
 pub(crate) use write::{
     is_alias_read_expr, is_reordering_alias_builtin, may_read_alias, read_as_yq_after_write,
-    read_as_yq_expr_after_write,
+    rewrite_as_after_write, rewrite_expr_after_write,
 };
 #[cfg(feature = "std")]
 pub(super) use write::{is_built_alias_read, refuse_at, refused, refused_after_write};
@@ -43,6 +43,7 @@ pub(super) use write::{may_check_alias, read_as_yq, read_as_yq_at_target};
 mod write {
     use super::super::{Expr as E, OwnedValue as V};
     type Opt = Option<alloc::boxed::Box<E>>;
+    type Doc<'a> = &'a mut dyn FnMut() -> Option<V>;
     pub(in super::super) const fn read_as_yq(_: bool, _: Option<&V>, _: &E) -> Opt {
         None
     }
@@ -52,7 +53,10 @@ mod write {
     pub(crate) const fn read_as_yq_after_write(_: &[E], _: &V) -> Option<E> {
         None
     }
-    pub(crate) const fn read_as_yq_expr_after_write(_: &E, _: &V) -> Option<E> {
+    pub(crate) fn rewrite_expr_after_write(_: &E, _: Doc<'_>) -> Opt {
+        None
+    }
+    pub(crate) fn rewrite_as_after_write(_: &E, _: &str, _: &E, _: Doc<'_>) -> Opt {
         None
     }
     pub const fn stage_may_read_after_write(_: &E, _: &[E]) -> bool {
@@ -274,19 +278,16 @@ mod write {
     ) -> bool {
         let mut hit = false;
         walk_nodes_in(root, &mut Vec::new(), steps, None, &mut |at, _| {
-            if let Some((p, orig, _)) = aliases
+            hit = aliases
                 .iter()
                 .filter(|(p, _, m)| !*m && p.len() < at.len() && path_matches(p, at))
                 .min_by_key(|(p, _, _)| p.len())
-            {
-                if let Some(live) = is_live_alias_below_orig(doc, orig, &at[p.len()..]) {
-                    hit = live;
-                    return false;
-                }
-            }
-            hit = aliases
-                .iter()
-                .any(|(p, _, m)| !*m && p.len() == at.len() && path_matches(p, at));
+                .and_then(|(p, orig, _)| is_live_alias_below_orig(doc, orig, &at[p.len()..]))
+                .unwrap_or_else(|| {
+                    aliases
+                        .iter()
+                        .any(|(p, _, m)| !*m && p.len() == at.len() && path_matches(p, at))
+                });
             false
         });
         hit
@@ -652,14 +653,56 @@ mod write {
         .flatten()
     }
 
+    fn read_expr_after_write(expr: &Expr, doc: &OwnedValue) -> Option<Expr> {
+        let s = match unwrap_paren(expr) {
+            Expr::Pipe(s) => s.as_slice(),
+            e => core::slice::from_ref(e),
+        };
+        read_as_yq_after_write(s, doc)
+    }
+
     #[cold]
     #[inline(never)]
-    pub(crate) fn read_as_yq_expr_after_write(expr: &Expr, doc: &OwnedValue) -> Option<Expr> {
-        let stages = match unwrap_paren(expr) {
-            Expr::Pipe(s) => s.as_slice(),
-            other => core::slice::from_ref(other),
+    pub(crate) fn rewrite_expr_after_write(
+        expr: &Expr,
+        doc: &mut dyn FnMut() -> Option<OwnedValue>,
+    ) -> Option<Box<Expr>> {
+        (yq_alias_operands() == AliasOperands::InWrites
+            && shows_what_yq_reads()
+            && may_read_alias(expr))
+        .then(|| read_expr_after_write(expr, &doc()?).map(Box::new))
+        .flatten()
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn rewrite_as_after_write(
+        expr: &Expr,
+        var: &str,
+        body: &Expr,
+        doc: &mut dyn FnMut() -> Option<OwnedValue>,
+    ) -> Option<Box<Expr>> {
+        if yq_alias_operands() != AliasOperands::InWrites
+            || !shows_what_yq_reads()
+            || !(may_read_alias(expr) || may_read_alias(body))
+        {
+            return None;
+        }
+        let doc = doc()?;
+        let mk = |e, b| {
+            Box::new(Expr::As {
+                expr: Box::new(e),
+                var: var.into(),
+                body: Box::new(b),
+            })
         };
-        read_as_yq_after_write(stages, doc)
+        if let Some(rw) = read_expr_after_write(expr, &doc) {
+            return Some(mk(rw, body.clone()));
+        }
+        (!super::super::as_body_reads_var_for::<YqSemantics>(body, var).reads)
+            .then(|| read_expr_after_write(body, &doc))
+            .flatten()
+            .map(|rw| mk(expr.clone(), rw))
     }
 
     std::thread_local! {
