@@ -36685,6 +36685,7 @@ fn each_as_empty_source_generic<S: EvalSemantics, V: DocumentValue>(
                 let rw = (S::TAG == EvalTag::Yq && cursor.is_none())
                     .then(|| {
                         super::eval::alias_rewrite_expr_after_write(body, &mut || {
+                            // STYLE-0012: best-effort alias rewrite skips on decode failure; real eval handles optional
                             to_owned::<YqSemantics, V>(&value).ok()
                         })
                     })
@@ -36957,6 +36958,7 @@ fn each_as_mode_ext<S: EvalSemantics, V: DocumentValue>(
         if cursor.is_none() && !has_outer {
             if let Some(next) =
                 super::eval::alias_rewrite_as_after_write(expr, var, body, &mut || {
+                    // STYLE-0012: best-effort alias rewrite skips on decode failure; real eval handles optional
                     to_owned::<YqSemantics, V>(value).ok()
                 })
             {
@@ -86523,9 +86525,17 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
     }
     if S::TAG == EvalTag::Yq {
         if let Expr::Builtin(builtin) = strip_parens(stage) {
-            if is_yq_exact_node_getter(builtin) {
-                if let Some(c) = id.yq_exact_cursor() {
-                    let outputs = eval_builtin::<S, V>(builtin, c.value(), optional, Some(c));
+            let exact = is_yq_exact_node_getter(builtin);
+            if exact || matches!(builtin, Builtin::Length) {
+                if let Some(c) = id
+                    .yq_exact_cursor()
+                    .filter(|c| exact || yq_unexploded_alias(c))
+                {
+                    let outputs = if exact {
+                        eval_builtin::<S, V>(builtin, c.value(), optional, Some(c))
+                    } else {
+                        GenericResult::Owned(OwnedValue::Int(0))
+                    };
                     let mut downstream: Option<Flow> = None;
                     let flow = drain_result_generic::<V>(outputs, &mut |item| {
                         let output = match owned_identity_materialize::<V, S>(item) {

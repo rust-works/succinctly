@@ -25175,6 +25175,7 @@ fn each_as_empty_source<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 let rw = (S::TAG == EvalTag::Yq)
                     .then(|| {
                         alias_operand::rewrite_expr_after_write(body, &mut || {
+                            // STYLE-0012: best-effort alias rewrite skips on decode failure; real eval handles optional
                             to_owned::<YqSemantics, _>(&value).ok()
                         })
                     })
