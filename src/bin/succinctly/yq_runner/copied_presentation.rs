@@ -276,7 +276,8 @@ pub(super) fn propagate_assign_copied_presentation(
             || stages.iter().enumerate().any(|(i, s)| match s {
                 CopyStage::AddSub(..) | CopyStage::Del(_) => true,
                 CopyStage::Assign(p, v) => {
-                    i > 0 && (has_negative_index(p) || has_negative_index(v) || has_iterate(p))
+                    i > 0
+                        && (has_negative_index(p) || has_negative_index(v) || has_dynamic_target(p))
                 }
                 CopyStage::Update(..) => false,
             }));
