@@ -14075,6 +14075,7 @@ pub mod alias_identity {
         if dsts.is_empty() {
             return false;
         }
+        let multi = dsts.len() > 1;
         let eval_one = |dst: Vec<OwnedValue>| -> Option<(Vec<OwnedValue>, PL)> {
             let key = position_key(&dst)?;
             if tbl.link_of(&key).is_some() || (from_iter && tbl.merged_by_member.contains_key(&key))
@@ -14108,33 +14109,27 @@ pub mod alias_identity {
                 !list.is_empty() || gs_below || tbl.external_groups.iter().flatten().any(below);
             (did && has_below).then_some((dst, list))
         };
-        let plans: Vec<_> = if from_iter {
-            let mut out = Vec::new();
-            for dst in dsts {
-                if let Some(plan) = eval_one(dst.clone()) {
-                    out.push(plan);
-                } else if tbl.groups.iter().any(|(d, ms)| {
+        let mut plans = Vec::new();
+        for dst in dsts {
+            if let Some(plan) = eval_one(dst.clone()) {
+                plans.push(plan);
+            } else if !multi
+                || tbl.groups.iter().any(|(d, ms)| {
                     path_starts_with(d, &dst) || ms.iter().any(|m| path_starts_with(m, &dst))
-                }) || tbl
+                })
+                || tbl
                     .external_groups
                     .iter()
                     .flatten()
                     .any(|m| path_starts_with(m, &dst))
-                    || tbl.merged.iter().any(|m| path_starts_with(&m.member, &dst))
-                {
-                    return false;
-                }
-            }
-            if out.is_empty() {
+                || tbl.merged.iter().any(|m| path_starts_with(&m.member, &dst))
+            {
                 return false;
             }
-            out
-        } else {
-            let Some(plans): Option<Vec<_>> = dsts.into_iter().map(eval_one).collect() else {
-                return false;
-            };
-            plans
-        };
+        }
+        if plans.is_empty() {
+            return false;
+        }
         if (0..plans.len()).any(|i| {
             plans[i + 1..]
                 .iter()
