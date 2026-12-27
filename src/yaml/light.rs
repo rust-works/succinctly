@@ -1339,12 +1339,15 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         let mut marker = None;
         let mut at = 0;
         for line in gap.split(|&b| b == b'\n') {
-            let blank = line.iter().all(|b| matches!(b, b' ' | b'\t' | b'\r'));
-            if !blank {
-                if marker.is_some() || !is_marker_line(line) {
+            if let Some(&first) = line.iter().find(|b| !matches!(b, b' ' | b'\t' | b'\r')) {
+                if marker.is_some() && first == b'#' {
+                    // Comments under the marker that moved to the node's foot or were dropped
+                    // before a flow collection (#7089) still lie in `gap`.
+                } else if marker.is_none() && is_marker_line(line) {
+                    marker = Some(at);
+                } else {
                     return false;
                 }
-                marker = Some(at);
             }
             at += line.len() + 1;
         }
@@ -11688,7 +11691,13 @@ impl<W: AsRef<[u64]> + Clone> YamlCursor<'_, W> {
             // first document there without the blank lines after it (#7084).
             let document_head_after_bom = self.index.after_bom()
                 && self.is_first_document_content()
-                && block_end.is_some_and(|end| !text_has_marker_line(&self.text[..end]));
+                && block_end.is_some()
+                && !text_has_marker_line(
+                    &self.text[..self
+                        .text_position()
+                        .unwrap_or(self.text.len())
+                        .min(self.text.len())],
+                );
             if !document_head_after_bom
                 && block_end.is_some_and(|end| self.head_comment_break_after(end))
                 && lines.last().is_some_and(|line| !line.is_empty())
