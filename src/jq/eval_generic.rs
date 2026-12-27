@@ -29432,7 +29432,9 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
                     }
                 }
                 Expr::Builtin(Builtin::Has(_)) => GenericResult::Owned(OwnedValue::Bool(false)),
-                _ => GenericResult::Error(EvalError::has_no_keys(&OwnedValue::Null)),
+                _ => GenericResult::Error(EvalError::new(
+                    "cannot get keys of , keys only works for maps and arrays",
+                )),
             }
         }
 

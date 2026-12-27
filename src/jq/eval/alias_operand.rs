@@ -157,6 +157,7 @@ mod write {
 
     fn alias_read_of(expr: &Expr) -> Option<AliasRead<'_>> {
         use {AliasRead as R, Builtin as B};
+        let (r, o) = (R::Raise, R::Reorder);
         match expr {
             Expr::Slice { .. } => Some(R::Slice),
             Expr::Builtin(b) => Some(match b {
@@ -165,23 +166,19 @@ mod write {
                 B::Kind => R::Str("alias"),
                 B::Has(a) => R::Has(a),
                 B::Keys | B::KeysUnsorted => {
-                    R::Raise("cannot get keys of , keys only works for maps and arrays")
+                    r("cannot get keys of , keys only works for maps and arrays")
                 }
-                B::Sort | B::SortBy(_) => {
-                    R::Reorder("node at path [] is not an array or map (it's a )")
-                }
-                B::Reverse => R::Reorder("node at path [] is not an array (it's a )"),
-                B::Unique | B::UniqueBy(_) => R::Reorder("only arrays are supported for unique"),
+                B::Sort | B::SortBy(_) => o("node at path [] is not an array or map (it's a )"),
+                B::Reverse => o("node at path [] is not an array (it's a )"),
+                B::Unique | B::UniqueBy(_) => o("only arrays are supported for unique"),
                 B::Join(s) => R::Join(s),
-                B::Any | B::AnyC(..) => R::Raise("any only supports arrays, was"),
-                B::All | B::AllC(..) => R::Raise("all only supports arrays, was"),
-                B::Flatten | B::FlattenDepth(_) => {
-                    R::Reorder("only arrays are supported for flatten")
-                }
-                B::GroupBy(_) => R::Reorder("only arrays are supported for group by"),
+                B::Any | B::AnyC(..) => r("any only supports arrays, was"),
+                B::All | B::AllC(..) => r("all only supports arrays, was"),
+                B::Flatten | B::FlattenDepth(_) => o("only arrays are supported for flatten"),
+                B::GroupBy(_) => o("only arrays are supported for group by"),
                 B::Contains(a) => R::Contains(a),
-                B::ToEntries | B::WithEntries(_) => R::Reorder(" has no keys"),
-                B::FromEntries => R::Reorder("from entries only runs against arrays"),
+                B::ToEntries | B::WithEntries(_) => o(" has no keys"),
+                B::FromEntries => o("from entries only runs against arrays"),
                 _ => return None,
             }),
             _ => None,
@@ -334,6 +331,19 @@ mod write {
                 Some(Expr::Update {
                     path: path.clone(),
                     filter: Box::new(with_alias_reads(filter, &steps, doc)?),
+                })
+            }
+            Expr::Reduce {
+                input,
+                patterns,
+                init,
+                update,
+            } if matches!((&**init, &**update), (Expr::Identity, Expr::Identity)) => {
+                Some(Expr::Reduce {
+                    input: Box::new(with_alias_reads(input, at, doc)?),
+                    patterns: patterns.clone(),
+                    init: init.clone(),
+                    update: update.clone(),
                 })
             }
             // Each part runs on the same node; multi-child forms require no mutating subexpr.

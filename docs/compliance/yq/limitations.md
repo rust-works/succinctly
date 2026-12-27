@@ -8901,7 +8901,6 @@ That is not specific to aliases: any `del` whose path ends in a slice of a seque
 These still read the anchored value here, where yq reads the alias node:
 - a copy of the alias that the filter makes: the right side of an assignment (`.d = (.c | length)` is `2` here and `0` in yq, `.d = .c[0:1]` is `[5]` and `[]`), `.c |= length`, `to_entries | map(.value | length)`, `map_values(length)`, `[.c, .n] | map(length)` and `{"k": .c} | .k | length`;
 - `--slurp`, which evaluates on owned values: `.[0].c | length` is `2` here and `0` in yq (since [#8523](https://github.com/rust-works/succinctly/issues/8523), `--eval-all` / `ea` installs the source resolver for `*`-bearing YAML inputs, so `.c | length` is `0`, `.k as $i | .c[$i:]` is `[]`, and `.c | keys` raises there, as in yq);
-- the wording of the `keys` refusal: `null (null) has no keys` here, `cannot get keys of , keys only works for maps and arrays` in yq (both exit 1);
 - every other operator that reads the alias node's own content, which yq refuses or answers from the anchor's name: `first`, `sort`, `reverse`, `unique`, `flatten`, `to_entries`, `any`, `all`, `join`, `contains` and `pick` on an alias to a collection (`has` now answers `false` on a plain alias read too, #8519), and on an alias to a scalar `upcase`, `downcase`, `trim`, `test`, `split` and `sub` (`.t | upcase` is `"Z"` in yq when `t: *z` and `z: &z hello`: the anchor's name, not its value).
 `with_entries` is refused since #8174, within the limits of the next section.
 
