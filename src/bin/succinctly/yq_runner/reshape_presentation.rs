@@ -2813,15 +2813,22 @@ pub(super) fn trace_computed_key_construction<C: DocumentCursor>(
 }
 
 /// The tree of a node's copy, `value`, made the value of entry `position` of a constructed
-/// mapping, as yq prints it there. What stood above a sequence element is printed below the entry
-/// it lands in, and a flow mapping that is not the first entry is printed as a block
-/// ([`unflow_mappings`]). Shared by the traced route and the handles of a built mapping (ADR-0030
-/// P2, #5429), so the two print a mapping entry alike.
+/// mapping, as yq prints it there. The copied node's own head and foot comments become the entry's
+/// `value_head` and `value_foot` (not the synthetic key's), so YAML, props and KYAML emit them in
+/// go-yaml's order (#5429, #7089), and a flow mapping that is not the first entry is printed as a
+/// block ([`unflow_mappings`]). Shared by the traced route and the handles of a built mapping
+/// (ADR-0030 P2, #5429), so the two print a mapping entry alike.
 pub(super) fn as_mapping_entry(position: usize, value: &OwnedValue, tree: &mut CommentTree) {
-    if !tree.meta().head_comment().is_empty() {
-        let mut foot = tree.meta().head_comment().to_vec();
-        foot.extend(tree.meta().foot_comment().iter().cloned());
-        *tree.meta_mut() = tree.meta().with_head_foot(Vec::new(), foot);
+    let meta = tree.meta();
+    if !meta.head_comment().is_empty() || !meta.foot_comment().is_empty() {
+        let mut next = meta.with_head_foot(Vec::new(), Vec::new());
+        if !meta.head_comment().is_empty() {
+            next = next.with_value_head(meta.head_comment().to_vec());
+        }
+        if !meta.foot_comment().is_empty() {
+            next = next.with_value_foot(meta.foot_comment().to_vec());
+        }
+        *tree.meta_mut() = next;
     }
     if position > 0 {
         unflow_mappings(value, tree);
@@ -3522,7 +3529,7 @@ fn merge_pair(
     let tree = if left.0 == OwnedValue::Null {
         // `null + x` is `x`, node and all.
         right.1.clone()
-    } else if matches!(op, ArithOp::Mul(flags) if !flags.only_new) {
+    } else if matches!(op, ArithOp::Mul(flags) if !flags.only_new) && !right.0.is_null() {
         merged_root(
             merge_tree(
                 &left,
@@ -4386,8 +4393,10 @@ fn trace_at_depth(
                     merge_flags(op),
                     depth + 1,
                 )?;
-                // #7240: `{} * .` keeps the header of the side that has one, as the `--eval-all` merge does.
-                if matches!(op, ArithOp::Mul(_)) {
+                // #7240: `{} * .` keeps the header of the side that has one, as the `--eval-all`
+                // merge does; a `null` right operand leaves the left node untouched, dropping the
+                // `null` node's comments (#7089).
+                if matches!(op, ArithOp::Mul(_)) && !r.0.is_null() {
                     merged_root(merged, l.1.meta(), r.1.meta())
                 } else {
                     merged

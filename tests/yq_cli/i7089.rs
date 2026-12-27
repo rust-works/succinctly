@@ -1404,3 +1404,173 @@ fn bom_null_root_merged_keeps_head_comment_7089() -> Result<()> {
     }
     Ok(())
 }
+
+/// Behind a byte-order mark, a blank-separated first block directly under the first `---` stays
+/// the first node's foot even when a later block sits directly above the node (`# c1` / `---` /
+/// `# c2` / blank / `# c3` / `a: 1`), a blank line directly after `---` keeps the block in the
+/// head, and a blank line before `---` keeps the trailing line break on the head above `---`
+/// across mappings, sequences, scalars and flow roots. Every row is captured from yq v4.53.3.
+#[test]
+fn first_marker_attached_second_block_and_blank_before_marker_7089() -> Result<()> {
+    #[rustfmt::skip]
+    const ROWS: &[(&str, [&str; 3])] = &[
+        ("# c1\n---\n# c2\n\n# c3\na: 1\n", ["[\"\",\"\",[\"c1\\nc3\",\"c2\"],[]]\n", "# c1\n# c3\na: 1\n# c2\n", "# c1\n# # c3\na = 1\n"]),
+        ("# c1\n---\n# c2\n\n# c3\na: 1 # one\n", ["[\"\",\"\",[\"c1\\nc3\",\"c2\"],[]]\n", "# c1\n# c3\na: 1 # one\n# c2\n", "# c1\n# # c3 one\na = 1\n"]),
+        ("# c1\n---\n# c2\n\n# c3\na:\n  b: 1\n", ["[\"\",\"\",[\"c1\\nc3\",\"c2\"],[\"\",\"\"],[]]\n", "# c1\n# c3\na:\n  b: 1\n# c2\n", "a.b = 1\n"]),
+        ("# c1\n---\n# c2\n\n# c3\n- 1\n", ["[\"\",\"\",[],[\"c1\\nc3\",\"c2\"]]\n", "# c1\n# c3\n- 1\n# c2\n", "# c1\n# # c3\n0 = 1\n"]),
+        ("# c1\n---\n# c2\n\n# c3\n5\n", ["[\"c1\\nc3\",\"c2\",[],[]]\n", "5\n", "5\n"]),
+        ("# c1\n---\n# c2\n\n# c3\n{a: 1}\n", ["[\"c1\\nc3\",\"\",[\"\",\"\"],[]]\n", "# c1\n# c3\n{a: 1}\n", "a = 1\n"]),
+        ("\n---\n# c1\n\n# c2\na: 1\n", ["[\"\",\"\",[\"c2\",\"c1\"],[]]\n", "# c2\na: 1\n# c1\n", "# c2\na = 1\n"]),
+        ("\n---\n# c1\n\n# c2\n5\n", ["[\"c2\",\"c1\",[],[]]\n", "5\n", "5\n"]),
+        ("\n---\n# c1\n\n# c2\n{a: 1}\n", ["[\"c2\",\"\",[\"\",\"\"],[]]\n", "# c2\n{a: 1}\n", "a = 1\n"]),
+        ("# c1\n---\n# c2\n\n# c3\n\n# c4\na: 1\n", ["[\"\",\"\",[\"c1\\nc3\\n\\nc4\",\"c2\"],[]]\n", "# c1\n# c3\n\n# c4\na: 1\n# c2\n", "# c1\n# # c3\n# \n# # c4\na = 1\n"]),
+        ("# c1\n---\n# c2\n# c3\n\n# c4\na: 1\n", ["[\"\",\"\",[\"c1\\nc4\",\"c2\\nc3\"],[]]\n", "# c1\n# c4\na: 1\n# c2\n# c3\n", "# c1\n# # c4\na = 1\n"]),
+        ("# c1\n---\n\n# c2\n\na: 1\n", ["[\"\",\"\",[\"c1\\nc2\\n\",\"\"],[]]\n", "# c1\n# c2\na: 1\n", "# c1\n# # c2\n# \na = 1\n"]),
+        ("# c1\n---\n\n# c2\n\n# c3\na: 1\n", ["[\"\",\"\",[\"c1\\nc2\\n\\nc3\",\"\"],[]]\n", "# c1\n# c2\n\n# c3\na: 1\n", "# c1\n# # c2\n# \n# # c3\na = 1\n"]),
+        ("# c1\n--- # m\n# c2\n\n# c3\na: 1\n", ["[\"\",\"\",[\"c1\\nm\\nc2\\n\\nc3\",\"\"],[]]\n", "# c1\n# m\n# c2\n\n# c3\na: 1\n", "# c1\n# # m\n# # c2\n# \n# # c3\na = 1\n"]),
+        ("---\n# c1\n\n# c2\na: 1\n", ["[\"\",\"\",[\"c1\\n\\nc2\",\"\"],[]]\n", "# c1\n\n# c2\na: 1\n", "# c1\n# \n# # c2\na = 1\n"]),
+        ("# c1\n\n---\n# c2\n\na: 1\n", ["[\"\",\"\",[\"c1\\n\",\"c2\"],[]]\n", "# c1\na: 1\n# c2\n", "# c1\n# \na = 1\n"]),
+        ("# c1\n\n---\n# c2\n\na: 1 # one\n", ["[\"\",\"\",[\"c1\\n\",\"c2\"],[]]\n", "# c1\na: 1 # one\n# c2\n", "# c1\n#  one\na = 1\n"]),
+        ("# c1\n\n---\n# c2\n\n- 1\n", ["[\"\",\"\",[],[\"c1\\n\",\"c2\"]]\n", "# c1\n- 1\n# c2\n", "# c1\n# \n0 = 1\n"]),
+        ("# c1\n\n---\n# c2\n\n5\n", ["[\"c1\\n\",\"c2\",[],[]]\n", "5\n", "5\n"]),
+        ("# c1\n\n---\n# c2\n\n{a: 1}\n", ["[\"c1\\n\",\"\",[\"\",\"\"],[]]\n", "# c1\n{a: 1}\n", "a = 1\n"]),
+        ("# c1\n\n---\n5\n", ["[\"c1\\n\",\"\",[],[]]\n", "5\n", "5\n"]),
+        ("# c1\n\n---\n# c2\n\n# c3\na: 1\n", ["[\"\",\"\",[\"c1\\n\\nc3\",\"c2\"],[]]\n", "# c1\n\n# c3\na: 1\n# c2\n", "# c1\n# \n# # c3\na = 1\n"]),
+        ("# c1\n\n# c1b\n\n---\n# c2\n\na: 1\n", ["[\"\",\"\",[\"c1\\n\\nc1b\\n\",\"c2\"],[]]\n", "# c1\n\n# c1b\na: 1\n# c2\n", "# c1\n# \n# # c1b\n# \na = 1\n"]),
+    ];
+    for &(text, want) in ROWS {
+        let input = format!("\u{feff}{text}");
+        let runs: [(&str, &[&str]); 3] =
+            [(F, &["-o=json", "-I0"]), (".", &[]), (".", &["-o=props"])];
+        for ((filter, args), want) in runs.into_iter().zip(want) {
+            let (stdout, code) = run_yq_stdin(filter, &input, args)?;
+            assert_eq!(
+                (stdout.as_str(), code),
+                (want, 0),
+                "{filter} {args:?} on {text:?}"
+            );
+        }
+    }
+    let (stdout, code) = run_yq_stdin(F, "\u{feff}# c1\n&x\na: 1\n", &["-o=json", "-I0"])?;
+    assert_eq!(
+        (stdout.as_str(), code),
+        ("[\"\",\"\",[\"c1\",\"\"],[]]\n", 0)
+    );
+    Ok(())
+}
+
+/// Constructed mappings place a copied BOM scalar root's head and foot comments in `value_head`
+/// and `value_foot` (matching YAML, `-o=props`, and `-o=kyaml` in yq v4.53.3), and `*` with a
+/// `null` right operand (`{"z": 1} * .`) leaves the left node untouched without copying the `null`
+/// root's comments.
+#[test]
+fn bom_scalar_mapping_construction_and_null_right_merge_7089() -> Result<()> {
+    const P: &[&str] = &["-o=props"];
+    const K: &[&str] = &["-o=kyaml"];
+    #[rustfmt::skip]
+    const BOM_ROWS: &[(&str, &[&str], &str, &str)] = &[
+        ("# lead\n5\n# foot\n", &[], "{\"x\": .}", "x: 5\n# foot\n\n# lead\n"),
+        ("# lead\n5\n# foot\n", &["-P"], "{\"x\": .}", "x: 5\n# foot\n\n# lead\n"),
+        ("# lead\n5\n# foot\n", &[], "{\"x\": .} | to_yaml", "x: 5\n# foot\n\n# lead\n\n"),
+        ("# lead\n5\n# foot\n", P, "{\"x\": .}", "# lead\nx = 5\n"),
+        ("# lead\n5\n# foot\n", K, "{\"x\": .}", "{\n  # lead\n  x: 5,\n  # foot\n}\n"),
+        ("# lead\n5\n", &[], "{\"x\": ., \"b\": 2}", "x: 5\n# lead\nb: 2\n"),
+        ("# lead\n5\n# foot\n", &[], "{\"x\": ., \"b\": 2}", "x: 5\n# foot\n\n# lead\nb: 2\n"),
+        ("# lead\n5\n", P, "{\"x\": .}", "# lead\nx = 5\n"),
+        ("# lead\n5\n", K, "{\"x\": .}", "{\n  # lead\n  x: 5,\n}\n"),
+        ("# lead\n5\n", &[], "{\"x\": .} | to_props", "# lead\nx = 5\n\n"),
+        ("# lead\n5\n", P, "{\"a\": 1, \"x\": .}", "a = 1\n\n# lead\nx = 5\n"),
+        ("# lead\n5\n", K, "{\"a\": 1, \"x\": .}", "{\n  a: 1,\n  # lead\n  x: 5,\n}\n"),
+        ("# lead\n5\n", P, "{\"x\": ., \"b\": 2}", "# lead\nx = 5\nb = 2\n"),
+        ("# lead\n5\n", K, "{\"x\": ., \"b\": 2}", "{\n  # lead\n  x: 5,\n  b: 2,\n}\n"),
+        ("# lead\n5 # line\n", P, "{\"x\": .}", "# lead line\nx = 5\n"),
+        ("# lead\n5 # line\n", K, "{\"x\": .}", "{\n  # lead\n  x: 5, # line\n}\n"),
+        ("# c1\n\n# c2\n5\n", P, "{\"x\": .}", "# c1# c2\nx = 5\n"),
+        ("# c1\n\n# c2\n5\n", K, "{\"x\": .}", "{\n  # c1# c2\n  x: 5,\n}\n"),
+        ("# lead\nnull\n", &[], "{\"z\": 1} * .", "z: 1\n"),
+        ("# lead\nnull\n", &[], "{\"z\": 1} *+ .", "z: 1\n"),
+        ("# lead\nnull\n", &[], "{\"z\": 1} *n .", "z: 1\n"),
+        ("# lead\nnull\n", &[], "{\"z\": 1} *? .", "z: 1\n"),
+        ("# lead\nnull\n# foot\n", &[], "{\"z\": 1} * .", "z: 1\n"),
+        ("# lead\nnull\n", &[], "{} * .", "{}\n"),
+        ("# lead\nnull\n", &[], "[1] * .", "- 1\n"),
+    ];
+    assert_rows_after_bom(BOM_ROWS)?;
+    #[rustfmt::skip]
+    const CONTROLS: &[(&str, &[&str], &str, &str)] = &[
+        ("# lead\n5\n# foot\n", &[], "{\"x\": .}", "x: 5\n# foot\n"),
+        ("# lead\n5\n# foot\n", P, "{\"x\": .}", "x = 5\n"),
+        ("# lead\n5\n# foot\n", K, "{\"x\": .}", "{\n  x: 5,\n  # foot\n}\n"),
+        ("# lead\nnull\n", &[], "{\"z\": 1} * .", "z: 1\n"),
+    ];
+    for &(input, flags, filter, expected) in CONTROLS {
+        let (out, status) = run_yq_stdin(filter, input, flags)?;
+        assert_eq!((out.as_str(), status), (expected, 0), "{filter} {flags:?}");
+    }
+    let dir = tempfile::TempDir::new()?;
+    let map_file = dir.path().join("a.yaml");
+    let null_file = dir.path().join("b.yaml");
+    std::fs::write(&map_file, b"z: 1\n")?;
+    std::fs::write(&null_file, "\u{feff}# lead\nnull\n".as_bytes())?;
+    let refs = [map_file.as_path(), null_file.as_path()];
+    let (out, err, status) = run_yq_files(". as $item ireduce ({}; . * $item)", &refs, &["ea"])?;
+    assert_eq!((out.as_str(), status), ("z: 1\n", 0), "{err}");
+    let (out, err, status) = run_yq_files("select(fi == 0) * select(fi == 1)", &refs, &["ea"])?;
+    assert_eq!((out.as_str(), status), ("z: 1\n", 0), "{err}");
+    Ok(())
+}
+
+/// Behind a byte-order mark (or `--header-preprocess=false`), a comment-only document with a `---`
+/// marker places its comments in the document's foot comment rather than its head, matching
+/// yq v4.53.3 across reads, writes, constructions, and encoders.
+#[test]
+fn comment_only_bom_document_with_marker_places_comments_in_foot_7089() -> Result<()> {
+    const HF: &str = "[head_comment, foot_comment]";
+    const J: &[&str] = &["-o=json", "-I0"];
+    #[rustfmt::skip]
+    const BOM_ROWS: &[(&str, &[&str], &str, &str)] = &[
+        ("# lead\n---\n", J, HF, "[\"\",\"lead\"]\n"),
+        ("# lead\n---\n", &[], ".a = 1", "a: 1\n# lead\n"),
+        ("# lead\n---\n", &["-P"], ".a = 1", "a: 1\n# lead\n"),
+        ("# lead\n---\n", &[], ".[0] = 1", "- 1\n# lead\n"),
+        ("# lead\n---\n", &[], ". * {\"z\": 1}", "z: 1\n# lead\n"),
+        ("# lead\n---\n", &[], "{\"z\": 1} * .", "z: 1\n"),
+        ("# lead\n---\n", &[], ". = 5", "5\n"),
+        ("# lead\n---\n", &[], ". = {\"a\": 1}", "a: 1\n# lead\n"),
+        ("# lead\n---\n", &[], ". = [1]", "- 1\n# lead\n"),
+        ("# lead\n---\n", &[], "[.]", "-\n# lead\n"),
+        ("# lead\n---\n", &[], "{\"x\": .}", "x:\n# lead\n"),
+        ("# lead\n---\n", &[], "{\"x\": ., \"b\": 2}", "x:\n# lead\n\nb: 2\n"),
+        ("# lead\n---\n", &["-P"], ".", "\n"),
+        ("# lead\n---\n", &["--unwrapScalar=false"], ".", "\n# lead\n"),
+        ("# lead\n---\n", &["-o=props"], ".a = 1", "a = 1\n"),
+        ("# lead\n---\n", &["-o=kyaml"], ".a = 1", "{\n  a: 1,\n}\n# lead\n"),
+        ("# lead\n\n---\n", J, HF, "[\"\",\"lead\\n\"]\n"),
+        ("# lead\n\n---\n", &[], ".a = 1", "a: 1\n# lead\n"),
+        ("# a\n# b\n---\n", J, HF, "[\"\",\"a\\nb\"]\n"),
+        ("# a\n\n# b\n---\n", J, HF, "[\"\",\"a\\n\\nb\"]\n"),
+        ("# a\n\n# b\n---\n", &[], ".a = 1", "a: 1\n# a\n\n# b\n"),
+        ("---\n# below\n", J, HF, "[\"\",\"below\"]\n"),
+        ("---\n# below\n", &[], ".a = 1", "a: 1\n# below\n"),
+        ("---\n# below\n\n", J, HF, "[\"\",\"below\\n\"]\n"),
+        ("# lead\n---\n# below\n", J, HF, "[\"\",\"below\"]\n"),
+        ("# lead\n---\n# below\n", &[], ".a = 1", "a: 1\n# below\n"),
+        ("# lead\n---\n# c1\n\n# c2\n", J, HF, "[\"\",\"c1\"]\n"),
+        ("# lead\n---\n\n# below\n", J, HF, "[\"\",\"lead\\nbelow\"]\n"),
+        ("# lead\n---\n\n# below\n", &[], ".a = 1", "a: 1\n# lead\n# below\n"),
+        ("# lead\n\n---\n\n# below\n", J, HF, "[\"\",\"lead\\n\\nbelow\"]\n"),
+        ("# lead\n\n---\n\n# below\n", &[], ".a = 1", "a: 1\n# lead\n\n# below\n"),
+    ];
+    assert_rows_after_bom(BOM_ROWS)?;
+    #[rustfmt::skip]
+    const CONTROLS: &[(&[&str], &str, &str)] = &[
+        (&[], ".a = 1", "# lead\n---\na: 1\n"),
+        (&["--header-preprocess=false", "-o=json", "-I0"], HF, "[\"\",\"lead\"]\n"),
+        (&["--header-preprocess=false"], ".a = 1", "a: 1\n# lead\n"),
+    ];
+    for &(flags, filter, expected) in CONTROLS {
+        let (out, status) = run_yq_stdin(filter, "# lead\n---\n", flags)?;
+        assert_eq!((out.as_str(), status), (expected, 0), "{filter} {flags:?}");
+    }
+    Ok(())
+}

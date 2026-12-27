@@ -1709,7 +1709,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 && next.is_some()
                 && self.documents_started == 1
                 && !self.saw_head_foot_node
-                && self.take_block_under_first_marker_as_foot()
+                && self.take_block_under_first_marker_as_foot(true)
             {
                 // Behind a byte-order mark, the block under the first `---` that a blank line detaches
                 // from the first node is that node's foot, where the block above the marker stays its
@@ -1753,6 +1753,15 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 }
                 return;
             }
+        } else if self.yq_no_head
+            && next.is_some()
+            && self.documents_started == 1
+            && !self.saw_head_foot_node
+        {
+            // Behind a byte-order mark, a blank-separated first block under the first `---` is
+            // still the node's foot even when a later block sits directly above the node with no
+            // trailing blank (`# c1` / `---` / `# c2` / blank / `# c3` / `a: 1`, #7089).
+            self.take_block_under_first_marker_as_foot(false);
         }
         match next {
             Some((bp, _)) => {
@@ -1790,6 +1799,12 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 self.drain_pending_into_foot(root);
             }
             None => {
+                if self.yq_no_head && self.bp_pos == self.document_start_bp_pos {
+                    if let Some(marker) = self.first_marker_line_start() {
+                        self.settle_comment_only_first_marker_foot(root, marker);
+                        return;
+                    }
+                }
                 let pending = &mut self.pending_head_lines;
                 self.comments.entry(root).or_default().head.append(pending);
             }
@@ -2571,17 +2586,20 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     }
 
     /// Behind a byte-order mark, when the pending lines reach below the first `---` marker and something (a
-    /// comment or a blank line) stands above it, the first blank-separated block under the marker is the
-    /// foot of the first key, item or scalar (#7089: `# c1` / `---` / `# c2` / blank / `a: 1` is `c1` on
-    /// `.a`'s key's head and `c2` on its foot), with the blank lines inside it kept, or is dropped when a
-    /// flow collection opens next, as yq drops it (see [`Self::opens_flow_collection`]). What is above the
-    /// marker, and any block after the first under it, stays pending as the node's head. A marker at the
-    /// very start leaves yq the block as the head. Returns whether the rule applied; when it did not,
-    /// nothing was moved.
+    /// comment or a blank line) stands above it, the first blank-separated block directly under the marker
+    /// is the foot of the first key, item or scalar (#7089: `# c1` / `---` / `# c2` / blank / `a: 1` is `c1`
+    /// on `.a`'s key's head and `c2` on its foot, and `# c1` / `---` / `# c2` / blank / `# c3` / `a: 1` is
+    /// `c1\nc3` on its head and `c2` on its foot), or is dropped when a flow collection opens next, as yq
+    /// drops it (see [`Self::opens_flow_collection`]). What is above the marker, and any block after the
+    /// first under it, stays pending as the node's head. A marker at the very start, a blank line directly
+    /// under the marker, or a block with no blank line below it leaves the block as the head. Returns
+    /// whether the rule applied; when it did not, nothing was moved.
     ///
     /// A comment on that marker's line keeps the whole run the node's head (#8201): `# c1` / `--- # c` /
     /// `# c2` / blank / `a: 1` is `c1`, `c`, `c2` on the head.
-    fn take_block_under_first_marker_as_foot(&mut self) -> bool {
+    #[cold]
+    #[inline(never)]
+    fn take_block_under_first_marker_as_foot(&mut self, detached_forward: bool) -> bool {
         if self.first_marker_comment {
             return false;
         }
@@ -2598,17 +2616,75 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let above = self
             .pending_head_lines
             .partition_point(|&(start, _)| (start as usize) < marker);
-        let mut below = self.pending_head_lines.split_off(above);
-        // The first block ends where a blank line separates two of the lines.
-        let first_block = (1..below.len())
-            .find(|&at| self.blank_line_between(below[at - 1].1 as usize, below[at].0 as usize))
-            .unwrap_or(below.len());
-        let later = below.split_off(first_block);
-        self.pending_head_lines.extend(later);
-        if !self.opens_flow_collection(self.pos, false) {
-            self.deferred_foot_lines.append(&mut below);
+        // A blank line between `---` and the first comment below it keeps the block in the head.
+        let mut marker_end = marker;
+        while marker_end < self.input.len() && !self.is_break_at(marker_end) {
+            marker_end += 1;
+        }
+        if self.blank_line_between(marker_end, self.pending_head_lines[above].0 as usize) {
+            return false;
+        }
+        // The first block ends where a blank line separates two of the lines below the marker, or
+        // at the end of the run when a blank line detaches that end from the node.
+        let split_at = (above + 1..self.pending_head_lines.len()).find(|&at| {
+            self.blank_line_between(
+                self.pending_head_lines[at - 1].1 as usize,
+                self.pending_head_lines[at].0 as usize,
+            )
+        });
+        let first_block_end = match split_at {
+            Some(at) => at,
+            None if detached_forward => self.pending_head_lines.len(),
+            None => return false,
+        };
+        if self.opens_flow_collection(self.pos, false) {
+            self.pending_head_lines.drain(above..first_block_end);
+        } else {
+            self.deferred_foot_lines
+                .extend(self.pending_head_lines.drain(above..first_block_end));
         }
         true
+    }
+
+    /// Behind a byte-order mark (or `--header-preprocess=false`), a document with a leading `---`
+    /// marker and no content puts its comments in the document's `foot` rather than its `head`
+    /// (#7089: `# lead` / `---` written `.a = 1` is `a: 1` / `# lead`). When `marker > 0` and a
+    /// comment block starts directly under the marker, only that first block becomes the foot
+    /// (matching [`Self::take_block_under_first_marker_as_foot`]); otherwise every pending line
+    /// joins the foot, keeping blanks before the marker and dropping blanks directly after it.
+    #[cold]
+    #[inline(never)]
+    fn settle_comment_only_first_marker_foot(&mut self, root: usize, marker: usize) {
+        if self.take_block_under_first_marker_as_foot(true) {
+            self.pending_head_lines.clear();
+            return;
+        }
+        let lines = &self.pending_head_lines;
+        let mut marked = Vec::with_capacity(lines.len() * 2);
+        marked.push(lines[0]);
+        for pair in lines.windows(2) {
+            let (end, start) = (pair[0].1 as usize, pair[1].0 as usize);
+            let upto = if end <= marker && start > marker {
+                marker
+            } else {
+                start
+            };
+            if self.blank_line_between(end, upto) {
+                marked.push((pair[1].0, pair[1].0));
+            }
+            marked.push(pair[1]);
+        }
+        let last_end = lines[lines.len() - 1].1;
+        let after = if (last_end as usize) <= marker {
+            marker
+        } else {
+            self.input.len()
+        };
+        if self.blank_line_between(last_end as usize, after) {
+            marked.push((last_end, last_end));
+        }
+        self.pending_head_lines = marked;
+        self.drain_pending_into_foot(root);
     }
 
     /// Behind a byte-order mark yq sets no header aside (#6762), so a block above the first node that a
