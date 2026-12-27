@@ -28968,6 +28968,7 @@ fn flatten_pipe_steps<'a>(stages: &'a [Expr], out: &mut Vec<&'a Expr>) {
     for stage in stages {
         match unwrap_paren(stage) {
             Expr::Pipe(inner) => flatten_pipe_steps(inner, out),
+            Expr::Identity => {}
             other => out.push(other),
         }
     }
