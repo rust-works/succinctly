@@ -5173,6 +5173,19 @@ pub enum Literal {
     String(SharableString),
 }
 
+/// One key stepped before a wildcard pattern in a bracket's list of keys (#7193).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct YqEarlierKey {
+    /// Text yq's `matchKey` compares against patterns (`"1"`, `"true"`, `"null"`, `""`, ...).
+    pub(crate) text: String,
+    /// Expression yielding the key value as stepped (`1`, `true`, `null`, `"zz"`, ...).
+    pub(crate) expr: Expr,
+    /// Owned key value as stepped, for unlisted-merge matching without re-evaluating `expr`.
+    pub(crate) value: OwnedValue,
+    /// Whether stepping this key first on a `null` container turns it into an array.
+    pub(crate) is_int: bool,
+}
+
 impl Expr {
     /// Whether this key-rename target is the rename half the yq parser split off a comma target
     /// that mixes value branches with `(PATH | key)` branches (#8140): `(K1, K2, ...) | key`, whose
@@ -5370,7 +5383,7 @@ impl Expr {
     /// matches is listed the first way alone.
     #[must_use]
     pub fn yq_wildcard_keys(pattern: &str) -> Self {
-        Self::yq_wildcard_keys_as(pattern, YQ_WILDCARD_MAP, &[])
+        Self::yq_wildcard_keys_as(pattern, YQ_WILDCARD_MAP, &[], false)
     }
 
     /// [`Self::yq_wildcard_keys`] for a pattern written in brackets where yq can tell it from a
@@ -5378,7 +5391,7 @@ impl Expr {
     /// the key implies, `.["a*"]` as `.["a"]` does and `.a*` does not (#9270, #2126).
     #[must_use]
     pub fn yq_bracket_wildcard_keys(pattern: &str) -> Self {
-        Self::yq_wildcard_keys_as(pattern, YQ_BRACKET_WILDCARD_MAP, &[])
+        Self::yq_wildcard_keys_as(pattern, YQ_BRACKET_WILDCARD_MAP, &[], false)
     }
 
     /// The key generator for a pattern in a bracket's list of keys, after the keys `earlier`.
@@ -5386,21 +5399,27 @@ impl Expr {
     /// yq steps the keys of a list in order, and stepping into an absent key creates it, so a
     /// later pattern finds it as the mapping's last member (#7193): over `r: {x: 1}`,
     /// `.r["zz", "*"]` is `null`, `1`, `null`, and `.q["zz", "*"] = 9` writes `zz` and no key `*`.
-    /// The names in `earlier` that decide what `pattern` matches are added to the keys it is
-    /// matched against. A read in yq's read-only context, which creates nothing, needs no rule of
-    /// its own: the added name is absent there, and an absent key answers nothing. `bracket` is
+    /// The keys in `earlier` that decide what `pattern` matches are added to the keys it is
+    /// matched against, keeping each key's value so a non-string key (`1`, `true`, `null`, ...)
+    /// keeps its YAML type. A read in yq's read-only context, which creates nothing, needs no rule
+    /// of its own: the added key is absent there, and an absent key answers nothing. `bracket` is
     /// whether the pattern is marked as [`Self::yq_bracket_wildcard_keys`] marks it.
     #[must_use]
-    pub(crate) fn yq_wildcard_keys_after(earlier: &[&str], pattern: &str, bracket: bool) -> Self {
-        let mut created: Vec<&str> = Vec::new();
-        for &name in earlier.iter().rev() {
-            // A name neither this pattern nor a pattern kept before it matches changes nothing.
-            if super::glob::yq_match_key(name, pattern)
+    pub(crate) fn yq_wildcard_keys_after(
+        earlier: &[YqEarlierKey],
+        pattern: &str,
+        bracket: bool,
+    ) -> Self {
+        let null_is_array = earlier.first().is_some_and(|k| k.is_int);
+        let mut created: Vec<&YqEarlierKey> = Vec::new();
+        for key in earlier.iter().rev() {
+            // A key neither this pattern nor a pattern kept before it matches changes nothing.
+            if super::glob::yq_match_key(&key.text, pattern)
                 || created
                     .iter()
-                    .any(|later| super::glob::yq_match_key(name, later))
+                    .any(|later| super::glob::yq_match_key(&key.text, &later.text))
             {
-                created.push(name);
+                created.push(key);
             }
         }
         created.reverse();
@@ -5409,14 +5428,24 @@ impl Expr {
         } else {
             YQ_WILDCARD_MAP
         };
-        Self::yq_wildcard_keys_as(pattern, map, &created)
+        Self::yq_wildcard_keys_as(pattern, map, &created, null_is_array)
     }
 
-    /// `[.[] | select(. == NAME)]`: the key texts of the input that `name` matches.
-    fn yq_key_texts_matching(name: &str) -> Self {
+    /// `select(.[0] == NAME)`, where yq mode's `==` applies a pattern in `name`.
+    fn yq_select_pair_text(name: &str) -> Self {
+        Self::Builtin(Builtin::Select(Box::new(Self::Compare {
+            op: CompareOp::Eq,
+            left: Box::new(Self::Index { idx: 0, key: None }),
+            right: Box::new(Self::Literal(Literal::String(name.into()))),
+        })))
+    }
+
+    /// `[.[] | select(.[0] == NAME) | .[1]]`: the key values of the input whose text `name` matches.
+    fn yq_pair_keys_matching(name: &str) -> Self {
         Self::Array(Box::new(Self::pipe(vec![
             Self::Iterate,
-            Self::yq_select_key_text(name),
+            Self::yq_select_pair_text(name),
+            Self::Index { idx: 1, key: None },
         ])))
     }
 
@@ -5429,19 +5458,24 @@ impl Expr {
         })))
     }
 
-    /// The key texts of the mapping in `map`, the input, as they are once each of `created` was
-    /// stepped into: a name that matches none of them is added. A sequence has no keys and creates
-    /// none, so the pattern itself is what fails to index it.
+    /// The `[text, key]` pairs of the mapping in `map`, the input, as they are once each of
+    /// `created` was stepped into: a key whose text matches none of them is added. A sequence has
+    /// no keys and creates none, so the pattern itself is what fails to index it; a `null` that an
+    /// earlier integer key already turned into an array (`null_is_array`) creates no mapping keys
+    /// either.
     ///
     /// This is a stage after the keys are listed, never an `if` around the listing: the listing
     /// reads `key`, and an `if` that holds such a read evaluates the listing's own stages ahead of
     /// the conditions that guard them, which raises over a `null` or a scalar.
-    fn yq_add_created_key_texts(map: &str, created: &[&str]) -> Self {
-        let stages = created.iter().map(|&name| Self::If {
+    fn yq_add_created_keys(map: &str, created: &[&YqEarlierKey], null_is_array: bool) -> Self {
+        let stages = created.iter().map(|key| Self::If {
             cond: Box::new(Self::Compare {
                 op: CompareOp::Eq,
                 left: Box::new(Self::pipe(vec![
-                    Self::yq_key_texts_matching(name),
+                    Self::Array(Box::new(Self::pipe(vec![
+                        Self::Iterate,
+                        Self::yq_select_pair_text(&key.text),
+                    ]))),
                     Self::Builtin(Builtin::Length),
                 ])),
                 right: Box::new(Self::Literal(Literal::Int(0))),
@@ -5449,21 +5483,38 @@ impl Expr {
             then_branch: Box::new(Self::arithmetic(
                 ArithOp::Add,
                 Self::Identity,
-                Self::Array(Box::new(Self::Literal(Literal::String(name.into())))),
+                Self::Array(Box::new(Self::Array(Box::new(Self::Comma(vec![
+                    Self::Literal(Literal::String(key.text.as_str().into())),
+                    key.expr.clone(),
+                ]))))),
             )),
             else_branch: Box::new(Self::Identity),
         });
+        let skip_test = if null_is_array {
+            Self::Or(
+                Box::new(Self::Builtin(Builtin::IsArray)),
+                Box::new(Self::Compare {
+                    op: CompareOp::Eq,
+                    left: Box::new(Self::Builtin(Builtin::Type)),
+                    right: Box::new(Self::Literal(Literal::String("!!null".into()))),
+                }),
+            )
+        } else {
+            Self::Builtin(Builtin::IsArray)
+        };
         Self::If {
-            cond: Box::new(Self::pipe(vec![
-                Self::Var(map.into()),
-                Self::Builtin(Builtin::IsArray),
-            ])),
+            cond: Box::new(Self::pipe(vec![Self::Var(map.into()), skip_test])),
             then_branch: Box::new(Self::Identity),
             else_branch: Box::new(Self::pipe(stages.collect())),
         }
     }
 
-    fn yq_wildcard_keys_as(pattern: &str, map: &str, created: &[&str]) -> Self {
+    fn yq_wildcard_keys_as(
+        pattern: &str,
+        map: &str,
+        created: &[&YqEarlierKey],
+        null_is_array: bool,
+    ) -> Self {
         let pat = || Self::Literal(Literal::String(pattern.into()));
         let type_is = |tag: &str| Self::Compare {
             op: CompareOp::Eq,
@@ -5475,7 +5526,12 @@ impl Expr {
         // keeps it. A pattern that no spelling of a boolean matches pays nothing for this.
         let may_match_bool = ["true", "True", "TRUE", "false", "False", "FALSE"]
             .iter()
-            .any(|text| super::glob::yq_match_key(text, pattern));
+            .any(|text| {
+                super::glob::yq_match_key(text, pattern)
+                    || created
+                        .iter()
+                        .any(|key| super::glob::yq_match_key(text, &key.text))
+            });
         let by_spelling = |listing: Self, spelled: Self| {
             if !may_match_bool {
                 listing
@@ -5581,10 +5637,14 @@ impl Expr {
             texts.push(Self::yq_select_key_text(pattern));
             vec![Self::Array(Box::new(Self::pipe(texts)))]
         } else {
+            texts.push(Self::Array(Box::new(Self::Comma(vec![
+                Self::Identity,
+                Self::Identity,
+            ]))));
             vec![
                 Self::Array(Box::new(Self::pipe(texts))),
-                Self::yq_add_created_key_texts(map, created),
-                Self::yq_key_texts_matching(pattern),
+                Self::yq_add_created_keys(map, created, null_is_array),
+                Self::yq_pair_keys_matching(pattern),
             ]
         };
         let none_matched = Self::Compare {

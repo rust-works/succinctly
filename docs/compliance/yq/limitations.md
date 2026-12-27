@@ -8357,9 +8357,9 @@ and `del()` all follow the matching keys.
 `del()` turns a `null` into `{}` for a pattern in brackets and leaves it for a wildcard field step (`del(.m.a*)` over `m: ~`), as yq does.
 **Resolved ([#9267](https://github.com/rust-works/succinctly/issues/9267)):** a wildcard applied to an alias value (`.n.a*` where `n: *x`) follows the alias, as yq does.
 **Resolved ([#9278](https://github.com/rust-works/succinctly/issues/9278)):** a wildcard read looks through a `<<` merge key, as `.[]` does, instead of listing it as an ordinary key.
-**Resolved in part ([#7193](https://github.com/rust-works/succinctly/issues/7193)):** a pattern in a list of keys also matches the keys that the strings before it in the list create.
+**Resolved in part ([#7193](https://github.com/rust-works/succinctly/issues/7193)):** a pattern in a list of keys also matches the keys that earlier keys in the list create, whether those earlier keys are strings, numbers, booleans, `null`, or computed expressions (`.r["zz", "*"]`, `.r[1, "*"]`, `.r[true, "*"]`, `.r[null, "*"]`, `.r["zz", .x, "*"]`).
 yq steps the keys in order and a step into an absent key creates it, so over `r: {x: 1}` `.r["zz", "*"]` reads `null`, `1`, `null`, and `.q["zz", "*"] = 9` writes `q: {zz: 9}`, where succinctly also wrote a key named `*`.
-A number, boolean or null before the pattern (`.r[1, "*"]`), and a list with a computed key in it (`.r["zz", .x, "*"]`), still match only the keys that were there.
+Over a `null` or missing target, a read with an integer before a pattern (`.r[1, "*"]` over `r: ~`) still reads `null` for each key instead of raising `cannot index array`, while writes and `del()` turn `null` into an array and raise as yq does.
 Outside such a list a read creates nothing here, where in yq the created key is seen by whatever reads the mapping later in the expression.
 Over `r: {x: 1}`, yq answers `null` and `{x: 1, zz: null}` for `.r.zz, .r` (here `{x: 1}`), `[null, 1, null]` for `[.r.zz, .r[]]` (here `[null, 1]`), `[r, zz]` for `.zz // keys` (here `[r]`), and raises `!!int cannot be added to !!null` for `.zz == 1 + .zz` (here `false`).
 **Resolved ([#9283](https://github.com/rust-works/succinctly/issues/9283)):** a key computed from a value (`.m[.p]`, `.m[$p, "b"]`, `.m["a" + "*"]`) is matched as a written one is, in each mapping it indexes, by reads, writes and `del()`.

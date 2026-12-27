@@ -32748,9 +32748,12 @@ fn yq_each_index_expr_generic<S: EvalSemantics, V: DocumentValue>(
     }
     let sum_or_merge = crate::jq::eval::yq_sum_or_merge_read::<S>(target);
     let escape = StashedEscape::new();
+    let mut earlier = Vec::new();
     let mut index_key = |k: &OwnedValue| -> bool {
-        if let Some(read) = crate::jq::eval::yq_computed_pattern_read::<S>(target, key, k, optional)
-        {
+        let pattern_read =
+            crate::jq::eval::yq_computed_pattern_read::<S>(target, key, k, &earlier, optional);
+        crate::jq::eval::push_yq_earlier_key::<S>(key, k, &mut earlier);
+        if let Some(read) = pattern_read {
             let flow = with_opt_node_origin(outer_origin, || {
                 eval_each_generic::<S, V>(&read, value.clone(), false, cursor, &mut *sink)
             });
@@ -38318,6 +38321,7 @@ fn each_index_expr_generic<S: EvalSemantics, V: DocumentValue>(
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     let escape = StashedEscape::new();
+    let mut earlier = Vec::new();
 
     let flow = eval_each_generic::<S, V>(key, value.clone(), false, cursor, &mut |item| {
         // #3293: a re-invocation after a stop is a `?//` retry inside `key`;
@@ -38339,6 +38343,7 @@ fn each_index_expr_generic<S: EvalSemantics, V: DocumentValue>(
                     target,
                     key,
                     &k,
+                    &mut earlier,
                     value.clone(),
                     optional,
                     cursor,
@@ -38362,6 +38367,7 @@ fn each_index_expr_generic<S: EvalSemantics, V: DocumentValue>(
                     target,
                     key,
                     &k,
+                    &mut earlier,
                     value.clone(),
                     optional,
                     cursor,
@@ -38388,6 +38394,7 @@ fn each_index_expr_generic<S: EvalSemantics, V: DocumentValue>(
                         target,
                         key,
                         k,
+                        &mut earlier,
                         value.clone(),
                         optional,
                         cursor,
@@ -38423,6 +38430,7 @@ fn process_index_key<S: EvalSemantics, V: DocumentValue>(
     target: &Expr,
     key: &Expr,
     k: &OwnedValue,
+    earlier: &mut Vec<crate::jq::expr::YqEarlierKey>,
     value: V,
     optional: bool,
     cursor: Option<V::Cursor>,
@@ -38466,7 +38474,10 @@ fn process_index_key<S: EvalSemantics, V: DocumentValue>(
             TargetEnd::Exhausted => true,
         };
     }
-    if let Some(read) = crate::jq::eval::yq_computed_pattern_read::<S>(target, key, k, optional) {
+    let pattern_read =
+        crate::jq::eval::yq_computed_pattern_read::<S>(target, key, k, earlier, optional);
+    crate::jq::eval::push_yq_earlier_key::<S>(key, k, earlier);
+    if let Some(read) = pattern_read {
         return match eval_each_generic::<S, V>(&read, value, false, cursor, sink) {
             Flow::Exhausted => true,
             Flow::Stopped { pending: None } => false,
@@ -52023,6 +52034,7 @@ fn eval_index_expr<S: EvalSemantics, V: DocumentValue>(
     // materialized `Vec<OwnedValue>`; `k` is now a macro parameter fed one
     // key at a time from the sink below instead of a loop-bound name, but
     // every line inside is otherwise unchanged.
+    let mut earlier = Vec::new();
     macro_rules! process_one_key {
         ($k:expr) => {{
             let k = $k;
@@ -52045,9 +52057,11 @@ fn eval_index_expr<S: EvalSemantics, V: DocumentValue>(
             Native(Vec<(V, Option<V::Cursor>)>),
             Owned(Vec<OwnedValue>),
         }
-        if let Some(read) = crate::jq::eval::yq_computed_pattern_read::<S>(target, key, k, optional)
-            .filter(|_| !by_name)
-        {
+        let pattern_read =
+            crate::jq::eval::yq_computed_pattern_read::<S>(target, key, k, &earlier, optional)
+                .filter(|_| !by_name);
+        crate::jq::eval::push_yq_earlier_key::<S>(key, k, &mut earlier);
+        if let Some(read) = pattern_read {
             let mut matched: Vec<GenericItem<V>> = Vec::new();
             let flow = eval_each_generic::<S, V>(&read, value.clone(), false, cursor, &mut |item| {
                 matched.push(item);
@@ -62748,6 +62762,7 @@ fn path_context_step_computed_index<S: EvalSemantics, V: DocumentValue>(
     // #9358: every key of one target position before the next one, as the value route reads them.
     let container_major = crate::jq::eval::yq_index_is_container_major::<S>(target, key);
     let mut components = Vec::new();
+    let mut earlier = Vec::new();
     // #8439: yq reads the key read-only, as the value route does
     // ([`crate::jq::eval::each_yq_index_key`]); the sink is back in `was_read_only`'s scope.
     let mut on_component = |component: OwnedValue| {
@@ -62769,6 +62784,7 @@ fn path_context_step_computed_index<S: EvalSemantics, V: DocumentValue>(
                 &Expr::Identity,
                 key,
                 &component,
+                &earlier,
                 bracket_optional,
             ) {
                 match path_context_step_generic::<S, V>(&read, tpos, out) {
@@ -62824,6 +62840,7 @@ fn path_context_step_computed_index<S: EvalSemantics, V: DocumentValue>(
                 }
             }
         }
+        crate::jq::eval::push_yq_earlier_key::<S>(key, &component, &mut earlier);
         Demand::Continue
     };
     // #8439: over the context the target's read may have added a field to ([`yq_key_read`]).
@@ -80993,6 +81010,7 @@ fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
             let key_direct_retry = crate::jq::eval::direct_pattern_retry(key);
             let mut resolved: ResolvedComputedTarget<V> = None;
             let mut keys_seen = false;
+            let mut earlier = Vec::new();
             let mut on_key = |k: OwnedValue| {
                 keys_seen = true;
                 // A re-invocation after a stop is a `?//` retry inside
@@ -81017,12 +81035,15 @@ fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
                 };
                 // #9283: a computed pattern is stepped as its written form, which names each
                 // member it matches.
-                if let Some(read) = crate::jq::eval::yq_computed_pattern_read::<S>(
+                let pattern_read = crate::jq::eval::yq_computed_pattern_read::<S>(
                     &Expr::Identity,
                     key,
                     &k,
+                    &earlier,
                     bracket_optional,
-                ) {
+                );
+                crate::jq::eval::push_yq_earlier_key::<S>(key, &k, &mut earlier);
+                if let Some(read) = pattern_read {
                     return match owned_identity_step::<S, V>(
                         &read,
                         target_value,
@@ -81323,11 +81344,15 @@ fn eval_owned_identity_built_index_stage<S: EvalSemantics, V: DocumentValue>(
             };
             (targets, escape)
         };
-        let step_one = |(tv, tid): &OwnedIndexTarget<V>, k: &OwnedValue, out: &mut Vec<_>| {
+        let step_one = |(tv, tid): &OwnedIndexTarget<V>,
+                        k: &OwnedValue,
+                        earlier: &[crate::jq::expr::YqEarlierKey],
+                        out: &mut Vec<_>| {
             if let Some(read) = crate::jq::eval::yq_computed_pattern_read::<S>(
                 &Expr::Identity,
                 key,
                 k,
+                earlier,
                 bracket_optional,
             ) {
                 return owned_identity_step::<S, V>(&read, tv, tid, optional, out);
@@ -81359,7 +81384,7 @@ fn eval_owned_identity_built_index_stage<S: EvalSemantics, V: DocumentValue>(
             ));
             Ok(())
         };
-        let (mut keys_seen, mut components) = (false, Vec::new());
+        let (mut keys_seen, mut components, mut earlier) = (false, Vec::new(), Vec::new());
         let mut on_key = |k: OwnedValue| {
             keys_seen = true;
             if container_major {
@@ -81370,10 +81395,11 @@ fn eval_owned_identity_built_index_stage<S: EvalSemantics, V: DocumentValue>(
             let _scope = was_read_only.then(yq_read_only_context::enter);
             let (targets, escape) = resolved.get_or_insert_with(eval_targets);
             for t in &*targets {
-                if let Err(control) = step_one(t, &k, &mut out) {
+                if let Err(control) = step_one(t, &k, &earlier, &mut out) {
                     return walk_error.stop(control);
                 }
             }
+            crate::jq::eval::push_yq_earlier_key::<S>(key, &k, &mut earlier);
             if let Some(control) = escape.take() {
                 return walk_error.stop(control);
             }
@@ -81400,8 +81426,10 @@ fn eval_owned_identity_built_index_stage<S: EvalSemantics, V: DocumentValue>(
             let _scope = was_read_only.then(yq_read_only_context::enter);
             let (targets, escape) = resolved.get_or_insert_with(eval_targets);
             for t in &*targets {
+                let mut target_earlier = Vec::new();
                 for k in &components {
-                    step_one(t, k, &mut out)?;
+                    step_one(t, k, &target_earlier, &mut out)?;
+                    crate::jq::eval::push_yq_earlier_key::<S>(key, k, &mut target_earlier);
                 }
             }
             escape.take().map_or(Ok(()), Err)?;

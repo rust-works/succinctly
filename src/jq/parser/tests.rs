@@ -3430,11 +3430,18 @@ fn test_yq_wildcard_after_a_key_it_matches_7193() {
     for alone in [r#".["b", "a*"]"#, r#".["b*", "a*"]"#, r#".[1, "a*"]"#] {
         assert_eq!(key_after(alone), Expr::yq_wildcard_keys("a*"), "{alone}");
     }
-    let after = |earlier: &[&str]| Expr::yq_wildcard_keys_after(earlier, "a*", false);
+    let after = |earlier: &[&str]| {
+        let mut keys = Vec::new();
+        for &name in earlier {
+            crate::jq::eval::push_yq_earlier_value(&crate::jq::OwnedValue::string(name), &mut keys);
+        }
+        Expr::yq_wildcard_keys_after(&keys, "a*", false)
+    };
     assert_ne!(after(&["ab"]), Expr::yq_wildcard_keys("a*"));
     assert_eq!(key_after(r#".["ab", "a*"]"#), after(&["ab"]));
     assert_eq!(key_after(r#".["b", "ab", "ab", "a*"]"#), after(&["ab"]));
     assert_eq!(after(&["ab"]).yq_wildcard_pattern(), Some("a*"));
+    assert_eq!(key_after(r#".[1, "1", "*"]"#), key_after(r#".[1, "*"]"#));
 }
 
 #[test]

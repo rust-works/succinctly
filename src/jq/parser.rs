@@ -16819,15 +16819,15 @@ impl<'a> Parser<'a> {
     }
 
     /// In yq mode, a bracket's list of literal keys with a pattern among them, each pattern as
-    /// the keys it matches (#9270), among them the ones the string keys before it create (#7193).
+    /// the keys it matches (#9270), among them the ones the keys before it create (#7193).
     /// `None` for any other key.
     fn wildcard_key_list(&self, key: &Expr) -> Option<Expr> {
-        fn literals<'e>(key: &'e Expr, out: &mut Vec<&'e Expr>) -> bool {
+        fn literals<'e>(key: &'e Expr, out: &mut Vec<&'e Literal>) -> bool {
             match key {
                 Expr::Paren(inner) => literals(inner, out),
                 Expr::Comma(parts) => parts.iter().all(|part| literals(part, out)),
-                Expr::Literal(_) => {
-                    out.push(key);
+                Expr::Literal(lit) => {
+                    out.push(lit);
                     true
                 }
                 _ => false,
@@ -16837,27 +16837,26 @@ impl<'a> Parser<'a> {
         if self.mode != ParserMode::Yq || !literals(key, &mut parts) || parts.len() < 2 {
             return None;
         }
-        let pattern = |part: &&Expr| matches!(part, Expr::Literal(Literal::String(name)) if Expr::is_yq_key_pattern(name));
+        let pattern =
+            |lit: &&Literal| matches!(lit, Literal::String(name) if Expr::is_yq_key_pattern(name));
         if !parts.iter().any(pattern) {
             return None;
         }
-        let mut earlier: Vec<&str> = Vec::new();
-        let mut keys = Vec::with_capacity(parts.len());
-        for part in parts {
-            let Expr::Literal(Literal::String(name)) = part else {
-                keys.push(part.clone());
-                continue;
-            };
-            let name: &str = name;
-            keys.push(if Expr::is_yq_key_pattern(name) {
-                Expr::yq_wildcard_keys_after(&earlier, name, self.keep_bracket_keys)
-            } else {
-                part.clone()
+        let mut earlier = Vec::new();
+        let mut keys = Vec::new();
+        for lit in parts {
+            let owned = super::eval::literal_to_owned(lit);
+            // A repeated text in the same list reads what its first step created (#7193).
+            keys.push(match lit {
+                Literal::String(name) if Expr::is_yq_key_pattern(name) => {
+                    let wildcard =
+                        Expr::yq_wildcard_keys_after(&earlier, name, self.keep_bracket_keys);
+                    super::eval::push_yq_earlier_value(&owned, &mut earlier);
+                    wildcard
+                }
+                _ => super::eval::push_yq_earlier_value(&owned, &mut earlier)
+                    .unwrap_or_else(|| Expr::Literal(lit.clone())),
             });
-            // Its second reading finds what its first one created.
-            if !earlier.contains(&name) {
-                earlier.push(name);
-            }
         }
         Some(Expr::Comma(keys))
     }

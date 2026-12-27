@@ -577,7 +577,7 @@ use super::expr::{
     Libm3, Literal, LoadKind, LuaOptions, MergeFlags, MetaSlot, NumberKey, ObjectEntry, ObjectKey,
     Origin, Param, Pattern, PatternEntry, PipeStages, PureArgRoute, SharedArg, SliceBoundKey,
     StageClass, StringPart, TailPlan, TextCodec, Tracked, XmlOptions, YqAsWithOuter, YqBindSlot,
-    YqBindStep, YqConstructedNodes, YqOuterDoc, YqOutputEncoder,
+    YqBindStep, YqConstructedNodes, YqEarlierKey, YqOuterDoc, YqOutputEncoder,
 };
 use super::value::FieldMap;
 use super::value::{
@@ -26406,6 +26406,7 @@ fn each_index_expr<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
     let escape = StashedEscape::new();
+    let mut earlier = Vec::new();
     let flow = eval_each::<W, S>(key, value.clone(), false, &mut |item| {
         // #3293: a re-invocation after a stop is a `?//` retry inside the
         // driven operand; it supersedes whatever the retried-past call decided.
@@ -26451,7 +26452,9 @@ fn each_index_expr<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 TargetEnd::Exhausted => Demand::Continue,
             };
         }
-        if let Some(read) = yq_computed_pattern_read::<S>(target, key, &k, optional) {
+        let pattern_read = yq_computed_pattern_read::<S>(target, key, &k, &earlier, optional);
+        push_yq_earlier_key::<S>(key, &k, &mut earlier);
+        if let Some(read) = pattern_read {
             return match eval_each::<W, S>(&read, value.clone(), false, &mut *sink) {
                 Flow::Exhausted => Demand::Continue,
                 Flow::Stopped { .. } => Demand::Stop,
@@ -61472,13 +61475,67 @@ fn combinations_arity_overflow() -> EvalError {
     )
 }
 
+fn yq_owned_earlier_key(value: &OwnedValue) -> Option<YqEarlierKey> {
+    let text = match value {
+        OwnedValue::String(s) => String::from(&**s),
+        _ => yq_mapping_index_text::<YqSemantics>(value)?,
+    };
+    let is_int = matches!(
+        value,
+        OwnedValue::Int(_) | OwnedValue::NumberLiteral(NumberRepr::Int(_), _)
+    );
+    Some(YqEarlierKey {
+        text,
+        expr: owned_to_expr(value),
+        value: value.clone(),
+        is_int,
+    })
+}
+
+/// Record one key stepped before a later wildcard pattern in a bracket's list (#7193),
+/// returning the earlier key's expression when an earlier entry already had the same text.
+#[cold]
+#[inline(never)]
+pub(crate) fn push_yq_earlier_value(
+    key: &OwnedValue,
+    earlier: &mut Vec<YqEarlierKey>,
+) -> Option<Expr> {
+    let entry = yq_owned_earlier_key(key)?;
+    if let Some(seen) = earlier.iter().find(|seen| seen.text == entry.text) {
+        return Some(seen.expr.clone());
+    }
+    earlier.push(entry);
+    None
+}
+
+#[cold]
+#[inline(never)]
+fn push_yq_earlier_key_cold(key_expr: &Expr, key: &OwnedValue, earlier: &mut Vec<YqEarlierKey>) {
+    if !key_expr.is_yq_wildcard_key() && !yields_at_most_one_value(key_expr) {
+        push_yq_earlier_value(key, earlier);
+    }
+}
+
+/// Record `key` in `earlier` when `key_expr` is a multi-key computed index in yq mode (#7193).
+#[inline]
+pub(crate) fn push_yq_earlier_key<S: EvalSemantics>(
+    key_expr: &Expr,
+    key: &OwnedValue,
+    earlier: &mut Vec<YqEarlierKey>,
+) {
+    if S::TAG == EvalTag::Yq {
+        push_yq_earlier_key_cold(key_expr, key, earlier);
+    }
+}
+
 /// The names a computed key holding `*` or `?` matches among `node`'s keys, for a walk that
-/// applies a key itself (#9283, [`yq_computed_pattern_read`]). `None` where the key is used as
-/// it is.
+/// applies a key itself (#9283, #7193, [`yq_computed_pattern_read`]). `None` where the key is
+/// used as it is.
 fn yq_computed_pattern_names(
     key_expr: &Expr,
     key: &OwnedValue,
     node: &OwnedValue,
+    earlier: &[YqEarlierKey],
 ) -> Option<Vec<OwnedValue>> {
     let OwnedValue::String(pattern) = key else {
         return None;
@@ -61487,20 +61544,41 @@ fn yq_computed_pattern_names(
         return None;
     }
     let (names, escape) = eval_owned_multi_keep_partial::<YqSemantics>(
-        &Expr::yq_bracket_wildcard_keys(pattern),
+        &Expr::yq_wildcard_keys_after(earlier, pattern, true),
         node,
     );
     escape.is_none().then_some(names)
 }
 
-/// #9283: yq matches a computed key holding `*` or `?` against the keys of what it indexes, as
-/// it does a written `.["a*"]`. The written form `target[k]` stands for, or `None` where the key
-/// is looked up as it is. A wildcard step's own matches are key names, so they are not matched
-/// again.
+#[cold]
+#[inline(never)]
+fn yq_computed_pattern_read_cold(
+    target: &Expr,
+    name: &str,
+    earlier: &[YqEarlierKey],
+    optional: bool,
+) -> Expr {
+    let step = Expr::index_by(
+        Expr::Identity,
+        Expr::yq_wildcard_keys_after(earlier, name, true),
+    );
+    let step = if optional {
+        Expr::Optional(Box::new(step))
+    } else {
+        step
+    };
+    Expr::pipe(vec![target.clone(), step])
+}
+
+/// #9283, #7193: yq matches a computed key holding `*` or `?` against the keys of what it indexes
+/// (including keys earlier elements of the same key list created), as it does a written `.["a*"]`.
+/// The written form `target[k]` stands for, or `None` where the key is looked up as it is. A
+/// wildcard step's own matches are key names, so they are not matched again.
 pub(crate) fn yq_computed_pattern_read<S: EvalSemantics>(
     target: &Expr,
     key_expr: &Expr,
     key: &OwnedValue,
+    earlier: &[YqEarlierKey],
     optional: bool,
 ) -> Option<Expr> {
     if S::TAG != EvalTag::Yq || key_expr.is_yq_wildcard_key() {
@@ -61512,13 +61590,9 @@ pub(crate) fn yq_computed_pattern_read<S: EvalSemantics>(
     if !Expr::is_yq_key_pattern(name) {
         return None;
     }
-    let step = Expr::index_by(Expr::Identity, Expr::yq_bracket_wildcard_keys(name));
-    let step = if optional {
-        Expr::Optional(Box::new(step))
-    } else {
-        step
-    };
-    Some(Expr::pipe(vec![target.clone(), step]))
+    Some(yq_computed_pattern_read_cold(
+        target, name, earlier, optional,
+    ))
 }
 
 /// Evaluate `E[K]` — indexing by a computed key.
@@ -61668,6 +61742,7 @@ fn eval_index_expr<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // materialized `Vec<OwnedValue>`; `k` is now a macro parameter fed one
     // key at a time from the sink below instead of a loop-bound name, but
     // every line inside is otherwise unchanged.
+    let mut earlier = Vec::new();
     macro_rules! process_one_key {
         ($k:expr) => {{
             let k = $k;
@@ -61677,9 +61752,11 @@ fn eval_index_expr<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // `break 'process_one_key` instead: "this key contributes
             // nothing, stop processing it" reads the same either way.
             'process_one_key: {
-                if let Some(read) = yq_computed_pattern_read::<S>(target, key, &k, optional)
-                    .filter(|_| !by_name)
-                {
+                let pattern_read =
+                    yq_computed_pattern_read::<S>(target, key, &k, &earlier, optional)
+                        .filter(|_| !by_name);
+                push_yq_earlier_key::<S>(key, &k, &mut earlier);
+                if let Some(read) = pattern_read {
                     let mut matched: Vec<Item<'a, W>> = Vec::new();
                     let flow = eval_each::<W, S>(&read, value.clone(), false, &mut |item| {
                         matched.push(item);
@@ -117755,29 +117832,49 @@ fn container_major_targets<'a, S: EvalSemantics>(
 
 #[cold]
 #[inline(never)]
-fn yq_match_wildcard_key(keys: &[String], key: &Expr) -> Vec<OwnedValue> {
+fn yq_match_wildcard_key(keys: &[String], earlier: &[YqEarlierKey], key: &Expr) -> Vec<OwnedValue> {
+    let mut live: Vec<(String, OwnedValue)> = keys
+        .iter()
+        .map(|k| (k.clone(), OwnedValue::string(k.clone())))
+        .collect();
+    for prev in earlier {
+        if !live
+            .iter()
+            .any(|(t, _)| super::glob::yq_match_key(t, &prev.text))
+        {
+            live.push((prev.text.clone(), prev.value.clone()));
+        }
+    }
     let mut out = Vec::new();
-    let match_pat = |pat: &str, out: &mut Vec<OwnedValue>| {
+    let match_pat = |pat: &str, live: &mut Vec<(String, OwnedValue)>, out: &mut Vec<OwnedValue>| {
         let start = out.len();
-        for k in keys {
-            if super::glob::yq_match_key(k, pat) {
-                out.push(OwnedValue::string(k.clone()));
+        for (text, val) in &*live {
+            if super::glob::yq_match_key(text, pat) {
+                out.push(val.clone());
             }
         }
         if out.len() == start {
-            out.push(OwnedValue::string(pat));
+            let val = OwnedValue::string(pat);
+            live.push((String::from(pat), val.clone()));
+            out.push(val);
         }
     };
     if let Expr::Comma(parts) = key {
         for part in parts {
             if let Some(pat) = part.yq_wildcard_pattern() {
-                match_pat(pat, &mut out);
+                match_pat(pat, &mut live, &mut out);
             } else if let Expr::Literal(lit) = part {
-                out.push(literal_to_owned(lit));
+                let val = literal_to_owned(lit);
+                if let Some(entry) = yq_owned_earlier_key(&val) {
+                    if !live.iter().any(|(t, _)| t == &entry.text) {
+                        live.push((entry.text, val.clone()));
+                    }
+                }
+                out.push(val);
             }
         }
     } else if let Some(pat) = key.yq_wildcard_pattern() {
-        match_pat(pat, &mut out);
+        match_pat(pat, &mut live, &mut out);
     }
     out
 }
@@ -117788,7 +117885,7 @@ fn yq_unlisted_wildcard_keys_at(frame: &Frame, key: &Expr) -> Option<Vec<OwnedVa
     let at = frame.at.as_ref()?.to_vec();
     let doc = invocation_roots::get(frame.invocation)?;
     let keys = alias_identity::unlisted_mapping_keys_expr(&doc, &at)?;
-    Some(yq_match_wildcard_key(&keys, key))
+    Some(yq_match_wildcard_key(&keys, &[], key))
 }
 
 /// Resolve `E[K]` in path context, with or without a trailing `?`.
@@ -117971,12 +118068,15 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
         (S::TAG == EvalTag::Yq && alias_identity::active() && key.is_yq_wildcard_key())
             .then(|| yq_unlisted_wildcard_keys_at(frame, key))
             .flatten();
+    let mut earlier = Vec::new();
     let mut on_key = |k: OwnedValue| -> Demand {
         // #3293: a re-invocation after a stop is a `?//` retry inside `key`;
         // it supersedes whatever the retried-past call decided.
         stash.begin();
         stopped_at = None;
-        if let Some(read) = yq_computed_pattern_read::<S>(target, key, &k, optional) {
+        let pattern_read = yq_computed_pattern_read::<S>(target, key, &k, &earlier, optional);
+        push_yq_earlier_key::<S>(key, &k, &mut earlier);
+        if let Some(read) = pattern_read {
             // A key was seen: yq's empty key list, which splats, is not this.
             first_key = false;
             let flow =
@@ -151523,7 +151623,7 @@ fn yq_del_walk_expr_inner(
                     match yq_del_steps_to_owned(path)
                         .and_then(|p| alias_identity::unlisted_mapping_keys(doc, &p))
                     {
-                        Some(keys) => yq_match_wildcard_key(&keys, key),
+                        Some(keys) => yq_match_wildcard_key(&keys, &[], key),
                         None => yq_del_eval_subexpr(key, &input_node, doc)?,
                     }
                 } else {
@@ -151545,6 +151645,7 @@ fn yq_del_walk_expr_inner(
                     )?);
                     continue;
                 }
+                let mut earlier = Vec::new();
                 for k in &keys {
                     for tnode in &target_nodes {
                         // #9283, #9458: a computed pattern key stands for the names it matches in
@@ -151564,13 +151665,14 @@ fn yq_del_walk_expr_inner(
                                     .map(|keys| {
                                         yq_match_wildcard_key(
                                             &keys,
+                                            &earlier,
                                             &Expr::yq_bracket_wildcard_keys(pat),
                                         )
                                     })
                             }
                             _ => None,
                         }
-                        .or_else(|| yq_computed_pattern_names(key, k, tnode.value(doc)));
+                        .or_else(|| yq_computed_pattern_names(key, k, tnode.value(doc), &earlier));
                         for k in names.as_deref().unwrap_or_else(|| core::slice::from_ref(k)) {
                             match k {
                                 OwnedValue::String(s) => {
@@ -151694,6 +151796,7 @@ fn yq_del_walk_expr_inner(
                             }
                         }
                     }
+                    push_yq_earlier_key::<YqSemantics>(key, k, &mut earlier);
                 }
             }
             Ok(out)

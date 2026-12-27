@@ -157,7 +157,104 @@ fn a_value_with_no_keys_is_read_as_before() {
 
 #[test]
 fn a_pattern_over_a_sequence_is_still_an_error() {
-    let filter = r#".r["1", "*"]"#;
-    let (out, code) = run_yq_stdin(filter, "r: [1, 2]\n", &["-o=json", "-I=0"]).unwrap();
-    assert_eq!((out.as_str(), code), ("", 1));
+    for (input, filter) in [
+        ("r: [1, 2]\n", r#".r["1", "*"]"#),
+        ("r: [10, 20]\n", r#".r[1, "*"]"#),
+        (R, r#".q[1, "*"] = 9"#),
+        ("r: ~\n", r#"del(.r[1, "*"])"#),
+        ("r: ~\nk: 1\n", r#".r[.k, "*"] = 9"#),
+        ("r: ~\nk: 1\n", r#"del(.r[.k, "*"])"#),
+    ] {
+        let (out, code) = run_yq_stdin(filter, input, &["-o=json", "-I=0"]).unwrap();
+        assert_eq!((out.as_str(), code), ("", 1), "`{filter}` over {input:?}");
+    }
+}
+
+fn check_ln(input: &str, args: &[&str], cases: &[(&str, &str)]) {
+    for &(f, exp) in cases {
+        let got = run_yq_stdin(f, input, args).unwrap();
+        assert_eq!(got, (format!("{exp}\n"), 0), "`{f}` ({args:?})");
+    }
+}
+
+#[test]
+fn a_number_boolean_or_null_key_before_a_pattern_is_matched() {
+    let j = &["-o=json", "-I=0"];
+    let r_cases = [
+        (r#"[.r[1.50, "*"] | key]"#, r#"[1.50,"x",1.50]"#),
+        (r#"[.r[0x10, "0x*"] | key]"#, "[16,16]"),
+        (r#"[.r[1, "1", "*"] | key]"#, r#"[1,1,"x",1]"#),
+        (r#"[.r[1, "*"] | path]"#, r#"[["r",1],["r","x"],["r",1]]"#),
+        (r#".r[1, "*"] += 9"#, r#"{"r":{"x":10,"1":18}}"#),
+        (r#".q[true, "*"] = 9"#, r#"{"r":{"x":1},"q":{"true":9}}"#),
+    ];
+    check_ln(R, j, &r_cases);
+    let y_cases = [
+        (r#".r[1, "*"] = 9"#, "r: {x: 9, 1: 9}"),
+        (r#".r["1", "*"] = 9"#, r#"r: {x: 9, "1": 9}"#),
+        (r#".r[true, "*"] = 9"#, "r: {x: 9, true: 9}"),
+    ];
+    check_ln(R, &[], &y_cases);
+    let ex = [
+        (r#"[.r[1, "*"] | key]"#, r#"[1,1,true,null,"x"]"#),
+        (r#"[.r[true, "*"]]"#, r#"[null,"a","b","c",2,null]"#),
+    ];
+    check_ln("r: {1: a, True: b, ~: c, x: 2}\n", j, &ex);
+    let m1 = [
+        (r#"[.r["T*", "??"] | key]"#, r#"[true,"??"]"#),
+        (r#".r["T*", "??"] = 9"#, r#"{"r":{"True":9,"??":9}}"#),
+    ];
+    check_ln("r: {True: 1}\n", j, &m1);
+    let m2 = "a: &a {x: 1}\nr: {<<: *a, y: 2}\n";
+    let m2_exp = |k| format!(r#"{{"a":{{"x":10}},"r":{{"x":10,"y":11,"{k}":18}}}}"#);
+    check_ln(m2, j, &[(r#".r["zz", "*"] += 9"#, &m2_exp("zz"))]);
+    check_ln(m2, j, &[(r#".r[1, "*"] += 9"#, &m2_exp("1"))]);
+    let m2_e = [(r#".r[1, "*"] = 9"#, r#"{"a":{},"r":{"1":9}}"#)];
+    check_ln("a: &a {}\nr: {<<: *a}\n", j, &m2_e);
+    let nc = [
+        (r#".r["zz", 1, "*"] = 9"#, r#"{"r":{"zz":9,"1":9}}"#),
+        (r#"del(.r[true, "*"])"#, r#"{"r":{}}"#),
+    ];
+    check_ln("r: ~\n", j, &nc);
+}
+
+#[test]
+fn a_computed_key_in_a_list_before_a_pattern_is_matched() {
+    let (j, ea) = (&["-o=json", "-I=0"], &["ea", "-o=json", "-I=0"]);
+    let pj = &["-p=json", "-o=json", "-I=0"];
+    let d = "r: {x: 1}\np: zz\nk: 1\npat: \"a*\"\nstar: \"*\"\narr: [aa, bb]\n";
+    let (p, ab) = ("r: {x: 1}\np: zz\n", "a: {x: 1}\nb: {y: 2}\np: zz\n");
+    let d_cases = [
+        (r#".r[.p, "*"]"#, "null\n1\nnull"),
+        (r#"[.r[.p, "*"]?]"#, "[null,1,null]"),
+        (r#"[.r[.arr[], "*"] | key]"#, r#"["aa","bb","x","aa","bb"]"#),
+        (r#"[.r[.k, "*"] | key]"#, r#"[1,"x",1]"#),
+        (r#"[.r[.pat, "?*"] | key]"#, r#"["a*","x","a*"]"#),
+        (r#"[.r["ab", .pat, "*"] | key]"#, r#"["ab","ab","x","ab"]"#),
+        ("[.r[.p, .star] | key]", r#"["zz","x","zz"]"#),
+    ];
+    check_ln(d, j, &d_cases);
+    let p_exp = r#"{"r":{"x":10,"zz":18},"p":"zz"}"#;
+    check_ln(p, j, &[(r#".r[.p, "*"] += 9"#, p_exp)]);
+    let q_exp = r#"{"r":{"x":1},"p":"zz","q":{"zz":9}}"#;
+    check_ln(p, j, &[(r#".q[.p, "*"] = 9"#, q_exp)]);
+    let ab_c = [(r#"[(.a, .b)[.p, "*"]]"#, "[null,1,null,null,2,null]")];
+    check_ln(ab, j, &ab_c);
+    let ab_exp = "\"zz\"\n\"x\"\n\"zz\"\n\"zz\"\n\"y\"\n\"zz\"";
+    check_ln(ab, ea, &[(r#"(.a, .b)[.p, "*"] | key"#, ab_exp)]);
+    let p_ea = [(r#"(.r[.p, "*"]) | key"#, "\"zz\"\n\"x\"\n\"zz\"")];
+    check_ln(p, ea, &p_ea);
+    check_ln(p, &[], &[(r#"[.r][0:1][0][.p, "*"]"#, "null\n1\nnull")]);
+    let md = [(r#"del(.r[.p, "*"])"#, r#"{"a":{},"r":{},"p":"zz"}"#)];
+    check_ln("a: &a {x: 1}\nr: {<<: *a, y: 2}\np: zz\n", j, &md);
+    let yn = [
+        (r#".r[.k, "*"] = 9"#, "r: {x: 9, 1: 9}\nk: 1\nn: ~"),
+        (r#".r[.n, "*"] = 9"#, "r: {x: 9, ~: 9}\nk: 1\nn: ~"),
+    ];
+    check_ln("r: {x: 1}\nk: 1\nn: ~\n", &[], &yn);
+    let pj_c = [
+        (r#".r[.p, "*"]"#, "null\n1\nnull"),
+        (r#".r[.p, "*"] == 1"#, "false\ntrue\nfalse"),
+    ];
+    check_ln(r#"{"r":{"x":1},"p":"zz"}"#, pj, &pj_c);
 }
