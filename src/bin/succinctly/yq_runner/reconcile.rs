@@ -1042,14 +1042,18 @@ pub(super) fn chained_write_stages<'e>(
         stages.push(ChainStage::Rest(rest.to_vec()));
         break;
     }
-    // A later write at, above or below a node an earlier one wrote, or one an earlier copy read.
-    // `PathStep::Each` reaches every child at its depth, so it overlaps any step there (#7236).
+    // A later write at, above or below a node an earlier one wrote, or one an earlier copy read,
+    // or a later copy reading a node an earlier write touched (#7231, #2505). `PathStep::Each`
+    // and negative array indices match any sibling step at their depth (#7236).
     let related = |p: &[PathStep], q: &[PathStep]| {
-        p.iter()
-            .zip(q)
-            .all(|(a, b)| a == b || matches!(a, PathStep::Each) || matches!(b, PathStep::Each))
+        p.iter().zip(q).all(|(a, b)| {
+            a == b
+                || matches!(a, PathStep::Each)
+                || matches!(b, PathStep::Each)
+                || matches!((a, b), (PathStep::Index(i), PathStep::Index(j)) if *i < 0 || *j < 0)
+        })
     };
-    let touched: Vec<(usize, &[PathStep])> = stages
+    let touched: Vec<(usize, &[PathStep], bool)> = stages
         .iter()
         .enumerate()
         .flat_map(|(i, stage)| {
@@ -1063,22 +1067,27 @@ pub(super) fn chained_write_stages<'e>(
                     (Some(path), Some(source))
                 }
             };
-            written.into_iter().chain(read).map(move |p| (i, p))
+            written
+                .into_iter()
+                .map(move |p| (i, p, true))
+                .chain(read.into_iter().map(move |p| (i, p, false)))
         })
         .collect();
     let overlapping = stages.iter().enumerate().any(|(later, stage)| {
-        let written = match stage {
+        let (written, read): (&[PathStep], Option<&[PathStep]>) = match stage {
             ChainStage::Identity | ChainStage::Rest(_) => return false,
             ChainStage::Set(path, ..)
             | ChainStage::Add(path, ..)
-            | ChainStage::AddSubCopy(path, ..)
-            | ChainStage::Copy(path, ..)
             | ChainStage::Del(path)
-            | ChainStage::DelItems(path, _) => path,
+            | ChainStage::DelItems(path, _) => (path, None),
+            ChainStage::Copy(path, source, _) | ChainStage::AddSubCopy(path, _, source, _) => {
+                (path, Some(source))
+            }
         };
-        touched
-            .iter()
-            .any(|(earlier, p)| *earlier < later && related(written, p))
+        touched.iter().any(|(earlier, p, is_write)| {
+            *earlier < later
+                && (related(written, p) || (*is_write && read.is_some_and(|r| related(r, p))))
+        })
     });
     // The whole-query reconcile maps slots through a `del` only while the sequence comes out as long
     // as its survivors, which a write past its end breaks (#9177).

@@ -273,9 +273,15 @@ pub(super) fn propagate_assign_copied_presentation(
     });
     let track_values = !lone
         && (has_merge_stage
-            || stages
-                .iter()
-                .any(|s| matches!(s, CopyStage::AddSub(..) | CopyStage::Del(_))));
+            || stages.iter().enumerate().any(|(i, s)| match s {
+                CopyStage::AddSub(..) | CopyStage::Del(_) => true,
+                CopyStage::Assign(p, v) => {
+                    i > 0 && (has_negative_index(p) || has_negative_index(v) || has_iterate(p))
+                }
+                CopyStage::Update(..) => false,
+            }));
+    let doc_has_aliases = track_values && tree_has_anchor_or_alias(pristine);
+    let mut aliased_copies: Vec<Vec<MetaPathStep>> = Vec::new();
     let mut cur_value: Option<OwnedValue> = track_values.then(|| pristine_value.clone());
     let mut cur_tree: Option<CommentTree> = (!lone && has_merge_stage).then(|| pristine.clone());
     for (stage, item) in stages.iter().enumerate() {
@@ -327,18 +333,27 @@ pub(super) fn propagate_assign_copied_presentation(
         } else {
             None
         };
-        // A negative index (`.a[-1] = .a[0]`) names the node counted from the end of the array
-        // as the write found it; `stage_val` holds that value at stage 0 and across tracked chains.
-        let resolved_path = stage_val.and_then(|v| resolve_static_steps(path_expr, v, true));
+        let stage_tree = Some(if stage == 0 {
+            pristine
+        } else {
+            cur_tree.as_ref().unwrap_or(tree)
+        });
+        let resolved_targets = resolve_stage_targets(path_expr, stage_val, stage_tree, true);
         let resolved_value = stage_val.and_then(|v| resolve_static_steps(value_expr, v, true));
-        let path_expr = resolved_path.as_ref().unwrap_or(path_expr);
         let value_expr = resolved_value.as_ref().unwrap_or(value_expr);
-        let Some(raw_targets) = static_nav_targets(path_expr, true).or_else(|| {
-            (matches!(strip_parens(path_expr), Expr::Identity)
-                && compound_op.is_none()
-                && copied_reads(value_expr, lone, &[Vec::new()]).is_some())
-            .then(|| vec![Vec::new()])
-        }) else {
+        let raw_targets = match &resolved_targets {
+            Some((paths, _)) => Some(
+                paths
+                    .iter()
+                    .filter_map(|p| path_steps_to_tree_steps(p))
+                    .collect(),
+            ),
+            None => (matches!(strip_parens(path_expr), Expr::Identity)
+                && (compound_op.is_some()
+                    || copied_reads(value_expr, lone, &[Vec::new()]).is_some()))
+            .then(|| vec![Vec::new()]),
+        };
+        let Some(raw_targets) = raw_targets else {
             if track_values {
                 cur_value = None;
                 cur_tree = None;
@@ -350,7 +365,15 @@ pub(super) fn propagate_assign_copied_presentation(
             Some(_) => static_nav_steps(value_expr).map(|steps| vec![steps]),
         };
         let mut stage_traced: Option<OwnedValue> = None;
-        if let Some(reads) = reads {
+        let mut self_mutated = false;
+        if let Some(reads) = reads.as_deref() {
+            let safe_count = if raw_targets.len() > 1 {
+                safe_target_prefix(&raw_targets, reads)
+            } else {
+                raw_targets.len()
+            };
+            self_mutated = safe_count < raw_targets.len();
+            let active_targets = &raw_targets[..safe_count];
             // Each read in turn, skipping one the document lacks, as yq writes each result of the
             // right side over the last (`.c = (.a, .nope)` is `.a`'s node).
             // Read before any target is written, as `(.c, .d) = .c` must copy what `.c` held going
@@ -369,13 +392,13 @@ pub(super) fn propagate_assign_copied_presentation(
                 .collect();
             let has_matching_target = |srcs: &[(CommentTree, &OwnedValue)]| {
                 srcs.last().is_some_and(|(_, read)| {
-                    raw_targets
+                    active_targets
                         .iter()
                         .any(|steps| owned_value_at(value, &meta_path_of(steps)) == Some(*read))
                 })
             };
             if stage == 0
-                && (!lone || raw_targets.iter().any(Vec::is_empty))
+                && (!lone || raw_targets.iter().any(Vec::is_empty) || self_mutated)
                 && !sources.as_deref().is_some_and(has_matching_target)
             {
                 sources = reads
@@ -396,7 +419,7 @@ pub(super) fn propagate_assign_copied_presentation(
                     // or `null` before this stage ran copy the source.
                     // A node copied onto itself (`.d = .d`) is left as it was, the anchors below
                     // it included, which a copy of it would not carry (#8612).
-                    let onto_itself = |steps: &[TreeStep<'_>]| matches!(&reads[..], [only] if meta_path_of(only) == meta_path_of(steps));
+                    let onto_itself = |steps: &[TreeStep<'_>]| matches!(reads, [only] if meta_path_of(only) == meta_path_of(steps));
                     let later_replaces = |steps: &[TreeStep<'_>]| {
                         let target = meta_path_of(steps);
                         stages[stage + 1..].iter().any(|later| {
@@ -415,7 +438,7 @@ pub(super) fn propagate_assign_copied_presentation(
                             })
                         })
                     };
-                    let targets: Vec<_> = raw_targets
+                    let targets: Vec<_> = active_targets
                         .iter()
                         .filter(|steps| !onto_itself(steps) && !later_replaces(steps))
                         .filter(|steps| {
@@ -601,6 +624,31 @@ pub(super) fn propagate_assign_copied_presentation(
             }
         }
         if stage + 1 < stage_count {
+            let track_alias = doc_has_aliases && cur_value.is_some();
+            if self_mutated
+                || (track_alias
+                    && (writes_through_pristine_alias(pristine, &raw_targets)
+                        || raw_targets.iter().any(|t| {
+                            let tm = meta_path_of(t);
+                            aliased_copies
+                                .iter()
+                                .any(|ac| tm.len() > ac.len() && tm.starts_with(ac))
+                        })))
+            {
+                cur_value = None;
+                cur_tree = None;
+            } else if track_alias
+                && reads.as_deref().is_some_and(|rs| {
+                    rs.iter().any(|r| {
+                        comment_tree_at_path(pristine, r).is_some_and(contains_alias_mark)
+                            || aliased_copies
+                                .iter()
+                                .any(|ac| meta_paths_overlap(&meta_path_of(r), ac))
+                    })
+                })
+            {
+                aliased_copies.extend(raw_targets.iter().map(|t| meta_path_of(t)));
+            }
             advance_stage_state(
                 (compound_op, path_expr, value_expr),
                 &raw_targets,
@@ -1690,6 +1738,24 @@ pub(super) fn resolve_spelled_brackets(
     top(expr, root, for_copy)
 }
 
+/// Whether any target writes at an anchor declaration or strictly under an anchor/alias/merge
+/// in `pristine`, so a non-alias-aware `cur_value` snapshot can no longer predict array lengths.
+pub(super) fn writes_through_pristine_alias(
+    pristine: &CommentTree,
+    targets: &[Vec<TreeStep<'_>>],
+) -> bool {
+    targets.iter().any(|steps| {
+        (0..steps.len()).any(|d| {
+            comment_tree_at_path(pristine, &steps[..d]).is_some_and(|n| {
+                n.anchor_mark().is_some()
+                    || n.meta().merge_record().is_some()
+                    || is_tree_merge_key(n)
+            })
+        }) || comment_tree_at_path(pristine, steps)
+            .is_some_and(|n| matches!(n.anchor_mark(), Some(AnchorMark::Declares(_))))
+    })
+}
+
 /// `expr` with each negative array index of its static navigation counted from the end of the
 /// array in `root`, or `None` when it names none or one cannot be resolved (#5407).
 ///
@@ -1698,6 +1764,10 @@ pub(super) fn resolve_spelled_brackets(
 /// [`static_nav_steps`] then declines.
 fn resolve_negative_indices(expr: &Expr, root: &OwnedValue) -> Option<Expr> {
     match expr {
+        Expr::Index { idx, .. } if *idx < 0 => match root {
+            OwnedValue::Array(items) => Some(Expr::index(resolve_index(*idx, items.len())? as i64)),
+            _ => None,
+        },
         Expr::Paren(inner) => {
             resolve_negative_indices(inner, root).map(|e| Expr::Paren(Box::new(e)))
         }
