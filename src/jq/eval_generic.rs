@@ -46481,13 +46481,20 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
             optional,
             cur,
         );
-        let (target, took) = match walked {
+        let (mut target, took) = match walked {
             // A left side the creation walk cannot take is the assignment's own to report.
             Ok(mut out) if out.len() == 1 => {
                 (YqContextItem::new(out.remove(0).node, item.tag), true)
             }
             _ => (item.clone(), false),
         };
+        if S::TAG == EvalTag::Yq && took && crate::jq::presentation_src::is_open() {
+            if let (YqContextNode::Cursor(src), YqContextNode::Owned(owned)) =
+                (&item.node, &mut target.node)
+            {
+                stamp_bridge_map_handles(value, src, owned);
+            }
+        }
         targets_created.push(target);
         created.push(took);
     }
