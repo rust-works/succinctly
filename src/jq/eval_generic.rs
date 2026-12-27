@@ -89374,10 +89374,9 @@ fn eval_yq_alias_object<V: DocumentValue>(
                 for (kv, _) in raw {
                     if let OwnedValue::String(s) = kv {
                         ks.push(LitKey::of_entry(&e.key, s));
-                    } else if let Some(s) = yq_construction_key::<YqSemantics>(&kv) {
-                        ks.push(LitKey::of_non_string(s));
                     } else {
-                        return None; // patchcov: coverage tolerate-line reason="yq_construction_key covers all YAML/JSON key types (#4223)"
+                        let s = yq_construction_key::<YqSemantics>(&kv)?;
+                        ks.push(LitKey::of_non_string(s));
                     }
                 }
                 ks
@@ -89478,18 +89477,18 @@ fn eval_yq_alias_arith<V: DocumentValue>(
     for (lv, l) in &ls {
         for (rv, r) in &rs {
             let pair = match (op, lv, rv) {
-                (A::Add | A::Mul(_), O::Object(a), O::Object(b)) => {
-                    let (v, s) = yq_merge_obj(
-                        (a.clone(), l.clone()),
-                        (b.clone(), r.clone()),
+                (A::Add | A::Mul(_), O::Object(lhs), O::Object(rhs)) => {
+                    let (val, slot) = yq_merge_obj(
+                        (lhs.clone(), l.clone()),
+                        (rhs.clone(), r.clone()),
                         matches!(op, A::Mul(_)),
                         0,
                     )?;
-                    let m = match s {
+                    let nested = match slot {
                         SliceSlot::Nested(m) => Some(m),
                         _ => None,
                     };
-                    (v, m)
+                    (val, nested)
                 }
                 (A::Add, O::Array(a), O::Array(b)) => {
                     let mut sls = yq_seq_slots(a.len(), l)?;
@@ -89525,7 +89524,11 @@ fn eval_yq_alias_map<V: DocumentValue>(
     opt: bool,
 ) -> Option<YqBuiltSeq<V>> {
     use OwnedValue as O;
-    if id.yq_exact_cursor().filter(yq_unexploded_alias).is_some() {
+    if id
+        .yq_exact_cursor()
+        .as_ref()
+        .is_some_and(yq_unexploded_alias)
+    {
         return None;
     }
     let (p, mut vs, mut sls) = (Rc::new(val.clone()), Vec::new(), Vec::new());
@@ -89591,13 +89594,7 @@ fn eval_yq_alias_reorder<V: DocumentValue>(
     };
     let sls = yq_seq_slots(es.len(), &SliceSlot::Nested(Rc::clone(m)))?;
     let (vs, sls): (Vec<OwnedValue>, Vec<SliceSlot<V>>) = match b {
-        Builtin::Reverse => {
-            let mut vs: Vec<_> = es.iter().cloned().collect();
-            let mut sls = sls;
-            vs.reverse();
-            sls.reverse();
-            (vs, sls)
-        }
+        Builtin::Reverse => es.iter().cloned().zip(sls).rev().unzip(),
         Builtin::Sort => {
             let mut ps: Vec<_> = es.iter().cloned().zip(sls).collect();
             yq_sort_by(&mut ps, |(v, _)| core::slice::from_ref(v));
