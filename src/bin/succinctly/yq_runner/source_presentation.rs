@@ -317,12 +317,91 @@ fn node_tree<C: DocumentCursor>(
     root: &C,
     as_root: bool,
 ) -> Option<CommentTree> {
-    let node = root.at_node_id(presentation_src::resolve(src, root.document_token())?)?;
+    let mut cur = src;
+    if presentation_src::resolve_merged(cur, root.document_token()).is_some() {
+        if let Some((meta, _)) = resolve_merged_scalar(cur, Some(item), root, 0) {
+            return Some(CommentTree::leaf(meta));
+        }
+        while let Some((_, right, _)) = presentation_src::resolve_merged(cur, root.document_token())
+        {
+            cur = right?;
+        }
+    }
+    let node = root.at_node_id(presentation_src::resolve(cur, root.document_token())?)?;
     if let Some(tree) = reshape_presentation::node_tree_matching(&node, item, as_root) {
         return Some(tree);
     }
     let (value, tree) = reshape_presentation::node_pair_pruned(&node, as_root).ok()?;
     values_hold(item, &value, same_scalar).then_some(tree)
+}
+
+const SCALAR_TAGS: [&str; 5] = ["!!null", "!!bool", "!!int", "!!float", "!!str"];
+
+fn scalar_resolved_type<'a>(meta: &'a NodeMeta, fallback: &'a str) -> &'a str {
+    match meta.tag() {
+        Some(tag) if !super::is_custom_tag(tag) && !is_non_specific_tag(tag) => tag,
+        _ => meta
+            .spelling()
+            .and_then(succinctly::jq::yq_bad_int_spelling)
+            .unwrap_or(fallback),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_merged_scalar<C: DocumentCursor>(
+    src: SrcRef,
+    expected: Option<&OwnedValue>,
+    root: &C,
+    depth: usize,
+) -> Option<(NodeMeta, &'static str)> {
+    let token = (depth < MAX_VALUE_TREE_DEPTH).then(|| root.document_token())?;
+    if let Some((left, right, right_tag)) = presentation_src::resolve_merged(src, token) {
+        let Some((lmeta, lcore)) = resolve_merged_scalar(left, None, root, depth + 1) else {
+            return right.and_then(|rsrc| resolve_merged_scalar(rsrc, expected, root, depth + 1));
+        };
+        let (rmeta, rcore) = match right {
+            Some(rsrc) => resolve_merged_scalar(rsrc, expected, root, depth + 1)?,
+            None => {
+                let rcore = SCALAR_TAGS
+                    .get(usize::from(right_tag.wrapping_sub(1)))
+                    .copied()
+                    .filter(|_| {
+                        expected.is_none_or(|v| {
+                            !matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_))
+                        })
+                    })?;
+                (NodeMeta::empty(), rcore)
+            }
+        };
+        let ltype = scalar_resolved_type(&lmeta, lcore);
+        let rtype = scalar_resolved_type(&rmeta, rcore);
+        let left_plain = lmeta.style.is_empty() && lmeta.tag().is_none_or(is_non_specific_tag);
+        let takes = copied_presentation::copy_takes_style(left_plain, ltype, rtype);
+        let lcustom = lmeta
+            .tag()
+            .filter(|t| super::is_custom_tag(t) && !is_non_specific_tag(t));
+        let rtag = rmeta.tag().filter(|t| !is_non_specific_tag(t));
+        let ltag = lmeta.tag().filter(|t| !is_non_specific_tag(t));
+        let tag = copied_presentation::copied_tag(lcustom, rtag, ltag, takes).map(str::to_string);
+        let mut meta = reshape_presentation::assigned_comments(
+            &lmeta.without_declared_anchor(),
+            &rmeta.without_declared_anchor(),
+        )
+        .with_style(if takes { rmeta.style } else { lmeta.style })
+        .with_tag(tag)
+        .with_spelling(rmeta.spelling().map(str::to_string));
+        meta.anchor = rmeta.anchor;
+        return Some((meta, rcore));
+    }
+    let node = root.at_node_id(presentation_src::resolve(src, token)?)?;
+    if node.is_container() || node.is_alias() {
+        return None;
+    }
+    let (value, tree) = reshape_presentation::node_pair_pruned(&node, false).ok()?;
+    expected
+        .is_none_or(|item| same_scalar(item, &value))
+        .then(|| (tree.meta().clone(), super::core_tag_of(&value)))
 }
 
 /// Whether `item` still matches the decoded `source` value (O(1) check, ADR-0030 P2 point 6).
