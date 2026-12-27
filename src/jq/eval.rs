@@ -38901,7 +38901,7 @@ fn yq_is_timestamp(value: &OwnedValue) -> bool {
 
 /// The tag yq names an operand of an arithmetic error by: `!!timestamp` for a string that reads as
 /// one (#5930), as for `+` and `-`.
-fn yq_operand_tag(value: &OwnedValue) -> &'static str {
+pub(crate) fn yq_operand_tag(value: &OwnedValue) -> &'static str {
     match value {
         owned_null!() => "!!null",
         OwnedValue::Bool(_) => "!!bool",

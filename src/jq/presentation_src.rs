@@ -1075,18 +1075,6 @@ pub fn expr_encodes_yaml(expr: &super::Expr) -> bool {
     })
 }
 
-/// Whether `expr` contains a yq JSON encoder (`to_json`, `to_json(N)`, `tojson`, or `@json`)
-/// anywhere inside it (#7141).
-pub fn expr_encodes_json(expr: &super::Expr) -> bool {
-    super::walk::any_subexpr(expr, &mut |e| {
-        matches!(
-            e,
-            super::Expr::Builtin(super::Builtin::ToJson)
-                | super::Expr::Format(super::FormatType::Json | super::FormatType::YqJson(_))
-        )
-    })
-}
-
 /// The indent width `tostring` uses for containers, matching the run's `-I` (#9029, #6933).
 pub fn tostring_indent() -> usize {
     super::eval::yq_tostring_indent()

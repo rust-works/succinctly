@@ -1740,9 +1740,7 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         .map(|(pristine, _)| jq::write_snapshot::enter(&cursor, pristine));
     let encodes_yaml =
         !need_comments && !json_sourced && jq::presentation_src::expr_encodes_yaml(expr);
-    let bad_int_json = !json_sourced
-        && DocumentCursor::document_may_hold_bad_int(&cursor)
-        && (check_json_ints || jq::presentation_src::expr_encodes_json(expr));
+    let bad_int_json = !json_sourced && DocumentCursor::document_may_hold_bad_int(&cursor);
     let _presentation_gate = ((need_comments || encodes_yaml || bad_int_json)
         && presentation_sync_ctx.is_none())
     .then(|| jq::presentation_src::enter(DocumentCursor::document_token(&cursor)));
