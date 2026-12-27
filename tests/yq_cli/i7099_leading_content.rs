@@ -357,6 +357,76 @@ fn null_map_decorations_and_empty_omit_match_yq_7099() -> Result<()> {
     Ok(())
 }
 
+#[rustfmt::skip]
+const CONSTRUCTION_LEADING_FINAL_ROWS: &[Row] = &[
+    // Case 1: Non-first object entries drop document-root leading content and unflow mappings.
+    (MAP, &[], r#"{"a": 1, "x": .} | .x"#, "a: 1\nb: 2\n"),
+    (MAP, &[], r#"{"a": 1, "b": {"c": 1, "d": {"x": .}}} | .b | .d | .x"#, "a: 1\nb: 2\n"),
+    (MAP, &[], r#"{"a": 1, "b": ({"x": .} | .x)} | .b"#, "a: 1\nb: 2\n"),
+    (MAP, &[], r#"[{"a": 1, "x": .}] | .[0].x"#, "a: 1\nb: 2\n"),
+    (MAP, &[], r#"{"a": 1, "x": .} | .x | select(true)"#, "a: 1\nb: 2\n"),
+    (MAP, &[], r#"{"a": 1, "b": {"c": {"x": .}}} | select(true) | .b | select(true) | .c.x"#, "a: 1\nb: 2\n"),
+    (MAP, &[], r#"{"a": 1, "b": {"x": .}} | to_entries | .[1].value | .x"#, "a: 1\nb: 2\n"),
+    (MAP, &[], r#"{"a": 1, "b": ([1] | tostring)} | select(true) | .b"#, "- 1\n"),
+    (MAP, &[], r#"{"a": 1, "b": [.]} | select(true) | .b[0]"#, MAP),
+    (MAP, &[], r#"{"a": .a, "b": [1]} | .b"#, "- 1\n"),
+    (DIR, &[], r#"{"a": 1, "x": .} | .x"#, "a: 1\n"),
+    ("# c\n---\n- 1\n- 2\n", &[], r#"{"a": 1, "x": .} | .x"#, "- 1\n- 2\n"),
+    ("# c\n---\n- 1\n- 2\n", &[], r#"{"a": 1, "x": .} | .x + [3]"#, "- 1\n- 2\n- 3\n"),
+    ("# c\n---\n- 1\n- 2\n", &[], r#"{"a": 1, "b": ({"x": .} | .x)} | .b"#, "- 1\n- 2\n"),
+    ("# c\n---\n- 1\n- 2\n", &[], r#"{"a": 1, "b": {"x": ({"y": .} | .y)}} | .b.x"#, "- 1\n- 2\n"),
+    ("# c\n---\n{a: 1} # lc\n", &[], r#"{"a": 1, "x": .} | .x"#, "a: 1\n"),
+    ("# c\n---\n{a: 1} # lc\n", &[], r#"{"x": ., "a": 1} | .x"#, "# c\n---\n{a: 1} # lc\n"),
+    ("# c\n---\n[1, 2] # lc\n", &[], r#"{"a": 1, "x": .} | .x"#, "[1, 2] # lc\n"),
+    ("# c\n---\na: 1 # inline\nb: \"2\"\n# foot\n", &[], r#"{"a": 1, "x": .} | .x"#, "a: 1 # inline\nb: \"2\"\n# foot\n"),
+    ("\u{feff}# h\na: 1\n", &[], r#"{"a": 1, "x": .} | .x"#, "# h\na: 1\n"),
+    // Case 2: Shadowed first key keeps document-leading content on scalar and container roots.
+    (SCALAR, &[], r#"{"x": ., "x": 1} | .x"#, "# c\n---\n1\n"),
+    (SCALAR, &[], r#"{"a": 1, "x": ., "x": 2} | .x"#, "2\n"),
+    (SCALAR, &[], r#"[{"x": ., "x": 1}] | .[0].x"#, "# c\n---\n1\n"),
+    ("# h\n5\n", &[], r#"{"x": ., "x": 1} | .x"#, "# h\n1\n"),
+    (SCALAR, &["-N"], r#"{"x": ., "x": 1} | .x | to_yaml"#, "# c\n1\n\n"),
+    (SCALAR, &[], r#"{"x": ., "x": "a: b"} | .x | to_yaml"#, "# c\n---\na: b\n\n"),
+    (SCALAR, &["-o=json"], r#"{"x": ., "x": "a\nb"} | .x | to_yaml(4)"#, "\"# c\\n---\\n|-\\n    a\\n    b\\n\"\n"),
+    (SCALAR, &[], r#"{"x": ., "x": ""} | .x | to_yaml"#, "# c\n---\n\n"),
+    ("5\n", &[], r#"{"x": ., "x": ""} | .x | to_yaml"#, "\n\n"),
+    (SCALAR, &[], r#"{"x": ., "x": 1} | .x | tostring"#, "1\n"),
+    (MAP, &[], r#"{"x": ., "x": {"z": 2}} | .x | to_yaml"#, "# c\n---\na: 1\nb: 2\nz: 2\n\n"),
+    (MAP, &[], r#"{"x": ., "x": {"z": 2}} | .x | tostring"#, "# c\n---\na: 1\nb: 2\nz: 2\n"),
+    ("# c1\n---\na: 1\n---\n# c2\nb: 2\n", &["-o=json"], r#"{"x": ., "x": 1} | .x | to_yaml"#, "\"# c1\\n---\\n1\\n\"\n\"1\\n\"\n"),
+    ("# c1\n---\na: 1\n---\n# c2\nb: 2\n", &[], r#"{"x": ., "x": {"z": 2}} | .x"#, "# c1\n---\na: 1\nz: 2\n---\n# c2\nb: 2\nz: 2\n"),
+    ("# c1\n---\na: 1\n---\n# c2\nb: 2\n", &[], r#"{"x": ., "x": {"z": 2}} | .x | to_yaml"#, "# c1\n---\na: 1\nz: 2\n\n---\n# c2\nb: 2\nz: 2\n\n"),
+    ("# c1\n---\na: 1\n---\n# c2\n- 2\n", &[], r#"{"x": ., "x": {"z": 2}} | .x"#, "# c1\n---\na: 1\nz: 2\n---\nz: 2\n"),
+    ("# c1\n---\n5\n---\n# c2\n6\n", &[], r#"{"x": ., "x": 1} | .x"#, "# c1\n---\n1\n---\n1\n"),
+    ("# c1\n---\n5\n---\n# c2\n6\n", &["--unwrapScalar=false"], r#"{"x": ., "x": 1} | .x"#, "# c1\n---\n1\n---\n# c2\n1\n"),
+    ("# c1\n---\n5\n---\n# c2\n6\n", &[], r#"{"x": ., "x": 1} | .x | to_yaml"#, "# c1\n---\n1\n\n---\n1\n\n"),
+    ("# c1\n---\n5\n---\n# c2\n6\n", &["-o=json"], r#"{"x": ., "x": 1} | .x | to_yaml"#, "\"# c1\\n---\\n1\\n\"\n\"# c2\\n1\\n\"\n"),
+    ("# c1\n---\n5\n---\n# c2\n6\n", &["--unwrapScalar=false"], r#"{"x": ., "x": 1} | .x | to_yaml"#, "|\n  # c1\n  ---\n  1\n---\n|\n  # c2\n  1\n"),
+    ("\u{feff}# c\n---\n5\n", &[], r#"{"x": ., "x": 1} | .x"#, "1\n"),
+    // Case 3: Scalar-root constructions chained into YAML encoders (`to_yaml`, `@yaml`, `tostring`).
+    (SCALAR, &[], r#"{"x": .} | .x | to_yaml"#, "# c\n---\n5\n\n"),
+    (SCALAR, &[], r#"{"x": .} | .x | tostring"#, "5\n"),
+    (SCALAR, &["-N"], r#"{"x": .} | .x | to_yaml"#, "# c\n5\n\n"),
+    (SCALAR, &[], "[.] | .[0] | to_yaml", "# c\n---\n5\n\n"),
+    (SCALAR, &[], "[., .] | .[1] | to_yaml", "null\n\n"),
+    (SCALAR, &[], "[1, .] | .[1] | to_yaml", "# c\n---\n5\n\n"),
+    (SCALAR, &[], r#"[{"a": .}] | .[0].a | to_yaml"#, "# c\n---\n5\n\n"),
+    (SCALAR, &[], r#"{"a": 1, "b": [.]} | .b[0] | to_yaml"#, "# c\n---\n5\n\n"),
+    (SCALAR, &[], r#"{"a": 1, "x": .} | .x | to_yaml"#, "5\n\n"),
+    (SCALAR, &[], r#"{"s": ({"x": .} | .x | to_yaml)}"#, "s: |\n  # c\n  ---\n  5\n"),
+    (SCALAR, &["-o=json"], r#"{"x": (. + 1)} | .x"#, "6\n"),
+    ("# c\n---\n&a 5 # lc\n# fc\n", &["--unwrapScalar=false"], r#"{"x": .} | .x"#, "# c\n---\n&a 5 # lc\n# fc\n"),
+    ("# c\n---\n&a 5 # lc\n# fc\n", &["-o=json"], r#"{"x": .} | .x | to_yaml"#, "\"# c\\n---\\n&a 5 # lc\\n# fc\\n\"\n"),
+    ("\u{feff}# c\n---\n5\n", &[], r#"{"x": .} | .x | to_yaml"#, "5\n\n"),
+    ("# c1\n---\n5\n---\n# c2\n6\n", &["-o=json"], r#"{"x": .} | .x | to_yaml"#, "\"# c1\\n---\\n5\\n\"\n\"# c2\\n6\\n\"\n"),
+    ("# c1\n---\n5\n---\n# c2\n6\n", &[], r#"[{"x": .}] | .[0].x | document_index"#, "0\n0\n"),
+];
+
+#[test]
+fn non_first_entries_shadowed_keys_and_scalar_encoders_match_yq_7099() -> Result<()> {
+    check(CONSTRUCTION_LEADING_FINAL_ROWS)
+}
+
 #[test]
 fn front_matter_synthesized_empty_and_bom_match_yq_7099() -> Result<()> {
     check(FRONT_MATTER_ROWS)?;

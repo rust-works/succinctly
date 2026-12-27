@@ -16296,15 +16296,18 @@ fn presented_for_value<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
         _ => return None,
     };
     let cursor = standard_json_node_cursor(value)?;
-    let (src, shared) =
-        super::presentation_bridge::lookup(text.as_ptr() as usize, cursor.bp_position())?;
+    let (src, shared, unflow) = super::presentation_bridge::lookup_with_unflow(
+        text.as_ptr() as usize,
+        cursor.bp_position(),
+    )?;
     let shared = shared?;
     let fresh = to_owned_at_depth::<S, W>(value, None, 0).ok()?;
     if !super::presentation_bridge::same_tree(&shared, &fresh) {
         return None;
     }
     Some(match src {
-        Some(node) => super::presentation_bridge::with_own_node(shared, node),
+        Some(node) => super::presentation_bridge::with_own_node(shared, node, unflow),
+        None if unflow => super::presentation_bridge::mark_object_unflow(shared, 0),
         None => shared,
     })
 }
@@ -130651,7 +130654,11 @@ fn owned_field_with_node<S: EvalSemantics>(
     name: &str,
     value: OwnedValue,
 ) -> OwnedValue {
-    if S::TAG == EvalTag::Yq && map.source().is_some() {
+    if S::TAG == EvalTag::Yq
+        && (map.source().is_some()
+            || (matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
+                && super::presentation_src::stamped()))
+    {
         owned_field_with_node_cold(map, name, value)
     } else {
         value
@@ -130661,15 +130668,27 @@ fn owned_field_with_node<S: EvalSemantics>(
 #[cold]
 #[inline(never)]
 fn owned_field_with_node_cold(map: &ObjectMap, name: &str, value: OwnedValue) -> OwnedValue {
-    if matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_)) {
-        if let Some(src) = map
+    if !matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_)) || map.has_shadows() {
+        return value;
+    }
+    let Some(at) = map.get_index_of(name) else {
+        return value;
+    };
+    let own_flow = map.source().is_some_and(|s| s.flow);
+    let unflow = !own_flow
+        && map
             .source()
-            .filter(|_| !map.has_shadows())
-            .and_then(|s| s.elem_refs(map.len()))
-            .and_then(|elems| map.get_index_of(name).and_then(|at| elems[at]))
-        {
-            return super::presentation_bridge::with_own_node(value, src);
-        }
+            .and_then(|s| s.entry_meta(map.len()))
+            .map_or(at > 0, |meta| meta[at].unflow);
+    if let Some(src) = map
+        .source()
+        .and_then(|s| s.elem_refs(map.len()))
+        .and_then(|elems| elems[at])
+    {
+        return super::presentation_bridge::with_own_node(value, src, unflow);
+    }
+    if unflow {
+        return super::presentation_bridge::mark_object_unflow(value, 0);
     }
     value
 }
@@ -130696,7 +130715,7 @@ fn owned_index_with_node_cold(items: &ArrayVec, idx: usize, value: OwnedValue) -
             .and_then(|s| s.elem_refs(items.len()))
             .and_then(|elems| elems.get(idx).copied().flatten())
         {
-            return super::presentation_bridge::with_own_node(value, src);
+            return super::presentation_bridge::with_own_node(value, src, false);
         }
     }
     value

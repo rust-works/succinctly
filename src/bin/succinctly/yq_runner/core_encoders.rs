@@ -89,7 +89,10 @@ pub(super) fn encoder_route<W: AsRef<[u64]> + Clone>(
         split_yaml_encoder(expr).filter(|_| !cursor.index().is_json_sourced() && !overridden)
     {
         let doc_expr = yaml_encoder_doc_expr(cursor, &inner);
+        let shadowed_root = reshape_presentation::root_construction_leading(&inner)
+            == Some(reshape_presentation::RootConstructionKind::ShadowedFirstKey);
         if doc_expr.is_some()
+            || shadowed_root
             || reshape_presentation::needed(&inner)
             || matches!(split_reorder_read(&inner), Some((None, _)))
         {
@@ -115,10 +118,21 @@ pub(super) fn encoder_route<W: AsRef<[u64]> + Clone>(
             if sink.report_count() > reports_before {
                 return Ok(EncoderRoute::Done(Vec::new()));
             }
-            if results
+            let all_containers = results
                 .iter()
-                .all(|(v, _)| matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_)))
-            {
+                .all(|(v, _)| matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_)));
+            if all_containers || (shadowed_root && trailing_newline && !results.is_empty()) {
+                let unwrap_scalar =
+                    need_comments && !WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst);
+                let doc_scalar_head = !unwrap_scalar
+                    && DocumentCursor::document_index(&cursor) != Some(0)
+                    && !cursor.index().after_bom()
+                    && !FRONT_MATTER_AFTER_BOM.load(std::sync::atomic::Ordering::Relaxed)
+                    && !matches!(
+                        cursor.value(),
+                        YamlValue::Mapping(_) | YamlValue::Sequence(_)
+                    )
+                    && DocumentCursor::document_has_standalone_comments(&cursor);
                 let scalar_tree = || {
                     if !trailing_newline
                         && !strip_style
@@ -133,9 +147,19 @@ pub(super) fn encoder_route<W: AsRef<[u64]> + Clone>(
                 return Ok(EncoderRoute::Done(
                     results
                         .into_iter()
-                        .map(|(v, tree)| {
-                            let text =
-                                format_yaml_value_from_tree(&v, &tree, indent, trailing_newline);
+                        .map(|(v, mut tree)| {
+                            let text = if matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_))
+                            {
+                                format_yaml_value_from_tree(&v, &tree, indent, trailing_newline)
+                            } else {
+                                if doc_scalar_head && tree.meta().head_comment().is_empty() {
+                                    *tree.meta_mut() = tree.meta().with_head_foot(
+                                        DocumentCursor::head_comment_raw(&cursor),
+                                        Vec::new(),
+                                    );
+                                }
+                                format_yaml_scalar_from_tree(&v, &tree, indent, unwrap_scalar)
+                            };
                             let mut s = jq::SharableString::from(text);
                             if !trailing_newline {
                                 jq::tostring_style::mark(&mut s);

@@ -1477,6 +1477,41 @@ pub(super) fn format_yaml_value_from_tree(
     text
 }
 
+/// Renders a scalar carrying document-leading presentation for `to_yaml` / `@yaml` (#7099).
+#[cold]
+#[inline(never)]
+pub(super) fn format_yaml_scalar_from_tree(
+    value: &OwnedValue,
+    tree: &CommentTree,
+    indent: usize,
+    unwrap_scalar: bool,
+) -> String {
+    let body = match value {
+        OwnedValue::String(s) if unwrap_scalar => s.as_str().to_string(),
+        _ => {
+            let config = OutputConfig {
+                indent_str: " ".repeat(indent),
+                ..OutputConfig::read_back_probe(false)
+            };
+            let root_indent = if matches!(value, OwnedValue::String(_)) {
+                config.indent_str.as_str()
+            } else {
+                ""
+            };
+            emit_yaml_value(value, tree, &config, root_indent, false)
+        }
+    };
+    let head = prepend_head_comment_lines(String::new(), tree.meta().head_comment(), "");
+    let leading = tree.meta().preamble().map_or_else(String::new, |p| {
+        preamble_for_output(p, NO_DOC.load(std::sync::atomic::Ordering::SeqCst))
+    });
+    let mut text = format!("{leading}{head}{body}");
+    if !body.is_empty() || text.is_empty() {
+        text.push('\n');
+    }
+    text
+}
+
 /// Runs `f` with `formatter` active when `enabled` is true (#6933, #7141).
 #[inline]
 fn run_with_yaml_fmt<R>(

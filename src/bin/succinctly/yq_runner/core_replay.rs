@@ -193,16 +193,26 @@ pub(super) fn carry_leading_presentation<W: AsRef<[u64]> + Clone>(
             .with_head_foot(Vec::new(), Vec::new());
         return;
     }
-    let scalar_document_leading =
-        (scalar_map_op || reshape_presentation::carries_scalar_root_roundtrip(expr)) && scalar_root;
+    let root_kind = reshape_presentation::root_construction_leading(expr);
+    let shadowed_doc_merge = root_kind
+        == Some(reshape_presentation::RootConstructionKind::ShadowedFirstKey)
+        && DocumentCursor::document_index(&cursor) != Some(0)
+        && matches!(cursor.value(), YamlValue::Mapping(_))
+        && matches!(docs[0].0, OwnedValue::Object(_));
+    let shadowed_root_leading = root_kind
+        == Some(reshape_presentation::RootConstructionKind::ShadowedFirstKey)
+        && (DocumentCursor::document_index(&cursor) == Some(0) || shadowed_doc_merge);
+    let scalar_document_leading = (scalar_map_op || root_kind.is_some()) && scalar_root;
     if !cursor.index().after_bom()
         && !FRONT_MATTER_AFTER_BOM.load(std::sync::atomic::Ordering::Relaxed)
         && docs[0].1.meta().preamble().is_none()
         && (reshape_presentation::carries_document_leading(expr)
             || reshape_presentation::carries_map_values_or_omit_leading(expr)
             || matches!(split_reorder_read(expr), Some((None, _)))
-            || scalar_document_leading)
+            || scalar_document_leading
+            || shadowed_root_leading)
         && (scalar_document_leading
+            || shadowed_root_leading
             || matches!(docs[0].0, OwnedValue::Array(_) | OwnedValue::Object(_)))
     {
         if document_tree.is_none() {
@@ -213,6 +223,28 @@ pub(super) fn carry_leading_presentation<W: AsRef<[u64]> + Clone>(
         }
         if let Some(root) = document_tree.as_ref() {
             reshape_presentation::carry_document_leading(&mut docs[0].1, root);
+        }
+        let extra_head = if !docs[0].1.meta().head_comment().is_empty()
+            || !DocumentCursor::document_has_standalone_comments(&cursor)
+        {
+            Vec::new()
+        } else if scalar_document_leading
+            && DocumentCursor::document_index(&cursor) != Some(0)
+            && WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            DocumentCursor::head_comment_raw(&cursor)
+        } else if let (true, OwnedValue::Object(map), Some(root)) =
+            (shadowed_doc_merge, &docs[0].0, document_tree.as_ref())
+        {
+            map.iter().next().map_or_else(Vec::new, |(k, _)| {
+                root.field(k).meta().head_comment().to_vec()
+            })
+        } else {
+            Vec::new()
+        };
+        if !extra_head.is_empty() {
+            let foot = docs[0].1.meta().foot_comment().to_vec();
+            *docs[0].1.meta_mut() = docs[0].1.meta().with_head_foot(extra_head, foot);
         }
     }
 }
