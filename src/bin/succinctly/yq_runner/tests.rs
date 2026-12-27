@@ -548,22 +548,6 @@ fn test_later_file_shapes_kept_on_the_header_route_8178() {
         assert!(!may_repeat_a_root_key(once.as_bytes()), "{once:?}");
     }
     assert!(may_repeat_a_root_key(b"b: \xff\n"));
-    for marked in [
-        "--- |\n# c\n",
-        "# h\n\n--- !!str x\n",
-        "%YAML 1.1\n---\t5\n",
-    ] {
-        assert!(
-            starts_with_content_on_a_marker(marked.as_bytes()),
-            "{marked:?}"
-        );
-    }
-    for unmarked in ["---\n5\n", "--- # c\n5\n", "5\n", "---|\n", "", "# c\n"] {
-        assert!(
-            !starts_with_content_on_a_marker(unmarked.as_bytes()),
-            "{unmarked:?}"
-        );
-    }
 }
 
 /// #5357: the reader reports a dropped mark for YAML that still holds a document, and only then.

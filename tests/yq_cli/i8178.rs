@@ -270,25 +270,23 @@ fn shapes_the_no_header_reading_mangles_keep_their_route_8178() -> Result<()> {
     check(&["ea"], ".", &[A, "# c\u{feff}\n---\n"], "a: 1\n---\n\n")
 }
 
-/// A scalar that starts on its document's `---` line keeps its head comment out under
-/// `--unwrapScalar=false`, as before, so no comment is printed twice. Since #8239 `--- |` / `# c`
-/// is an empty block scalar and a comment, as in yq; known differences: yq prints the comment below
-/// the scalar (`""` / `# c`), where it is left out here, and printed above it in a later file.
+/// A scalar that starts on its document's `---` line keeps its head and foot comments under
+/// `--unwrapScalar=false`, matching yq v4.53.3 (#8178, #8239, #7089).
 #[test]
 fn a_scalar_on_its_marker_line_is_unchanged_8178() -> Result<()> {
     check(
         &["-N", "--unwrapScalar=false"],
         ".",
         &["\u{feff}--- |\n# c\n"],
-        "\"\"\n",
+        "\"\"\n# c\n",
     )?;
     check(
         &["ea", "-N", "--unwrapScalar=false"],
         ".",
         &[A, "--- |\n# c\n"],
-        "a: 1\n# c\n\"\"\n",
+        "a: 1\n\"\"\n# c\n",
     )?;
-    // yq's answer: a later file's comment above such a scalar is the header's, which is printed.
+    // yq's answer: a later file's comment above such a scalar is printed.
     check(
         &["ea", "--unwrapScalar=false"],
         ".",

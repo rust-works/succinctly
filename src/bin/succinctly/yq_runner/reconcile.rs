@@ -607,10 +607,9 @@ pub(super) fn with_deleted_trailing_empty_foot(
 /// scalar, mapping or sequence root is `5` and `6`, while `head_comment` still reads `lead`.
 /// `cursor` is the node the result came from, or the document's root for a write.
 ///
-/// `--unwrapScalar=false` prints a scalar as the node it is, head comment included (#8178): there
-/// `# lead` / `5` is printed back whole, after a mark as from a later `--eval-all` file. Not where
-/// the scalar starts on the document's `---` line (`--- |`, `--- !!str`), whose comments were not
-/// captured and could be printed twice.
+/// `--unwrapScalar=false` prints a scalar as the node it is, head comment included (#8178, #7089):
+/// `# lead` / `5` and `# lead` / `--- |` / `  x` are printed back whole, after a mark as from a
+/// later `--eval-all` file.
 pub(super) fn without_scalar_root_head_after_bom<W: AsRef<[u64]> + Clone>(
     cursor: &YamlCursor<'_, W>,
     value: &OwnedValue,
@@ -618,11 +617,7 @@ pub(super) fn without_scalar_root_head_after_bom<W: AsRef<[u64]> + Clone>(
 ) -> CommentTree {
     let scalar = !matches!(value, OwnedValue::Object(_) | OwnedValue::Array(_));
     let wrap = WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst);
-    if scalar
-        && (!wrap || starts_with_content_on_a_marker(cursor.text()))
-        && cursor.is_first_document_content()
-        && cursor.follows_byte_order_mark()
-    {
+    if scalar && !wrap && cursor.is_first_document_content() && cursor.follows_byte_order_mark() {
         let meta = tree.meta();
         if !meta.head_comment().is_empty() {
             *tree.meta_mut() = meta.with_head_foot(Vec::new(), meta.foot_comment().to_vec());
