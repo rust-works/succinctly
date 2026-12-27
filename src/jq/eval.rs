@@ -68378,7 +68378,12 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 e,
                 Expr::RecursiveDescent
                     | Expr::RecursiveDescentWithKeys
-                    | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown | Builtin::RecurseF(_))
+                    | Expr::Builtin(
+                        Builtin::Recurse
+                            | Builtin::RecurseDown
+                            | Builtin::RecurseF(_)
+                            | Builtin::RecurseCond(..),
+                    )
             )
         });
     if descends {
@@ -75695,6 +75700,7 @@ fn yq_detach_safe(path_expr: &Expr) -> bool {
                         | Builtin::Recurse
                         | Builtin::RecurseDown
                         | Builtin::RecurseF(_)
+                        | Builtin::RecurseCond(..)
                 )
         )
     })
@@ -92348,6 +92354,14 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
         {
             resolve_recursive_descent_sink::<S>(value, trackable, snapshot, frame, false, sink)
         }
+        // #4223: gated `recurse(.[]?; cond)` in yq mode stops at alias nodes and `<<` merge keys.
+        Expr::Builtin(Builtin::RecurseCond(f, c))
+            if S::TAG == EvalTag::Yq
+                && alias_identity::active()
+                && is_gated_structural_descent(f, Some(c)) =>
+        {
+            resolve_descent_sink::<S>(value, trackable, snapshot, frame, false, Some(c), sink)
+        }
         // `recurse(f)`/`recurse(f; cond)` (#2235): the parameterised
         // spellings have no static shortcut the way bare `..`/`recurse` do
         // (`f` is arbitrary, so the queue has to run). `resolve_recurse_sink`
@@ -97131,6 +97145,18 @@ fn resolve_recursive_descent_sink<'a, S: EvalSemantics>(
     with_keys: bool,
     sink: &mut dyn FnMut(PathBranch<'a>) -> Demand,
 ) -> ResolveFlow {
+    resolve_descent_sink::<S>(value, trackable, snapshot, frame, with_keys, None, sink)
+}
+
+fn resolve_descent_sink<'a, S: EvalSemantics>(
+    value: &'a OwnedValue,
+    trackable: bool,
+    snapshot: &Snapshot,
+    frame: &Frame,
+    with_keys: bool,
+    cond: Option<&Expr>,
+    sink: &mut dyn FnMut(PathBranch<'a>) -> Demand,
+) -> ResolveFlow {
     // Same invariant [`resolve_recurse_sink`] asserts, and the same reason
     // (#843 review): `trackable`/`snapshot` are threaded as real parameters
     // rather than just documented in prose so a future refactor of the
@@ -97153,6 +97179,8 @@ fn resolve_recursive_descent_sink<'a, S: EvalSemantics>(
     let mut next: Option<PathBranch<'a>> =
         Some(recurse_family_root_seed(value, trackable, snapshot));
     let mut stack: Vec<DescentFrame<'a>> = Vec::new();
+    let cond = cond.map(|c| demote_for_reentry(c, &RootWitness::Owned));
+    let mut is_root = true;
 
     loop {
         let popped = match next.take() {
@@ -97168,6 +97196,7 @@ fn resolve_recursive_descent_sink<'a, S: EvalSemantics>(
                 }
             }
         };
+        let was_root = core::mem::take(&mut is_root);
         let PathBranch {
             path: prefix,
             value: current,
@@ -97183,6 +97212,21 @@ fn resolve_recursive_descent_sink<'a, S: EvalSemantics>(
             register,
         } = popped;
         assert_value_tree_depth(prefix.depth());
+        if let Some(cond) = cond.as_deref().filter(|_| !was_root) {
+            let bound = alias_root
+                .as_ref()
+                .zip(frame.at.as_ref())
+                .and_then(|(root, base)| {
+                    let mut full = base.to_vec();
+                    full.extend(prefix.to_vec());
+                    bind_select_alias_at(cond, &full, root)
+                });
+            match recurse_gate_verdict::<S>(bound.as_ref().unwrap_or(cond), &current) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(escape) => return ResolveFlow::Escaped(escape),
+            }
+        }
         if sink(PathBranch {
             path: Rc::clone(&prefix),
             value: current.clone(),
