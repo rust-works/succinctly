@@ -505,7 +505,7 @@ pub(super) fn with_later_scalar_root_comments<W: AsRef<[u64]> + Clone>(
     let collection = |v: &OwnedValue| matches!(v, OwnedValue::Object(_) | OwnedValue::Array(_));
     // The index builds the stream's table of document starts, so it is asked last.
     if !collection(pristine)
-        && collection(result)
+        && (collection(result) || WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst))
         && DocumentCursor::document_has_standalone_comments(cursor)
         && DocumentCursor::is_document_content(cursor)
         && DocumentCursor::document_index(cursor).is_some_and(|index| index > 0)
@@ -617,15 +617,34 @@ pub(super) fn without_scalar_root_head_after_bom<W: AsRef<[u64]> + Clone>(
     mut tree: CommentTree,
 ) -> CommentTree {
     let scalar = !matches!(value, OwnedValue::Object(_) | OwnedValue::Array(_));
+    let wrap = WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst);
     if scalar
-        && (!WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
-            || starts_with_content_on_a_marker(cursor.text()))
+        && (!wrap || starts_with_content_on_a_marker(cursor.text()))
         && cursor.is_first_document_content()
         && cursor.follows_byte_order_mark()
     {
         let meta = tree.meta();
         if !meta.head_comment().is_empty() {
             *tree.meta_mut() = meta.with_head_foot(Vec::new(), meta.foot_comment().to_vec());
+        }
+    } else if scalar
+        && wrap
+        && !cursor.is_container()
+        && DocumentCursor::document_has_standalone_comments(cursor)
+        && DocumentCursor::is_document_content(cursor)
+        && DocumentCursor::document_index(cursor).is_some_and(|index| index > 0)
+        && tree.meta().head_comment().is_empty()
+        && tree.meta().foot_comment().is_empty()
+    {
+        let meta = tree.meta();
+        let head = if meta.spelling() == Some("") {
+            Vec::new()
+        } else {
+            DocumentCursor::head_comment_raw(cursor)
+        };
+        let foot = cursor.foot_comment_lines_within_document();
+        if !head.is_empty() || !foot.is_empty() {
+            *tree.meta_mut() = meta.with_head_foot(head, foot);
         }
     }
     tree
@@ -3094,7 +3113,7 @@ fn kind_changed_leaf(
             .with_value_foot(pristine_tree.meta().value_foot().to_vec()),
         Some(container) => meta.with_head_foot_of(
             pristine_tree.meta().head_comment().to_vec(),
-            if container {
+            if container || WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst) {
                 pristine_tree.meta().foot_comment().to_vec()
             } else {
                 Vec::new()

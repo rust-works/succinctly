@@ -5622,6 +5622,12 @@ impl NodeMeta {
             .value_head = value_head;
     }
 
+    fn set_value_foot(&mut self, value_foot: Vec<String>) {
+        self.head_foot_comment
+            .get_or_insert_with(Default::default)
+            .value_foot = value_foot;
+    }
+
     /// Standalone foot comment lines belonging to a mapping value node itself (#9045). Empty for
     /// every other node.
     pub fn value_foot(&self) -> &[String] {
@@ -7561,11 +7567,15 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
                 let field_head = key_cursor.head_comment_raw();
                 let field_foot = key_cursor.foot_comment_raw();
                 let value_head = value_cursor.head_comment_raw();
+                let value_foot = value_cursor.foot_comment_raw();
                 if !field_head.is_empty() || !field_foot.is_empty() {
                     *c.meta_mut() = c.meta().with_head_foot(field_head, field_foot);
                 }
                 if !value_head.is_empty() {
                     c.meta_mut().set_value_head(value_head);
+                }
+                if !value_foot.is_empty() {
+                    c.meta_mut().set_value_foot(value_foot);
                 }
             }
             if silent != SilentSubtrees::Keep {

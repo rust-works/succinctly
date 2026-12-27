@@ -1574,3 +1574,169 @@ fn comment_only_bom_document_with_marker_places_comments_in_foot_7089() -> Resul
     }
     Ok(())
 }
+
+/// Behind a byte-order mark (or `--header-preprocess=false`), a detached block under the first
+/// `---` combines with a body foot comment or second document as go-yaml does: on a mapping entry
+/// with a value, the body foot attaches to the value (`# f1\n\n# c2`); on a nested block value, a
+/// dedented body foot replaces `c2` on the key; on a scalar root, `doc.FootComment` glues ahead of
+/// `content.FootComment` with no newline (`t1# c2`, `f1# c2`); and the first-node no-foot quirk
+/// only fires on line 1 when no header is preprocessed. Every row is captured from yq v4.53.3.
+#[test]
+fn first_marker_foot_combines_with_body_foot_and_second_document_7089() -> Result<()> {
+    const Q: &str = "[head_comment, foot_comment, (.a | key | head_comment), (.a | key | foot_comment), (.a | foot_comment)]";
+    const J: &[&str] = &["-o=json", "-I0"];
+    const NO_HP: &[&str] = &["--header-preprocess=false", "-o=json", "-I0"];
+    type Row = (
+        bool,
+        &'static str,
+        &'static [&'static str],
+        &'static str,
+        &'static str,
+    );
+    #[rustfmt::skip]
+    const ROWS: &[Row] = &[
+        (true, "# c1\n---\n# c2\n\na: 1\n# f1\n", J, Q, "[\"\",\"\",\"c1\",\"c2\",\"f1\"]\n"),
+        (true, "# c1\n---\n# c2\n\na: 1\n# f1\n", &[], ".", "# c1\na: 1\n# f1\n\n# c2\n"),
+        (true, "# c1\n---\n# c2\n\na: 1\n# f1\n", &["-P"], ".", "# c1\na: 1\n# f1\n\n# c2\n"),
+        (true, "# c1\n---\n# c2\n\na: 1\n# f1\n", &["-o=props"], ".", "# c1\na = 1\n"),
+        (true, "# c1\n---\n# c2\n\na: 1\n# f1\n", &["-o=kyaml"], ".", "{\n  # c1\n  a: 1,\n  # f1\n}\n"),
+        (true, "# c1\n---\n# c2\n\na: 1\n# f1\n", &[], ".z = 2", "# c1\na: 1\n# f1\n\n# c2\n\nz: 2\n"),
+        (true, "# c1\n---\n# c2\n\na: 1\n# f1\n\n# f2\n", &[], ".", "# c1\na: 1\n# f1\n\n# c2\n# f2\n"),
+        (true, "# c1\n---\n# c2\n\na: 1\n# f1\n\nb: 2\n", &[], ".", "# c1\na: 1\n# f1\n\n# c2\n\nb: 2\n"),
+        (true, "# c1\n---\n# c2\n\na: 1\n# f1\n\n# f2\nb: 2\n", &[], ".", "# c1\na: 1\n# f1\n\n# c2\n\n# f2\nb: 2\n"),
+        (true, "# c1\n---\n# c2\n\na: 1\n# f1\n---\nb: 2\n", &[], ".", "# c1\na: 1\n# c2\n# f1\n---\nb: 2\n"),
+        (true, "# c1\n---\n# c2\n\na: 1\n# f1\n\n---\nb: 2\n", &[], ".", "# c1\na: 1\n# f1\n\n# c2\n---\nb: 2\n"),
+        (true, "# c1\n---\n# c2\n\na: 1 # one\n# f1\n", J, Q, "[\"\",\"\",\"c1\",\"c2\",\"f1\"]\n"),
+        (true, "# c1\n---\n# c2\n\na: 1 # one\n# f1\n", &[], ".", "# c1\na: 1 # one\n# f1\n\n# c2\n"),
+        (true, "\n---\n# c1\n\na: 1 # one\n# f1\n", &[], ".", "a: 1 # one\n# f1\n\n# c1\n"),
+        (true, "# c1\n---\n# c2\n\na: \"hi\"\n# f1\n", &[], ".", "# c1\na: \"hi\"\n# f1\n\n# c2\n"),
+        (true, "# c1\n---\n# c2\n\na: [1]\n# f1\n", &["-P"], ".", "# c1\na:\n  - 1\n# c2\n\n# f1\n"),
+        (true, "# c1\n---\n# c2\n\na:\n  1\n# f1\n", &[], ".", "# c1\na: 1\n# f1\n\n# c2\n"),
+        (true, "# c1\n---\n# c2\n\n? a\n: 1\n# f1\n", &[], ".", "# c1\na: 1\n# f1\n\n# c2\n"),
+        (true, "# c1\n---\n# c2\n\n? a\n:\n# f1\n", J, Q, "[\"\",\"f1\",\"c1\",\"c2\",\"\"]\n"),
+        (true, "# c1\n---\n# c2\n\n? a\n:\n# f1\n", &[], ".", "# c1\na:\n# c2\n# f1\n"),
+        (true, "# c1\n---\n# c2\n\n? a\n:\n# f1\n\nb: 2\n", &[], ".", "# c1\na:\n# c2\n\n# f1\nb: 2\n"),
+        (true, "# c1\n---\n# c2\n\n- a: 1\n  # f1\n", &[], ".", "# c1\n- a: 1\n  # f1\n\n  # c2\n"),
+        (true, "# c1\n---\n# c2\n\na:\n# f1\n", J, Q, "[\"\",\"f1\",\"c1\",\"c2\",\"\"]\n"),
+        (true, "# c1\n---\n# c2\n\na:\n# f1\n", &[], ".", "# c1\na:\n# c2\n# f1\n"),
+        (true, "# c1\n---\n# c2\n\na:\n  b: 1\n# f1\n", J, F, "[\"\",\"\",[\"c1\",\"f1\"],[\"\",\"\"],[]]\n"),
+        (true, "# c1\n---\n# c2\n\na:\n  b: 1\n# f1\n", &[], ".", "# c1\na:\n  b: 1\n# f1\n"),
+        (true, "# c1\n---\n# c2\n\na:\n  b: 1\n# f1\n\n# f2\n", &[], ".", "# c1\na:\n  b: 1\n# f1\n# f2\n"),
+        (true, "# c1\n---\n# c2\n\na:\n  b: 1\n# f1\n\nc: 2\n", &[], ".", "# c1\na:\n  b: 1\n# f1\n\nc: 2\n"),
+        (true, "# c1\n---\n# c2\n\na:\n  b: 1\n  # f1\n", &[], ".", "# c1\na:\n  b: 1\n  # f1\n# c2\n"),
+        (true, "# c1\n---\n# c2\n\na:\n  b: 1\n---\n# t1\n\n# t2\nb: 2\n", &[], ".", "# c1\na:\n  b: 1\n# c2\n# t1\n---\n# t2\nb: 2\n"),
+        (true, "a: 1 # one\n# f1\n", J, F, "[\"\",\"f1\",[\"\",\"\"],[]]\n"),
+        (true, "# c1\na: 1 # one\n# f1\n", J, F, "[\"\",\"\",[\"c1\",\"f1\"],[]]\n"),
+        (true, "\na: 1 # one\n# f1\n", J, F, "[\"\",\"\",[\"\",\"f1\"],[]]\n"),
+        (true, "---\na: 1 # one\n# f1\n", J, F, "[\"\",\"\",[\"\",\"f1\"],[]]\n"),
+        (false, "# c1\na: 1 # one\n# f1\n", J, F, "[\"c1\",\"f1\",[\"\",\"\"],[]]\n"),
+        (false, "# c1\na: 1 # one\n# f1\n", NO_HP, F, "[\"\",\"\",[\"c1\",\"f1\"],[]]\n"),
+        (true, "# c1\n---\n# c2\n\n5\n# f1\n", J, F, "[\"c1\",\"c2\\nf1\",[],[]]\n"),
+        (true, "# c1\n---\n# c2\n\n5\n\n# f1\n", J, F, "[\"c1\",\"f1# c2\",[],[]]\n"),
+        (true, "# c1\n---\n# c2\n\n5\n# f1\n\n# f2\n", J, F, "[\"c1\",\"f2# c2\\nf1\",[],[]]\n"),
+        (true, "# c1\n---\n# c2\n\n5\n\n# f1\n\n# f2\n", J, F, "[\"c1\",\"f1\\n\\nf2# c2\",[],[]]\n"),
+        (true, "# c1\n---\n# c2\n\n5\n---\n# t1\n\n# t2\nb: 2\n", J, F, "[\"c1\",\"t1# c2\",[],[]]\n[\"\",\"\",[\"t2\",\"\"],[]]\n"),
+        (true, "# c1\n---\n# c2\n\n5\n# f1\n---\nb: 2\n", J, F, "[\"c1\",\"f1# c2\",[],[]]\n[\"\",\"\",[\"\",\"\"],[]]\n"),
+        (true, "# c1\n---\n# c2\n\n5\n# f1\n---\n# t1\n\n# t2\nb: 2\n", J, F, "[\"c1\",\"t1# c2\",[],[]]\n[\"\",\"\",[\"t2\",\"\"],[]]\n"),
+        (true, "# c1\n---\n# c2\n\n5\n# f1\n\n---\nb: 2\n", J, F, "[\"c1\",\"c2\\nf1\",[],[]]\n[\"\",\"\",[\"\",\"\"],[]]\n"),
+        (true, "# c1\n---\n# c2\n\n5\n\n# f1\n\n---\nb: 2\n", J, F, "[\"c1\",\"f1\\nc2\",[],[]]\n[\"\",\"\",[\"\",\"\"],[]]\n"),
+        (true, "# c1\n---\n# c2\n\n5\n...\n# t1\n", J, F, "[\"c1\",\"t1# c2\",[],[]]\n"),
+        (true, "# c1\n---\n# c2\n\n5\n# f1\n\n# f2\n---\n# t1\n\n# t2\nb: 2\n", J, F, "[\"c1\",\"t1# c2\\nf1\",[],[]]\n[\"\",\"\",[\"t2\",\"\"],[]]\n"),
+        (true, "5\n# f1\n\n# f2\n", J, F, "[\"\",\"f2# f1\",[],[]]\n"),
+        (true, "# c1\n---\n# c2\n\n5\n\n# f1\n", &[], "[.]", "# c1\n- 5\n# f1# c2\n"),
+        (true, "5\n# f1\n\n# f2\n", &[], "[.]", "- 5\n# f2# f1\n"),
+        (true, "# c1\n---\n# c2\n\n5\n\n# f1\n\n---\nb: 2\n", &[], "[.]", "# c1\n- 5\n# f1\n# c2\n- b: 2\n"),
+        (true, "# c1\n---\n# c2\n\n5\n# f1\n\n# f2\n", &[], "[.]", "# c1\n- 5\n# f2# c2\n# f1\n"),
+        (true, "5\r\n# f1\r\n\r\n# f2\r\n", J, F, "[\"\",\"f2\\nf1\",[],[]]\n"),
+        (true, "5\r\n# f1\r\n\r\n# f2\n", J, F, "[\"\",\"f2# f1\",[],[]]\n"),
+        (true, "# c1\r\n---\r\n# c2\r\n\r\n5\r\n\r\n# f1\r\n", J, F, "[\"c1\\n\",\"f1\\nc2\",[],[]]\n"),
+        (true, "# c1\r\n---\r\n# c2\r\n\r\n5\r\n---\r\n# t1\r\n\r\n# t2\r\nb: 2\r\n", J, F, "[\"c1\\n\",\"t1# c2\",[],[]]\n[\"\",\"\",[\"t2\\n\",\"\"],[]]\n"),
+        (true, "5 # inline\n# f1\n\n# f2\n", J, F, "[\"\",\"f1\\n\\nf2\",[],[]]\n"),
+        (false, "5 # inline\n# f1\n\n# f2\n", J, F, "[\"\",\"f1\\n\\nf2\",[],[]]\n"),
+        (true, "# c1\n---\n# c2\n\n5 # inline\n# f1\n\n# f2\n", J, F, "[\"c1\",\"f2# c2\\nf1\",[],[]]\n"),
+        (true, "# c1\n---\n# c2\n\n{a: 1}\n---\n# t1\n\n# t2\nb: 2\n", J, F, "[\"c1\",\"t1\",[\"\",\"\"],[]]\n[\"\",\"\",[\"t2\",\"\"],[]]\n"),
+        (false, "# c1\n---\n# c2\n\n5\n---\n# t1\n\n# t2\nb: 2\n", NO_HP, F, "[\"c1\",\"t1# c2\",[],[]]\n[\"\",\"\",[\"t2\",\"\"],[]]\n"),
+    ];
+    for &(bom, text, flags, filter, expected) in ROWS {
+        let input = if bom {
+            format!("\u{feff}{text}")
+        } else {
+            text.to_string()
+        };
+        let (out, status) = run_yq_stdin(filter, &input, flags)?;
+        assert_eq!(
+            (out.as_str(), status),
+            (expected, 0),
+            "{filter} {flags:?} on {text:?}"
+        );
+    }
+    Ok(())
+}
+
+/// `--unwrapScalar=false` prints scalar root foot comments on reads, writes (including collection
+/// roots rewritten to a scalar), later documents, and `-i`, matching yq v4.53.3.
+#[test]
+fn unwrap_scalar_false_prints_scalar_root_foot_comments_7089() -> Result<()> {
+    const W: &[&str] = &["--unwrapScalar=false"];
+    #[rustfmt::skip]
+    const ROWS: &[(bool, &str, &str, &str)] = &[
+        (true, "# lead\n5\n# foot\n", ".", "# lead\n5\n# foot\n"),
+        (true, "# lead\n5\n# foot\n", ". = 6", "# lead\n6\n# foot\n"),
+        (true, "5\n# foot\n", ".", "5\n# foot\n"),
+        (true, "# c1\n---\n# c2\n\n5\n", ".", "# c1\n5\n# c2\n"),
+        (true, "# c1\n---\n# c2\n\n5\n# f1\n", ".", "# c1\n5\n# c2\n# f1\n"),
+        (true, "# c1\n---\n# c2\n\n5\n\n# f1\n", ".", "# c1\n5\n# f1# c2\n"),
+        (true, "# c1\n---\n# c2\n\n5\n---\n# t1\n\n# t2\nb: 2\n", ".", "# c1\n5\n# t1# c2\n---\n# t2\nb: 2\n"),
+        (true, "# c1\n---\n# c2\n\n5\n---\n# t1\n\n# t2\n6\n# f2\n", ".", "# c1\n5\n# t1# c2\n---\n# t2\n6\n# f2\n"),
+        (true, "# c1\n---\n# c2\n\n5\n---\n# t1\n\n# t2\n6\n# f2\n", ". = 7", "# c1\n7\n# t1# c2\n---\n# t2\n7\n# f2\n"),
+        (true, "# lead\n[1]\n# foot\n", ". = 6", "# lead\n6\n# foot\n"),
+        (true, "# lead\n{a: 1}\n# foot\n", ". = 6", "# lead\n6\n# foot\n"),
+        (true, "# lead\na: 1\n# foot\n", ". = 6", "6\n"),
+        (false, "1\n---\n# lead\n5\n# f\n", ".", "1\n---\n# lead\n5\n# f\n"),
+        (false, "1\n---\n# lead\n5\n# f\n", ". = 6", "6\n---\n# lead\n6\n# f\n"),
+        (false, "1\n---\n# lead\n", ".", "1\n# lead\n---\n\n"),
+        (false, "1\n---\n# lead\n", ". = 6", "6\n# lead\n---\n6\n"),
+    ];
+    for &(bom, text, filter, expected) in ROWS {
+        let input = if bom {
+            format!("\u{feff}{text}")
+        } else {
+            text.to_string()
+        };
+        let (out, status) = run_yq_stdin(filter, &input, W)?;
+        assert_eq!(
+            (out.as_str(), status),
+            (expected, 0),
+            "{filter} on {text:?}"
+        );
+    }
+    let dir = tempfile::TempDir::new()?;
+    let path = dir.path().join("scalar.yaml");
+    for &(text, flags, filter, want) in &[
+        (
+            "# lead\n5\n# foot\n",
+            &["-i", "--unwrapScalar=false"][..],
+            ".",
+            "# lead\n5\n# foot\n",
+        ),
+        (
+            "# lead\n5\n# foot\n",
+            &["-i", "--unwrapScalar=false"][..],
+            ". = 6",
+            "# lead\n6\n# foot\n",
+        ),
+        (
+            "# c1\n---\n# c2\n\n5\n",
+            &["-i", "--unwrapScalar=false"][..],
+            ".",
+            "# c1\n5\n# c2\n",
+        ),
+        ("# lead\n5\n# foot\n", &["-i"][..], ". = 6", "6\n"),
+    ] {
+        std::fs::write(&path, format!("\u{feff}{text}"))?;
+        let (out, err, status) = run_yq_files(filter, &[path.as_path()], flags)?;
+        assert_eq!((out.as_str(), status), ("", 0), "{filter} {flags:?}: {err}");
+        assert_eq!(std::fs::read_to_string(&path)?, want, "{filter} {flags:?}");
+    }
+    Ok(())
+}
