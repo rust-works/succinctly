@@ -681,11 +681,12 @@ fn should_expand_double_lt_for_json(
     map: &ObjectMap,
     tree: &CommentTree,
     anchors: &DeclaredAnchorMeta,
+    expanded: &std::collections::BTreeSet<String>,
 ) -> bool {
     if !matches!(tree, CommentTree::Object(..)) {
         return false;
     }
-    if !is_tree_merge_key(tree) {
+    if !is_tree_merge_key(tree) || tree.alias_name().is_some_and(|a| expanded.contains(a)) {
         return true;
     }
     let merge_tree = tree.field("<<");
@@ -701,10 +702,7 @@ fn should_expand_double_lt_for_json(
     tree.meta().merge_record().is_some_and(|record| {
         record.slots.iter().any(|slot| match slot {
             MergeSlotRecord::Merge(entry) => {
-                entry
-                    .anchors
-                    .iter()
-                    .any(|a| anchors.get(a).is_some_and(|info| info.has_merge))
+                entry.anchors.iter().any(|a| expanded.contains(a))
                     || own_merge_entry_matches(entry, merge_tree)
             }
             MergeSlotRecord::Local(_) => false,
@@ -712,19 +710,41 @@ fn should_expand_double_lt_for_json(
     })
 }
 
+struct JsonExplode<'a> {
+    anchors: &'a DeclaredAnchorMeta,
+    expanded: std::collections::BTreeSet<String>,
+}
+
 /// Apply yq's default-mode JSON merge expansion to every mapping in `value` holding an expandable
-/// `"<<"` key (#8740, #8503), mirroring `MergeView::JsonRendering` for owned results.
+/// `"<<"` key (#8740, #8503, #6838), mirroring `MergeView::JsonRendering` for owned results.
 pub(super) fn explode_default_merges_for_json(
     value: &mut OwnedValue,
     tree: &CommentTree,
     anchors: &DeclaredAnchorMeta,
 ) -> Result<(), EvalError> {
+    let mut ctx = JsonExplode {
+        anchors,
+        expanded: std::collections::BTreeSet::new(),
+    };
+    explode_json_at(value, tree, &mut ctx, 0)
+}
+
+fn explode_json_at(
+    value: &mut OwnedValue,
+    tree: &CommentTree,
+    ctx: &mut JsonExplode<'_>,
+    depth: usize,
+) -> Result<(), EvalError> {
+    if depth >= succinctly::jq::MAX_VALUE_TREE_DEPTH {
+        return Ok(());
+    }
     match value {
         OwnedValue::Object(map) => {
-            if should_expand_double_lt_for_json(map, tree, anchors) {
+            if should_expand_double_lt_for_json(map, tree, ctx.anchors, &ctx.expanded) {
                 if let Some(merge_val) = map.get("<<") {
                     let merge_tree = tree.field("<<");
-                    let sources = collect_default_merge_sources(merge_val, merge_tree, anchors)?;
+                    let sources =
+                        collect_default_merge_sources(merge_val, merge_tree, ctx.anchors)?;
                     let entries: Vec<(&str, &OwnedValue)> = map.occurrences().collect();
                     if let Some(merge_idx) = entries.iter().rposition(|(k, _)| *k == "<<") {
                         let mut last_idx: IndexMap<&str, usize> = IndexMap::new();
@@ -737,11 +757,7 @@ pub(super) fn explode_default_merges_for_json(
                         for (idx, &(k, v)) in entries[..merge_idx].iter().enumerate() {
                             if k != "<<" && last_idx.get(k) == Some(&idx) {
                                 let mut cloned = v.clone();
-                                explode_default_merges_for_json(
-                                    &mut cloned,
-                                    tree.field(k),
-                                    anchors,
-                                )?;
+                                explode_json_at(&mut cloned, tree.field(k), ctx, depth + 1)?;
                                 new_map
                                     .insert_shared(succinctly::jq::SharableString::from(k), cloned);
                             }
@@ -749,16 +765,32 @@ pub(super) fn explode_default_merges_for_json(
                         let source_count = sources.len();
                         for (src_idx, &(src_map, src_tree)) in sources.iter().enumerate() {
                             let is_last = src_idx + 1 == source_count;
+                            if src_map.contains_key("<<")
+                                && should_expand_double_lt_for_json(
+                                    src_map,
+                                    src_tree,
+                                    ctx.anchors,
+                                    &ctx.expanded,
+                                )
+                            {
+                                let mut sub = OwnedValue::Object(src_map.clone());
+                                explode_json_at(&mut sub, src_tree, ctx, depth + 1)?;
+                                if let OwnedValue::Object(sub_map) = sub {
+                                    for (sk, sv) in sub_map.into_shared_iter() {
+                                        if is_last && later_own.contains(sk.as_str()) {
+                                            continue;
+                                        }
+                                        new_map.insert_shared(sk, sv);
+                                    }
+                                }
+                                continue;
+                            }
                             for (sk, sv) in src_map {
                                 if is_last && later_own.contains(sk) {
                                     continue;
                                 }
                                 let mut cloned = sv.clone();
-                                explode_default_merges_for_json(
-                                    &mut cloned,
-                                    src_tree.field(sk),
-                                    anchors,
-                                )?;
+                                explode_json_at(&mut cloned, src_tree.field(sk), ctx, depth + 1)?;
                                 new_map.insert_shared(
                                     succinctly::jq::SharableString::from(sk),
                                     cloned,
@@ -769,28 +801,35 @@ pub(super) fn explode_default_merges_for_json(
                             let idx = merge_idx + 1 + offset;
                             if last_idx.get(k) == Some(&idx) {
                                 let mut cloned = v.clone();
-                                explode_default_merges_for_json(
-                                    &mut cloned,
-                                    tree.field(k),
-                                    anchors,
-                                )?;
+                                explode_json_at(&mut cloned, tree.field(k), ctx, depth + 1)?;
                                 new_map
                                     .insert_shared(succinctly::jq::SharableString::from(k), cloned);
                             }
                         }
                         *map = new_map;
+                        if let Some(name) = tree.declared_anchor() {
+                            ctx.expanded.insert(name.to_string());
+                        }
                         return Ok(());
                     }
                 }
             }
             for (k, v) in map.iter_mut() {
-                explode_default_merges_for_json(v, tree.field(k), anchors)?;
+                explode_json_at(v, tree.field(k), ctx, depth + 1)?;
+            }
+            if !map.contains_key("<<") {
+                if let Some(name) = tree
+                    .declared_anchor()
+                    .filter(|&n| ctx.anchors.get(n).is_some_and(|i| i.has_merge))
+                {
+                    ctx.expanded.insert(name.to_string());
+                }
             }
             Ok(())
         }
         OwnedValue::Array(items) => {
             for (i, item) in items.iter_mut().enumerate() {
-                explode_default_merges_for_json(item, tree.at_index(i), anchors)?;
+                explode_json_at(item, tree.at_index(i), ctx, depth + 1)?;
             }
             Ok(())
         }
