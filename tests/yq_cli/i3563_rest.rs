@@ -42,7 +42,7 @@ const ROWS: &[(&str, &str, &[&str], &str)] = &[
     // Permitted divergence: inner `&x` aliased outside keeps `a` intact while cutting `c`.
     ("a: !!null {b: &x 1}\ny: *x\nc: !!null {d: 2}\n", ".z = 1", &[], "a: !!null {b: &x 1}\ny: *x\nc: !!null\nz: 1\n"),
     ("a: !!null {b: 1}\n", ".a.c = 2", &["--eval-all"], "a:\n  c: 2\n"),
-    ("a: !!null {b: 1}\n---\na: !!null {d: 2}\n", "select(di == 0).a.c = 2", &["--eval-all"], "a:\n  c: 2\n---\na: !!null\n"),
+    ("a: !!null {b: 1}\n---\na: !!null {d: 2}\n", "select(di == 0).a.c = 2", &["--eval-all", "-o=json", "-I=0"], "{\"a\":{\"c\":2}}\n{\"a\":null}\n"),
     ("a: !!null\n  b: 1\nz: 9\n---\na: !!null\n  d: 2\nz: 8\n", ".a.c = (.z | line)", &["--eval-all"], "a:\n  c: 7\nz: 9\n---\na:\n  c: 7\nz: 8\n"),
     ("a: &x !!null {b: 1}\ny: *x\n---\na: !!null {d: 2}\n", ".a.c = 2", &["--eval-all"], "a: &x\n  c: 2\ny: *x\n---\na:\n  c: 2\n"),
 ];
