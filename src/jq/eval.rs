@@ -10556,10 +10556,35 @@ pub mod alias_identity {
             let mut cut = HashSet::new();
             let mut link = Vec::new();
             let (mut add_m, mut cut_below) = (Vec::new(), HashSet::new());
+            let mut concrete_targets: Vec<Vec<OwnedValue>> = vec_with_capacity(paths.len());
             for path in paths {
-                let Some(steps) = concrete_steps(path, step.target_doc) else {
-                    continue;
-                };
+                if let Some(steps) = concrete_steps(path, step.target_doc) {
+                    concrete_targets.push(steps);
+                } else if let Some(mut expanded) = expand_iterated_steps(path, step.target_doc) {
+                    if expanded.len() > 1 {
+                        let mut reads = Vec::new();
+                        if let Some(ValueSource::Read(Some(src))) = &source {
+                            reads.push(src.clone());
+                        }
+                        if let Some(rhs) = copy_rhs {
+                            collect_rhs_read_paths(rhs, step.source_doc, &mut reads);
+                        }
+                        if let Some(hit) = expanded.iter().position(|t| {
+                            reads.iter().any(|s| {
+                                t != s && (path_starts_with(s, t) || path_starts_with(t, s))
+                            })
+                        }) {
+                            expanded.truncate(hit + 1);
+                        }
+                    }
+                    // Skip `<<` merged members on iterated targets (like `apply_prov`), so a later
+                    // sever on `write_home` cannot leave a stale member enrolled.
+                    concrete_targets.extend(expanded.into_iter().filter(|s| {
+                        !position_key(s).is_some_and(|k| table.merged_by_member.contains_key(&k))
+                    }));
+                }
+            }
+            for steps in concrete_targets {
                 let Some(key) = position_key(&steps) else {
                     continue; // patchcov: coverage tolerate-line reason="unreachable: concrete_steps yields only the string and integer steps position_key spells (#9004)"
                 };
@@ -12888,6 +12913,66 @@ pub mod alias_identity {
         whole.then_some(steps)
     }
 
+    /// Collect concrete static read paths inside an assignment RHS (constructions and commas)
+    /// for iterated self-mutation overlap checks (#2505).
+    #[cold]
+    #[inline(never)]
+    fn collect_rhs_read_paths(expr: &Expr, doc: &OwnedValue, out: &mut Vec<Vec<OwnedValue>>) {
+        match expr {
+            Expr::Paren(e) | Expr::Optional(e) | Expr::Array(e) => {
+                collect_rhs_read_paths(e, doc, out);
+            }
+            Expr::Comma(xs) => xs.iter().for_each(|x| collect_rhs_read_paths(x, doc, out)),
+            Expr::Object(es) => es
+                .iter()
+                .for_each(|e| collect_rhs_read_paths(&e.value, doc, out)),
+            Expr::Literal(_) => {}
+            _ => out.extend(concrete_steps(expr, doc).filter(|s| !s.is_empty())),
+        }
+    }
+
+    /// Expand a path holding `Expr::Iterate` (`.c[]`, `.c[].k`, `.c[][0]`) into concrete target
+    /// paths over `doc`; `None` if no `Iterate`, non-static step, or duplicate-key mapping (#2505).
+    #[cold]
+    #[inline(never)]
+    fn expand_iterated_steps(path: &Expr, doc: &OwnedValue) -> Option<Vec<Vec<OwnedValue>>> {
+        let mut components = Vec::new();
+        push_path_components(&mut components, path);
+        if !components
+            .iter()
+            .any(|c| matches!(unwrap_path_component(c).0, Expr::Iterate))
+        {
+            return None;
+        }
+        let mut prefixes = vec![Vec::new()];
+        for comp in &components {
+            let mut next = Vec::new();
+            if matches!(unwrap_path_component(comp).0, Expr::Iterate) {
+                for prefix in prefixes {
+                    match child_at(doc, &prefix) {
+                        Some(OwnedValue::Array(items)) => next.extend(
+                            (0..items.len()).map(|i| push_step(&prefix, OwnedValue::Int(i as i64))),
+                        ),
+                        Some(OwnedValue::Object(fs)) if !fs.has_shadows() => next
+                            .extend(fs.keys().map(|k| push_step(&prefix, OwnedValue::string(k)))),
+                        Some(OwnedValue::Object(_)) => return None,
+                        _ => {}
+                    }
+                }
+            } else {
+                for prefix in prefixes {
+                    let step = resolve_step_for_container(comp, child_at(doc, &prefix), false)?;
+                    next.push(push_step(&prefix, step));
+                }
+            }
+            prefixes = next;
+            if prefixes.is_empty() {
+                break;
+            }
+        }
+        Some(prefixes)
+    }
+
     /// Whether no write of the filter has run yet (#8193), asked by a `*` merge with `?` before it
     /// resolves its targets: one that runs after another write is not reading the document the
     /// table was read from, even where the values are the same (`.m.a = .x | .m *=? {...}`).
@@ -13614,11 +13699,11 @@ pub mod alias_identity {
         did: &mut bool,
     ) -> PR {
         use ArithOp::{Add, Mul, Sub};
-        use OwnedValue::{Array, Int, Null, Object, String as Str};
+        use OwnedValue::{Array, Int, Object, String as Str};
         let ok = |xs: &[(Vec<OwnedValue>, PT)]| xs.iter().all(|(r, _)| !r.is_empty());
         let (out, reb) = match (op, &lv, &rv) {
             (Add, Array(a), rv) if ok(&la) && (!matches!(rv, Array(_)) || ok(&ra)) => {
-                if !matches!(rv, Null) {
+                if !rv.is_null() {
                     let (off, arr) = (a.len() as i64, matches!(rv, Array(_)));
                     for (mut r, tg) in ra {
                         if let Some(Int(i)) = r.first_mut().filter(|_| arr) {
@@ -13639,7 +13724,11 @@ pub mod alias_identity {
                 la.extend(ra);
                 (la, true)
             }
-            (Add | Sub, Null, Array(_) | Object(_)) if ok(&ra) => (ra, true),
+            (Add | Sub, lv, _)
+                if lv.is_null() && (!ra.is_empty() || matches!(rv, Array(_) | Object(_))) =>
+            {
+                (ra, true)
+            }
             (Sub, Array(a), Array(b)) if ok(&la) => {
                 let eq = super::array_subtract_elements_equal::<YqSemantics>;
                 let (mut ni, mut kept) = (0i64, Vec::new());
@@ -13970,9 +14059,25 @@ pub mod alias_identity {
         if tbl.groups.is_empty() && tbl.external_groups.is_empty() {
             return false;
         }
-        let eval_one = |path: &Expr| -> Option<(Vec<OwnedValue>, PL)> {
-            let dst = concrete_steps(path, pre)?;
-            if tbl.link_of(&position_key(&dst)?).is_some() {
+        let mut dsts: Vec<Vec<OwnedValue>> = vec_with_capacity(paths.len());
+        let mut from_iter = false;
+        for path in paths {
+            if let Some(dst) = concrete_steps(path, pre) {
+                dsts.push(dst);
+            } else if let Some(expanded) = expand_iterated_steps(path, pre) {
+                from_iter = true;
+                dsts.extend(expanded);
+            } else {
+                return false;
+            }
+        }
+        if dsts.is_empty() {
+            return false;
+        }
+        let eval_one = |dst: Vec<OwnedValue>| -> Option<(Vec<OwnedValue>, PL)> {
+            let key = position_key(&dst)?;
+            if tbl.link_of(&key).is_some() || (from_iter && tbl.merged_by_member.contains_key(&key))
+            {
                 return None;
             }
             let at_dst = || dst.iter().try_fold(pre, |v, st| child(Some(v), st));
@@ -13990,6 +14095,9 @@ pub mod alias_identity {
                     combine_prov(o, lhs, res, &mut did)?.1
                 }
             };
+            if list.iter().any(|(r, _)| r.is_empty()) && tbl.groups.iter().any(|(d, _)| d == &dst) {
+                return None;
+            }
             let below = |m: &Vec<OwnedValue>| m.len() > dst.len() && path_starts_with(m, &dst);
             let gs_below = tbl
                 .groups
@@ -13999,8 +14107,32 @@ pub mod alias_identity {
                 !list.is_empty() || gs_below || tbl.external_groups.iter().flatten().any(below);
             (did && has_below).then_some((dst, list))
         };
-        let Some(plans): Option<Vec<_>> = paths.iter().map(eval_one).collect() else {
-            return false;
+        let plans: Vec<_> = if from_iter {
+            let mut out = Vec::new();
+            for dst in dsts {
+                if let Some(plan) = eval_one(dst.clone()) {
+                    out.push(plan);
+                } else if tbl.groups.iter().any(|(d, ms)| {
+                    path_starts_with(d, &dst) || ms.iter().any(|m| path_starts_with(m, &dst))
+                }) || tbl
+                    .external_groups
+                    .iter()
+                    .flatten()
+                    .any(|m| path_starts_with(m, &dst))
+                    || tbl.merged.iter().any(|m| path_starts_with(&m.member, &dst))
+                {
+                    return false;
+                }
+            }
+            if out.is_empty() {
+                return false;
+            }
+            out
+        } else {
+            let Some(plans): Option<Vec<_>> = dsts.into_iter().map(eval_one).collect() else {
+                return false;
+            };
+            plans
         };
         if (0..plans.len()).any(|i| {
             plans[i + 1..]

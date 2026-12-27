@@ -1349,7 +1349,7 @@ pub(super) fn propagate_assign_alias_marks(
             let replay = all_stages.iter().any(|s| match s {
                 AliasMarkStage::CompoundAssign(..) => true,
                 AliasMarkStage::Assign(p, v) => {
-                    has_iterate(p)
+                    has_dynamic_target(p)
                         || (all_stages.len() > 1
                             && (has_negative_index(p) || has_negative_index(v)))
                 }
@@ -1807,13 +1807,47 @@ pub(super) fn has_negative_index(expr: &Expr) -> bool {
     })
 }
 
-/// Whether `expr` contains an element iteration step (`.[]`).
-pub(super) fn has_iterate(expr: &Expr) -> bool {
-    jq::walk::any_subexpr(expr, &mut |e| matches!(e, Expr::Iterate))
+/// Whether `expr` contains an element iteration (`.[]`), filter (`select(...)`), or non-literal
+/// bracket index (`.c[.i]`) that needs expansion against the stage's document (#2505).
+pub(super) fn has_dynamic_target(expr: &Expr) -> bool {
+    jq::walk::any_subexpr(expr, &mut |e| {
+        matches!(e, Expr::Iterate | Expr::Builtin(Builtin::Select(_)))
+            || (matches!(e, Expr::IndexExpr { .. })
+                && e.literal_bracket_key().is_none()
+                && e.spelled_int_bracket().is_none())
+    })
 }
 
-/// Expand a target path holding `.[]` into concrete [`PathStep`] paths against `doc`
-/// (skipping YAML `<<` merge keys when `tree` marks one, #2505).
+/// Whether `expr` reads only values from its input node (no writes, side effects, variables, or
+/// context/presentation builtins such as `key`, `alias`, `anchor`, `tag`, `line`, `parent`).
+fn is_pure_target_expr(expr: &Expr) -> bool {
+    !jq::walk::any_subexpr(expr, &mut |e| {
+        !matches!(
+            e,
+            Expr::Identity
+                | Expr::Literal(_)
+                | Expr::Field(_)
+                | Expr::Index { .. }
+                | Expr::IndexExpr { .. }
+                | Expr::Iterate
+                | Expr::Pipe(_)
+                | Expr::Paren(_)
+                | Expr::Optional(_)
+                | Expr::Compare { .. }
+                | Expr::And(..)
+                | Expr::Or(..)
+                | Expr::Not
+                | Expr::Negate(_)
+                | Expr::Arithmetic { .. }
+                | Expr::Alternative(..)
+                | Expr::If { .. }
+        )
+    })
+}
+
+/// Expand a target path holding `.[]`, `select(...)`, or a computed bracket index into concrete
+/// [`PathStep`] paths against `doc` (skipping YAML `<<` merge mappings and duplicate-key mappings
+/// when `tree` or `doc` marks one, #2505).
 #[cold]
 #[inline(never)]
 pub(super) fn expand_iterated_targets(
@@ -1877,11 +1911,13 @@ pub(super) fn expand_iterated_targets(
                             if fields.has_shadows() {
                                 return None;
                             }
-                            let merge = tree
-                                .and_then(|t| {
-                                    comment_tree_at_path(t, &path_steps_to_tree_steps(&prefix)?)
-                                })
-                                .is_some_and(is_tree_merge_key);
+                            let tree_node = tree.and_then(|t| {
+                                comment_tree_at_path(t, &path_steps_to_tree_steps(&prefix)?)
+                            });
+                            if tree_node.is_some_and(|n| n.meta().merge_record().is_some()) {
+                                return None;
+                            }
+                            let merge = tree_node.is_some_and(is_tree_merge_key);
                             for k in fields.keys() {
                                 if !(k == "<<" && merge) {
                                     let mut p = prefix.clone();
@@ -1894,11 +1930,88 @@ pub(super) fn expand_iterated_targets(
                     }
                 }
             }
+            Expr::Builtin(Builtin::Select(cond)) => {
+                if !is_pure_target_expr(cond) {
+                    return None;
+                }
+                for p in prefixes {
+                    if read_owned_at(doc, &p)
+                        .and_then(|node| evaluate_input_quiet(node, cond))?
+                        .iter()
+                        .any(OwnedValue::is_truthy)
+                    {
+                        out.push(p);
+                    }
+                }
+            }
+            Expr::IndexExpr { target, key } => {
+                if expr.spelled_int_bracket().is_some() || !is_pure_target_expr(key) {
+                    return None;
+                }
+                for prefix in prefixes {
+                    let idx_vals = evaluate_input_quiet(read_owned_at(doc, &prefix)?, key)?;
+                    let base = if matches!(**target, Expr::Identity) {
+                        vec![prefix]
+                    } else {
+                        step(target, ctx, vec![prefix])?
+                    };
+                    if idx_vals.is_empty() {
+                        out.extend(step(&Expr::Iterate, ctx, base)?);
+                        continue;
+                    }
+                    for b in base {
+                        let node = read_owned_at(doc, &b);
+                        let merged = tree
+                            .and_then(|t| comment_tree_at_path(t, &path_steps_to_tree_steps(&b)?))
+                            .is_some_and(|n| {
+                                n.meta().merge_record().is_some() || is_tree_merge_key(n)
+                            });
+                        for iv in &idx_vals {
+                            let step = match (node, iv) {
+                                (Some(OwnedValue::Object(fs)), OwnedValue::String(k))
+                                    if !fs.has_shadows() && !merged =>
+                                {
+                                    PathStep::Key(k.to_string())
+                                }
+                                (
+                                    Some(OwnedValue::Array(items)),
+                                    OwnedValue::Int(i)
+                                    | OwnedValue::NumberLiteral(NumberRepr::Int(i), _),
+                                ) => PathStep::Index(if *i >= 0 {
+                                    *i
+                                } else {
+                                    resolve_index(*i, items.len())? as i64
+                                }),
+                                _ => return None,
+                            };
+                            let mut p = b.clone();
+                            p.push(step);
+                            out.push(p);
+                        }
+                    }
+                }
+            }
             _ => return None,
         }
         Some(out)
     }
     step(expr, (doc, tree, for_copy), vec![Vec::new()])
+}
+
+/// Collect static navigation reads from an assignment RHS, including inside array/object
+/// constructions and commas, for [`safe_target_prefix`] overlap checks (#2505).
+fn rhs_nav_reads<'e>(expr: &'e Expr, out: &mut Vec<Vec<TreeStep<'e>>>) {
+    match expr {
+        Expr::Paren(e) | Expr::Optional(e) | Expr::Array(e) => rhs_nav_reads(e, out),
+        Expr::Comma(xs) => xs.iter().for_each(|x| rhs_nav_reads(x, out)),
+        Expr::Object(es) => es.iter().for_each(|e| rhs_nav_reads(&e.value, out)),
+        Expr::Literal(_) => {}
+        _ => {
+            if let Some(steps) = static_nav_steps(expr) {
+                out.push(steps);
+            }
+        }
+    }
 }
 
 /// Number of leading targets safe to update from a snapshot read of `reads`: stops after the
@@ -1918,14 +2031,15 @@ pub(super) fn safe_target_prefix(
         .map_or(targets.len(), |i| i + 1)
 }
 
-/// Resolve an assignment target (iterated `.[]` or static/negative-index) into concrete paths.
+/// Resolve an assignment target (iterated/filtered/computed or static/negative-index) into
+/// concrete paths.
 pub(super) fn resolve_stage_targets(
     path_expr: &Expr,
     doc: Option<&OwnedValue>,
     tree: Option<&CommentTree>,
     for_copy: bool,
 ) -> Option<(Vec<Vec<PathStep>>, bool)> {
-    if has_iterate(path_expr) {
+    if has_dynamic_target(path_expr) {
         return Some((
             expand_iterated_targets(path_expr, doc?, tree, for_copy)?,
             true,
@@ -1966,15 +2080,11 @@ fn propagate_assign_alias_marks_with_compound(
     tree: &mut CommentTree,
 ) {
     if let [AliasMarkStage::CompoundAssign(op, path_expr, value_expr)] = stages.as_slice() {
-        let resolved_path = resolve_static_steps(path_expr, pristine_value, false);
-        let path_expr = resolved_path.as_ref().unwrap_or(path_expr);
-        let Some(targets) = static_nav_targets(path_expr, false) else {
+        let Some((path_targets, _)) =
+            resolve_stage_targets(path_expr, Some(pristine_value), Some(pristine_tree), false)
+        else {
             return;
         };
-        let path_targets: Vec<Vec<PathStep>> = targets
-            .iter()
-            .map(|steps| tree_steps_to_path_steps(steps))
-            .collect();
         let writes = resolve_compound_alias_writes(
             op,
             &path_targets,
@@ -2014,8 +2124,13 @@ fn propagate_assign_alias_marks_with_compound(
                 let targets_len = targets.len();
                 let resolved_rhs = resolve_rhs_against_value(value_expr, cur_value.as_ref());
                 let safe_count = if targets_len > 1 {
-                    static_nav_targets(&resolved_rhs, false)
-                        .map_or(targets_len, |reads| safe_target_prefix(&targets, &reads))
+                    let mut reads = Vec::new();
+                    rhs_nav_reads(&resolved_rhs, &mut reads);
+                    if reads.is_empty() {
+                        targets_len
+                    } else {
+                        safe_target_prefix(&targets, &reads)
+                    }
                 } else {
                     targets_len
                 };
@@ -2087,19 +2202,25 @@ fn propagate_assign_alias_marks_with_compound(
                     work_desynced = true;
                     continue;
                 };
-                let resolved_path = resolve_static_steps(path_expr, &v, false);
-                let path_expr = resolved_path.as_ref().unwrap_or(path_expr);
-                let Some(targets) = static_nav_targets(path_expr, false).or_else(|| {
+                let path_targets = resolve_stage_targets(
+                    path_expr,
+                    Some(&v),
+                    (!work_desynced).then_some(&work),
+                    false,
+                )
+                .map(|(p, _)| p)
+                .or_else(|| {
                     matches!(strip_parens(path_expr), Expr::Identity).then(|| vec![Vec::new()])
-                }) else {
+                });
+                let Some(path_targets) = path_targets else {
                     work_desynced = true;
                     continue;
                 };
-                let writes_shared = writes_through_pristine_alias(&work, &targets);
-                let path_targets: Vec<Vec<PathStep>> = targets
+                let targets: Vec<Vec<TreeStep<'_>>> = path_targets
                     .iter()
-                    .map(|steps| tree_steps_to_path_steps(steps))
+                    .filter_map(|p| path_steps_to_tree_steps(p))
                     .collect();
+                let writes_shared = writes_through_pristine_alias(&work, &targets);
                 if !work_desynced {
                     let resolved_rhs = resolve_rhs_against_value(value_expr, Some(&v));
                     let writes =
