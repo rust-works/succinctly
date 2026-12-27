@@ -31,15 +31,19 @@ pub(crate) fn alias_operand_error(op: ArithOp, left: &OwnedValue) -> Option<Eval
 pub use write::stage_may_read_after_write;
 #[cfg(feature = "std")]
 pub use write::stage_may_refuse_after_write;
-pub(crate) use write::{is_alias_read_expr, is_reordering_alias_builtin, read_as_yq_after_write};
+pub(crate) use write::{
+    is_alias_read_expr, is_reordering_alias_builtin, may_read_alias, read_as_yq_after_write,
+    rewrite_as_after_write, rewrite_expr_after_write,
+};
 #[cfg(feature = "std")]
 pub(super) use write::{is_built_alias_read, refuse_at, refused, refused_after_write};
-pub(super) use write::{may_check_alias, may_read_alias, read_as_yq, read_as_yq_at_target};
+pub(super) use write::{may_check_alias, read_as_yq, read_as_yq_at_target};
 
 #[cfg(not(feature = "std"))]
 mod write {
     use super::super::{Expr as E, OwnedValue as V};
     type Opt = Option<alloc::boxed::Box<E>>;
+    type Doc<'a> = &'a mut dyn FnMut() -> Option<V>;
     pub(in super::super) const fn read_as_yq(_: bool, _: Option<&V>, _: &E) -> Opt {
         None
     }
@@ -47,6 +51,12 @@ mod write {
         None
     }
     pub(crate) const fn read_as_yq_after_write(_: &[E], _: &V) -> Option<E> {
+        None
+    }
+    pub(crate) fn rewrite_expr_after_write(_: &E, _: Doc<'_>) -> Opt {
+        None
+    }
+    pub(crate) fn rewrite_as_after_write(_: &E, _: &str, _: &E, _: Doc<'_>) -> Opt {
         None
     }
     pub const fn stage_may_read_after_write(_: &E, _: &[E]) -> bool {
@@ -58,7 +68,7 @@ mod write {
     pub(crate) const fn is_reordering_alias_builtin(_: &E) -> bool {
         false
     }
-    pub(in super::super) const fn may_read_alias(_: &E) -> bool {
+    pub(crate) const fn may_read_alias(_: &E) -> bool {
         false
     }
     pub(in super::super) const fn may_check_alias(_: &E) -> bool {
@@ -69,8 +79,8 @@ mod write {
 #[cfg(feature = "std")]
 mod write {
     use super::super::alias_identity::{
-        followed_value, has_merge_at, is_live_alias_at, is_static_nav_stage,
-        resolve_step_for_container, shows_what_yq_reads,
+        followed_value, has_merge_at, is_live_alias_at, is_live_alias_below_orig,
+        is_static_nav_stage, resolve_step_for_container, shows_what_yq_reads,
     };
     use super::super::{
         arith_combine, edits_no_node, input_free_operand, literal_to_owned, push_path_components,
@@ -198,7 +208,7 @@ mod write {
     /// Whether `expr` holds a slice or builtin that yq reads from an alias node itself (#8519).
     #[cold]
     #[inline(never)]
-    pub(in super::super) fn may_read_alias(expr: &Expr) -> bool {
+    pub(crate) fn may_read_alias(expr: &Expr) -> bool {
         any_subexpr(expr, &mut is_alias_read_expr)
     }
 
@@ -253,16 +263,31 @@ mod write {
         }
     }
 
-    fn subtree_alias(aliases: &[BoundAlias], root: &OwnedValue, steps: &[Expr]) -> bool {
+    fn path_matches(bound: &[OwnedValue], at: &[Expr]) -> bool {
+        bound.iter().zip(at).all(|(b, s)| {
+            matches!((b, s), (OwnedValue::String(k), Expr::Field(f)) if k.as_str() == f)
+                || matches!((b, s), (OwnedValue::Int(i), Expr::Index { idx, .. }) if i == idx)
+        })
+    }
+
+    fn subtree_alias(
+        aliases: &[BoundAlias],
+        root: &OwnedValue,
+        steps: &[Expr],
+        doc: &OwnedValue,
+    ) -> bool {
         let mut hit = false;
         walk_nodes_in(root, &mut Vec::new(), steps, None, &mut |at, _| {
-            hit = aliases.iter().any(|(p, _, m)| {
-                !*m && p.len() == at.len()
-                    && p.iter().zip(at).all(|(b, s)| {
-                        matches!((b, s), (OwnedValue::String(k), Expr::Field(f)) if k.as_str() == f)
-                            || matches!((b, s), (OwnedValue::Int(i), Expr::Index { idx, .. }) if i == idx)
-                    })
-            });
+            hit = aliases
+                .iter()
+                .filter(|(p, _, m)| !*m && p.len() < at.len() && path_matches(p, at))
+                .min_by_key(|(p, _, _)| p.len())
+                .and_then(|(p, orig, _)| is_live_alias_below_orig(doc, orig, &at[p.len()..]))
+                .unwrap_or_else(|| {
+                    aliases
+                        .iter()
+                        .any(|(p, _, m)| !*m && p.len() == at.len() && path_matches(p, at))
+                });
             false
         });
         hit
@@ -272,7 +297,12 @@ mod write {
         if let Some((Expr::TrackedVar(tv), rest)) = at.split_first() {
             let sub = |a: &[BoundAlias]| {
                 !a.is_empty()
-                    && subtree_alias(a, followed_value(tv).as_ref().unwrap_or(&tv.value), rest)
+                    && subtree_alias(
+                        a,
+                        followed_value(tv).as_ref().unwrap_or(&tv.value),
+                        rest,
+                        doc,
+                    )
             };
             return match tv
                 .yq_bind_slot
@@ -280,7 +310,10 @@ mod write {
                 .and_then(YqBindSlot::stamp)
                 .map(|s| &s.link)
             {
-                Some(BoundLink::Alias(_) | BoundLink::Followed(_)) => rest.is_empty(),
+                Some(BoundLink::Alias(b)) => {
+                    rest.is_empty() || is_live_alias_below_orig(doc, &b.0, rest).unwrap_or(false)
+                }
+                Some(BoundLink::Followed(b)) => rest.is_empty() || b.1.as_deref().is_some_and(sub),
                 Some(BoundLink::Subtree(b)) => sub(&b.0),
                 Some(BoundLink::Computed(b)) => b.1.as_ref().is_some_and(|(s, _)| sub(s)),
                 _ => false,
@@ -618,6 +651,58 @@ mod write {
             && shows_what_yq_reads())
         .then(|| stages_with_alias_reads(stages, &[], doc, true))
         .flatten()
+    }
+
+    fn read_expr_after_write(expr: &Expr, doc: &OwnedValue) -> Option<Expr> {
+        let s = match unwrap_paren(expr) {
+            Expr::Pipe(s) => s.as_slice(),
+            e => core::slice::from_ref(e),
+        };
+        read_as_yq_after_write(s, doc)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn rewrite_expr_after_write(
+        expr: &Expr,
+        doc: &mut dyn FnMut() -> Option<OwnedValue>,
+    ) -> Option<Box<Expr>> {
+        (yq_alias_operands() == AliasOperands::InWrites
+            && shows_what_yq_reads()
+            && may_read_alias(expr))
+        .then(|| read_expr_after_write(expr, &doc()?).map(Box::new))
+        .flatten()
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn rewrite_as_after_write(
+        expr: &Expr,
+        var: &str,
+        body: &Expr,
+        doc: &mut dyn FnMut() -> Option<OwnedValue>,
+    ) -> Option<Box<Expr>> {
+        if yq_alias_operands() != AliasOperands::InWrites
+            || !shows_what_yq_reads()
+            || !(may_read_alias(expr) || may_read_alias(body))
+        {
+            return None;
+        }
+        let doc = doc()?;
+        let mk = |e, b| {
+            Box::new(Expr::As {
+                expr: Box::new(e),
+                var: var.into(),
+                body: Box::new(b),
+            })
+        };
+        if let Some(rw) = read_expr_after_write(expr, &doc) {
+            return Some(mk(rw, body.clone()));
+        }
+        (!super::super::as_body_reads_var_for::<YqSemantics>(body, var).reads)
+            .then(|| read_expr_after_write(body, &doc))
+            .flatten()
+            .map(|rw| mk(expr.clone(), rw))
     }
 
     std::thread_local! {
