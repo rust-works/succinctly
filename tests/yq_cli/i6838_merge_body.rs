@@ -35,6 +35,8 @@ const SPLIT: &str = "a: &a {x: 1}\nb: &b {y: 2}\nm: {<<: [*a, *b]}\n";
 #[rustfmt::skip]
 const ROWS: &[(&str, &str, &str)] = &[
     (ONE, ".list[0] |= (del(.x) | .x = 3)", r#"{"base":{"y":2},"list":[{"y":2,"i":0,"x":3},{"y":2,"i":1}]}"#),
+    (ONE, ".list[] |= (select(.i == 0) | del(.x) | .x = 3)", r#"{"base":{"y":2},"list":[{"y":2,"i":0,"x":3},{"y":2,"i":1}]}"#),
+    (ONE, ".list[] |= ((.x = 7) // .)", r#"{"base":{"x":7,"y":2},"list":[{"x":7,"y":2,"i":0},{"x":7,"y":2,"i":1}]}"#),
     (ONE, ".list[0] |= ((del(.x)) | .x = 3)", r#"{"base":{"y":2},"list":[{"y":2,"i":0,"x":3},{"y":2,"i":1}]}"#),
     (ONE, ".list[] |= (del(.x) | .x = 3)", r#"{"base":{"y":2},"list":[{"y":2,"i":0,"x":3},{"y":2,"i":1,"x":3}]}"#),
     (ONE, "with(.list[0]; del(.x) | .x = 3)", r#"{"base":{"y":2},"list":[{"y":2,"i":0,"x":3},{"y":2,"i":1}]}"#),
@@ -83,8 +85,6 @@ const ROWS: &[(&str, &str, &str)] = &[
 /// (document, filter, yq's stdout, ours): the bodies still run over the mapping's copy.
 #[rustfmt::skip]
 const STILL_DIVERGENT: &[(&str, &str, &str, &str)] = &[
-    (ONE, ".list[] |= (select(.i == 0) | del(.x) | .x = 3)", r#"{"base":{"y":2},"list":[{"y":2,"i":0,"x":3},{"y":2,"i":1}]}"#, r#"{"base":{"x":1,"y":2},"list":[{"y":2,"i":0,"x":3},{"x":1,"y":2,"i":1}]}"#),
-    (ONE, ".list[] |= ((.x = 7) // .)", r#"{"base":{"x":7,"y":2},"list":[{"x":7,"y":2,"i":0},{"x":7,"y":2,"i":1}]}"#, r#"{"base":{"x":1,"y":2},"list":[{"x":7,"y":2,"i":0},{"x":7,"y":2,"i":1}]}"#),
     (TWO, ".list[] |= (del(.z) | .x = 3)", r#"{"a":{"x":3},"b":{"y":2},"list":[{"y":2,"x":3,"i":0},{"y":2,"x":3,"i":1}]}"#, r#"{"a":{"x":1,"z":9},"b":{"y":2,"z":8},"list":[{"y":2,"x":3,"i":0},{"y":2,"x":3,"i":1}]}"#),
     (TWO, ".list[0] |= (.y = .z | del(.x))", r#"{"a":{"z":9},"b":{"y":8,"z":8},"list":[{"y":8,"z":9,"i":0},{"y":8,"z":9,"i":1}]}"#, r#"{"a":{"x":1,"z":9},"b":{"y":2,"z":8},"list":[{"y":9,"z":9,"i":0},{"y":2,"z":9,"x":1,"i":1}]}"#),
     (MIXED, ".m |= (.x = 3 | del(.t[0]))", r#"{"base":{"x":3,"y":2},"m":{"x":3,"y":2,"t":[6]},"n":4,"q":{"w":1}}"#, r#"{"base":{"x":1,"y":2},"m":{"x":3,"y":2,"t":[6]},"n":4,"q":{"w":1}}"#),

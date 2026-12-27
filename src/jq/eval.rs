@@ -69576,7 +69576,8 @@ fn body_is_write_chain(body: &Expr, at_target: bool) -> bool {
             then_branch,
             else_branch,
             ..
-        } => {
+        }
+        | Expr::Alternative(then_branch, else_branch) => {
             body_is_write_chain(then_branch, at_target)
                 && body_is_write_chain(else_branch, at_target)
         }
@@ -69608,12 +69609,15 @@ fn body_replaces_merged_members(target: &Expr, body: &Expr, doc: &OwnedValue) ->
             then_branch,
             else_branch,
             ..
-        } => {
+        }
+        | Expr::Alternative(then_branch, else_branch) => {
             body_replaces_merged_members(target, then_branch, doc)
                 || body_replaces_merged_members(target, else_branch, doc)
         }
         Expr::Update { path, filter } => {
-            if is_alias_sensitive_assign(filter) && !assigns_to_its_own_target(filter) {
+            if body_runs_on_document(filter)
+                || (is_alias_sensitive_assign(filter) && !assigns_to_its_own_target(filter))
+            {
                 (body_runs_on_document(filter) || body_is_merge_write_chain(filter))
                     && body_replaces_merged_members(&path_below(target, path), filter, doc)
             } else if let Some((flags, _, false)) = update_node_merge_parts(filter) {
@@ -69666,29 +69670,139 @@ fn update_replaces_merged_members(
 /// [`update_rewrites_merged_members`] (#6838).
 const MAX_MERGED_BODY_COPIES: usize = 16;
 
-/// Whether `value` is made of constants, fixed paths and arithmetic (#6838). Anything else may read
-/// a mapping or an alias as yq does not: yq's `length` counts a `<<` as one key.
+/// Whether `value` is made of constants, fixed paths, arithmetic and boolean comparisons (#6838).
+/// Anything else may read a mapping or an alias as yq does not: yq's `length` counts a `<<` as one
+/// key.
 fn reads_nodes_plainly(value: &Expr) -> bool {
     match value {
-        Expr::Identity => true,
+        Expr::Identity | Expr::Not => true,
         Expr::Paren(inner) => reads_nodes_plainly(inner),
-        Expr::Arithmetic { left, right, .. } => {
-            reads_nodes_plainly(left) && reads_nodes_plainly(right)
+        Expr::Arithmetic { left, right, .. }
+        | Expr::Compare { left, right, .. }
+        | Expr::And(left, right)
+        | Expr::Or(left, right)
+        | Expr::Alternative(left, right) => reads_nodes_plainly(left) && reads_nodes_plainly(right),
+        Expr::Pipe(stages) => {
+            reads_no_input(value) || (!stages.is_empty() && stages.iter().all(reads_nodes_plainly))
         }
         _ => reads_no_input(value) || alias_identity::is_static_nav_stage(value),
     }
 }
 
+/// Summary collected by [`collect_merged_body`] for [`update_rewrites_merged_members`] (#6838).
+#[derive(Default)]
+struct MergedBodyPlan {
+    writes: Vec<(Expr, bool)>,
+    deletes: bool,
+    in_place: bool,
+    needs_doc: bool,
+    sees_hidden_key: bool,
+    write_count: usize,
+}
+
+/// Walks an update body for [`update_rewrites_merged_members`] (#6838), collecting its write paths
+/// and whether it uses conditions (`select`, `if`, `//`) or nested `|=` write bodies.
+#[cold]
+#[inline(never)]
+fn collect_merged_body(expr: &Expr, plan: &mut MergedBodyPlan) -> bool {
+    fn check_cond(cond: &Expr, plan: &mut MergedBodyPlan) -> bool {
+        let mut cond = cond;
+        if let Expr::Reduce {
+            input,
+            init,
+            update,
+            ..
+        } = cond
+        {
+            if let (
+                Expr::Builtin(Builtin::Select(inner)),
+                Expr::Literal(Literal::Bool(false)),
+                Expr::Literal(Literal::Bool(true)),
+            ) = (&**input, &**init, &**update)
+            {
+                cond = inner;
+            }
+        }
+        if !reads_nodes_plainly(cond) {
+            return false;
+        }
+        plan.needs_doc = true;
+        plan.sees_hidden_key |= !reads_no_input(cond);
+        true
+    }
+    match expr {
+        Expr::Identity => true,
+        Expr::Paren(inner) => collect_merged_body(inner, plan),
+        Expr::Pipe(stages) => stages.iter().all(|s| collect_merged_body(s, plan)),
+        Expr::Builtin(Builtin::Select(cond)) => check_cond(cond, plan),
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            check_cond(cond, plan)
+                && collect_merged_body(then_branch, plan)
+                && collect_merged_body(else_branch, plan)
+        }
+        Expr::Alternative(left, right) => {
+            plan.needs_doc = true;
+            collect_merged_body(left, plan) && collect_merged_body(right, plan)
+        }
+        stage => {
+            let Some(path) = written_path(stage) else {
+                return false;
+            };
+            let is_del = matches!(stage, Expr::Builtin(Builtin::Del(_)));
+            plan.sees_hidden_key |= is_del && plan.writes.iter().any(|(_, d)| !d);
+            plan.deletes |= is_del;
+            plan.in_place |=
+                !is_del && !matches!(stage, Expr::Assign { value, .. } if reads_no_input(value));
+            plan.write_count += 1;
+            let plain = match stage {
+                Expr::Assign { value, .. }
+                | Expr::CompoundAssign { value, .. }
+                | Expr::AlternativeAssign { value, .. } => {
+                    plan.sees_hidden_key |= !reads_no_input(value);
+                    reads_nodes_plainly(value)
+                }
+                Expr::Update { filter, .. } => {
+                    reads_nodes_plainly(filter)
+                        || (body_runs_on_document(filter) && {
+                            plan.needs_doc = true;
+                            let mut inner = MergedBodyPlan::default();
+                            collect_merged_body(filter, &mut inner) && inner.write_count > 0
+                        })
+                }
+                _ => true,
+            };
+            if !plain {
+                return false;
+            }
+            let mut paths = Vec::new();
+            compose_rebuilt_path(&Expr::Identity, path, &mut paths);
+            for path in paths {
+                let mut steps = Vec::new();
+                push_path_components(&mut steps, &path);
+                plan.sees_hidden_key |= is_del && steps.len() > 1;
+                plan.writes.push((path, is_del));
+            }
+            true
+        }
+    }
+}
+
 /// Whether an update has to run its body as writes to the document because the body deletes and
-/// writes merged members, or changes one in place at several targets (#6838). The run over a copy
-/// of the target compares the members before and after, which cannot tell `del(.x) | .x = 3` (the
-/// source loses `x`, the mapping gets its own) from `.x = 3`, nor count each target's `.x += 1`.
+/// writes merged members, changes one in place at several targets, guards writes with `select` /
+/// `if` / `//`, or updates a merged member with a nested `|=` write body (#6838). The run over a
+/// copy of the target compares the members before and after, which cannot tell `del(.x) | .x = 3`
+/// (the source loses `x`, the mapping gets its own) from `.x = 3`, nor count each target's
+/// `.x += 1`, nor see writes behind `select` or `//`.
 ///
-/// Left to that run: a body with a `select` or a position read, a value that is more than paths and
-/// arithmetic, a way through a slice, writes that change what a later one lands on
-/// ([`alias_identity::writes_merged_members`]), a document where a merge hides a key and yq's choice
-/// of the two shows, and more than [`MAX_MERGED_BODY_COPIES`] targets where each would copy the
-/// document.
+/// Left to that run: a body with a position read, a value or condition that is more than paths,
+/// arithmetic and comparisons, a way through a slice, writes that change what a later one lands on
+/// ([`alias_identity::writes_merged_members`]), a document where a merge hides a key and yq's
+/// choice of the two shows, and more than [`MAX_MERGED_BODY_COPIES`] targets where each would copy
+/// the document.
 #[cold]
 #[inline(never)]
 fn update_rewrites_merged_members(
@@ -69697,62 +69811,35 @@ fn update_rewrites_merged_members(
     body: &Expr,
     doc: &OwnedValue,
 ) -> bool {
-    let (mut selects, mut stages) = (Vec::new(), Vec::new());
     if !alias_identity::merges_mappings()
         || needs_path_context(body)
         || any_subexpr(path_expr, &mut |e| {
             matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
         })
         || targets.iter().any(|(target, _)| is_root_path(target))
-        || !push_body_writes(body, &mut selects, &mut stages)
-        || !selects.is_empty()
     {
         return false;
     }
-    let mut writes: Vec<(Expr, bool)> = Vec::new();
-    let (mut deletes, mut in_place) = (false, false);
-    // Where a merge hides a key, yq reads and deletes the hidden one: this route may then write a
-    // value to the source or fail to delete there what the body wrote.
-    let mut sees_hidden_key = false;
-    let paths = stages.iter().map(|stage| (stage, written_path(stage)));
-    for (stage, path) in paths.filter_map(|(stage, path)| Some((stage, path?))) {
-        let is_del = matches!(stage, Expr::Builtin(Builtin::Del(_)));
-        sees_hidden_key |= is_del && writes.iter().any(|(_, is_del)| !is_del);
-        deletes |= is_del;
-        in_place |= !is_del && !matches!(stage, Expr::Assign { .. });
-        let value = match stage {
-            Expr::Assign { value, .. }
-            | Expr::CompoundAssign { value, .. }
-            | Expr::AlternativeAssign { value, .. } => {
-                sees_hidden_key |= !reads_no_input(value);
-                Some(value)
-            }
-            Expr::Update { filter, .. } => Some(filter),
-            _ => None,
-        };
-        if value.is_some_and(|value| !reads_nodes_plainly(value)) {
-            return false;
-        }
-        let mut paths = Vec::new();
-        compose_rebuilt_path(&Expr::Identity, path, &mut paths);
-        for path in paths {
-            let mut steps = Vec::new();
-            push_path_components(&mut steps, &path);
-            sees_hidden_key |= is_del && steps.len() > 1;
-            writes.push((path, is_del));
-        }
+    let mut plan = MergedBodyPlan::default();
+    if !collect_merged_body(body, &mut plan) {
+        return false;
     }
     let fans_out = targets.len() > 1;
-    let needed = (deletes && stages.len() > 1) || (in_place && fans_out);
-    sees_hidden_key |= deletes && fans_out;
+    let needed =
+        plan.needs_doc || (plan.deletes && plan.write_count > 1) || (plan.in_place && fans_out);
+    plan.sees_hidden_key |= plan.deletes && fans_out;
     if !needed
-        || !alias_identity::writes_merged_members(doc, targets, &writes)
-        || (sees_hidden_key && alias_identity::merges_hide_a_key())
+        || !alias_identity::writes_merged_members(doc, targets, &plan.writes)
+        || (plan.sees_hidden_key && alias_identity::merges_hide_a_key())
     {
         return false;
     }
     if targets.len() <= MAX_MERGED_BODY_COPIES {
         return true;
+    }
+    let (mut selects, mut stages) = (Vec::new(), Vec::new());
+    if !push_body_writes(body, &mut selects, &mut stages) || !selects.is_empty() {
+        return false;
     }
     // In the order they will run, which decides where new keys go.
     let mut paths: Vec<Expr> = targets.iter().map(|(target, _)| target.clone()).collect();
@@ -69764,9 +69851,12 @@ fn update_rewrites_merged_members(
 
 /// Whether an update body asks a condition of the node it stands on.
 fn body_has_condition(body: &Expr) -> bool {
-    any_subexpr(body, &mut |e| {
-        matches!(e, Expr::Builtin(Builtin::Select(_)) | Expr::If { .. })
-    })
+    match body {
+        Expr::Builtin(Builtin::Select(_)) | Expr::If { .. } | Expr::Alternative(..) => true,
+        Expr::Paren(inner) => body_has_condition(inner),
+        Expr::Pipe(stages) => stages.iter().any(body_has_condition),
+        _ => false,
+    }
 }
 
 /// Whether a write path of an update body cannot be spelled below its target (#9311): it starts
@@ -69819,12 +69909,14 @@ fn body_reaches_through_alias(target: &Expr, body: &Expr, doc: &OwnedValue) -> b
             then_branch,
             else_branch,
             ..
-        } => {
+        }
+        | Expr::Alternative(then_branch, else_branch) => {
             body_reaches_through_alias(target, then_branch, doc)
                 || body_reaches_through_alias(target, else_branch, doc)
         }
         Expr::Update { path, filter } => {
-            let edits = is_alias_sensitive_assign(filter) && !assigns_to_its_own_target(filter);
+            let edits = body_runs_on_document(filter)
+                || (is_alias_sensitive_assign(filter) && !assigns_to_its_own_target(filter));
             leaves(path, edits)
                 || (edits
                     && body_runs_on_document(filter)
@@ -69887,7 +69979,8 @@ fn push_body_copies(at: &Expr, body: &Expr, out: &mut Vec<(Expr, Vec<Expr>)>) {
             then_branch,
             else_branch,
             ..
-        } => {
+        }
+        | Expr::Alternative(then_branch, else_branch) => {
             push_body_copies(at, then_branch, out);
             push_body_copies(at, else_branch, out);
         }
@@ -70175,6 +70268,11 @@ fn run_body_on_document<S: EvalSemantics>(
     alias: Option<&Expr>,
     body: &Expr,
 ) -> Result<bool, EvalEscape> {
+    let target_value = |doc: &OwnedValue| -> Result<OwnedValue, EvalEscape> {
+        let mut steps = Vec::new();
+        push_path_components(&mut steps, target);
+        Ok(eval_slice_target_value::<S>(doc, &steps)?.unwrap_or(OwnedValue::Null))
+    };
     let read = |doc: &OwnedValue, expr: &Expr| -> Result<Vec<OwnedValue>, EvalEscape> {
         let _target_alias = yq_update_target_is_alias::enter(alias.is_some());
         let _iso = alias_identity::isolate_subexpr::<S>();
@@ -70188,9 +70286,7 @@ fn run_body_on_document<S: EvalSemantics>(
             let at = alias.unwrap_or(target).clone();
             eval(&Expr::Pipe(vec![at, expr.clone()].into()), doc)
         } else {
-            let mut steps = Vec::new();
-            push_path_components(&mut steps, target);
-            let node = eval_slice_target_value::<S>(doc, &steps)?.unwrap_or(OwnedValue::Null);
+            let node = target_value(doc)?;
             eval(expr, &node)
         }
     };
@@ -70219,6 +70315,16 @@ fn run_body_on_document<S: EvalSemantics>(
                 else_branch
             };
             run_body_on_document::<S>(doc, target, alias, branch)
+        }
+        // An alias node itself is truthy in yq (`a: &a null; b: *a; .b // 99` -> `null`).
+        Expr::Alternative(left, right) => {
+            if run_body_on_document::<S>(doc, target, alias, left)?
+                && (alias.is_some() || target_value(doc)?.is_truthy())
+            {
+                Ok(true)
+            } else {
+                run_body_on_document::<S>(doc, target, alias, right)
+            }
         }
         stage => {
             if let Some(write) = stage_on_document(core::slice::from_ref(target), alias, stage) {
@@ -70364,7 +70470,7 @@ fn push_body_writes<'e>(
             selects.push(body);
             true
         }
-        Expr::If { .. } | Expr::Builtin(Builtin::Select(_)) => false,
+        Expr::If { .. } | Expr::Alternative(..) | Expr::Builtin(Builtin::Select(_)) => false,
         stage if is_discarded_stage(stage) => false,
         write => {
             out.push(write);
@@ -70504,7 +70610,7 @@ fn body_writes_commute(doc: &OwnedValue, targets: &[Expr], stages: &[&Expr]) -> 
             {
                 path
             }
-            Expr::Update { path, .. } => path,
+            Expr::Update { path, filter } if !body_has_condition(filter) => path,
             Expr::Builtin(Builtin::Del(path)) => {
                 let mut steps = Vec::new();
                 push_path_components(&mut steps, path);
