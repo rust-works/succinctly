@@ -2963,6 +2963,8 @@ pub mod alias_identity {
         followed_origs: LiveOrigs,
         /// Live homes of followed anchors whose alias groups have no in-document peers left (#9201).
         solo_anchors: Vec<SoloAnchor>,
+        /// `(orig_path, current_path)` of `<<` merge sources tracked across rebases (#9141).
+        orig_merge_sources: Vec<(Vec<OwnedValue>, Vec<OwnedValue>)>,
     }
 
     impl AliasTable {
@@ -3027,6 +3029,7 @@ pub mod alias_identity {
                 followed: Rc::default(),
                 followed_origs: LiveOrigs::default(),
                 solo_anchors: Vec::new(),
+                orig_merge_sources: Vec::new(),
             }
         }
 
@@ -3058,7 +3061,12 @@ pub mod alias_identity {
         }
 
         /// Notes what each followed anchor holds in `doc`, which a write has just made.
-        fn note_followed(&self, doc: &OwnedValue) {
+        fn note_followed(&self, pre: Option<&OwnedValue>, doc: &OwnedValue) {
+            let dirty = |p: &[OwnedValue], v: &OwnedValue| {
+                pre.is_none_or(|b| {
+                    self.is_rebuilt(p) || get_value_at_path(b, p).is_none_or(|x| !x.identical(v))
+                })
+            };
             for (def, live) in self.followed.borrow().iter() {
                 let Some(live) = live.upgrade() else {
                     continue;
@@ -3069,7 +3077,9 @@ pub mod alias_identity {
                     .position(|at| at == def)
                     .map(|i| &self.groups[i].0)
                     .or_else(|| self.solo_anchors.iter().find(|a| a.0 == *def)?.1.first());
-                if let Some(value) = home.and_then(|p| get_value_at_path(doc, p)) {
+                if let Some(value) =
+                    home.and_then(|p| get_value_at_path(doc, p).filter(|v| dirty(p, v)))
+                {
                     *live.borrow_mut() = Some(value);
                 }
             }
@@ -3079,7 +3089,7 @@ pub mod alias_identity {
                 for (orig, slot) in origs.iter_mut() {
                     if let Some(v) = bases
                         .get(orig.as_slice())
-                        .and_then(|b| get_value_at_path(doc, b))
+                        .and_then(|&b| get_value_at_path(doc, b).filter(|v| dirty(b, v)))
                     {
                         *slot = Some(v);
                     }
@@ -3141,6 +3151,12 @@ pub mod alias_identity {
                 followed: Rc::clone(&self.followed),
                 followed_origs: self.followed_origs.clone(),
                 solo_anchors: next.solo_anchors,
+                orig_merge_sources: self
+                    .orig_merge_sources
+                    .iter()
+                    .filter(|(_, cur)| table.orig_merge_sources.iter().any(|(_, p)| p == cur))
+                    .cloned()
+                    .collect(),
                 ..table
             }
         }
@@ -3370,6 +3386,11 @@ pub mod alias_identity {
             table.followed = Rc::clone(&self.followed);
             table.followed_origs = self.followed_origs.clone();
             table.solo_anchors = new_solo_anchors;
+            table.orig_merge_sources = self
+                .orig_merge_sources
+                .iter()
+                .filter_map(|(orig, cur)| Some((orig.clone(), rebase_path(cur, ops)?)))
+                .collect();
             table.wrote.set(true);
             table.exploded.set(self.exploded.get());
             table.rebased = true;
@@ -3560,6 +3581,16 @@ pub mod alias_identity {
         #[must_use]
         pub fn with_merged_mappings(mut self, merged_mappings: Vec<MergedMapping>) -> Self {
             self.has_merges |= !merged_mappings.is_empty();
+            self.orig_merge_sources.clear();
+            for s in merged_mappings.iter().flat_map(|m| &m.slots) {
+                if let MergedSlot::Merge(srcs) = s {
+                    for p in srcs.iter().filter_map(|s| s.path.as_ref()) {
+                        if !self.orig_merge_sources.iter().any(|(o, _)| o == p) {
+                            self.orig_merge_sources.push((p.clone(), p.clone()));
+                        }
+                    }
+                }
+            }
             self.merged_mappings = merged_mappings;
             self
         }
@@ -4357,12 +4388,8 @@ pub mod alias_identity {
             for p in self.external_groups.iter().filter_map(|m| m.first()) {
                 add(p, p.as_slice());
             }
-            for s in self.merged_mappings.iter().flat_map(|m| &m.slots) {
-                if let MergedSlot::Merge(ss) = s {
-                    ss.iter()
-                        .filter_map(|s| s.path.as_deref())
-                        .for_each(|p| add(p, p));
-                }
+            for (orig, cur) in &self.orig_merge_sources {
+                add(orig, cur.as_slice());
             }
             map
         }
@@ -8488,6 +8515,60 @@ pub mod alias_identity {
         })
         .flatten()
     }
+
+    /// Live document home for an anchor originally at `orig_path` after a write (#9141).
+    pub(crate) enum AnchorHome {
+        Live(Vec<OwnedValue>, bool, Option<OwnedValue>),
+        DetachedPristine,
+        DetachedModified,
+    }
+
+    pub(crate) fn has_written() -> bool {
+        active() && with_table(|t| t.wrote.get()).unwrap_or(false)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn live_anchor_info(orig_path: &[OwnedValue]) -> AnchorHome {
+        position_key(orig_path)
+            .and_then(|orig| {
+                let eq = |p: &[OwnedValue]| position_key(p).as_deref() == Some(orig.as_slice());
+                with_table(|tbl| {
+                    let val = tbl
+                        .followed_origs
+                        .0
+                        .borrow()
+                        .iter()
+                        .find(|(k, _)| *k == orig)
+                        .and_then(|(_, v)| v.clone());
+                    let found = if let Some(i) = tbl.orig_defs.iter().position(|d| eq(d)) {
+                        Some((tbl.groups[i].0.clone(), false))
+                    } else if let Some((_, hs, ia)) =
+                        tbl.solo_anchors.iter().find(|(d, _, _)| eq(d))
+                    {
+                        hs.first().map(|h| (h.clone(), *ia))
+                    } else {
+                        tbl.orig_merge_sources
+                            .iter()
+                            .find(|(o, _)| eq(o))
+                            .map(|(_, cur)| (cur.clone(), false))
+                    };
+                    match found {
+                        Some((path, rehomed)) => AnchorHome::Live(path, rehomed, val),
+                        None if val.is_some()
+                            || tbl.followed.borrow().iter().any(|(d, w)| {
+                                eq(d) && w.upgrade().is_some_and(|c| c.borrow().is_some())
+                            }) =>
+                        {
+                            AnchorHome::DetachedModified
+                        }
+                        None => AnchorHome::DetachedPristine,
+                    }
+                })
+            })
+            .unwrap_or(AnchorHome::DetachedModified)
+    }
+
     #[cold]
     #[inline(never)]
     pub(crate) fn refresh_tracked_in_json<W: Clone + AsRef<[u64]>>(
@@ -9853,7 +9934,7 @@ pub mod alias_identity {
                 }
             });
         }
-        with_table(|table| table.note_followed(post));
+        with_table(|table| table.note_followed(Some(pre), post));
     }
 
     pub(super) fn mm_has_source_merge_key(mm: &MergedMapping) -> bool {
@@ -11111,7 +11192,7 @@ pub mod alias_identity {
             let del_ctx = Some((table.merged_mappings.as_slice(), ops));
             let _ = sync_merge_lists(&mut rebased, pre, post, del_ctx, &following);
         }
-        rebased.note_followed(post);
+        rebased.note_followed(None, post);
         TABLE.with(|t| *t.borrow_mut() = Some(Rc::new(rebased)));
     }
 
@@ -14708,6 +14789,18 @@ pub mod alias_identity {
     }
     pub(crate) fn refresh_tracked(_: &Tracked, _: &OwnedValue) -> Option<OwnedValue> {
         None
+    }
+    #[allow(dead_code)]
+    pub(crate) enum AnchorHome {
+        Live(Vec<OwnedValue>, bool, Option<OwnedValue>),
+        DetachedPristine,
+        DetachedModified,
+    }
+    pub(crate) fn has_written() -> bool {
+        false
+    }
+    pub(crate) fn live_anchor_info(_: &[OwnedValue]) -> AnchorHome {
+        AnchorHome::DetachedModified
     }
     pub(crate) fn refresh_tracked_in_json<W>(tv: &Tracked, _: &StandardJson<'_, W>) -> OwnedValue {
         tv.value.clone()

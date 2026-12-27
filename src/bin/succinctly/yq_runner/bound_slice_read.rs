@@ -409,34 +409,48 @@ fn slice_outlives_writes<W: AsRef<[u64]> + Clone>(
     let (merged, merged_mappings) = succinctly::yaml::collect_merge_info(cursor);
     let overlaps =
         |p: &[OwnedValue], q: &[OwnedValue]| path_starts_with(p, q) || path_starts_with(q, p);
-    let holds_alias = groups
-        .iter()
-        .any(|(_, aliases)| aliases.iter().any(|alias| overlaps(alias, &split.base)));
-    // A `<<` merge key inside (or reached through an alias inside) `split.base` still reflects
-    // later writes to its merge source in yq; conservatively decline when one is present (#9172).
-    if !merged_mappings.is_empty()
-        && (holds_alias
-            || merged_mappings
-                .iter()
-                .any(|m| overlaps(&m.mapping, &split.base))
-            || merged.iter().any(|m| overlaps(&m.member, &split.base)))
-    {
-        return false;
+    let mut roots: Vec<&[OwnedValue]> = vec![split.base.as_slice()];
+    let mut idx = 0;
+    while idx < roots.len() {
+        let root = roots[idx];
+        idx += 1;
+        let mut add = |p| {
+            if !roots[1..].iter().any(|w| path_eq(w, p)) {
+                roots.push(p);
+            }
+        };
+        for (anc, al) in &groups {
+            if al.iter().any(|a| overlaps(a, root)) {
+                add(anc.as_slice());
+            }
+        }
+        for mm in merged_mappings
+            .iter()
+            .filter(|m| overlaps(&m.mapping, root))
+        {
+            if let Some(la) = mm.list_alias.as_deref() {
+                add(la);
+            }
+            for s in &mm.slots {
+                if let jq::MergedSlot::Merge(ms) = s {
+                    ms.iter()
+                        .filter_map(|m| m.path.as_deref())
+                        .for_each(&mut add);
+                }
+            }
+        }
     }
-    if !holds_alias {
+    if roots.len() == 1 {
         return true;
     }
     let targets = split.targets.redirect(&groups, &merged);
-    groups
-        .iter()
-        .filter(|(_, aliases)| !aliases.is_empty())
-        .all(|(anchor, _)| {
-            !targets.writes.iter().any(|w| overlaps(w, anchor))
-                && !targets
-                    .dels
-                    .iter()
-                    .any(|del| path_invalidated_by_del(anchor, del))
-        })
+    roots[1..].iter().all(|anchor| {
+        !targets.writes.iter().any(|w| overlaps(w, anchor))
+            && !targets
+                .dels
+                .iter()
+                .any(|del| path_invalidated_by_del(anchor, del))
+    })
 }
 
 /// `.a[1:] as $s | .b = 1 | $s` / `.a[1:] as $s | .b = 1 | $s[0] | path` (#9141, #9172).

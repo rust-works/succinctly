@@ -17319,6 +17319,17 @@ mod update_pos {
             }
         }
 
+        fn step(&self, step: &OwnedValue) -> Option<&Self> {
+            match &self.children {
+                PosChildren::Seq(it) => seq_idx(it.len(), step.as_i64()?).and_then(|i| it.get(i)),
+                PosChildren::Map(e) => {
+                    let k = map_key(step)?;
+                    e.iter().rev().find_map(|(n, _, c)| (n == &*k).then_some(c))
+                }
+                PosChildren::None | PosChildren::Truncated | PosChildren::Lost => None,
+            }
+        }
+
         fn step_mut(&mut self, step: &OwnedValue) -> Option<&mut Self> {
             match &mut self.children {
                 PosChildren::Seq(it) => {
@@ -17709,9 +17720,10 @@ mod update_pos {
         static THROWAWAY: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
         static POS_STACK: RefCell<Vec<Option<PosNode>>> = const { RefCell::new(Vec::new()) };
         static WRITE_POS_CHECK: Cell<u32> = const { Cell::new(0) };
+        static DOC_POS_STACK: RefCell<Vec<Rc<PosNode>>> = const { RefCell::new(Vec::new()) };
     }
 
-    /// Bit 0: `THROWAWAY`; bit 1: `POS_STACK`; bit 2: `WRITE_POS_CHECK`.
+    /// Bit 0: `THROWAWAY`; bit 1: `POS_STACK`; bit 2: `WRITE_POS_CHECK`; bit 3: `DOC_POS_STACK`.
     pub(crate) struct Guard(u8);
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -17724,7 +17736,36 @@ mod update_pos {
             if self.0 & 4 != 0 {
                 WRITE_POS_CHECK.with(|w| w.set(w.get().saturating_sub(1)));
             }
+            if self.0 & 8 != 0 {
+                DOC_POS_STACK.with(|s| s.borrow_mut().pop());
+            }
         }
+    }
+
+    pub(super) fn enter_doc_pos(tree: Rc<PosNode>) -> Guard {
+        DOC_POS_STACK.with(|s| s.borrow_mut().push(tree));
+        Guard(8)
+    }
+
+    pub(super) fn doc_pos_at(path: &[OwnedValue]) -> (Option<Rc<PosNode>>, Option<Rc<PosNode>>) {
+        let doc = DOC_POS_STACK.with(|s| s.borrow().last().cloned());
+        let sub = doc
+            .as_deref()
+            .and_then(|t| path.iter().try_fold(t, PosNode::step))
+            .map(|n| Rc::new(n.clone()));
+        (doc, sub)
+    }
+
+    pub(super) fn has_surviving_at(
+        tree: &PosNode,
+        ancestors: &[(Rc<OwnedValue>, OwnedValue)],
+        step: &OwnedValue,
+    ) -> bool {
+        ancestors
+            .iter()
+            .try_fold(tree, |cur, (_, s)| cur.step(s))
+            .and_then(|cur| cur.step(step))
+            .is_some_and(|n| n.pos != (0, 0) && n.pos != LOST_POS)
     }
 
     pub(super) fn write_pos_check() -> bool {
@@ -17921,6 +17962,19 @@ mod update_pos {
     }
     pub(super) fn current_tree() -> Option<Rc<NodePos>> {
         None
+    }
+    pub(super) fn enter_doc_pos(_: Rc<NodePos>) -> Guard {
+        Guard
+    }
+    pub(super) fn doc_pos_at(_: &[OwnedValue]) -> (Option<Rc<NodePos>>, Option<Rc<NodePos>>) {
+        (None, None)
+    }
+    pub(super) fn has_surviving_at(
+        _: &NodePos,
+        _: &[(Rc<OwnedValue>, OwnedValue)],
+        _: &OwnedValue,
+    ) -> bool {
+        false
     }
     pub(crate) fn enter_throwaway(_: usize) -> Guard {
         Guard
@@ -35589,6 +35643,9 @@ fn yq_each_as_over_stages<S: EvalSemantics, V: DocumentValue>(
     let outer_at_root = crate::jq::eval::yq_owned_at_doc_root::active();
     for (bound, origin, from) in made {
         let _body_alias = alias_scope.enter_body();
+        let slot = may_need_var_slot(body)
+            .then(|| yq_bind_slot_from_origin(source, Some(&origin), Some(&root)))
+            .flatten();
         let mut substituted = with_yq_bound_origin(&from, || {
             substitute_bound_var_from_with_yq_slot::<S>(
                 source,
@@ -35596,7 +35653,7 @@ fn yq_each_as_over_stages<S: EvalSemantics, V: DocumentValue>(
                 var,
                 &bound,
                 Some(origin),
-                None,
+                slot,
             )
         });
         materialize_yq_update_origins(&mut substituted, &root);
@@ -39100,7 +39157,9 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                     FirstLeave::Identity(c) => match owned_identity_materialize::<V, S>(item) {
                         Ok(o) => {
                             let want = S::TAG == EvalTag::Yq
-                                && reads_node_metadata(rest.stages()) & META_POS != 0;
+                                && (reads_node_metadata(rest.stages()) & META_POS != 0
+                                    || (super::eval::alias_identity::active()
+                                        && reads_node_metadata(rest.stages()) != 0));
                             match owned_identity_leaving_cursor::<S, V>(
                                 first, c, &o, optional, want,
                             ) {
@@ -42668,7 +42727,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                                     id.apply_tracked_origin(tv);
                                     YqContextNode::OwnedWithId(Box::new((
                                         val.clone(),
-                                        id.rebuilt(),
+                                        id.rebuilt_keeping_alias_provenance(),
                                     )))
                                 }
                                 None => YqContextNode::Cursor(live),
@@ -42683,7 +42742,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                             let mut id = identity_from_origin::<V>(bo, Some(&c), false)?;
                             id.apply_tracked_origin(tv);
                             let (val, id) = match &followed {
-                                Some(val) => (val.clone(), id.rebuilt()),
+                                Some(val) => (val.clone(), id.rebuilt_keeping_alias_provenance()),
                                 None => (tv.value.clone(), id),
                             };
                             Some((YqContextNode::OwnedWithId(Box::new((val, id))), origin))
@@ -76790,6 +76849,82 @@ pub(crate) fn unplaced_bind_origin() -> BindOrigin {
     }
 }
 
+/// Member `comp` read through an unexpanded `<<: *list` merge alias (`#9361`) after writes.
+fn unlisted_merge_field<'a>(parent: &'a OwnedValue, comp: &OwnedValue) -> Option<&'a OwnedValue> {
+    let (OwnedValue::Object(map), OwnedValue::String(k)) = (parent, comp) else {
+        return None;
+    };
+    (!map.contains_key(k.as_str()))
+        .then(|| map.get("<<").and_then(OwnedValue::as_array))??
+        .iter()
+        .map_while(OwnedValue::as_object)
+        .filter_map(|m| m.get(k.as_str()))
+        .last()
+}
+
+/// Whether `parent` holds `component` as an existing key or in-bounds index (#9141).
+fn owned_has_component(parent: &OwnedValue, component: &OwnedValue) -> bool {
+    match (parent.as_object(), parent.as_array(), component) {
+        (Some(map), _, OwnedValue::String(k)) => {
+            map.get(k.as_str()).is_some() || unlisted_merge_field(parent, component).is_some()
+        }
+        (_, Some(items), OwnedValue::Int(i)) => {
+            usize::try_from(*i).is_ok_and(|idx| idx < items.len())
+        }
+        _ => false,
+    }
+}
+
+struct WrittenAnchorPlan {
+    moved: Option<Vec<OwnedValue>>,
+    parent_val: Rc<OwnedValue>,
+    pos_tree: Option<Rc<NodePos>>,
+    survived: bool,
+}
+
+#[cold]
+#[inline(never)]
+fn plan_written_anchor_step(
+    orig: Option<Vec<OwnedValue>>,
+    fallback: (usize, usize),
+    parent: &Rc<OwnedValue>,
+    component: &OwnedValue,
+    is_merge: bool,
+) -> WrittenAnchorPlan {
+    use super::eval::alias_identity::{live_anchor_info, AnchorHome};
+    let home = orig
+        .as_deref()
+        .map_or(AnchorHome::DetachedModified, live_anchor_info);
+    let has_comp = owned_has_component(parent, component);
+    let AnchorHome::Live(path, rehomed, value) = home else {
+        return WrittenAnchorPlan {
+            moved: None,
+            parent_val: Rc::clone(parent),
+            pos_tree: None,
+            survived: matches!(home, AnchorHome::DetachedPristine) && has_comp,
+        };
+    };
+    let moved = (!rehomed && orig.as_deref() != Some(path.as_slice())).then(|| path.clone());
+    let parent_val = is_merge
+        .then(|| value.map(Rc::new))
+        .flatten()
+        .unwrap_or_else(|| Rc::clone(parent));
+    let (doc_pos, mut anchor_pos) = update_pos::doc_pos_at(&path);
+    if let Some(pos) = anchor_pos.as_mut().filter(|_| rehomed) {
+        Rc::make_mut(pos).pos = fallback;
+    }
+    let survived = has_comp
+        && anchor_pos
+            .as_deref()
+            .is_some_and(|t| update_pos::has_surviving_at(t, &[], component));
+    WrittenAnchorPlan {
+        pos_tree: if moved.is_some() { doc_pos } else { anchor_pos },
+        moved,
+        parent_val,
+        survived,
+    }
+}
+
 fn fresh_owned_root() -> u64 {
     // `AtomicUsize` rather than `AtomicU64` so targets without 64-bit
     // atomics still build (#2042 review) -- the same rule `NEXT_INVOCATION`
@@ -77155,6 +77290,19 @@ impl<V: DocumentValue> OwnedIdentity<V> {
         self
     }
 
+    /// Like [`Self::rebuilt`], for a yq bound variable refreshed through a live alias or merge
+    /// key (#9141): keeps the variable's bound slice/node cursors while refreshing `root`.
+    fn rebuilt_keeping_alias_provenance(mut self) -> Self {
+        if self.exact && self.ancestors.is_empty() && self.meta_cursor.is_none() {
+            self.meta_cursor = self.base;
+            self.exact_meta_cursor = self.base.is_some();
+        }
+        self.exact = false;
+        self.placed_items = false;
+        self.root = fresh_owned_root();
+        self
+    }
+
     /// Whether the items of this list are the document's own nodes
     /// ([`OwnedIdentity::placed_items`]).
     fn has_placed_items(&self) -> bool {
@@ -77374,6 +77522,63 @@ impl<V: DocumentValue> OwnedIdentity<V> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn step_across_written_anchor(
+        mut child: Self,
+        anchor: V::Cursor,
+        parent: &Rc<OwnedValue>,
+        component: &OwnedValue,
+        is_merge: bool,
+    ) -> Self {
+        let orig = cursor_path_and_ancestors_for::<YqSemantics, _>(&anchor)
+            .ok()
+            .map(|(p, _, _)| p);
+        let plan = plan_written_anchor_step(
+            orig,
+            (anchor.line(), anchor.column()),
+            parent,
+            component,
+            is_merge,
+        );
+        child.meta_cursor = plan
+            .survived
+            .then(|| step_cursor_by_component::<V>(anchor, component))
+            .flatten();
+        child.exact_meta_cursor = false;
+        child.meta = (child.meta & (META_UNPLACED | META_JQ_EXT))
+            | if child.meta_cursor.is_some() {
+                (child.placed_index, child.placed_items) = (true, true);
+                META_ALL
+            } else if plan.pos_tree.is_some() {
+                META_POS
+            } else {
+                0
+            };
+        let mk = |meta_cursor, meta| AncestorSliceMeta {
+            slice_members: None,
+            meta_cursor,
+            exact_meta_cursor: false,
+            meta,
+        };
+        let live = plan.moved.as_deref().unwrap_or_default();
+        let mut ancestors: Vec<_> = live
+            .iter()
+            .map(|s| (Rc::new(OwnedValue::Null), s.clone()))
+            .collect();
+        let mut metas = vec![mk(None, 0); live.len()];
+        ancestors.push((plan.parent_val, component.clone()));
+        metas.push(mk(Some(anchor), META_ALL));
+        (child.ancestors, child.ancestor_slice_meta) = (ancestors, Some(metas));
+        (child.base, child.anchor, child.pos_tree) = (
+            plan.moved.is_none().then_some(anchor),
+            Some(anchor),
+            plan.pos_tree,
+        );
+        (child.origin_detached, child.origin_src, child.var_copy) = (false, None, 0);
+        child
+    }
+
     /// [`Self::child`] for a navigation step in mode `S`: in yq mode, stepping into a child of an
     /// alias cursor jumps to the anchor's cursor so downstream `path`/`parent` continue from the
     /// anchor's document position rather than the alias's (#8457, matching `path_context_step_pos`),
@@ -77447,8 +77652,14 @@ impl<V: DocumentValue> OwnedIdentity<V> {
                         meta: self.meta & META_ALL,
                     }]);
                 }
+                let written = super::eval::alias_identity::has_written();
                 if c.document_has_aliases() && c.is_alias() {
                     if let Some(anchor) = c.alias_target_cursor() {
+                        if written {
+                            return Self::step_across_written_anchor(
+                                child, anchor, parent, &component, false,
+                            );
+                        }
                         if let Some(next_c) = step_cursor_by_component::<V>(anchor, &component) {
                             if !next_c
                                 .document_parent()
@@ -77478,15 +77689,30 @@ impl<V: DocumentValue> OwnedIdentity<V> {
                         return child;
                     }
                 }
-                if let Some(next_c) = step_cursor_by_component::<V>(c, &component) {
+                if let Some(next_c) = (!written || owned_has_component(parent, &component))
+                    .then(|| step_cursor_by_component::<V>(c, &component))
+                    .flatten()
+                {
                     if !next_c.document_parent().is_some_and(|p| p.same_node(&c))
                         && cursor_climb_reaches_root(&next_c)
                     {
+                        if let Some(anchor) = next_c.document_parent().filter(|_| written) {
+                            return Self::step_across_written_anchor(
+                                child, anchor, parent, &component, true,
+                            );
+                        }
                         return Self::kept_crossed(next_c);
                     }
-                    child.meta_cursor = Some(next_c);
-                    child.exact_meta_cursor = self.exact_meta_cursor || self.exact;
-                    child.meta = (child.meta & (META_UNPLACED | META_JQ_EXT)) | META_ALL;
+                    if !written
+                        || match self.pos_tree.as_deref() {
+                            Some(t) => update_pos::has_surviving_at(t, &self.ancestors, &component),
+                            None => true,
+                        }
+                    {
+                        child.meta_cursor = Some(next_c);
+                        child.exact_meta_cursor = self.exact_meta_cursor || self.exact;
+                        child.meta = (child.meta & (META_UNPLACED | META_JQ_EXT)) | META_ALL;
+                    }
                 }
                 return child;
             }
@@ -79417,7 +79643,7 @@ fn owned_identity_step<S: EvalSemantics, V: DocumentValue>(
                 .then(|| super::eval::alias_identity::refresh_tracked(var, value))
                 .flatten();
             if refreshed.is_some() {
-                vid = vid.rebuilt();
+                vid = vid.rebuilt_keeping_alias_provenance();
             }
             out.push((refreshed.unwrap_or_else(|| var.value.clone()), vid));
             Ok(())
@@ -79475,9 +79701,25 @@ fn owned_identity_step<S: EvalSemantics, V: DocumentValue>(
             let parent = Rc::new(padded.unwrap_or_else(|| value.clone()));
             let step_id = was_padded.then(|| id.clone().rebuilt());
             let step_id = step_id.as_ref().unwrap_or(id);
-            out.extend(children.into_iter().map(|(component, v)| {
+            out.extend(children.into_iter().map(|(component, mut v)| {
                 let vid = match component {
-                    Some(component) => jq_step_identity::<S, V>(step_id, &parent, component),
+                    Some(component) => {
+                        if let Some(mv) = (S::TAG == EvalTag::Yq
+                            && v.is_null()
+                            && super::eval::alias_identity::has_written())
+                        .then(|| {
+                            let c = step_id.meta_cursor.or(step_id.base)?;
+                            let mv = unlisted_merge_field(&parent, &component)?;
+                            step_cursor_by_component::<V>(c, &component)
+                                .filter(|nc| nc.document_parent().is_none_or(|p| !p.same_node(&c)))
+                                .map(|_| mv.clone())
+                        })
+                        .flatten()
+                        {
+                            v = mv;
+                        }
+                        jq_step_identity::<S, V>(step_id, &parent, component)
+                    }
                     None => id.clone(),
                 };
                 (v, vid)
@@ -84616,6 +84858,12 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     mut tail: OwnedIdentityTail<'_, V>,
 ) -> Flow {
+    let _doc_pos = (S::TAG == EvalTag::Yq
+        && id.ancestors.is_empty()
+        && id.base.is_none_or(|b| b.document_parent().is_none())
+        && super::eval::alias_identity::has_written())
+    .then(|| id.pos_tree.clone().map(update_pos::enter_doc_pos))
+    .flatten();
     if S::TAG == EvalTag::Yq
         && owned_identity_union_after_head(stages)
         && !stages.iter().any(update_order_is_seen)
@@ -85772,7 +86020,10 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 let track = S::TAG == EvalTag::Yq && node_origin::tracking_active();
                 let live_detached = track && ambient_origin_detached();
                 let live_at_root = track && crate::jq::eval::yq_owned_at_doc_root::active();
-                let want_pos = S::TAG == EvalTag::Yq && reads_node_metadata(rest) & META_POS != 0;
+                let want_pos = S::TAG == EvalTag::Yq
+                    && (reads_node_metadata(rest) & META_POS != 0
+                        || (super::eval::alias_identity::active()
+                            && reads_node_metadata(rest) != 0));
                 let flow = match owned_identity_after_stage::<S, V>(
                     stage, rule, &value, &id, &output, optional, want_pos,
                 ) {
