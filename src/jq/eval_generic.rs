@@ -4532,11 +4532,9 @@ pub fn yq_owned_json_int_error_msg<C: DocumentCursor>(
     r: &C,
     d: usize,
 ) -> Option<String> {
+    let f = |s| r.at_node_id(resolve_src_node_id(s, r.document_token())?);
     (!r.canonicalize_numbers())
-        .then(|| {
-            let f = |s| r.at_node_id(resolve_src_node_id(s, r.document_token())?);
-            yq_owned_json_int_error_msg_with(v, &f, d)
-        })
+        .then(|| yq_owned_json_int_error_msg_with(v, &f, d))
         .flatten()
 }
 
@@ -49014,6 +49012,16 @@ fn item_owned<V: DocumentValue>(n: &YqContextNode<V>) -> Option<&OwnedValue> {
     }
 }
 
+fn owned_has_src(val: &OwnedValue, depth: usize) -> bool {
+    val.source().is_some()
+        || (depth < 32
+            && match val {
+                OwnedValue::Object(map) => map.values().any(|ch| owned_has_src(ch, depth + 1)),
+                OwnedValue::Array(arr) => arr.iter().any(|ch| owned_has_src(ch, depth + 1)),
+                _ => false,
+            })
+}
+
 #[cold]
 #[inline(never)]
 fn step_stamped_owned<V: DocumentValue>(
@@ -49021,48 +49029,46 @@ fn step_stamped_owned<V: DocumentValue>(
     val: &OwnedValue,
     anchors: &[(V::Cursor, Option<NodeOrigin>)],
 ) -> Option<Vec<YqContextNode<V>>> {
-    let src = val.source()?;
+    if !owned_has_src(val, 0) {
+        return None;
+    }
+    let refs_of = |len| val.source().and_then(|s| s.elem_refs(len)).unwrap_or(&[]);
     let to_node = |ch: &OwnedValue, s: Option<SrcRef>| {
         s.or_else(|| ch.source()?.node)
             .and_then(super::presentation_src::resolve_document)
-            .and_then(|(f, id)| {
-                anchors
-                    .iter()
-                    .find_map(|(a, o)| o.filter(|x| x.file == f).and_then(|_| a.at_node_id(id)))
+            .and_then(|(file, id)| {
+                anchors.iter().find_map(|(anc, org)| {
+                    org.filter(|x| x.file == file)
+                        .and_then(|_| anc.at_node_id(id))
+                })
             })
             .map_or_else(|| YqContextNode::Owned(ch.clone()), YqContextNode::Cursor)
     };
+    let iter_nodes = |it: &mut dyn Iterator<Item = &OwnedValue>, len: usize| {
+        let rs = refs_of(len);
+        it.enumerate()
+            .map(|(idx, ch)| to_node(ch, rs.get(idx).copied().flatten()))
+            .collect()
+    };
     let (found, refs) = match (stage, val) {
-        (Expr::Iterate, OwnedValue::Array(a)) => {
-            let r = src.elem_refs(a.len()).unwrap_or(&[]);
-            return Some(
-                a.iter()
-                    .enumerate()
-                    .map(|(i, c)| to_node(c, r.get(i).copied().flatten()))
-                    .collect(),
-            );
+        (Expr::Iterate, OwnedValue::Array(arr)) => {
+            return Some(iter_nodes(&mut arr.iter(), arr.len()))
         }
-        (Expr::Iterate, OwnedValue::Object(m)) if !m.has_shadows() => {
-            let r = src.elem_refs(m.len()).unwrap_or(&[]);
-            return Some(
-                m.iter()
-                    .enumerate()
-                    .map(|(i, (_, c))| to_node(c, r.get(i).copied().flatten()))
-                    .collect(),
-            );
+        (Expr::Iterate, OwnedValue::Object(map)) if !map.has_shadows() => {
+            return Some(iter_nodes(&mut map.values(), map.len()))
         }
-        (Expr::Field(k), OwnedValue::Object(m)) if !m.has_shadows() => (
-            m.get_index_of(k)
-                .and_then(|p| m.get_index(p).map(|(_, v)| (v, p))),
-            src.elem_refs(m.len()).unwrap_or(&[]),
+        (Expr::Field(key), OwnedValue::Object(map)) if !map.has_shadows() => (
+            map.get_index_of(key)
+                .and_then(|pos| map.get_index(pos).map(|(_, v)| (v, pos))),
+            refs_of(map.len()),
         ),
-        (Expr::Index { idx, .. }, OwnedValue::Array(a)) => {
-            let p = if *idx < 0 {
-                a.len().checked_add_signed(isize::try_from(*idx).ok()?)
+        (Expr::Index { idx, .. }, OwnedValue::Array(arr)) => {
+            let pos = if *idx < 0 {
+                arr.len().checked_add_signed(isize::try_from(*idx).ok()?)
             } else {
-                usize::try_from(*idx).ok().filter(|&p| p < a.len())
+                usize::try_from(*idx).ok().filter(|&p| p < arr.len())
             };
-            (p.map(|p| (&a[p], p)), src.elem_refs(a.len()).unwrap_or(&[]))
+            (pos.map(|p| (&arr[p], p)), refs_of(arr.len()))
         }
         _ => return None,
     };
