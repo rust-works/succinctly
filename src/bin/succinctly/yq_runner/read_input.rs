@@ -471,9 +471,15 @@ pub(super) fn build_yq_source_with_controls(
 /// that holds no content is yq's one empty document, which it prints as a blank line (the comments
 /// of a comment-only one are lost with the mark in front of them), where an index of such a text
 /// prints nothing or its comment. A line break is the empty document the header route prints as
-/// exactly that.
+/// exactly that. A BOM document with a `---` marker and comments keeps its bytes so the parser
+/// places those comments on the document's foot (`[.]` prints `-\n# lead\n`, while `.` still
+/// prints `\n`, #7089).
 pub(super) fn settle_bom_source(bytes: Vec<u8>, had_bom: bool) -> (Vec<u8>, bool) {
-    if had_bom && !bytes.is_empty() && holds_no_content(&bytes) {
+    if had_bom
+        && !bytes.is_empty()
+        && holds_no_content(&bytes)
+        && (!bytes.contains(&b'#') || yaml_reads_no_document(&bytes))
+    {
         (b"\n".to_vec(), false)
     } else {
         (bytes, had_bom)

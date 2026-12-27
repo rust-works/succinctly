@@ -1799,7 +1799,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 self.drain_pending_into_foot(root);
             }
             None => {
-                if self.yq_no_head {
+                if self.yq_no_head && self.bp_pos == self.document_start_bp_pos {
                     if let Some(marker) = self.first_marker_line_start() {
                         self.settle_comment_only_first_marker_foot(root, marker);
                         return;
