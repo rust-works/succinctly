@@ -29337,6 +29337,13 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
     {
         return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
     }
+    if S::TAG == EvalTag::Yq && !V::Cursor::HAS_DELIMITER_CHECKS {
+        if let Some(c) = cursor.filter(DocumentCursor::document_has_aliases) {
+            if let Some(r) = try_yq_alias_descent_walk::<V>(exprs, c) {
+                return r;
+            }
+        }
+    }
     if needs_path {
         // #9496: built-target computed index (`(.m.aa + {})[.r]`) stays on owned-identity.
         if S::TAG == EvalTag::Yq && cursor.is_some() && yq_built_index_enters_owned(exprs) {
@@ -39815,6 +39822,13 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
             || yq_steps_below_collected(exprs, cursor.as_ref()))
     {
         return eval_each_pipe_flattened_yq::<S, V>(exprs, value, optional, cursor, sink);
+    }
+    if S::TAG == EvalTag::Yq && !V::Cursor::HAS_DELIMITER_CHECKS {
+        if let Some(c) = cursor.filter(DocumentCursor::document_has_aliases) {
+            if let Some(f) = try_yq_alias_descent_sink::<V>(exprs, c, optional, sink) {
+                return f;
+            }
+        }
     }
     // The pipe's remembered answer when the caller holds the `Expr::Pipe`
     // (#3886); a sub-slice is walked.
@@ -58612,6 +58626,8 @@ enum SliceMembers<V: DocumentValue> {
     ToEntries(EntriesSource<V>),
     /// One `{"key": k, "value": v}` entry produced by `to_entries` (#8488, #7062).
     Entry(EntrySlots<V>),
+    /// Constructed yq object carrying live member cursors or nested collections (#4223).
+    Object(Vec<(SharableString, SliceSlot<V>)>),
     /// Live document cursor for metadata (`line`, `anchor`, `style`, comments) on a yq-vivified
     /// parent node (#2435); never treated as a slice.
     Meta(V::Cursor),
@@ -58634,6 +58650,11 @@ impl<V: DocumentValue> SliceMembers<V> {
                 SliceSlot::Nested(m) => m.anchor_cursor(),
                 SliceSlot::None => None,
             },
+            Self::Object(es) => es.iter().find_map(|(_, s)| match s {
+                SliceSlot::Cursor(c) => Some(*c),
+                SliceSlot::Nested(m) => m.anchor_cursor(),
+                SliceSlot::None => None,
+            }),
             Self::Meta(c) => Some(*c),
         }
     }
@@ -58645,7 +58666,7 @@ impl<V: DocumentValue> SliceMembers<V> {
             Self::Range { len, .. } => *len,
             Self::Items(items) => items.len(),
             Self::ToEntries(source) => source.len(),
-            Self::Entry(_) | Self::Meta(_) => 0,
+            Self::Entry(_) | Self::Object(_) | Self::Meta(_) => 0,
         }
     }
 
@@ -58667,7 +58688,9 @@ impl<V: DocumentValue> SliceMembers<V> {
                 }
             }
             Self::Items(items) => items.get(index).cloned().unwrap_or(SliceSlot::None),
-            Self::ToEntries(_) | Self::Entry(_) | Self::Meta(_) => SliceSlot::None,
+            Self::ToEntries(_) | Self::Entry(_) | Self::Object(_) | Self::Meta(_) => {
+                SliceSlot::None
+            }
         }
     }
 
@@ -58694,7 +58717,7 @@ impl<V: DocumentValue> SliceMembers<V> {
             }
             Self::Items(items) => items.get(range).map(|slice| Self::Items(slice.to_vec())),
             Self::ToEntries(source) => source.range(range).map(Self::ToEntries),
-            Self::Entry(_) | Self::Meta(_) => None,
+            Self::Entry(_) | Self::Object(_) | Self::Meta(_) => None,
         }
     }
 
@@ -58710,7 +58733,11 @@ impl<V: DocumentValue> SliceMembers<V> {
                 }
                 Some(cur)
             }
-            Self::Items(_) | Self::ToEntries(_) | Self::Entry(_) | Self::Meta(_) => None,
+            Self::Items(_)
+            | Self::ToEntries(_)
+            | Self::Entry(_)
+            | Self::Object(_)
+            | Self::Meta(_) => None,
         }
     }
 
@@ -58731,6 +58758,7 @@ impl<V: DocumentValue> SliceMembers<V> {
             Self::Range {
                 seq_cursor: None, ..
             }
+            | Self::Object(_)
             | Self::Meta(_) => None,
             Self::Items(items) => Some(BindSliceMembers::Items(
                 items.iter().map(SliceSlot::to_bind).collect(),
@@ -58813,7 +58841,7 @@ impl<V: DocumentValue> SliceMembers<V> {
                 }
                 Some(cursors)
             }
-            Self::ToEntries(_) | Self::Entry(_) | Self::Meta(_) => None,
+            Self::ToEntries(_) | Self::Entry(_) | Self::Object(_) | Self::Meta(_) => None,
         }
     }
 }
@@ -78720,6 +78748,18 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             || self.yq_noted_key_node_tag().is_some()
     }
 
+    fn yq_has_alias_doc(&self) -> bool {
+        self.base
+            .or(self.meta_cursor)
+            .or(self.anchor)
+            .or_else(|| {
+                self.slice_members
+                    .as_deref()
+                    .and_then(SliceMembers::anchor_cursor)
+            })
+            .is_some_and(|c| c.document_has_aliases())
+    }
+
     /// Whether this identity carries tracked child positions (`pos_tree`) so `map`, `map_values`,
     /// `sort_by`, `group_by` and `unique_by` bodies reading `line`/`column` run per member (#4712).
     fn has_yq_pos_children(&self) -> bool {
@@ -79087,6 +79127,23 @@ impl<V: DocumentValue> OwnedIdentity<V> {
                         }
                     }
                 }
+                SliceMembers::Object(es) => {
+                    if let OwnedValue::String(k) = &component {
+                        match es
+                            .iter()
+                            .find(|(ek, _)| ek.as_str() == k.as_str())
+                            .map(|(_, s)| s)
+                        {
+                            Some(SliceSlot::Cursor(c)) => {
+                                (child.meta_cursor, child.exact_meta_cursor) = (Some(*c), true);
+                                child.meta =
+                                    (child.meta & (META_UNPLACED | META_JQ_EXT)) | META_ALL;
+                            }
+                            Some(SliceSlot::Nested(m)) => child.slice_members = Some(Rc::clone(m)),
+                            _ => {}
+                        }
+                    }
+                }
                 SliceMembers::ToEntries(source) => {
                     if parent.as_array().map(<[OwnedValue]>::len) == Some(source.len()) {
                         if let Some(idx) = owned_int_index(&component) {
@@ -79244,7 +79301,10 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             .as_deref()
             .and_then(|metas| metas.last())
             .is_some_and(|meta| {
-                matches!(meta.slice_members.as_deref(), Some(SliceMembers::Entry(_)))
+                matches!(
+                    meta.slice_members.as_deref(),
+                    Some(SliceMembers::Entry(_) | SliceMembers::Object(_))
+                )
             })
     }
 
@@ -87474,6 +87534,13 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             &mut |_| Demand::Continue,
         ),
         _ => {
+            if S::TAG == EvalTag::Yq && !V::Cursor::HAS_DELIMITER_CHECKS && id.yq_has_alias_doc() {
+                if let Some(f) =
+                    try_yq_alias_stage::<V>(stage, rest, &value, &id, optional, &mut tail)
+                {
+                    return f;
+                }
+            }
             if let Some((placed, end)) = yq_sum_at_right::<S, V>(stage, &value, &id, optional) {
                 return match continue_owned_identity_items::<S, V>(rest, placed, optional, tail) {
                     Flow::Exhausted => end,
@@ -88600,6 +88667,310 @@ fn eval_yq_owned_identity_array<V: DocumentValue>(
         Demand::Continue => Flow::Exhausted,
         Demand::Stop => Flow::Stopped { pending: None },
     }
+}
+
+type YqObjAcc<V> = (
+    Vec<(SharableString, OwnedValue)>,
+    Vec<(SharableString, SliceSlot<V>)>,
+);
+type YqBuiltSeq<V> = Result<(OwnedValue, Option<Rc<SliceMembers<V>>>), Control>;
+
+#[cold]
+#[inline(never)]
+fn yq_seq_pair<V: DocumentValue>(
+    items: Vec<OwnedValue>,
+    slots: Vec<SliceSlot<V>>,
+) -> (OwnedValue, Option<Rc<SliceMembers<V>>>) {
+    let mem = slots
+        .iter()
+        .any(|s| !matches!(s, SliceSlot::None))
+        .then(|| Rc::new(SliceMembers::Items(slots)));
+    (OwnedValue::array_from(items), mem)
+}
+
+#[cold]
+#[inline(never)]
+fn collect_yq_slots<V: DocumentValue>(
+    expr: &Expr,
+    val: &OwnedValue,
+    id: &OwnedIdentity<V>,
+    opt: bool,
+) -> Result<Vec<(OwnedValue, SliceSlot<V>)>, Control> {
+    let mut out = Vec::new();
+    match eval_owned_identity_stages::<YqSemantics, V>(
+        owned_identity_body_stages(expr),
+        Cow::Borrowed(val),
+        id.clone(),
+        opt,
+        OwnedIdentityTail::Pairs(&mut |v, vid| {
+            let s = match (vid.yq_exact_cursor(), &vid.slice_members) {
+                (Some(c), _) => SliceSlot::Cursor(c),
+                (None, Some(m)) => SliceSlot::Nested(Rc::clone(m)),
+                (None, None) => SliceSlot::None,
+            };
+            out.push((v.into_owned(), s));
+            Flow::Exhausted
+        }),
+    ) {
+        Flow::Escaped(c) => Err(c),
+        _ => Ok(out),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn try_yq_alias_descent_sink<V: DocumentValue>(
+    exprs: &[Expr],
+    root: V::Cursor,
+    opt: bool,
+    sink: &mut dyn Sink<V>,
+) -> Option<Flow> {
+    use Builtin as B;
+    let builds = |s: &Expr| match unwrap_paren(s) {
+        Expr::Object(_)
+        | Expr::Pipe(_)
+        | Expr::Builtin(
+            B::Reverse | B::Sort | B::SortBy(_) | B::Unique | B::UniqueBy(_) | B::ToEntries,
+        ) => true,
+        Expr::Array(inner) => !expr_has_recursive_descent(inner),
+        _ => false,
+    };
+    let writes = |s: &Expr| {
+        crate::jq::walk::any_subexpr(s, &mut |e| {
+            crate::jq::eval::is_assignment_expr(e)
+                || matches!(
+                    e,
+                    Expr::Builtin(B::Del(_) | B::SortKeys(_) | B::SetPath(..) | B::DelPaths(_))
+                )
+        })
+    };
+    if crate::jq::eval::alias_identity::active()
+        || exprs.len() < 2
+        || !exprs.iter().any(expr_has_recursive_descent)
+        || !exprs.iter().any(builds)
+        || exprs.iter().any(writes)
+        || !owned_identity_pipe_supported(exprs)
+    {
+        return None;
+    }
+    // STYLE-0012: decoding a live document cursor raises decode failures regardless of `optional`.
+    let owned = match to_owned_cursor::<YqSemantics, _>(&root) {
+        Ok(v) => v,
+        Err(e) => return Some(Flow::Escaped(Control::Error(e))), // patchcov: coverage tolerate-line reason="decode error on malformed YAML cursor before alias-descent entry (#4223)"
+    };
+    Some(eval_owned_identity_pipe::<YqSemantics, V>(
+        exprs,
+        Cow::Owned(owned),
+        OwnedIdentity::kept(root),
+        opt,
+        sink,
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn try_yq_alias_descent_walk<V: DocumentValue>(
+    exprs: &[Expr],
+    root: V::Cursor,
+) -> Option<GenericResult<V>> {
+    let mut items = Vec::new();
+    let f = try_yq_alias_descent_sink::<V>(exprs, root, false, &mut |i| {
+        items.push(i);
+        Demand::Continue
+    })?;
+    Some(collected_items_result::<V, YqSemantics>(items, f))
+}
+
+#[cold]
+#[inline(never)]
+fn finish_yq_alias_stage<V: DocumentValue>(
+    stage: &Expr,
+    rest: &[Expr],
+    (v, id): (&OwnedValue, &OwnedIdentity<V>),
+    (out, mem): (OwnedValue, Option<Rc<SliceMembers<V>>>),
+    opt: bool,
+    tail: &mut OwnedIdentityTail<'_, V>,
+) -> Flow {
+    let rule = owned_identity_rule(stage).unwrap_or(OwnedIdentityRule::Detaches);
+    let pos = reads_node_metadata(rest) & META_POS != 0
+        || (super::eval::alias_identity::active() && reads_node_metadata(rest) != 0);
+    let mut oid =
+        match owned_identity_after_stage::<YqSemantics, V>(stage, rule, v, id, &out, opt, pos) {
+            Ok(Some(o)) => o,
+            Ok(None) => OwnedIdentity::unplaced(), // patchcov: coverage tolerate-line reason="alias-preserving stages place via Keeps/Detaches (#4223)"
+            Err(e) => return Flow::Escaped(Control::Error(e)), // patchcov: coverage tolerate-line reason="decode error placing alias-stage output (#4223)"
+        };
+    if node_origin::tracking_active() {
+        let (d, r) = (
+            ambient_origin_detached(),
+            crate::jq::eval::yq_owned_at_doc_root::active(),
+        );
+        apply_yq_origin_transition_with_live::<YqSemantics, V>(stage, rule, v, id, &mut oid, d, r);
+    }
+    oid.slice_members = mem;
+    eval_owned_identity_stages::<YqSemantics, V>(rest, Cow::Owned(out), oid, opt, tail.reborrow())
+}
+
+#[cold]
+#[inline(never)]
+fn try_yq_alias_stage<V: DocumentValue>(
+    stage: &Expr,
+    rest: &[Expr],
+    v: &OwnedValue,
+    id: &OwnedIdentity<V>,
+    opt: bool,
+    tail: &mut OwnedIdentityTail<'_, V>,
+) -> Option<Flow> {
+    use Builtin as B;
+    if !(matches!(tail, OwnedIdentityTail::Pairs(_))
+        || rest.iter().any(expr_has_recursive_descent)
+        || expr_has_recursive_descent(stage))
+    {
+        return None;
+    }
+    let built: YqBuiltSeq<V> = match strip_parens(stage) {
+        Expr::Object(es) if !es.is_empty() => {
+            return eval_yq_alias_object::<V>(stage, es, rest, (v, id), opt, tail)
+        }
+        Expr::Array(inner) if owned_identity_pipe_supported(owned_identity_body_stages(inner)) => {
+            collect_yq_slots::<V>(inner, v, id, opt).map(|ps| {
+                let (items, slots) = ps.into_iter().unzip();
+                yq_seq_pair(items, slots)
+            })
+        }
+        Expr::Builtin(b @ (B::Reverse | B::Sort | B::SortBy(_) | B::Unique | B::UniqueBy(_))) => {
+            eval_yq_alias_reorder::<V>(b, v, id, opt)?
+        }
+        _ => return None,
+    };
+    Some(match built {
+        Ok(pair) => finish_yq_alias_stage::<V>(stage, rest, (v, id), pair, opt, tail),
+        Err(c) => Flow::Escaped(c),
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn eval_yq_alias_object<V: DocumentValue>(
+    stage: &Expr,
+    entries: &[ObjectEntry],
+    rest: &[Expr],
+    (val, id): (&OwnedValue, &OwnedIdentity<V>),
+    opt: bool,
+    tail: &mut OwnedIdentityTail<'_, V>,
+) -> Option<Flow> {
+    use super::eval::ObjectRoute as R;
+    if !matches!(
+        super::eval::yq_object_route::<YqSemantics>(entries, opt),
+        R::Fanout | R::FanoutThenUnion
+    ) || !entries.iter().all(|e| {
+        matches!(e.key, ObjectKey::Literal(_))
+            && owned_identity_pipe_supported(owned_identity_body_stages(&e.value))
+    }) {
+        return None;
+    }
+    let is_alias = |sl: &SliceSlot<V>| matches!(sl, SliceSlot::Cursor(c) if c.is_alias());
+    let mut built: Vec<YqObjAcc<V>> = vec![(Vec::new(), Vec::new())];
+    for e in entries {
+        let ObjectKey::Literal(k) = &e.key else {
+            return None; // patchcov: coverage tolerate-line reason="all entry keys verified Literal above (#4223)"
+        };
+        let k = SharableString::from(k.as_str());
+        let vals = match collect_yq_slots::<V>(&e.value, val, id, opt) {
+            Ok(ps) if !ps.is_empty() => ps,
+            Ok(_) => return None,
+            Err(c) => return Some(Flow::Escaped(c)),
+        };
+        let mut next = vec_with_capacity(built.len() * vals.len());
+        for acc in &built {
+            for (v, s) in &vals {
+                let (mut ps, mut sls) = acc.clone();
+                if let Some(p) = ps.iter().position(|(ek, _)| ek.as_str() == k.as_str()) {
+                    if matches!(
+                        (&ps[p].1, v),
+                        (OwnedValue::Object(_), OwnedValue::Object(_))
+                    ) && !is_alias(&sls[p].1)
+                        && !is_alias(s)
+                    {
+                        return None;
+                    }
+                    (ps[p].1, sls[p].1) = (v.clone(), s.clone());
+                } else {
+                    ps.push((k.clone(), v.clone()));
+                    sls.push((k.clone(), s.clone()));
+                }
+                next.push((ps, sls));
+            }
+        }
+        built = next;
+    }
+    for (ps, sls) in built {
+        let mem = sls
+            .iter()
+            .any(|(_, s)| !matches!(s, SliceSlot::None))
+            .then(|| Rc::new(SliceMembers::Object(sls)));
+        let obj = OwnedValue::Object(FieldMap::from_unique_shared_entries(ps).into());
+        let f = finish_yq_alias_stage::<V>(stage, rest, (val, id), (obj, mem), opt, tail);
+        if !matches!(f, Flow::Exhausted) {
+            return Some(f);
+        }
+    }
+    Some(Flow::Exhausted)
+}
+
+#[cold]
+#[inline(never)]
+fn eval_yq_alias_reorder<V: DocumentValue>(
+    b: &Builtin,
+    val: &OwnedValue,
+    id: &OwnedIdentity<V>,
+    opt: bool,
+) -> Option<YqBuiltSeq<V>> {
+    if let Some(c) = id.yq_exact_cursor().filter(|c| !yq_unexploded_alias(c)) {
+        return match eval_builtin_in::<YqSemantics, V>(None, b, c.value(), opt, Some(c), true) {
+            GenericResult::LazySeq(seq) => Some(seq.drain_atomic().and_then(|es| {
+                let (mut vs, mut sls) = (vec_with_capacity(es.len()), vec_with_capacity(es.len()));
+                for e in es {
+                    let (v, s) = match e {
+                        LazyElem::Cursor(ec) => (
+                            // STYLE-0012: decode failure raises regardless of `optional`.
+                            to_owned_cursor::<YqSemantics, _>(&ec).map_err(Control::Error)?,
+                            SliceSlot::Cursor(ec),
+                        ),
+                        LazyElem::Owned(o) => (o, SliceSlot::None), // patchcov: coverage tolerate-line reason="reordering builtins over live cursors yield LazyElem::Cursor only (#4223)"
+                    };
+                    vs.push(v);
+                    sls.push(s);
+                }
+                Ok(yq_seq_pair(vs, sls))
+            })),
+            GenericResult::Error(e) => Some(Err(Control::Error(e))),
+            GenericResult::Break(l) => Some(Err(Control::Break(l))),
+            GenericResult::Halt(h) => Some(Err(Control::Halt(h))),
+            _ => None,
+        };
+    }
+    let (Builtin::Reverse, OwnedValue::Array(es)) = (b, val) else {
+        return None;
+    };
+    let len = es.len();
+    let mut sls: Vec<SliceSlot<V>> = match id.slice_members.as_deref()? {
+        m @ (SliceMembers::Range { .. } | SliceMembers::Items(_)) if m.len() == len => {
+            (0..len).map(|i| m.get_slot(i)).collect()
+        }
+        SliceMembers::ToEntries(s) if s.len() == len => (0..len)
+            .map(|i| {
+                s.get_entry(i).map_or(SliceSlot::None, |e| {
+                    SliceSlot::Nested(Rc::new(SliceMembers::Entry(e)))
+                })
+            })
+            .collect(),
+        _ => return None, // patchcov: coverage tolerate-line reason="unreachable: OwnedValue::Array only carries Range/Items/ToEntries SliceMembers (#4223)"
+    };
+    let mut vs: Vec<OwnedValue> = es.iter().cloned().collect();
+    vs.reverse();
+    sls.reverse();
+    Some(Ok(yq_seq_pair(vs, sls)))
 }
 
 /// Evaluate yq `to_entries` against its live document cursor inside [`eval_owned_identity_stages`]
