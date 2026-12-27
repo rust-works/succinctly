@@ -52,7 +52,10 @@ pub(super) fn name_writes_beside_moves(
             | Builtin::Unique
             | Builtin::UniqueBy(_),
         ) => true,
-        Expr::Builtin(Builtin::Map(_) | Builtin::Filter(_)) => filters_items(e),
+        Expr::Builtin(Builtin::Map(body)) => {
+            filters_items(e) || is_map_drop_step(body) || splittable_map_body(e).is_some()
+        }
+        Expr::Builtin(Builtin::Filter(_)) => filters_items(e),
         Expr::Arithmetic { left, .. } => matches!(strip_parens(left), Expr::Array(_)),
         _ => false,
     };
@@ -114,6 +117,49 @@ fn written_path(stage: &Expr) -> Option<&Expr> {
     }
 }
 
+/// The steps of a multi-step `map(s1 | s2 | ...)` where every step is an atomic `map` stage
+/// accepted by [`keeps_items`] (pure `select(c)`, in-place updates, or comment-dropping builtins)
+/// (#5431).
+fn splittable_map_body(expr: &Expr) -> Option<Vec<&Expr>> {
+    let Expr::Builtin(Builtin::Map(body)) = strip_parens(expr) else {
+        return None;
+    };
+    let mut steps = Vec::new();
+    push_steps(body, &mut steps);
+    let ok = steps.len() >= 2
+        && steps.iter().all(|&s| {
+            keeps_items(&Expr::Update {
+                path: Box::new(Expr::Identity),
+                filter: Box::new(Expr::Builtin(Builtin::Map(Box::new(s.clone())))),
+            })
+        });
+    ok.then_some(steps)
+}
+
+/// Join `node` ahead of each comma branch of `path` (#5431).
+fn join_path(node: &Expr, path: &Expr) -> Expr {
+    let mut branches = Vec::new();
+    push_branches(path, &mut branches);
+    let joined: Vec<Expr> = branches
+        .into_iter()
+        .map(|branch| {
+            let mut steps = Vec::new();
+            push_steps(node, &mut steps);
+            push_steps(branch, &mut steps);
+            // `with(.; . = [1])` writes the root itself.
+            if steps.is_empty() {
+                Expr::Identity
+            } else {
+                Expr::pipe(steps.into_iter().cloned().collect())
+            }
+        })
+        .collect();
+    match <[Expr; 1]>::try_from(joined) {
+        Ok([one]) => one,
+        Err(many) => Expr::Comma(many),
+    }
+}
+
 /// `part`, one part of the filter that updates `node`, as a stage of its own.
 ///
 /// That is a write to a path below `node`, or `node |= part`. `None` for a write whose right side
@@ -135,17 +181,7 @@ fn below(node: &Expr, part: &Expr) -> Option<Expr> {
             return replaces.then(|| update(value));
         }
     }
-    retarget_write(part, &mut |path| {
-        let mut steps = Vec::new();
-        push_steps(node, &mut steps);
-        push_steps(path, &mut steps);
-        // `with(.; . = [1])` writes the root itself.
-        Some(if steps.is_empty() {
-            Expr::Identity
-        } else {
-            Expr::pipe(steps.into_iter().cloned().collect())
-        })
-    })
+    retarget_write(part, &mut |path| Some(join_path(node, path)))
 }
 
 /// Whether writes to `targets`, all static, do the same one after the other as they do at once.
@@ -183,6 +219,9 @@ impl FixedWrites<'_> {
             self.stages.push(stage.clone());
             return (self.stages.len() <= MOST_STAGES).then_some(());
         }
+        if self.push_split_map(stage).is_some() {
+            return Some(());
+        }
         let path = written_path(stage)?;
         let mut steps = Vec::new();
         if static_path_steps_each(path, true, &mut steps) {
@@ -200,12 +239,50 @@ impl FixedWrites<'_> {
         }
         let targets = self.targets(path)?;
         let deletes = matches!(strip_parens(stage), Expr::Builtin(_));
+        if deletes && targets.len() > 1 {
+            let combined = Expr::Builtin(Builtin::Del(Box::new(Expr::Comma(targets.clone()))));
+            if keeps_items(&combined) {
+                self.stages.push(combined);
+                return (self.stages.len() <= MOST_STAGES).then_some(());
+            }
+        }
         if !are_independent(&targets, deletes) {
             return None;
         }
         targets.iter().try_for_each(|target| {
             self.push(&retarget_write(stage, &mut |_| Some(target.clone()))?)
         })
+    }
+
+    /// Split `P |= map(s1 | s2 | ...)` or `P = (P | map(s1 | s2 | ...))` into one stage per step
+    /// when `P` is a static path currently holding an array (#5431).
+    fn push_split_map(&mut self, stage: &Expr) -> Option<()> {
+        let mut steps = Vec::new();
+        let (path, filter) = match strip_parens(stage) {
+            Expr::Update { path, filter } if static_path_steps(path, &mut steps) => {
+                (path.as_ref(), filter.as_ref())
+            }
+            Expr::Assign { path, value } if static_path_steps(path, &mut steps) => {
+                (path.as_ref(), self_pipe_tail(&steps, value)?)
+            }
+            _ => return None,
+        };
+        let body_steps = splittable_map_body(filter)?;
+        if self.stages.len() + body_steps.len() > MOST_STAGES
+            || !matches!(
+                read_owned_at(self.document()?, &steps),
+                Some(OwnedValue::Array(_))
+            )
+        {
+            return None;
+        }
+        for step in body_steps {
+            self.stages.push(Expr::Update {
+                path: Box::new(path.clone()),
+                filter: Box::new(Expr::Builtin(Builtin::Map(Box::new(step.clone())))),
+            });
+        }
+        Some(())
     }
 
     /// Add each of `parts`, recording any path emptied midway after a value-making step (#5431).

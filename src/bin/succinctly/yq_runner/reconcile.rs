@@ -1847,6 +1847,88 @@ fn is_scalar_transform(expr: &Expr, string_only: bool) -> bool {
     }
 }
 
+/// How a comment-dropping `map(BODY)` builtin affects each element's presentation (#5431).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MapDropKind {
+    /// Copies only style and tag (`upcase`, `downcase`, `trim`); drops comments and anchor.
+    KeepStyleAndTag,
+    /// Builds fresh scalars (`sub`); drops comments, style, tag, and anchor.
+    DropAll,
+}
+
+fn map_drop_kind(step: &Expr) -> Option<MapDropKind> {
+    match strip_parens(step) {
+        Expr::Builtin(Builtin::Upcase | Builtin::Downcase | Builtin::Trim) => {
+            Some(MapDropKind::KeepStyleAndTag)
+        }
+        Expr::Builtin(Builtin::Sub(a, b))
+            if is_scalar_transform(a, false) && is_scalar_transform(b, false) =>
+        {
+            Some(MapDropKind::DropAll)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `step` is a comment-dropping builtin inside `map(...)` (#5431).
+pub(super) fn is_map_drop_step(step: &Expr) -> bool {
+    map_drop_kind(step).is_some()
+}
+
+/// The final stage of `P | LAST` when `value` reads the same static path `written` (#5431).
+pub(super) fn self_pipe_tail<'e>(written: &[PathStep], value: &'e Expr) -> Option<&'e Expr> {
+    let Expr::Pipe(parts) = strip_parens(value) else {
+        return None;
+    };
+    let (last, read) = parts.split_last()?;
+    let mut source = Vec::new();
+    (read.iter().all(|s| static_path_steps(s, &mut source)) && source == written).then_some(last)
+}
+
+/// Target path and metadata effect of a `P |= map(f)` or `P = (P | map(f))` stage that drops
+/// element comments (`upcase`, `downcase`, `trim`, `sub`) (#5431).
+fn map_stage_drop_meta(stage: &Expr) -> Option<(Vec<PathStep>, MapDropKind)> {
+    let mut written = Vec::new();
+    let filter = match strip_parens(stage) {
+        Expr::Update { path, filter } if static_path_steps(path, &mut written) => filter.as_ref(),
+        Expr::Assign { path, value } if static_path_steps(path, &mut written) => {
+            self_pipe_tail(&written, value)?
+        }
+        _ => return None,
+    };
+    let Expr::Builtin(Builtin::Map(body)) = strip_parens(filter) else {
+        return None;
+    };
+    Some((written, map_drop_kind(body)?))
+}
+
+/// Static paths of a `del(...)` stage safe to reconcile in one stage (#5431): non-empty static
+/// paths with no slice run, no path a prefix of another, and no array index deletion beside a
+/// deeper target under that same array.
+fn safe_del_paths(path: &Expr) -> Option<Vec<Vec<PathStep>>> {
+    if jq::walk::any_subexpr(path, &mut |e| {
+        matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
+    }) {
+        return None;
+    }
+    let paths = static_del_paths(path)?;
+    if paths.is_empty() || paths.iter().any(Vec::is_empty) {
+        return None;
+    }
+    let conflict = paths.iter().enumerate().any(|(i, a)| {
+        paths.iter().enumerate().any(|(j, b)| {
+            i != j
+                && (path_prefix_may_overlap(b, a)
+                    || matches!(
+                        a.split_last(),
+                        Some((PathStep::Index(_), arr))
+                            if b.len() > a.len() && path_prefix_may_overlap(b, arr)
+                    ))
+        })
+    });
+    (!conflict).then_some(paths)
+}
+
 /// Whether `stage` is one of the writes after which each item of an array is still an item, so
 /// that reconciling it on its own loses no presentation (#5431):
 ///
@@ -1931,7 +2013,7 @@ pub(super) fn keeps_items(stage: &Expr) -> bool {
                 || computes(filter)
                 || extends(filter, &[])
                 || is_scalar_transform(filter, true)
-                || matches!(strip_parens(filter), Expr::Builtin(Builtin::Map(f)) if map_updates_in_place(f))
+                || matches!(strip_parens(filter), Expr::Builtin(Builtin::Map(f)) if map_updates_in_place(f) || map_drop_kind(f).is_some())
         }
         Expr::Update { filter, .. } => {
             is_scalar_transform(filter, false) && fan_out_write_steps(stage).is_some()
@@ -1948,15 +2030,17 @@ pub(super) fn keeps_items(stage: &Expr) -> bool {
         }
         Expr::Assign { path, value } => steps_of(path).is_some_and(|written| {
             extends(value, &written)
-                || matches!(strip_parens(value), Expr::Pipe(parts)
-                if parts.split_last().is_some_and(|(last, read)| {
-                    let mut source = Vec::new();
-                    (rearranges(last) || filters_items(last))
-                        && read.iter().all(|s| static_path_steps(s, &mut source))
-                        && source == written
-                }))
+                || self_pipe_tail(&written, value).is_some_and(|last| {
+                    rearranges(last)
+                        || filters_items(last)
+                        || matches!(
+                            strip_parens(last),
+                            Expr::Builtin(Builtin::Map(f))
+                                if map_updates_in_place(f) || map_drop_kind(f).is_some()
+                        )
+                })
         }),
-        Expr::Builtin(Builtin::Del(path)) => steps_of(path).is_some(),
+        Expr::Builtin(Builtin::Del(path)) => safe_del_paths(path).is_some(),
         _ => false,
     }
 }
@@ -1974,7 +2058,15 @@ fn moved_items_path(stage: &Expr) -> Option<Vec<PathStep>> {
         // `[LITERALS] + P`; an append, `P + [LITERALS]`, moves nothing.
         Expr::Arithmetic { left, .. } => matches!(strip_parens(left), Expr::Array(_)),
         // `P = (P | f)`
-        Expr::Pipe(_) => is_assign,
+        Expr::Pipe(parts) if is_assign => parts.last().is_some_and(|last| {
+            matches!(
+                strip_parens(last),
+                Expr::Slice { .. }
+                    | Expr::Builtin(
+                        B::Reverse | B::Sort | B::SortBy(_) | B::Unique | B::UniqueBy(_)
+                    )
+            ) || filters_items(last)
+        }),
         Expr::Slice { .. } => true,
         Expr::Builtin(b) => {
             matches!(
@@ -1991,11 +2083,17 @@ fn moved_items_path(stage: &Expr) -> Option<Vec<PathStep>> {
 /// Whether `stage` is a `del` of a path as long as one of `int_keys`. Those are the document's
 /// paths, so once an array's items have moved they no longer say which key is an integer (#5431).
 fn may_del_int_key(stage: &Expr, int_keys: &[Vec<OwnedValue>]) -> bool {
+    if int_keys.is_empty() {
+        return false;
+    }
     let Expr::Builtin(Builtin::Del(path)) = strip_parens(stage) else {
         return false;
     };
-    let mut steps = Vec::new();
-    static_path_steps(path, &mut steps) && int_keys.iter().any(|key| key.len() == steps.len())
+    safe_del_paths(path).is_some_and(|paths| {
+        paths
+            .iter()
+            .any(|steps| int_keys.iter().any(|key| key.len() == steps.len()))
+    })
 }
 
 /// Split `expr` into top-level pipe stages (peeling only `Paren` and `Pipe`, never bindings or
@@ -2018,8 +2116,13 @@ pub(super) fn array_rewrite_pipe<'e>(
             _ => out.push(expr),
         }
     }
+    let holds_array =
+        |path: &[PathStep]| matches!(read_owned_at(pristine, path), Some(OwnedValue::Array(_)));
+    let is_map_drop =
+        |stage: &Expr| map_stage_drop_meta(stage).is_some_and(|(path, _)| holds_array(&path));
     if !matches!(strip_parens(expr), Expr::Pipe(_)) {
-        return None;
+        return (!matches!(pristine_tree, CommentTree::Silent(_)) && is_map_drop(expr))
+            .then(|| vec![expr]);
     }
     let mut stages = Vec::new();
     flat(expr, &mut stages);
@@ -2034,7 +2137,8 @@ pub(super) fn array_rewrite_pipe<'e>(
         .enumerate()
         .filter_map(|(i, stage)| moved_items_path(stage).map(|path| (i, path)))
         .collect();
-    if rewrites.is_empty() && moves.is_empty() {
+    let has_map_drop = stages.iter().any(|s| is_map_drop(s));
+    if rewrites.is_empty() && moves.is_empty() && !has_map_drop {
         return None;
     }
     let overlaps = stages.iter().enumerate().any(|(j, stage)| {
@@ -2063,8 +2167,6 @@ pub(super) fn array_rewrite_pipe<'e>(
                     .any(|t| t.kind == WriteKind::Set && !t.fresh && t.path == path)
             })
     };
-    let holds_array =
-        |path: &[PathStep]| matches!(read_owned_at(pristine, path), Some(OwnedValue::Array(_)));
     let writes_inside = |stage: &Expr, path: &[PathStep]| {
         fan_out_write_steps(stage).is_some_and(|steps| path_prefix_may_overlap(&steps, path))
             || collect_write_targets(stage, None).is_some_and(|targets| {
@@ -2077,12 +2179,14 @@ pub(super) fn array_rewrite_pipe<'e>(
         holds_array(path) && stages[..*i].iter().any(|stage| writes_items(stage, path))
     });
     let moved = || {
-        moves.iter().any(|(i, path)| {
-            holds_array(path)
-                && stages[i + 1..]
-                    .iter()
-                    .any(|stage| writes_inside(stage, path))
-        }) && !stages.iter().any(|stage| may_del_int_key(stage, int_keys))
+        (has_map_drop
+            || moves.iter().any(|(i, path)| {
+                holds_array(path)
+                    && stages[i + 1..]
+                        .iter()
+                        .any(|stage| writes_inside(stage, path))
+            }))
+            && !stages.iter().any(|stage| may_del_int_key(stage, int_keys))
     };
     (rewritten || moved()).then_some(stages)
 }
@@ -2258,6 +2362,39 @@ fn reconcile_array_prepend_at(
     Some(())
 }
 
+/// Exact reconciliation for `P |= map(f)` / `P = (P | map(f))` where `f` is a comment-dropping
+/// string builtin (`upcase`, `downcase`, `trim`, `sub`) (#5431).
+#[cold]
+#[inline(never)]
+fn reconcile_map_elem_meta_at(
+    stage: &Expr,
+    cur_val: &OwnedValue,
+    next_val: &OwnedValue,
+    cur_tree: &mut CommentTree,
+) -> Option<()> {
+    let (lhs_steps, kind) = map_stage_drop_meta(stage)?;
+    let steps = resolved_tree_steps(cur_val, &lhs_steps)?;
+    let meta_path = meta_path_of(&steps);
+    let p_len = owned_value_at(cur_val, &meta_path)?.as_array()?.len();
+    let r_len = owned_value_at(next_val, &meta_path)?.as_array()?.len();
+    let old_node = comment_tree_at_path_mut(cur_tree, &steps).filter(|_| p_len == r_len)?;
+    let items: Vec<CommentTree> = (0..p_len)
+        .map(|j| match kind {
+            MapDropKind::KeepStyleAndTag => {
+                let old_meta = old_node.at_index(j).meta();
+                CommentTree::leaf(
+                    NodeMeta::empty()
+                        .with_style(old_meta.style)
+                        .with_tag(old_meta.tag().map(str::to_string)),
+                )
+            }
+            MapDropKind::DropAll => CommentTree::empty(),
+        })
+        .collect();
+    *old_node = CommentTree::array(old_node.meta().clone(), items);
+    Some(())
+}
+
 /// Reconcile a pipe that modifies or deletes elements inside an array before rewriting that array
 /// whole, or after moving its items (#5431), evaluating and reconciling one stage at a time so
 /// modified elements keep their own metadata and deleted elements' metadata is dropped before the
@@ -2301,14 +2438,18 @@ pub(super) fn reconcile_array_rewrites_by_stage(
                 matches!(read_owned_at(&cur_val, &path), Some(OwnedValue::Array(_)))
             });
         }
-        if reconcile_array_prepend_at(
-            stage,
-            &cur_val,
-            &next_val,
-            &mut cur_tree,
-            &mut live_int_keys,
-        )
-        .is_none()
+        let mapped =
+            reconcile_map_elem_meta_at(stage, &cur_val, &next_val, &mut cur_tree).is_some();
+        saw_array_rewrite |= mapped;
+        if !mapped
+            && reconcile_array_prepend_at(
+                stage,
+                &cur_val,
+                &next_val,
+                &mut cur_tree,
+                &mut live_int_keys,
+            )
+            .is_none()
         {
             let stage_targets = collect_write_targets_with_aliases_and_int_keys(
                 stage,
