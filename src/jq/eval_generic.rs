@@ -89225,12 +89225,12 @@ fn try_yq_alias_descent_sink<V: DocumentValue>(
             matches!(e, Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys)
         })
     };
+    let Some(at) = exprs.iter().rposition(plain_descent) else {
+        return None;
+    };
     if crate::jq::eval::alias_identity::active()
         || exprs.len() < 2
-        || exprs
-            .iter()
-            .rposition(plain_descent)
-            .map_or(true, |at| !exprs[..at].iter().any(builds))
+        || !exprs[..at].iter().any(builds)
         || exprs.iter().any(writes)
         || !owned_identity_pipe_supported(exprs)
     {
