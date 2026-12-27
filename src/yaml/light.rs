@@ -1375,8 +1375,10 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             }
             at += line.len() + 1;
         }
-        marker
-            .is_some_and(|marker| blank_lines_between(self.text, block_end, block_end + marker) > 0)
+        marker.is_some_and(|marker| {
+            blank_lines_between(self.text, block_end, block_end + marker) > 0
+                || crlf_comment_blank_between(self.text, block_end, block_end + marker)
+        })
     }
 
     /// The comment on the bare `-` of the sequence item this cursor is the value of (#4256):

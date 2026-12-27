@@ -2679,7 +2679,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             return; // patchcov: coverage tolerate-line reason="unreachable: this function's sole caller (record_standalone_comment) only invokes it from inside a match on `pending_head_lines.last()`, so pending_head_lines is already known non-empty here (#798)"
         }
         if let Some(prev) = self.attached_prev() {
-            if !self.first_node_takes_no_foot_quirk(prev, self.pending_block.prev_indent, true) {
+            if !(prev == FIRST_DOCUMENT_BP
+                && self.first_doc_is_scalar_root
+                && self.first_node_takes_no_foot_quirk(prev, self.pending_block.prev_indent, true))
+            {
                 self.drain_prev_foot(prev);
             }
         } else if let Some(old_root) = (!self.pending_block.blank_before)
