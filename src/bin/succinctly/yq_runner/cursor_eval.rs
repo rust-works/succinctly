@@ -1759,11 +1759,10 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         .filter(|_| !snapshot_overridden && !json_sourced && !has_aliases)
         .filter(|_| !succinctly::yaml::may_hold_merge_keys(cursor))
         .map(|(pristine, _)| jq::write_snapshot::enter(&cursor, pristine));
-    let encodes_yaml =
-        !need_comments && !json_sourced && jq::presentation_src::expr_encodes_yaml(expr);
+    let encodes_yaml = !json_sourced && jq::presentation_src::expr_encodes_yaml(expr);
     let bad_int_json = !json_sourced && DocumentCursor::document_may_hold_bad_int(&cursor);
-    let _presentation_gate = ((need_comments || encodes_yaml || bad_int_json)
-        && presentation_sync_ctx.is_none())
+    let _presentation_gate = (encodes_yaml
+        || ((need_comments || bad_int_json) && presentation_sync_ctx.is_none()))
     .then(|| jq::presentation_src::enter(DocumentCursor::document_token(&cursor)));
 
     // Before evaluation, so that a write that is refused prints no document.
@@ -1972,7 +1971,7 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // the gate opened above; any other value as `no_comments` gives it.
     let with_source_presentation = |v: OwnedValue| match _presentation_gate
         .as_ref()
-        .filter(|_| need_comments || keeps_scalar_tree)
+        .filter(|_| (need_comments || keeps_scalar_tree) && presentation_sync_ctx.is_none())
         .and_then(|_| source_presentation::tree_of(&v, &cursor))
     {
         Some(tree) => (v, tree),

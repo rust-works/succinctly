@@ -66293,12 +66293,71 @@ pub fn eval_documents_together_presenting<'a, W: Clone + AsRef<[u64]>, S: EvalSe
     (result, origins.then_some(noted), kept)
 }
 
+#[cfg(feature = "std")]
+type EaSourceFormatter<'f> = &'f dyn Fn(
+    &[Option<super::value::ReindexedDoc>],
+    &OwnedValue,
+    super::presentation_src::SourceFormat,
+) -> Option<String>;
+
+/// [`eval_documents_together_presenting`] with an inline YAML/props source formatter active over
+/// the live reindexed documents during evaluation (`to_yaml`, `@yaml`, `tostring`, #7018).
+#[cfg(feature = "std")]
+#[doc(hidden)]
+#[allow(clippy::type_complexity)]
+pub fn eval_documents_together_presenting_formatted<
+    'a,
+    W: Clone + AsRef<[u64]>,
+    S: EvalSemantics,
+>(
+    expr: &Expr,
+    documents: &[(OwnedValue, usize, usize, bool)],
+    origins: bool,
+    result_nodes: Option<&mut Vec<Option<super::value::SrcRef>>>,
+    formatter: EaSourceFormatter<'_>,
+) -> (
+    QueryResult<'a, W>,
+    Option<Vec<super::eval_generic::ResultOrigin>>,
+    Vec<Option<super::value::ReindexedDoc>>,
+) {
+    let mut kept = Vec::new();
+    let mut noted = Vec::new();
+    let result = eval_documents_together_with_fmt::<W, S>(
+        expr,
+        documents,
+        origins.then_some(&mut noted),
+        Some(&mut kept),
+        result_nodes,
+        Some(formatter),
+    );
+    (result, origins.then_some(noted), kept)
+}
+
 fn eval_documents_together_recording<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     expr: &Expr,
     documents: &[(OwnedValue, usize, usize, bool)],
     origins: Option<&mut Vec<super::eval_generic::ResultOrigin>>,
     keep: Option<&mut Vec<Option<super::value::ReindexedDoc>>>,
     result_nodes: Option<&mut Vec<Option<super::value::SrcRef>>>,
+) -> QueryResult<'a, W> {
+    eval_documents_together_with_fmt::<W, S>(
+        expr,
+        documents,
+        origins,
+        keep,
+        result_nodes,
+        #[cfg(feature = "std")]
+        None,
+    )
+}
+
+fn eval_documents_together_with_fmt<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    expr: &Expr,
+    documents: &[(OwnedValue, usize, usize, bool)],
+    origins: Option<&mut Vec<super::eval_generic::ResultOrigin>>,
+    keep: Option<&mut Vec<Option<super::value::ReindexedDoc>>>,
+    result_nodes: Option<&mut Vec<Option<super::value::SrcRef>>>,
+    #[cfg(feature = "std")] formatter: Option<EaSourceFormatter<'_>>,
 ) -> QueryResult<'a, W> {
     use super::eval_generic::{
         eval_yq_documents_together, reindex_bridge_is_identity, NodeOrigin, YqDocument,
@@ -66364,6 +66423,17 @@ fn eval_documents_together_recording<'a, W: Clone + AsRef<[u64]>, S: EvalSemanti
         })
         .collect();
 
+    #[cfg(feature = "std")]
+    let result = match formatter {
+        Some(fmt) => {
+            let bound = |v: &OwnedValue, f: super::presentation_src::SourceFormat| fmt(&docs, v, f);
+            super::presentation_src::with_yaml_formatter(&bound, || {
+                eval_yq_documents_together::<S, _>(expr, &inputs, origins, result_nodes)
+            })
+        }
+        None => eval_yq_documents_together::<S, _>(expr, &inputs, origins, result_nodes),
+    };
+    #[cfg(not(feature = "std"))]
     let result = eval_yq_documents_together::<S, _>(expr, &inputs, origins, result_nodes);
     let result = detach_from_temp_document::<_, S>(generic_to_query_result::<_, S>(result));
     // The throwaway documents are dropped on return, and a later one could be allocated where
@@ -133652,6 +133722,16 @@ fn eval_owned_input_bridge<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         }
     };
     let cursor = doc.root();
+    if S::TAG == EvalTag::Yq
+        && !optional
+        && super::presentation_bridge::active()
+        && super::presentation_src::expr_encodes_yaml(expr)
+    {
+        let _throwaway = super::eval_generic::enter_throwaway_document(cursor.document_token());
+        if let Some(result) = super::eval_generic::try_eval_bridged_yq_presentation(expr, cursor) {
+            return detach_from_reindexed_input::<_, S>(result);
+        }
+    }
 
     detach_from_reindexed_input::<_, S>(eval_single::<Vec<u64>, S>(expr, cursor.value(), optional))
 }

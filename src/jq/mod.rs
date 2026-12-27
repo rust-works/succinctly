@@ -288,6 +288,9 @@ pub use eval::{enter_yq_setpath_uncounted_scope, YqSetpathUncounted};
 #[doc(hidden)]
 pub use eval::{enter_yq_descent_creation_scope, YqDescentCreation};
 // #7154, #7180: the CLI driver decides once per program whether per-node yq origin tracking runs.
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub use eval::eval_documents_together_presenting_formatted;
 #[doc(hidden)]
 pub use eval::{eval_documents_together_presenting, eval_documents_together_with_origins};
 #[doc(hidden)]
