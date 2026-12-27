@@ -17952,7 +17952,7 @@ mod update_pos {
             (HAS_HC, 3, super::META_HEAD_FOOT),
             (HAS_FC, 4, super::META_HEAD_FOOT),
         ] {
-            let (first, second) = match (sl == 0, same) {
+            let (first, second): (&PosNode, Option<&PosNode>) = match (sl == 0, same) {
                 (true, true) => (t, Some(r)),
                 (true, false) => (r, None),
                 (false, _) => (r, Some(t)),
