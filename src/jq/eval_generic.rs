@@ -89226,8 +89226,7 @@ fn try_yq_alias_descent_sink<V: DocumentValue>(
         })
     };
     let at = exprs.iter().rposition(plain_descent)?;
-    if crate::jq::eval::alias_identity::active()
-        || exprs.len() < 2
+    if exprs.len() < 2
         || !exprs[..at].iter().any(builds)
         || exprs.iter().any(writes)
         || !owned_identity_pipe_supported(exprs)

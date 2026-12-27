@@ -1133,10 +1133,11 @@ pub(super) fn navigated_write_may_share<W: AsRef<[u64]> + Clone>(
 }
 
 pub(super) fn expr_has_descent(expr: &Expr) -> bool {
-    use {Builtin as B, Expr as E, MetaSlot::Explode};
-    if jq::walk::any_subexpr(expr, &mut |e| {
-        matches!(e, E::MetaAssign { slot: Explode, .. })
-    }) {
+    use Builtin as B;
+    if jq::walk::any_subexpr(
+        expr,
+        &mut |e| matches!(e, Expr::MetaAssign { target, .. } if expr_has_descent(target)),
+    ) {
         return false;
     }
     jq::walk::any_subexpr(expr, &mut |e| {
