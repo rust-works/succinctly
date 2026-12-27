@@ -7855,7 +7855,7 @@ Residual divergences remain, all in cases yq itself reaches through its node mod
   A null that does not stand in the key as written keys `null` still, where yq keeps its spelling: `~ as $y | {($y): 1}`, `{((.m, ~)): 1}` and `[{"key": ~, "value": 1}] | from_entries`.
   A document's `~`, `Null` or empty value keys its own text since ADR-0028 P2 (`{(.a): 1}` over `a: ~` is `~: 1`, [#2802](https://github.com/rust-works/succinctly/issues/2802)).
   An object that also has a key read at run time keeps `null` for its `~` too, apart from the `~` the run-time key reads: `{(~): 1, (.a): 2}` over `a: ~` is `{"null": 1, "~": 2}` (yq `{"~": 2}`), and so does `.q = {(~): 1, (.a): 2}`.
-  A `"~"` string key written after it takes the value but not the quotes (`{(~): 1, "~": 2}` is `~: 2`, yq `"~": 2`), and `-p json -o yaml` quotes the key (`"~": 1`, yq `~: 1`).
+  Under `-p json -o yaml` the key is quoted (`"~": 1`, yq `~: 1`).
 - **A `Null` or `NULL` key** ([#8182](https://github.com/rust-works/succinctly/issues/8182)). yq's lexer reads the null literal in any case, so `Null`, `NULL` and `nULL` are `null` too, where they raised `Null/0 is not defined`.
   As a key each follows the `~` key's rule above, keyed by its own text: `{(Null): 1}` is `{"Null": 1}` and `{(Null): 1, (null): 2}` has two entries, as in yq.
   Everywhere that rule does not reach, the key is `null`, as a `~` key's is, so `{(Null): 1, (null): 2} | length` is `1` (yq `2`) and `{(Null): 1} | keys` is `["null"]` (yq `[null]`).
@@ -7863,7 +7863,6 @@ Residual divergences remain, all in cases yq itself reaches through its node mod
   A bracket key is named by its text, as `.m[~]` is: `.m[Null]` is `.m["Null"]`.
   Only a lone literal is: `.m[Null, NULL]` answers `null` twice over `m: {Null: 1, NULL: 3}` (yq `1` and `3`).
   A key such a bracket writes is quoted (`-n '.m[Null] = 7'` prints `m:` / `"Null": 7`, yq `Null: 7`).
-  A `"Null"` string key written after it takes the value but not the quotes (`{(Null): 1, "Null": 2}` is `Null: 2`, yq `"Null": 2`); JSON output agrees.
   Like `~`, it takes no postfix: `Null.a`, `NULL[0]` and `nULL[]` are parse errors, as in yq.
 - **What reading grows** ([#8125](https://github.com/rust-works/succinctly/issues/8125)). yq turns a null it reads a field from into a mapping holding that field, so a later read of the same node sees more than here: `{(.m): .[]}` over an empty document answers once more in yq, and `{(.m): 1}, .` prints `{"m": null}` second.
   A mapping under a `!!null` tag (`n: !!null {a: 1}`) is still printed here as the mapping, where yq reads a null, so `.n` prints it.

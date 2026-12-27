@@ -66140,10 +66140,10 @@ fn yq_lazy_object_generic<V: DocumentValue>(
     };
     let is_cont = |e: &LazyElem<V>| matches!(e, LazyElem::Cursor(c) if c.alias_target_cursor().unwrap_or(*c).is_container());
     let mut members: Vec<(SharableString, LazyElem<V>)> = vec_with_capacity(entries.len());
-    let (mut keep_lazy, mut has_dup) = (false, false);
+    let (mut keep_lazy, mut has_dup, mut has_expr_misleading) = (false, false, false);
     for entry in entries {
         let name: SharableString = if let ObjectKey::Expr(ke) = &entry.key {
-            match eval_single::<YqSemantics, V>(ke, value.clone(), optional, cursor) {
+            let name = match eval_single::<YqSemantics, V>(ke, value.clone(), optional, cursor) {
                 GenericResult::Owned(OwnedValue::String(s)) => s,
                 GenericResult::OneCursor(c) => {
                     // STYLE-0012: on decode failure or non-string key, decline to `build_object_entries_stamped`.
@@ -66153,7 +66153,9 @@ fn yq_lazy_object_generic<V: DocumentValue>(
                     }
                 }
                 _ => return None,
-            }
+            };
+            has_expr_misleading |= key_text_may_mislead(&name);
+            name
         } else {
             SharableString::from(literal_object_key(entry)?)
         };
@@ -66188,7 +66190,7 @@ fn yq_lazy_object_generic<V: DocumentValue>(
     if keep_lazy {
         return Some(GenericResult::LazyObject(Box::new(obj)));
     }
-    if has_dup {
+    if has_dup || has_expr_misleading {
         return None;
     }
     // STYLE-0012: on decode failure, decline to `build_object_entries_stamped`.

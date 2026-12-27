@@ -20762,15 +20762,15 @@ impl<T: Into<SharableString>> From<T> for LitKey {
 }
 
 /// Whether `expr` always yields a genuine string (`!!str`), never an untyped key from
-/// `to_entries`/`keys` or a plain YAML timestamp/binary scalar (#4136). Deliberately excludes a
-/// bare `Literal::String`, because yq's parser rewrites `{~: 1}`/`{Null: 1}` into
-/// `ObjectKey::Expr(Literal::String(_))` (#8125, #8182); real string literals (`{"~": 1}`,
-/// `{("~"): 1}`) are already `ObjectKey::Literal`.
+/// `to_entries`/`keys` or a plain YAML timestamp/binary scalar (#4136). Excludes a bare
+/// `Literal::String` because yq's parser rewrites `{~: 1}`/`{(~): 1}`/`{Null: 1}`/`{(Null): 1}`
+/// into bare `ObjectKey::Expr(Literal::String(_))` (#8125, #8182), while `{("~"): 1}`/`{("5"): 1}`
+/// keep `Expr::Paren(Literal::String(_))` and `{"~": 1}` is `ObjectKey::Literal`.
 #[cold]
 #[inline(never)]
 fn expr_produces_string(expr: &Expr) -> bool {
     match expr {
-        Expr::Paren(inner) => expr_produces_string(inner),
+        Expr::Paren(inner) => is_string_value_expr(inner),
         Expr::Pipe(stages) => stages.last().is_some_and(expr_produces_string),
         Expr::StringInterpolation(_)
         | Expr::Format(_)
