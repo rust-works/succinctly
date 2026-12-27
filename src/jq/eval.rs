@@ -92689,6 +92689,16 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
         // downstream, so the terminal `path()` check (`resolve_terminal`)
         // refuses the first untracked output before the fold pulls its
         // source again, exactly as jq's generator does.
+        // #2643: inside a yq var-write prefix or `//` left operand, unwrap a nested `#6821`
+        // synthetic drain `reduce INNER as $_ (null; null)` so inner navigated paths vivify.
+        Expr::Reduce { input, .. }
+            if S::TAG == EvalTag::Yq
+                && frame.yq_in_alt_left
+                && frame.yq_alt_vivify.is_some()
+                && is_yq_var_stage_once_prefix(expr).is_some() =>
+        {
+            resolve_node_sink::<S>(input, value, trackable, snapshot, frame, keep, sink)
+        }
         Expr::Reduce {
             input,
             patterns,
@@ -120674,6 +120684,16 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
                 .clone()
                 .map_or(BranchRegister::None, BranchRegister::Unmoved)
         };
+        if S::TAG == EvalTag::Yq
+            && frame.yq_in_alt_left
+            && branch_trackable
+            && !trackable
+            && !step_yq_var_noop.is_noop()
+        {
+            if let (Some(vivify), Some(at)) = (&frame.yq_alt_vivify, &stage_frame.at) {
+                vivify.borrow_mut().push(at);
+            }
+        }
         let placed = PathBranch {
             register,
             path,
@@ -124404,7 +124424,7 @@ fn yq_vivify_var_write_prefix(
     if let Some(vivify) = &frame.yq_alt_vivify {
         let abs_path = yq_branch_abs_path(branch, frame);
         let mut prefix_frame = frame.clone();
-        prefix_frame.at = abs_path.clone();
+        prefix_frame.at.clone_from(&abs_path);
         prefix_frame.yq_in_alt_left = true;
         let before_entries = vivify.borrow().entries.len();
         let mut vals = Vec::new();
