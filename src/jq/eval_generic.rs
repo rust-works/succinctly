@@ -30195,7 +30195,9 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
                     unwrap_paren(inner),
                     Expr::Arithmetic { .. } | Expr::Pipe(_) | Expr::As { .. }
                 )
-                && any_subexpr(inner, &mut |e| matches!(e, Expr::Arithmetic { .. }))
+                && any_subexpr(inner, &mut |e| {
+                    matches!(e, Expr::Arithmetic { .. } | Expr::Comma(_))
+                })
             {
                 let (collected, flow) = collect_drive_raw::<V>(|sink| {
                     eval_each_generic::<S, V>(inner, value, optional, cursor, sink)
@@ -30221,6 +30223,20 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
                         return GenericResult::LazySeq(Box::new(LazySeq::from_stamped_scalars(
                             cs, vs,
                         )));
+                    }
+                    (
+                        Collected::Items(items),
+                        Flow::Exhausted | Flow::Stopped { pending: None },
+                    ) if items.iter().any(|item| {
+                        matches!(
+                            item,
+                            GenericItem::OneCursor(_) | GenericItem::OneCursorOwned(..)
+                        )
+                    }) =>
+                    {
+                        #[cfg(feature = "std")]
+                        crate::jq::eval::alias_identity::clear_pending_loaded();
+                        return mixed_items_to_lazy_seq::<S, V>(items);
                     }
                     (collected, flow) => collected_to_generic_result::<S, V>(collected, flow),
                 }
@@ -50778,6 +50794,29 @@ fn items_to_generic_result<V: DocumentValue, S: EvalSemantics>(
         }
     }
     Ok(owned_vec_to_generic_result(owned))
+}
+
+/// Convert a mixed `Collected::Items` containing at least one document node into a
+/// `LazySeq::from_mixed` under yq's open presentation gate (#9171), keeping each node's cursor
+/// alongside computed elements. Out of line so `eval_single`'s stack frame stays within ADR-0025.
+#[cold]
+#[inline(never)]
+fn mixed_items_to_lazy_seq<S: EvalSemantics, V: DocumentValue>(
+    items: Vec<GenericItem<V>>,
+) -> GenericResult<V> {
+    let mut elems = vec_with_capacity(items.len());
+    for item in items {
+        match item {
+            GenericItem::OneCursor(c) | GenericItem::OneCursorOwned(c, _) => {
+                elems.push(LazyElem::Cursor(c));
+            }
+            other => match generic_item_into_owned::<_, S>(other) {
+                Ok(v) => elems.push(LazyElem::Owned(v)),
+                Err(control) => return partial_generic(Vec::new(), control), // patchcov: coverage tolerate-line reason="defensive: decode error on non-cursor item in mixed collect (#9171)"
+            },
+        }
+    }
+    GenericResult::LazySeq(Box::new(LazySeq::from_mixed(elems)))
 }
 
 /// Apply one resolved key to one target value.
