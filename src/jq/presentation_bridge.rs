@@ -157,7 +157,9 @@ pub(crate) fn mark_object_unflow(value: OwnedValue, depth: usize) -> OwnedValue 
                         || alloc::vec![super::value::EntrySource::default(); obj.len()],
                         <[super::value::EntrySource]>::to_vec,
                     );
-                    meta.iter_mut().for_each(|e| e.unflow = true);
+                    for e in &mut meta {
+                        e.unflow = true;
+                    }
                     src = src.with_entry_meta(meta.into());
                 }
                 obj.set_source(alloc::rc::Rc::new(src));
