@@ -776,7 +776,7 @@ pub(super) fn resolve_fold_write_targets<W: AsRef<[u64]> + Clone>(
         (!s.hit()).then(|| res.into_iter().map(|(v, _)| v).collect())
     };
     let exists = |s: &[OwnedValue]| {
-        navigation_for(&OwnedValue::Array(s.to_vec())).is_some_and(|n| {
+        navigation_for(&OwnedValue::Array(s.to_vec().into())).is_some_and(|n| {
             matches!(
                 eval_with_cursor_using::<YqSemantics, _>(&n, cursor),
                 GenericResult::OneCursor(_)
