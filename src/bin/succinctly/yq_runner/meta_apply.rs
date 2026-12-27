@@ -628,7 +628,7 @@ pub(super) fn apply_meta_assign_writes(
             .iter()
             .any(|write| matches!(write.effect, MetaEffect::Explode))
     {
-        collect_declared_anchors(tree, &mut declared_anchors);
+        collect_declared_anchors(Some(value), tree, &mut declared_anchors);
     }
     // #9414, #9464: keep aliases (on retypes) and merging mappings synchronized with mutated anchors.
     let retypes = |write: &ResolvedMetaWrite| {

@@ -81,8 +81,8 @@ fn a_metadata_write_inside_an_update_writes_what_yq_writes_8103() -> Result<()> 
 #[rustfmt::skip]
 const AS_WRITTEN: &[(&str, &str, &str)] = &[
     // A selected member of a merged mapping has no prefix on its `path`: the flat write added
-    // `a: 9` at the document root. yq writes through the merge.
-    (".y |= ((.a | select(style == \"\")) = 9)", "y:\n  <<: {a: 1}\n  b: \"t\"\n", "{\"y\":{\"a\":9,\"b\":\"t\"}}\n"),
+    // `a: 9` at the document root. Since #5521, JSON omits the inline merge key, matching yq.
+    (".y |= ((.a | select(style == \"\")) = 9)", "y:\n  <<: {a: 1}\n  b: \"t\"\n", "{\"y\":{\"b\":\"t\"}}\n"),
     // An update other than `del` on a document with an alias: yq answers `"n":"2z"`.
     (".y |= ((.[] | select(line > 0)) += \"z\")", "b: &b {k: 1}\ny: {m: *b, n: 2}\n", "{\"b\":{\"k\":1},\"y\":{\"m\":{\"k\":1},\"n\":2}}\n"),
     // One updated node inside another: the second run of `W` sees what the first left. yq

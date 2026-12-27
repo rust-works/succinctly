@@ -1088,6 +1088,8 @@ pub(crate) fn owned_value_to_yaml_format_indented(value: &OwnedValue, indent: us
 /// CLI prints `-o=json` with, so the number spellings (`1.50`, `100000000000000000000.0`) and
 /// the escapes agree with it.
 pub(crate) fn owned_value_to_yq_json_string(value: &OwnedValue, indent: usize) -> String {
+    let resolved = value.resolved_for_yq_json();
+    let value = resolved.as_ref().unwrap_or(value);
     let mut out = String::new();
     // Writing to a `String` cannot fail.
     stream_owned_value_json_with(

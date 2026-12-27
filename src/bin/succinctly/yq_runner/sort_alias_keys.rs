@@ -917,6 +917,7 @@ fn reorder(map: &mut ObjectMap, tree: &CommentTree, held: Held<'_>) -> bool {
         return false;
     }
     let copied_merge = map.has_copied_merge();
+    let json_merge = map.json_merge_view().cloned();
     let key_notes = map.key_notes().cloned();
     let mut entries = std::mem::take(map).into_occurrences();
     crate::util::sort::sort_slice_by(&mut entries, |a, b| {
@@ -934,6 +935,9 @@ fn reorder(map: &mut ObjectMap, tree: &CommentTree, held: Held<'_>) -> bool {
     }
     if copied_merge && map.contains_key("<<") {
         map.set_copied_merge(true);
+    }
+    if let Some(json_merge) = json_merge {
+        map.set_json_merge(json_merge);
     }
     if let Some(key_notes) = key_notes {
         map.set_key_notes(key_notes);

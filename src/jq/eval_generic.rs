@@ -141,8 +141,8 @@ use super::tail_call::{
 use super::value::EntrySource;
 use super::value::FieldMap;
 use super::value::{
-    jq_literal_int_to_f64, owned_value_eq, subarray_indices, CollectionKey, KeyNote, KeyNotes,
-    NodeSource, NumberRepr, ObjectMapOf, OwnedValue, SharableString, SrcRef, Teardown,
+    jq_literal_int_to_f64, owned_value_eq, subarray_indices, CollectionKey, JsonMergeView, KeyNote,
+    KeyNotes, NodeSource, NumberRepr, ObjectMapOf, OwnedValue, SharableString, SrcRef, Teardown,
 };
 use super::walk::any_subexpr;
 use super::write_snapshot;
@@ -831,6 +831,7 @@ fn to_owned_checked_at_depth<S: EvalSemantics, V: DocumentValue>(
         if S::TAG == EvalTag::Yq && fields.has_resolvable_merge_key() {
             map.set_copied_merge();
         }
+        map.note_json_merge::<S, _>(&fields);
         let mut guard = DisplayKeyGuard::default();
         let mut f = fields;
         let mut is_first = true;
@@ -1083,6 +1084,7 @@ fn to_owned_at_depth<S: EvalSemantics, V: DocumentValue>(
         if S::TAG == EvalTag::Yq && fields.has_resolvable_merge_key() {
             map.set_copied_merge();
         }
+        map.note_json_merge::<S, _>(&fields);
         let mut guard = DisplayKeyGuard::default();
         let mut f = fields;
         let mut is_first = true;
@@ -1989,6 +1991,7 @@ pub struct ObjectBuilder<V: Teardown> {
     plain: FieldMap<V>,
     shadowed: Option<ObjectMapOf<V>>,
     copied_merge: bool,
+    json_merge: Option<Box<JsonMergeView>>,
     /// The one note of all the keys so far that need one (ADR-0034, #6547), while that is all
     /// there is to say.
     alike: Option<AlikeKeys>,
@@ -2039,6 +2042,7 @@ impl<V: Clone + Teardown> ObjectBuilder<V> {
             plain: FieldMap::with_capacity(capacity),
             shadowed: None,
             copied_merge: false,
+            json_merge: None,
             alike: None,
             notes: None,
         }
@@ -2135,6 +2139,14 @@ impl<V: Clone + Teardown> ObjectBuilder<V> {
         self.copied_merge = true;
     }
 
+    /// Record default-mode JSON merge overrides from `fields` (#5521).
+    #[inline]
+    pub(crate) fn note_json_merge<S: EvalSemantics, F: DocumentFields>(&mut self, fields: &F) {
+        if S::TAG == EvalTag::Yq {
+            self.json_merge = fields.json_merge_view().map(Box::new);
+        }
+    }
+
     /// The collapsed view so far, for the key-collision checks.
     #[inline]
     pub fn map(&self) -> &FieldMap<V> {
@@ -2186,6 +2198,9 @@ impl<V: Clone + Teardown> ObjectBuilder<V> {
         };
         if self.copied_merge {
             out.set_copied_merge(true);
+        }
+        if let Some(view) = self.json_merge {
+            out.set_json_merge(*view);
         }
         if let Some(alike) = self.alike {
             out.set_key_notes(alike.notes());
@@ -2935,6 +2950,9 @@ fn to_owned_cursor_at_depth_holed<
         let mut map = ObjectBuilder::with_capacity(capacity);
         if B::KEEPS_MEMBERS && S::TAG == EvalTag::Yq && fields.has_resolvable_merge_key() {
             map.set_copied_merge();
+        }
+        if B::KEEPS_MEMBERS {
+            map.note_json_merge::<S, _>(&fields);
         }
         let mut guard = DisplayKeyGuard::default();
         // #3478: the collision bookkeeping of a walk that keeps no members
@@ -7276,6 +7294,7 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
         if S::TAG == EvalTag::Yq && fields.has_resolvable_merge_key() {
             map.set_copied_merge();
         }
+        map.note_json_merge::<S, _>(&fields);
         let mut comment_map = IndexMap::new();
         let mut key_comment_map: IndexMap<String, KeyMeta> = IndexMap::new();
         // #6335: per repeated key, one leaf per earlier entry. `IndexMap::new` does not allocate.
@@ -9926,6 +9945,7 @@ fn owned_from_standard_json_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
             if S::TAG == EvalTag::Yq && fields.has_resolvable_merge_key() {
                 map.set_copied_merge();
             }
+            map.note_json_merge::<S, _>(fields);
             let mut remaining = *fields;
             while let Some((field, rest)) = remaining.uncons() {
                 // A key that isn't `StandardJson::String` at all (e.g.
@@ -71960,6 +71980,11 @@ fn map_values_of_fields<S: EvalSemantics, V: DocumentValue>(
     if copied_merge && f.is_pure_identity() && obj.contains_key("<<") {
         obj.set_copied_merge(true);
     }
+    if S::TAG == EvalTag::Yq {
+        if let Some(v) = fields.json_merge_view() {
+            obj.set_json_merge(v);
+        }
+    }
     GenericResult::Owned(OwnedValue::Object(obj))
 }
 
@@ -72011,6 +72036,7 @@ fn yq_map_values_of_document<S: EvalSemantics, V: DocumentValue>(
             return None;
         };
         let mut result_map = ObjectBuilder::with_capacity(walk.len());
+        result_map.note_json_merge::<S, _>(&fields);
         let mut guard = DisplayKeyGuard::default();
         for field in walk {
             let (key, is_fallback) = key_display_string_kind(&field.key)?;

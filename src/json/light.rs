@@ -136,6 +136,8 @@ pub struct JsonIndex<W = Vec<u64>> {
     /// carried `copied_merge == true` (#8766). Empty (zero allocation) for every non-bridge index
     /// and every bridge index with no copied merge, and left out of `Debug`.
     copied_merges: Box<[usize]>,
+    /// Sorted `(offset, JsonMergeView)` pairs across the reindex bridge (#5521).
+    json_merges: Box<[(usize, crate::jq::JsonMergeView)]>,
     /// What the reindex bridge's keys are beyond their text (ADR-0034, #6547), by the byte offset
     /// of the key string's opening quote. `None` for every non-bridge index and every bridge index
     /// without a noted key, and left out of `Debug`.
@@ -577,6 +579,7 @@ impl JsonIndex<Vec<u64>> {
                 words_per_one_fp: 0,
                 jq_depth_fault: OnceCell::new(),
                 copied_merges: Box::default(),
+                json_merges: Box::default(),
                 key_notes: None,
             };
         }
@@ -595,6 +598,7 @@ impl JsonIndex<Vec<u64>> {
             words_per_one_fp,
             jq_depth_fault: OnceCell::new(),
             copied_merges: Box::default(),
+            json_merges: Box::default(),
             key_notes: None,
         }
     }
@@ -682,6 +686,7 @@ impl JsonIndex<Vec<u64>> {
             words_per_one_fp,
             jq_depth_fault: OnceCell::new(),
             copied_merges: Box::default(),
+            json_merges: Box::default(),
             key_notes: None,
         }
     }
@@ -691,6 +696,12 @@ impl JsonIndex<Vec<u64>> {
     pub(crate) fn set_copied_merges(&mut self, offsets: Vec<usize>) {
         if !offsets.is_empty() {
             self.copied_merges = offsets.into_boxed_slice();
+        }
+    }
+
+    pub(crate) fn set_json_merges(&mut self, merges: Vec<(usize, crate::jq::JsonMergeView)>) {
+        if !merges.is_empty() {
+            self.json_merges = merges.into_boxed_slice();
         }
     }
 
@@ -761,6 +772,7 @@ impl<W: AsRef<[u64]>> JsonIndex<W> {
             words_per_one_fp,
             jq_depth_fault: OnceCell::new(),
             copied_merges: Box::default(),
+            json_merges: Box::default(),
             key_notes: None,
         }
     }
@@ -2380,6 +2392,17 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
         self.whole_container_cursor()
             .and_then(|c| c.text_position())
             .is_some_and(|offset| index.has_copied_merge_at(offset))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn json_merge_view_slow(&self, index: &JsonIndex<W>) -> Option<crate::jq::JsonMergeView> {
+        let off = self.whole_container_cursor()?.text_position()?;
+        let i = index
+            .json_merges
+            .binary_search_by_key(&off, |(o, _)| *o)
+            .ok()?;
+        Some(index.json_merges[i].1.clone())
     }
 
     /// Look up `name` in a reindex-bridged object carrying a copied YAML `<<` merge entry (#9015).
@@ -7200,6 +7223,14 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentFields for JsonFields<'a, W> {
     #[inline]
     fn has_resolvable_merge_key(&self) -> bool {
         self.has_copied_merge()
+    }
+
+    #[inline]
+    fn json_merge_view(&self) -> Option<crate::jq::JsonMergeView> {
+        let slot = self.slot.as_ref()?;
+        (!slot.index.json_merges.is_empty())
+            .then(|| self.json_merge_view_slow(slot.index))
+            .flatten()
     }
 
     fn uncons(&self) -> Option<(DocumentField<Self::Value, Self::Cursor>, Self)> {

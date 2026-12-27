@@ -502,10 +502,10 @@ pub(super) fn write_result<W: Write>(
     let exploded_json;
     let json_value = if !config.json_sourced_floats
         && !succinctly::yaml::merge_anchor_to_spec()
-        && has_non_merge_double_lt(value, comments)
+        && (has_non_merge_double_lt(value, comments) || value.has_json_merge_view())
     {
         let mut declared_anchors = DeclaredAnchorMeta::new();
-        collect_declared_anchors(comments, &mut declared_anchors);
+        collect_declared_anchors(Some(value), comments, &mut declared_anchors);
         if config.results_are_copies {
             // #9696: a copy's `<<` still names the document's node, which printing it leaves as
             // written, so that node's own `<<` stays an entry of the mapping that merges it.
@@ -514,6 +514,7 @@ pub(super) fn write_result<W: Write>(
             }
         }
         let mut cloned = value.clone();
+        cloned.apply_json_merge_views();
         if let Err(e) = explode_default_merges_for_json(&mut cloned, comments, &declared_anchors) {
             anyhow::bail!("{e}");
         }

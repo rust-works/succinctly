@@ -197,18 +197,35 @@ struct ObjectExtra<V> {
 /// Optional per-object yq metadata stored behind [`ObjectExtra::meta`].
 ///
 /// Invariant: an `ObjectMeta` is only present when `src.is_some() || copied_merge ||
-/// notes.is_some()`.
+/// notes.is_some() || json_merge.is_some()`.
 #[derive(Clone, Default)]
 struct ObjectMeta {
     src: Option<Rc<NodeSource>>,
     /// What the keys are beyond their text (ADR-0034, #6547). Never an empty
     /// [`KeyNotes`].
     notes: Option<Rc<KeyNotes>>,
+    /// Per-mapping default-mode JSON merge overrides (#5521). Never empty when `Some`.
+    json_merge: Option<Rc<JsonMergeView>>,
     /// Whether this mapping's `"<<"` entry came from a merged source's own
     /// aliased YAML merge key (`<<: *anchor` / `<<: [*a, *b]`) and must be
     /// spliced into its members when printed as YAML without a surviving alias
     /// mark (#8766).
     copied_merge: bool,
+}
+
+/// Default-mode JSON overrides for inline / non-contributing `<<` merges (#5521):
+/// `(key, None)` omits `key`; `(key, Some(json))` renders `json`. Holds no `Rc` (`Send`).
+#[doc(hidden)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JsonMergeView(pub Vec<(Box<str>, Option<Box<str>>)>);
+
+impl JsonMergeView {
+    #[inline]
+    pub fn get(&self, key: &str) -> Option<Option<&str>> {
+        self.0
+            .iter()
+            .find_map(|(k, v)| (k.as_ref() == key).then_some(v.as_deref()))
+    }
 }
 
 /// What a mapping key is when it is more than its text (ADR-0034, #6547).
@@ -557,7 +574,7 @@ fn clear_source_extra_cold<V>(extra: &mut Option<ExtraInnerOf<V>>) {
     if meta.src.is_none() {
         return;
     }
-    if !meta.copied_merge && meta.notes.is_none() {
+    if !meta.copied_merge && meta.notes.is_none() && meta.json_merge.is_none() {
         if rc.shadows.is_none() {
             *extra = None;
             return;
@@ -584,7 +601,7 @@ fn clear_copied_merge_extra_cold<V>(extra: &mut Option<ExtraInnerOf<V>>) {
     if !meta.copied_merge {
         return;
     }
-    if meta.src.is_none() && meta.notes.is_none() {
+    if meta.src.is_none() && meta.notes.is_none() && meta.json_merge.is_none() {
         if rc.shadows.is_none() {
             *extra = None;
             return;
@@ -616,12 +633,32 @@ fn edit_key_notes_cold<V>(extra: &mut Option<ExtraInnerOf<V>>, edit: impl FnOnce
         return;
     }
     meta.notes = None;
-    if meta.src.is_some() || meta.copied_merge {
+    if meta.src.is_some() || meta.copied_merge || meta.json_merge.is_some() {
         return;
     }
     side.meta = None;
     if side.shadows.is_none() {
         *extra = None;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn set_json_merge_cold<V>(extra: &mut Option<ExtraInnerOf<V>>, view: Option<JsonMergeView>) {
+    let side = Rc::make_mut(extra.get_or_insert_with(|| {
+        Rc::new(ObjectExtra {
+            shadows: None,
+            meta: None,
+        })
+    }));
+    let meta = Rc::make_mut(side.meta.get_or_insert_with(Rc::default));
+    meta.json_merge = view.map(Rc::new);
+    if meta.json_merge.is_none() && meta.src.is_none() && !meta.copied_merge && meta.notes.is_none()
+    {
+        side.meta = None;
+        if side.shadows.is_none() {
+            *extra = None;
+        }
     }
 }
 
@@ -679,6 +716,16 @@ fn forget_key_note_cold<V>(extra: &mut Option<ExtraInnerOf<V>>, key: &str) {
         edit_key_notes_cold(extra, |notes| {
             notes.by_key.swap_remove(key);
         });
+    }
+    if let Some(jm) = extra
+        .as_deref()
+        .and_then(|e| e.meta.as_deref())
+        .and_then(|m| m.json_merge.as_deref())
+        .filter(|jm| jm.get(key).is_some())
+    {
+        let mut next = jm.clone();
+        next.0.retain(|(k, _)| k.as_ref() != key);
+        set_json_merge_cold(extra, (!next.0.is_empty()).then_some(next));
     }
 }
 
@@ -862,6 +909,26 @@ impl<V: Teardown> ObjectMapOf<V> {
     pub fn clear_copied_merge(&mut self) {
         if self.extra.is_some() {
             clear_copied_merge_extra_cold(&mut self.extra);
+        }
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn json_merge_view(&self) -> Option<&JsonMergeView> {
+        self.extra
+            .as_deref()?
+            .meta
+            .as_deref()?
+            .json_merge
+            .as_deref()
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_json_merge(&mut self, mut view: JsonMergeView) {
+        view.0.retain(|(k, _)| self.map.contains_key(k.as_ref()));
+        if !view.0.is_empty() || self.json_merge_view().is_some() {
+            set_json_merge_cold(&mut self.extra, (!view.0.is_empty()).then_some(view));
         }
     }
 
@@ -1991,6 +2058,9 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
                 notes.by_key.retain(|key, _| !is_gone(key));
             });
         }
+        if let Some(view) = self.json_merge_view().cloned() {
+            self.set_json_merge(view);
+        }
     }
 
     /// Removes every entry.
@@ -2564,7 +2634,10 @@ impl<V: Teardown> ObjectMapOf<V> {
         );
         if let Some(meta) = extra.meta.as_deref() {
             assert!(
-                meta.src.is_some() || meta.copied_merge || meta.notes.is_some(),
+                meta.src.is_some()
+                    || meta.copied_merge
+                    || meta.notes.is_some()
+                    || meta.json_merge.is_some(),
                 "I2: an empty ObjectMeta is kept"
             );
             if let Some(notes) = meta.notes.as_deref() {

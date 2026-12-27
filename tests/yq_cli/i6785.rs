@@ -94,12 +94,11 @@ fn test_a_write_through_a_merged_member_reaches_its_source_6785() -> Result<()> 
 
 #[test]
 fn test_the_writes_that_still_change_only_the_mappings_copy_6785() -> Result<()> {
-    // Not yq's answer, recorded in docs/compliance/yq/limitations.md: a member of an inline
-    // `<<: {q: 1}` has no node of its own to write (yq renders the mapping without it, `{"k":0}`).
+    // Since #5521, JSON rendering omits inline `<<: {q: 1}` keys after a write, matching yq.
     let (document, filter, want) = (
         "inl: {<<: {q: 1}, k: 0}\n",
         ".inl.q = 5",
-        "{\"inl\":{\"q\":5,\"k\":0}}\n",
+        "{\"inl\":{\"k\":0}}\n",
     );
     let (stdout, code) = run_yq_stdin(filter, document, JSON)?;
     assert_eq!(
