@@ -429,6 +429,10 @@ pub use resolve::{
     UnresolvedCall, UnresolvedLabel,
 };
 pub use stream::{StreamError, StreamStats, StreamableValue};
+/// ADR-0036's timestamp mark (#9315): internal and unstable, `pub` only for the
+/// `succinctly` binary crate, so hidden from the docs.
+#[doc(hidden)]
+pub use value::TimeMark;
 pub use value::{
     assert_value_tree_depth, field_map, format_i64_bytes, format_jq_bare_float_bytes,
     format_number_jq_compat, format_u64_bytes, jq_bare_float_display, jq_float_is_scientific,

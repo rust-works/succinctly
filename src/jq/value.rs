@@ -4257,18 +4257,37 @@ macro_rules! note_scalar_copy {
 /// and `size_of::<OwnedValue>() == 32`.
 const INLINE_STRING_CAP: usize = core::mem::size_of::<usize>() * 3 - 1;
 
-/// Discriminant byte for promoted single-allocation refcounted storage (`Rc<str>`), used when
-/// promoting inline strings (`<= INLINE_STRING_CAP` bytes).
-const TAG_SHARED: u8 = 0x80;
+/// Base discriminant byte for inline SSO storage (unmarked / [`TimeMark::Unknown`]);
+/// the inline length is `tag & INLINE_LEN_MASK`.
+///
+/// Inline discriminants occupy `0x80..=0xD7` (`-128..=-41` as `i8`), heap `String` capacities
+/// have MSB `0x00..=0x7F` (`0..=127` as `i8`), and promoted strings sit at the top of the signed
+/// byte range (`TAG_SHARED_BUF = 0xFE = -2`, `TAG_SHARED = 0xFF = -1`). That puts every inline
+/// tag strictly below `-2` and `TAG_SHARED_BUF` strictly below `-1` in signed `i8`, so `as_str`,
+/// `Clone`, and `Drop` use compact 8-bit/signed-`imm8` comparisons (`< -2`, `< -1`) and never
+/// trigger LLVM's 6-7 byte `imm32` compare widening when decoding `(tag & 0x1F) as usize`
+/// (ADR-0036, #9315).
+const TAG_INLINE_BASE: u8 = 0x80;
+
+/// Inline discriminant bases for strings marked as yq's `!!timestamp` (`0xA0`) and `!!str`
+/// (`0xC0`) (ADR-0036, #9315). All three inline bases differ only above [`INLINE_LEN_MASK`], so
+/// decoding the length is identical across all marks.
+const TAG_INLINE_DATE: u8 = 0xA0;
+const TAG_INLINE_TEXT: u8 = 0xC0;
+
+/// Low-bit mask extracting the byte length from any inline discriminant byte.
+const INLINE_LEN_MASK: u8 = 0x1F;
 
 /// Discriminant byte for promoted growable refcounted storage (`Rc<String>`), used when
 /// promoting heap-backed strings so `promote()` moves the `String` in O(1) without copying its
 /// bytes and `into_string()` / `with_mut_string()` reclaims the buffer and spare capacity in O(1)
-/// via `Rc::try_unwrap` whenever uniquely owned.
-const TAG_SHARED_BUF: u8 = 0x81;
+/// via `Rc::try_unwrap` whenever uniquely owned. Signed `i8` value `-2`.
+const TAG_SHARED_BUF: u8 = 0xFE;
 
-/// Base discriminant byte for inline SSO storage; the inline length is `tag - TAG_INLINE_BASE`.
-const TAG_INLINE_BASE: u8 = 0xC0;
+/// Discriminant byte for promoted single-allocation refcounted storage (`Rc<str>`), used when
+/// promoting inline strings (`<= INLINE_STRING_CAP` bytes) or marking long strings.
+/// Signed `i8` value `-1`.
+const TAG_SHARED: u8 = 0xFF;
 
 /// Word value placing [`TAG_SHARED`] in the discriminant byte (the MSB of the `cap` word).
 const TAG_SHARED_WORD: usize = (TAG_SHARED as usize) << (usize::BITS - 8);
@@ -4283,7 +4302,7 @@ struct HeapStringParts {
     ptr: *mut u8,
     len: usize,
     /// Allocation capacity (`0 < cap <= isize::MAX`), so its MSB (the last byte on little-endian)
-    /// is strictly `< TAG_SHARED` (`0x80`).
+    /// is strictly `< 0x80` (`(tag as i8) >= 0`).
     cap: usize,
 }
 
@@ -4292,7 +4311,7 @@ struct HeapStringParts {
 #[derive(Clone, Copy)]
 struct HeapStringParts {
     /// Allocation capacity (`0 < cap <= isize::MAX`), so its MSB (byte 0 on big-endian) is
-    /// strictly `< TAG_SHARED` (`0x80`).
+    /// strictly `< 0x80` (`(tag as i8) >= 0`).
     cap: usize,
     ptr: *mut u8,
     len: usize,
@@ -4377,7 +4396,12 @@ const _: () = {
     assert!(core::mem::size_of::<HeapStringParts>() == core::mem::size_of::<InlineStringParts>());
     assert!(core::mem::size_of::<SharedStringParts>() == core::mem::size_of::<InlineStringParts>());
     assert!(core::mem::size_of::<SharedBufParts>() == core::mem::size_of::<InlineStringParts>());
-    assert!((TAG_INLINE_BASE as usize) + INLINE_STRING_CAP <= u8::MAX as usize);
+    assert!(INLINE_STRING_CAP <= INLINE_LEN_MASK as usize);
+    assert!((TAG_INLINE_TEXT as usize) + INLINE_STRING_CAP < TAG_SHARED_BUF as usize);
+    assert!((TAG_INLINE_BASE as i8) < (TAG_SHARED_BUF as i8));
+    assert!(((TAG_INLINE_TEXT + INLINE_STRING_CAP as u8) as i8) < (TAG_SHARED_BUF as i8));
+    assert!((TAG_SHARED_BUF as i8) < (TAG_SHARED as i8));
+    assert!((TAG_SHARED as i8) < 0);
 };
 
 /// The backing store for [`OwnedValue::String`]: inline SSO, growable heap `String`, or
@@ -4398,6 +4422,23 @@ const _: () = {
 /// `MIRIFLAGS="-Zmiri-tree-borrows" cargo +nightly miri test --lib sharable_string`.
 pub struct SharableString {
     repr: SharableStringRepr,
+}
+
+/// Whether yq tags a date-shaped owned string as `!!timestamp` or `!!str` (ADR-0036, #9315).
+///
+/// Not part of the string's value: equality, hashing, and ordering ignore it, and mutating the
+/// string drops it back to [`TimeMark::Unknown`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum TimeMark {
+    /// Nothing is known: callers fall back to text inspection (`yq_datetime::is_timestamp`).
+    #[default]
+    Unknown = 0,
+    /// yq's `!!timestamp`.
+    Date = 1,
+    /// yq's `!!str`.
+    Text = 2,
 }
 
 impl SharableString {
@@ -4440,8 +4481,81 @@ impl SharableString {
     #[allow(unsafe_code)] // `inline.tag` overlaps the always-initialized discriminant byte in every union arm
     fn tag(&self) -> u8 {
         // SAFETY: Every union variant initializes the discriminant byte (`cap`'s MSB < 0x80,
-        // `tag_word`'s MSB == 0x80 or 0x81, or `inline.tag` >= 0xC0).
+        // `inline.tag` in `0x80..=0xD7`, or `tag_word`'s MSB == 0xFE or 0xFF).
         unsafe { self.repr.inline.tag }
+    }
+
+    #[inline(always)]
+    const fn is_inline_tag(tag: u8) -> bool {
+        (tag as i8) < (TAG_SHARED_BUF as i8)
+    }
+
+    #[inline(always)]
+    const fn is_heap_tag(tag: u8) -> bool {
+        (tag as i8) >= 0
+    }
+
+    #[inline(always)]
+    const fn is_shared_tag(tag: u8) -> bool {
+        tag >= TAG_SHARED_BUF
+    }
+
+    /// The yq timestamp mark carried by this string (ADR-0036, #9315).
+    #[doc(hidden)]
+    #[inline]
+    #[allow(unsafe_code)] // reads `repr.shared.tag_word` after checking `tag == TAG_SHARED`
+    pub fn time_mark(&self) -> TimeMark {
+        match self.tag() {
+            TAG_INLINE_TEXT..=0xDF => TimeMark::Text,
+            TAG_INLINE_DATE..=0xBF => TimeMark::Date,
+            TAG_SHARED => {
+                // SAFETY: `tag == TAG_SHARED` guarantees `repr.shared` is the active form.
+                match unsafe { self.repr.shared.tag_word } & 0xFF {
+                    1 => TimeMark::Date,
+                    2 => TimeMark::Text,
+                    _ => TimeMark::Unknown,
+                }
+            }
+            _ => TimeMark::Unknown,
+        }
+    }
+
+    /// Return this string carrying `mark` (ADR-0036, #9315).
+    ///
+    /// Short unshared strings (`<= INLINE_STRING_CAP`) keep the mark inline with zero heap
+    /// allocation; longer or already-shared strings store it in the low byte of `Rc<str>`'s
+    /// `tag_word`. [`TimeMark::Unknown`] leaves the string unchanged.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_time_mark(self, mark: TimeMark) -> Self {
+        let base = match mark {
+            TimeMark::Unknown => return self,
+            TimeMark::Date => TAG_INLINE_DATE,
+            TimeMark::Text => TAG_INLINE_TEXT,
+        };
+        let len = self.len();
+        if len <= INLINE_STRING_CAP && !self.is_shared() {
+            let mut marked = if Self::is_inline_tag(self.tag()) {
+                self
+            } else {
+                Self::from_inline_str(&self)
+            };
+            marked.repr.inline.tag = base | len as u8;
+            return marked;
+        }
+        if self.time_mark() == mark {
+            return self;
+        }
+        let raw = alloc::rc::Rc::into_raw(alloc::rc::Rc::<str>::from(self.as_str()));
+        Self {
+            repr: SharableStringRepr {
+                shared: SharedStringParts {
+                    ptr: raw.cast::<u8>(),
+                    len,
+                    tag_word: TAG_SHARED_WORD | mark as usize,
+                },
+            },
+        }
     }
 
     #[inline]
@@ -4500,9 +4614,9 @@ impl SharableString {
         // Read `len` and `cap` before `as_mut_ptr` so the mutable pointer remains valid under
         // Stacked Borrows when reclaimed by `String::from_raw_parts`.
         let ptr = md.as_mut_ptr();
-        debug_assert!((cap >> (usize::BITS - 8)) < TAG_SHARED as usize);
+        debug_assert!((cap >> (usize::BITS - 8)) < TAG_INLINE_BASE as usize);
         // SAFETY: `cap > 0` guarantees `ptr` is non-null, and `cap <= isize::MAX` guarantees its
-        // MSB is `< TAG_SHARED`.
+        // MSB is `< 0x80` (`is_heap_tag`).
         Self {
             repr: SharableStringRepr {
                 heap: HeapStringParts { ptr, len, cap },
@@ -4519,7 +4633,7 @@ impl SharableString {
     #[allow(unsafe_code)] // clones a heap-backed (`Heap`, `Shared`, or `SharedBuf`) `SharableString`
     fn clone_heap(&self) -> Self {
         let tag = self.tag();
-        if tag < TAG_SHARED {
+        if Self::is_heap_tag(tag) {
             Self::from(self.as_str())
         } else if tag == TAG_SHARED {
             // SAFETY: `tag == TAG_SHARED` guarantees `self.repr.shared` came from
@@ -4542,8 +4656,8 @@ impl SharableString {
     #[allow(unsafe_code)] // releases the heap allocation owned by `Heap`, `Shared`, or `SharedBuf`
     fn drop_heap(&mut self) {
         let tag = self.tag();
-        if tag < TAG_SHARED {
-            // SAFETY: `tag < TAG_SHARED` guarantees `self.repr.heap` holds live `String` raw
+        if Self::is_heap_tag(tag) {
+            // SAFETY: `is_heap_tag(tag)` guarantees `self.repr.heap` holds live `String` raw
             // parts uniquely owned by `self`.
             unsafe {
                 let h = self.repr.heap;
@@ -4571,19 +4685,20 @@ impl SharableString {
     #[allow(unsafe_code)] // steals `HeapStringParts` into `Rc<String>` in O(1) without copying bytes
     pub fn promote(&mut self) {
         let tag = self.tag();
-        if tag == TAG_SHARED || tag == TAG_SHARED_BUF {
+        if Self::is_shared_tag(tag) {
             return;
         }
-        if tag >= TAG_INLINE_BASE {
+        if Self::is_inline_tag(tag) {
             let rc: alloc::rc::Rc<str> = alloc::rc::Rc::from(self.as_str());
             let len = rc.len();
+            let mark = self.time_mark();
             let raw = alloc::rc::Rc::into_raw(rc);
             *self = Self {
                 repr: SharableStringRepr {
                     shared: SharedStringParts {
                         ptr: raw.cast::<u8>(),
                         len,
-                        tag_word: TAG_SHARED_WORD,
+                        tag_word: TAG_SHARED_WORD | mark as usize,
                     },
                 },
             };
@@ -4591,7 +4706,7 @@ impl SharableString {
             // Move the existing `String` buffer into `Rc<String>` in O(1) (no byte copy,
             // preserving spare capacity for later `into_string` / `push_str` when uniquely owned).
             let prev = core::mem::ManuallyDrop::new(core::mem::take(self));
-            // SAFETY: `tag < TAG_SHARED` guarantees `prev.repr.heap` holds live `String` raw
+            // SAFETY: `is_heap_tag(tag)` guarantees `prev.repr.heap` holds live `String` raw
             // parts uniquely owned by `prev`, and `ManuallyDrop` suppresses `Drop` on `prev`.
             let s = unsafe {
                 let h = prev.repr.heap;
@@ -4644,7 +4759,7 @@ impl SharableString {
     /// Whether this handle is on promoted, refcounted storage.
     #[inline]
     pub fn is_shared(&self) -> bool {
-        matches!(self.tag(), TAG_SHARED | TAG_SHARED_BUF)
+        Self::is_shared_tag(self.tag())
     }
 
     /// Whether another handle currently shares this storage, i.e. whether
@@ -4689,10 +4804,10 @@ impl SharableString {
     pub fn into_string(self) -> String {
         let this = core::mem::ManuallyDrop::new(self);
         let tag = this.tag();
-        if tag >= TAG_INLINE_BASE {
+        if Self::is_inline_tag(tag) {
             String::from(this.as_str())
-        } else if tag < TAG_SHARED {
-            // SAFETY: `tag < TAG_SHARED` guarantees `this.repr.heap` holds valid `String` parts
+        } else if Self::is_heap_tag(tag) {
+            // SAFETY: `is_heap_tag(tag)` guarantees `this.repr.heap` holds valid `String` parts
             // and `ManuallyDrop` suppresses `Drop` on `self`.
             unsafe {
                 let h = this.repr.heap;
@@ -4724,23 +4839,23 @@ impl SharableString {
     #[inline]
     #[allow(unsafe_code)] // reads the active union arm selected by `self.tag()`
     pub fn as_str(&self) -> &str {
-        let tag = self.tag();
-        // SAFETY: `tag` uniquely identifies inline (`>= TAG_INLINE_BASE`), `SharedBuf`
-        // (`== TAG_SHARED_BUF`), or `Heap`/`Shared` (`< TAG_SHARED` or `== TAG_SHARED`, both of
-        // which store `(ptr, len)` at the exact same offsets); all constructors preserve valid
-        // UTF-8.
+        let tag = self.tag() as i8;
+        // SAFETY: Signed `tag` uniquely identifies inline (`< TAG_SHARED_BUF as i8`, i.e.
+        // `-128..=-41`), `SharedBuf` (`== TAG_SHARED_BUF as i8`, i.e. `-2`, the only remaining
+        // value `< TAG_SHARED as i8`), or `Heap`/`Shared` (`>= 0` or `-1`, both of which store
+        // `(ptr, len)` at the exact same offsets); all constructors preserve valid UTF-8.
         unsafe {
-            if tag >= TAG_INLINE_BASE {
-                let len = (tag - TAG_INLINE_BASE) as usize;
+            if tag < TAG_SHARED_BUF as i8 {
+                let len = (tag & INLINE_LEN_MASK as i8) as usize;
                 core::str::from_utf8_unchecked(core::slice::from_raw_parts(
                     self.repr.inline.buf.as_ptr(),
                     len,
                 ))
-            } else if tag != TAG_SHARED_BUF {
+            } else if tag < TAG_SHARED as i8 {
+                (*self.repr.shared_buf.ptr).as_str()
+            } else {
                 let s = self.repr.shared;
                 core::str::from_utf8_unchecked(core::slice::from_raw_parts(s.ptr, s.len))
-            } else {
-                (*self.repr.shared_buf.ptr).as_str()
             }
         }
     }
@@ -4786,7 +4901,7 @@ impl SharableString {
                 return f(unique);
             }
             drop(guard);
-        } else if tag < TAG_SHARED {
+        } else if Self::is_heap_tag(tag) {
             struct PutBackHeap<'a> {
                 slot: &'a mut SharableString,
                 buf: ManuallyDrop<String>,
@@ -4803,7 +4918,7 @@ impl SharableString {
                     }
                 }
             }
-            // SAFETY: `tag < TAG_SHARED` guarantees `self.repr.heap` holds live `String` raw
+            // SAFETY: `is_heap_tag(tag)` guarantees `self.repr.heap` holds live `String` raw
             // parts uniquely owned by `self`. `PutBackHeap` writes the updated `String` back on
             // both normal return and unwind.
             let s = unsafe {
@@ -4836,11 +4951,11 @@ impl SharableString {
     #[allow(unsafe_code)] // writes UTF-8 bytes into `repr.inline.buf` when active and in bounds
     pub fn push(&mut self, ch: char) {
         let tag = self.tag();
-        if tag >= TAG_INLINE_BASE {
-            let len = (tag - TAG_INLINE_BASE) as usize;
+        if Self::is_inline_tag(tag) {
+            let len = (tag & INLINE_LEN_MASK) as usize;
             let add = ch.len_utf8();
             if len + add <= INLINE_STRING_CAP {
-                // SAFETY: `tag >= TAG_INLINE_BASE` guarantees `repr.inline` is active and
+                // SAFETY: `is_inline_tag(tag)` guarantees `repr.inline` is active and
                 // `len + add <= INLINE_STRING_CAP` keeps the write in bounds.
                 unsafe {
                     ch.encode_utf8(&mut self.repr.inline.buf[len..len + add]);
@@ -4859,15 +4974,15 @@ impl SharableString {
     #[allow(unsafe_code)] // writes UTF-8 bytes into `repr.inline.buf` when active and in bounds
     pub fn push_str(&mut self, other: &str) {
         let tag = self.tag();
-        if tag == TAG_SHARED_BUF || tag < TAG_SHARED {
+        if tag == TAG_SHARED_BUF || Self::is_heap_tag(tag) {
             self.with_mut_string(|s| s.push_str(other));
             return;
         }
-        if tag >= TAG_INLINE_BASE {
-            let len = (tag - TAG_INLINE_BASE) as usize;
+        if Self::is_inline_tag(tag) {
+            let len = (tag & INLINE_LEN_MASK) as usize;
             let add = other.len();
             if len + add <= INLINE_STRING_CAP {
-                // SAFETY: `tag >= TAG_INLINE_BASE` guarantees `repr.inline` is active and
+                // SAFETY: `is_inline_tag(tag)` guarantees `repr.inline` is active and
                 // `len + add <= INLINE_STRING_CAP` keeps the copy in bounds.
                 unsafe {
                     self.repr.inline.buf[len..len + add].copy_from_slice(other.as_bytes());
@@ -4883,7 +4998,7 @@ impl SharableString {
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn clear(&mut self) {
-        if self.tag() >= TAG_INLINE_BASE {
+        if Self::is_inline_tag(self.tag()) {
             *self = Self::new();
         } else {
             self.with_mut_string(String::clear);
@@ -4895,8 +5010,8 @@ impl SharableString {
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn reserve(&mut self, additional: usize) {
         let tag = self.tag();
-        if tag >= TAG_INLINE_BASE {
-            let len = (tag - TAG_INLINE_BASE) as usize;
+        if Self::is_inline_tag(tag) {
+            let len = (tag & INLINE_LEN_MASK) as usize;
             if len.saturating_add(additional) <= INLINE_STRING_CAP {
                 return;
             }
@@ -4909,11 +5024,13 @@ impl SharableString {
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn truncate(&mut self, new_len: usize) {
         let tag = self.tag();
-        if tag >= TAG_INLINE_BASE {
-            let len = (tag - TAG_INLINE_BASE) as usize;
+        if Self::is_inline_tag(tag) {
+            let len = (tag & INLINE_LEN_MASK) as usize;
             if new_len < len {
                 assert!(self.as_str().is_char_boundary(new_len));
                 self.repr.inline.tag = TAG_INLINE_BASE + new_len as u8;
+            } else {
+                self.repr.inline.tag = TAG_INLINE_BASE + len as u8;
             }
             return;
         }
@@ -4924,7 +5041,7 @@ impl SharableString {
 impl Clone for SharableString {
     #[inline]
     fn clone(&self) -> Self {
-        if self.tag() >= TAG_INLINE_BASE {
+        if Self::is_inline_tag(self.tag()) {
             Self { repr: self.repr }
         } else {
             self.clone_heap()
@@ -4935,7 +5052,7 @@ impl Clone for SharableString {
 impl Drop for SharableString {
     #[inline]
     fn drop(&mut self) {
-        if self.tag() < TAG_INLINE_BASE {
+        if !Self::is_inline_tag(self.tag()) {
             self.drop_heap();
         }
     }
