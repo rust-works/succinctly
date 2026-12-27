@@ -17440,6 +17440,8 @@ mod update_pos {
 
     const MAX_POS_NODES: usize = 65_536;
     const LOST_POS: (usize, usize) = (usize::MAX, 0);
+    pub(super) const POS_NODE_EXACT: u8 = 1 << 6;
+    pub(super) const POS_NODE_REPLACED: u8 = 1 << 7;
     #[cold]
     #[inline(never)]
     fn lost_pos_error() -> EvalError {
@@ -17461,6 +17463,44 @@ mod update_pos {
         } else {
             PosChildren::Lost
         }
+    }
+
+    // mode: 0 = arithmetic, 1 = replace, 2 = merge, 3 = reorder/rebuild keeping empty-flow style.
+    fn write_meta(n: &mut PosNode, io: (Option<&OwnedValue>, Option<&OwnedValue>), mode: u8) {
+        use OwnedValue as O;
+        let Some((_, m)) = &mut n.meta.1 else { return };
+        *m &= !POS_NODE_EXACT;
+        if mode == 2 {
+            *m &= !super::META_ANCHOR;
+        }
+        if mode != 0 {
+            *m |= POS_NODE_REPLACED;
+        }
+        let keep = match io {
+            (Some(O::String(_)), Some(O::String(_))) => true,
+            (Some(O::Array(a)), Some(O::Array(_))) => !a.is_empty() || mode == 3,
+            (Some(O::Object(l)), Some(O::Object(r))) => {
+                !l.is_empty() || (mode >= 2 && r.is_empty())
+            }
+            _ => false,
+        };
+        if !keep {
+            *m &= !super::META_STYLE;
+        }
+    }
+
+    fn clear_filled(cur: &mut PosNode, io: (&OwnedValue, &OwnedValue), path: &[OwnedValue]) {
+        let empty = |v: &OwnedValue| super::NodeShape::of_owned(v).is_empty_container();
+        let _ = path.iter().enumerate().try_fold(cur, |c, (i, step)| {
+            let p = &path[..i];
+            if owned_at(io.0, p).is_some_and(empty) && owned_at(io.1, p).is_some_and(|v| !empty(v))
+            {
+                if let Some((_, m)) = &mut c.meta.1 {
+                    *m &= !super::META_STYLE;
+                }
+            }
+            c.step_mut(step)
+        });
     }
     fn map_key(step: &OwnedValue) -> Option<Cow<'_, str>> {
         step.as_str()
@@ -17484,6 +17524,14 @@ mod update_pos {
         out
     }
 
+    fn eval_lhs<'a>(l: &Expr, inp: &'a OwnedValue, u: bool) -> Option<Cow<'a, OwnedValue>> {
+        match (strip_parens(l), u) {
+            (Expr::Identity, _) => Some(Cow::Borrowed(inp)),
+            (_, true) => eval_unique(l, inp).map(Cow::Owned),
+            _ => eval1(l, inp).map(Cow::Owned),
+        }
+    }
+
     fn eval_unique(expr: &Expr, input: &OwnedValue) -> Option<OwnedValue> {
         let mut out = None;
         let mut multi = false;
@@ -17505,6 +17553,7 @@ mod update_pos {
                 pos,
                 children,
                 settled: 0,
+                meta: (0, None, None),
             }
         }
         #[cold]
@@ -17647,12 +17696,19 @@ mod update_pos {
             paths.sort_by(|a, b| b.iter().map(sk).cmp(a.iter().map(sk)));
             paths.dedup();
             for path in &paths {
-                if let Some((last, par)) = path.split_last() {
-                    match (self.at_mut(par).map(|p| &mut p.children), map_key(last)) {
-                        (Some(PosChildren::Map(e)), Some(k)) => e.retain(|(n, _, _)| n != &*k),
-                        (Some(PosChildren::Seq(it)), _) => {
+                if let Some((last, p)) = path
+                    .split_last()
+                    .and_then(|(l, par)| Some((l, self.at_mut(par)?)))
+                {
+                    match (&mut p.children, map_key(last)) {
+                        (PosChildren::Map(e), Some(k)) => e.retain(|(n, _, _)| n != &*k),
+                        (PosChildren::Seq(it), _) => {
                             if let Some(idx) = last.as_i64().and_then(|i| seq_idx(it.len(), i)) {
                                 it.remove(idx);
+                            } else if it.is_empty() {
+                                if let Some((_, m)) = &mut p.meta.1 {
+                                    *m &= !super::META_STYLE;
+                                }
                             }
                         }
                         _ => {}
@@ -17710,7 +17766,11 @@ mod update_pos {
                     }));
             let c = PosNode::new(if lost { LOST_POS } else { (0, 0) }, fresh_children(!lost));
             match map.iter_mut().rev().find(|(n, _, _)| n == k) {
-                Some((_, _, oc)) => *oc = c,
+                Some((_, _, oc)) => {
+                    let kn = oc.meta.2;
+                    *oc = c;
+                    oc.meta.2 = kn;
+                }
                 None => map.push((k.to_string(), c.pos, c)),
             }
         }
@@ -17718,16 +17778,31 @@ mod update_pos {
 
     #[cold]
     #[inline(never)]
-    fn sync_merge(node: &mut PosNode, rhs: &OwnedValue, fresh: bool) {
+    fn sync_merge(
+        node: &mut PosNode,
+        lhs: Option<&OwnedValue>,
+        rhs: &OwnedValue,
+        fl: (bool, bool, bool),
+    ) {
+        let (fresh, append, in_map) = fl;
+        let is_c = |v: &OwnedValue| v.as_array().is_some() || v.as_object().is_some();
+        let mode = match (lhs, rhs) {
+            (Some(OwnedValue::Array(_)), OwnedValue::Array(_)) if append => 1,
+            (l, r) if !in_map && !l.is_some_and(is_c) && !is_c(r) => 0,
+            _ => 2,
+        };
+        write_meta(node, (lhs, Some(rhs)), mode);
         let (PosChildren::Map(entries), Some(ro)) = (&mut node.children, rhs.as_object()) else {
             if !matches!(node.children, PosChildren::Lost) {
                 node.children = fresh_children(fresh);
             }
             return;
         };
+        let lo = lhs.and_then(OwnedValue::as_object);
+        let sub = (fresh, append, true);
         for (k, _, child) in &mut *entries {
             if let Some(rv) = ro.get(k.as_str()) {
-                sync_merge(child, rv, fresh);
+                sync_merge(child, lo.and_then(|m| m.get(k.as_str())), rv, sub);
             }
         }
         if !fresh {
@@ -17785,10 +17860,17 @@ mod update_pos {
                 let ps = if a { tp(path, false) } else { ep(path, false) };
                 let fresh = is_fresh_expr(value);
                 for p in ps {
-                    if let Some(n) = fresh.then(|| node.at_mut(&p)).flatten() {
-                        n.pos = if n.pos == LOST_POS { (0, 0) } else { n.pos };
-                        n.children = PosChildren::None;
-                    } else if !fresh {
+                    clear_filled(node, io, &p);
+                    if let Some(n) = node.at_mut(&p) {
+                        if fresh {
+                            write_meta(n, (owned_at(inp, &p), owned_at(out, &p)), 1);
+                            n.pos = if n.pos == LOST_POS { (0, 0) } else { n.pos };
+                            n.children = PosChildren::None;
+                        } else if let Some((_, m)) = &mut n.meta.1 {
+                            *m = (*m & (super::META_POS | super::META_ANCHOR)) | POS_NODE_REPLACED;
+                        }
+                    }
+                    if !fresh {
                         node.mark_lost_at(&p, false);
                     }
                 }
@@ -17806,21 +17888,26 @@ mod update_pos {
             }
             Expr::Update { path, filter } => {
                 for p in tp(path, true) {
+                    clear_filled(node, io, &p);
                     if let (Some(si), Some(so), Some(sn)) =
                         (owned_at(inp, &p), owned_at(out, &p), node.at_mut(&p))
                     {
-                        let saved = sn.pos;
+                        let (saved, saved_key) = (sn.pos, sn.meta.2);
                         transform_node(filter, (si, so), sn, false, true);
-                        sn.pos = saved;
+                        (sn.pos, sn.meta.2) = (saved, saved_key);
                     }
                 }
             }
             Expr::CompoundAssign { op, path, value } => {
                 let fresh = is_fresh_expr(value);
                 for p in tp(path, true) {
+                    clear_filled(node, io, &p);
                     if let (Some(si), Some(so), Some(sn)) =
                         (owned_at(inp, &p), owned_at(out, &p), node.at_mut(&p))
                     {
+                        if !matches!(op, AssignOp::Mul(_)) {
+                            write_meta(sn, (Some(si), Some(so)), 0);
+                        }
                         match (op, si, so) {
                             (AssignOp::Add, OwnedValue::Array(a), OwnedValue::Array(b)) => {
                                 if !fresh && b.len() > a.len() {
@@ -17842,9 +17929,9 @@ mod update_pos {
                                     mark_obj_add(sn, value, &ro, fresh);
                                 }
                             }
-                            (AssignOp::Mul(_), _, _) => {
+                            (AssignOp::Mul(fl), _, _) => {
                                 if let Some(rv) = eval1(value, inp) {
-                                    sync_merge(sn, &rv, fresh);
+                                    sync_merge(sn, Some(si), &rv, (fresh, fl.append_arrays, false));
                                 }
                             }
                             (AssignOp::Sub, OwnedValue::Array(_), OwnedValue::Array(_)) => {
@@ -17858,25 +17945,26 @@ mod update_pos {
                 }
             }
             Expr::Arithmetic {
-                op: ArithOp::Mul(_),
+                op: ArithOp::Mul(flags),
                 left,
                 right,
                 ..
             } => {
-                if let Some(lv) = matches!(
+                let lhs = eval_lhs(left, inp, false);
+                if matches!(
                     strip_parens(left),
                     Expr::Arithmetic {
                         op: ArithOp::Mul(_),
                         ..
                     }
-                )
-                .then(|| eval1(left, inp))
-                .flatten()
-                {
-                    transform_node(left, (inp, &lv), node, at_root, in_update);
+                ) {
+                    if let Some(lv) = lhs.as_deref() {
+                        transform_node(left, (inp, lv), node, at_root, in_update);
+                    }
                 }
                 if let Some(rv) = eval1(right, inp) {
-                    sync_merge(node, &rv, is_fresh_expr(right));
+                    let fl = (is_fresh_expr(right), flags.append_arrays, false);
+                    sync_merge(node, lhs.as_deref(), &rv, fl);
                 }
             }
             Expr::Arithmetic {
@@ -17885,6 +17973,7 @@ mod update_pos {
                 right,
                 ..
             } => {
+                let lhs = eval_lhs(left, inp, true);
                 if matches!(
                     strip_parens(left),
                     Expr::Arithmetic {
@@ -17892,14 +17981,15 @@ mod update_pos {
                         ..
                     }
                 ) {
-                    match eval_unique(left, inp) {
-                        Some(lv) => transform_node(left, (inp, &lv), node, at_root, in_update),
+                    match lhs.as_deref() {
+                        Some(lv) => transform_node(left, (inp, lv), node, at_root, in_update),
                         None => {
                             node.children = PosChildren::Lost;
                             return;
                         }
                     }
                 }
+                write_meta(node, (lhs.as_deref(), Some(out)), 0);
                 let fresh = is_fresh_expr(right);
                 match out {
                     OwnedValue::Object(_) => match eval_unique(right, inp) {
@@ -17933,7 +18023,12 @@ mod update_pos {
                 if let (PosChildren::Map(e), Some(oo)) = (&mut node.children, out.as_object()) {
                     e.retain(|(k, _, _)| oo.contains_key(k.as_str()));
                     if matches!(stage, Expr::Builtin(Builtin::WithEntries(_))) {
-                        for (_, _, c) in e {
+                        let io = inp.as_object();
+                        for (k, _, c) in e {
+                            let (ov, nv) = (io.and_then(|m| m.get(k.as_str())), oo.get(k.as_str()));
+                            if ov != nv {
+                                write_meta(c, (ov, nv), 1);
+                            }
                             c.children = PosChildren::Lost;
                         }
                     }
@@ -17941,11 +18036,25 @@ mod update_pos {
                     node.children = PosChildren::Lost;
                 }
             }
-            s if super::is_rebuild_pos_stage(s) => {
-                node.pos = (0, 0);
-                node.children = PosChildren::Lost;
+            _ => {
+                let rb = super::is_rebuild_pos_stage(stage);
+                let keep = super::stage_keeps_node_metadata(stage);
+                if in_update {
+                    let mode = if keep & super::META_STYLE != 0 { 3 } else { 1 };
+                    write_meta(node, (Some(inp), Some(out)), mode);
+                } else {
+                    if rb {
+                        node.pos = (0, 0);
+                    }
+                    if let Some((_, m)) = &mut node.meta.1 {
+                        *m &= keep;
+                    }
+                }
+                node.children = fresh_children(is_fresh_expr(stage));
+                if rb {
+                    node.children = PosChildren::Lost;
+                }
             }
-            _ => node.children = fresh_children(is_fresh_expr(stage)),
         }
     }
 
@@ -17983,6 +18092,26 @@ mod update_pos {
         at_key: bool,
     ) -> Result<Option<(usize, usize)>, EvalError> {
         tree.lookup(ancestors, at_key).map(check_pos).transpose()
+    }
+
+    pub(super) fn lookup_node(
+        mut c: &PosNode,
+        anc: &[(Rc<OwnedValue>, OwnedValue)],
+        key: bool,
+    ) -> Option<(usize, u8)> {
+        for (p, s) in anc {
+            c = match (&c.children, s) {
+                (PosChildren::Seq(it), OwnedValue::Int(i)) => {
+                    it.get(seq_idx(p.as_array()?.len(), *i)?)?
+                }
+                (PosChildren::Map(_), _) => c.step(s)?,
+                _ => return None,
+            };
+        }
+        if key {
+            return c.meta.2.map(|id| (id, super::META_ALL | POS_NODE_EXACT));
+        }
+        c.meta.1
     }
 
     #[cold]
@@ -18170,7 +18299,9 @@ mod update_pos {
                     if let Some(name) = key_display_string(&kc.value()) {
                         let kp = ambient_source_position::<YqSemantics, C>(&kc)
                             .unwrap_or_else(|| (kc.line(), kc.column()));
-                        entries.push((name.into_owned(), kp, build_tree(&vc, depth + 1, budget)));
+                        let mut child = build_tree(&vc, depth + 1, budget);
+                        child.meta.2 = Some(kc.node_id());
+                        entries.push((name.into_owned(), kp, child));
                     }
                     fields = next;
                 }
@@ -18186,10 +18317,12 @@ mod update_pos {
                 PosChildren::None
             }
         };
+        let node = Some((cursor.node_id(), super::META_ALL | POS_NODE_EXACT));
         PosNode {
             pos,
             children,
             settled: 0,
+            meta: (cursor.document_token(), node, None),
         }
     }
 
@@ -18250,12 +18383,21 @@ mod update_pos {
     use super::{Builtin, DocumentCursor, EvalError, Expr, NodePos, OwnedValue};
     use alloc::rc::Rc;
 
+    pub(super) const POS_NODE_EXACT: u8 = 1 << 6;
+    pub(super) const POS_NODE_REPLACED: u8 = 1 << 7;
     pub(super) fn lookup(
         _: &NodePos,
         _: &[(Rc<OwnedValue>, OwnedValue)],
         _: bool,
     ) -> Result<Option<(usize, usize)>, EvalError> {
         Ok(None)
+    }
+    pub(super) fn lookup_node(
+        _: &NodePos,
+        _: &[(Rc<OwnedValue>, OwnedValue)],
+        _: bool,
+    ) -> Option<(usize, u8)> {
+        None
     }
     pub(super) fn is_fresh_expr(_: &Expr) -> bool {
         true
@@ -35495,12 +35637,14 @@ fn update_filter_cursor_origin_mode(expr: &Expr, doc_tok: usize) -> Option<bool>
 }
 
 fn wrap_pos_at_chain(chain: &AncestorChain, mut cur: NodePos) -> NodePos {
+    let tok = cur.meta.0;
     for (_, step) in chain.iter().rev() {
         let key = owned_to_string::<YqSemantics>(step);
         cur = NodePos {
             pos: (0, 0),
             children: NodePosChildren::Map(vec![(key, (0, 0), cur)]),
             settled: 0,
+            meta: (tok, None, None),
         };
     }
     cur
@@ -35619,6 +35763,7 @@ fn cursor_origin_to_owned<C: DocumentCursor>(
                                 pos: (0, 0),
                                 children: NodePosChildren::Seq(items),
                                 settled: 0,
+                                meta: (seq.document_token(), None, None),
                             },
                         )))
                     })
@@ -39281,7 +39426,7 @@ fn eval_yq_reemitted_unplaced<S: EvalSemantics, V: DocumentValue>(
     let anchor = cursor.map(|c| (c, None));
     let track_pos = yq_reads_node_position(&reemitted);
     let mut cur = YqContextCursor::new(YqContextTag::fresh(), anchor.as_slice(), track_pos);
-    cur.reads_pos = track_pos && reads_node_metadata(&reemitted) & META_POS != 0;
+    cur.reads_pos = track_pos && reads_node_metadata(&reemitted) != 0;
     let _reemit = yq_empty_reemit::enter();
     eval_yq_context_pipe::<S, V>(&reemitted, &stand_in, optional, &cur, sink)
 }
@@ -39917,10 +40062,7 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                             let id_stages = alias_rest
                                 .as_ref()
                                 .map_or_else(|| rest.stages(), core::slice::from_ref);
-                            let want = S::TAG == EvalTag::Yq
-                                && (reads_node_metadata(id_stages) & META_POS != 0
-                                    || (super::eval::alias_identity::active()
-                                        && reads_node_metadata(id_stages) != 0));
+                            let want = S::TAG == EvalTag::Yq && reads_node_metadata(id_stages) != 0;
                             match owned_identity_leaving_cursor::<S, V>(
                                 first, c, &o, optional, want,
                             ) {
@@ -47826,7 +47968,7 @@ fn with_yq_root_context<S: EvalSemantics, V: DocumentValue, T>(
     };
     let track_pos = yq_reads_node_position(flat);
     let mut cur = YqContextCursor::new(root_tag, anchors, track_pos);
-    cur.reads_pos = track_pos && reads_node_metadata(flat) & META_POS != 0;
+    cur.reads_pos = track_pos && reads_node_metadata(flat) != 0;
     run(&root, &cur)
 }
 
@@ -48180,7 +48322,7 @@ pub(crate) fn eval_yq_documents_together<S: EvalSemantics, C: DocumentCursor>(
         .collect();
     let track_pos = needs_path_context(expr) || expr_reads_any_node_metadata(expr);
     let mut cur = YqContextCursor::new(YqContextTag::default(), &anchors, track_pos);
-    cur.reads_pos = track_pos && expr_node_metadata_bits(expr) & META_POS != 0;
+    cur.reads_pos = track_pos && expr_node_metadata_bits(expr) != 0;
     let mut items: Vec<GenericItem<C::Value>> = Vec::new();
     let _list = document_list::enter(inputs.as_ptr().cast());
     // #9086: the documents are one list, so a `.[]` over them counts every document's nodes.
@@ -64636,7 +64778,7 @@ fn yq_walk_empty_array_reemit<S: EvalSemantics, V: DocumentValue>(
             )];
             let track_pos = yq_reads_node_position(&flat);
             let mut cur = YqContextCursor::new(YqContextTag::fresh(), anchor.as_slice(), track_pos);
-            cur.reads_pos = track_pos && reads_node_metadata(&flat) & META_POS != 0;
+            cur.reads_pos = track_pos && reads_node_metadata(&flat) != 0;
             eval_yq_context_pipe::<S, V>(&flat, &start, false, &cur, &mut collect)
         }
     };
@@ -69934,18 +70076,8 @@ fn yq_eval_node_meta_at<S: EvalSemantics, V: DocumentValue>(
         }
         return Ok(None);
     }
-    let bit = node_getter_meta_bit(builtin);
-    let kept_node = || {
-        owned_identity_live_node(id, bit).filter(|node| {
-            !matches!(builtin, Builtin::Alias)
-                || id.exact
-                || id.exact_meta_cursor
-                || node.alias().is_some()
-                || matches!(value, owned_null!())
-        })
-    };
     if let Some(c) = (!id.uses_pos_tree(builtin))
-        .then(|| owned_identity_live_key_node(id).or_else(kept_node))
+        .then(|| owned_identity_live_node_for(builtin, value, id, true))
         .flatten()
     {
         if matches!(builtin, Builtin::Style) && yq_tostring_overrides_cursor_style(value, &c) {
@@ -70275,7 +70407,7 @@ fn path_context_resolve_constants<S: EvalSemantics>(
                     && at
                         .resolving
                         .is_none_or(|p| !core::ptr::eq(p, core::ptr::from_ref::<Expr>(expr)))
-                    && expr_node_metadata_bits(f) & META_POS != 0
+                    && expr_reads_any_node_metadata(f)
                     && !crate::jq::walk::any_subexpr(f, &mut |n| matches!(n, Expr::Var(_)))
                     && owned_identity_pipe_supported(owned_identity_body_stages(f))
             }) {
@@ -78989,6 +79121,9 @@ impl<V: DocumentValue> OwnedIdentity<V> {
         self.pos_tree.is_some()
             && !self.exact_meta_cursor
             && matches!(builtin, Builtin::Line | Builtin::Column)
+            && !self.meta_cursor.is_some_and(|c| {
+                self.meta & META_POS != 0 && matches!(cursor_slot(&c), Ok(Some(CursorSlot::Key(_))))
+            })
             && !(self.key_node.is_placed() && self.ancestors.is_empty() && self.base.is_some())
     }
 
@@ -85901,16 +86036,50 @@ fn stage_steps_to_bound_node(stage: &Expr) -> bool {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn pos_tree_cursor<V: DocumentValue>(
+    id: &OwnedIdentity<V>,
+    bit: u8,
+    key: bool,
+) -> Option<(V::Cursor, u8)> {
+    let t = id.pos_tree.as_deref()?;
+    let b = id.base.filter(|b| {
+        id.meta & META_POS != 0 && !id.is_unplaced() && b.document_token() == t.meta.0
+    })?;
+    let (nid, m) = update_pos::lookup_node(t, &id.ancestors, key)?;
+    if m & bit == 0 {
+        return None;
+    }
+    b.at_node_id(nid).map(|c| (c, m))
+}
+
+#[cold]
+#[inline(never)]
+fn pos_tree_key_cursor<V: DocumentValue>(id: &OwnedIdentity<V>) -> Option<V::Cursor> {
+    let (kc, _) = pos_tree_cursor(id, META_POS, true)?;
+    let (p, comp) = id.ancestors.last()?;
+    (yq_key_cursor_matches_parent::<V>(p, comp, &kc)
+        && matches!(cursor_slot(&kc), Ok(Some(CursorSlot::Key(_)))))
+    .then_some(kc)
+}
+
 /// The cursor a *kept* owned value stands at (#4696): the node whose position `id` models, when
 /// the value is that node itself or the rebuilt value at its place and not a child of it
 /// (`id.ancestors`) or the key `key` emitted (that is [`owned_identity_live_key_node`]'s), and
 /// still carries the metadata `bit` names.
 fn owned_identity_live_node<V: DocumentValue>(id: &OwnedIdentity<V>, bit: u8) -> Option<V::Cursor> {
-    if id.key_node != KeyNode::None || id.meta & bit == 0 {
+    if id.key_node != KeyNode::None {
         return None;
     }
     if let Some(c) = id.meta_cursor {
-        return Some(c);
+        return (id.meta & bit != 0).then_some(c);
+    }
+    if !id.ancestors.is_empty() && id.pos_tree.is_some() {
+        return pos_tree_cursor(id, bit, false).map(|(c, _)| c);
+    }
+    if id.meta & bit == 0 {
+        return None;
     }
     match id.ancestors.as_slice() {
         [] => id.base,
@@ -85928,6 +86097,66 @@ fn owned_identity_live_node<V: DocumentValue>(id: &OwnedIdentity<V>, bit: u8) ->
         }
         _ => None,
     }
+}
+
+#[cold]
+#[inline(never)]
+fn owned_identity_live_node_for<V: DocumentValue>(
+    b: &Builtin,
+    v: &OwnedValue,
+    id: &OwnedIdentity<V>,
+    is_yq: bool,
+) -> Option<V::Cursor> {
+    let bit = is_yq.then(|| node_getter_meta_bit(b))?;
+    let (c, m) = if let Some(kc) = owned_identity_live_key_node(id) {
+        (id.meta & bit != 0).then_some((
+            kc,
+            u8::from(id.exact || id.exact_meta_cursor) * update_pos::POS_NODE_EXACT
+                | update_pos::POS_NODE_REPLACED,
+        ))?
+    } else if id.key_node == KeyNode::None
+        && id.meta_cursor.is_none()
+        && !id.ancestors.is_empty()
+        && id.pos_tree.is_some()
+    {
+        pos_tree_cursor(id, bit, false)?
+    } else {
+        let ex = u8::from(id.exact || id.exact_meta_cursor) * update_pos::POS_NODE_EXACT;
+        (owned_identity_live_node(id, bit)?, ex)
+    };
+    let ex = m & update_pos::POS_NODE_EXACT != 0;
+    let ok = if matches!(b, Builtin::Alias) {
+        ex || (m & update_pos::POS_NODE_REPLACED == 0
+            && (c.alias().is_some() || matches!(v, owned_null!())))
+    } else if matches!(b, Builtin::Style) {
+        ex || matches!(
+            v,
+            OwnedValue::String(_) | OwnedValue::Array(_) | OwnedValue::Object(_)
+        )
+    } else {
+        true
+    };
+    ok.then_some(c)
+}
+
+#[cold]
+#[inline(never)]
+fn yq_key_cursor_matches_parent<V: DocumentValue>(
+    parent: &OwnedValue,
+    comp: &OwnedValue,
+    kc: &V::Cursor,
+) -> bool {
+    let key = comp
+        .as_str()
+        .map(Cow::Borrowed)
+        .or_else(|| comp.as_i64().map(|i| Cow::Owned(i.to_string())));
+    parent.as_object().zip(key).is_some_and(|(obj, k)| {
+        obj.contains_key(&*k) && {
+            let base = key_note_of_cursor(&k, key_text_may_mislead(&k), kc, None);
+            let (live, b) = (obj.key_note(&k), base.as_ref());
+            live == b || matches!((live, b), (Some(KeyNote::Text), Some(KeyNote::Str)))
+        }
+    })
 }
 
 /// The live key-node cursor `id` stands at, if any (#2763) -- re-derived
@@ -85990,6 +86219,9 @@ fn owned_identity_member_cursor<V: DocumentValue>(
     let OwnedValue::Object(obj) = &**parent else {
         return None;
     };
+    if id.pos_tree.is_some() {
+        return None;
+    }
     let key_buf: Cow<'_, str> = match comp {
         OwnedValue::String(k) => Cow::Borrowed(k.as_str()),
         OwnedValue::Int(i) => Cow::Owned(i.to_string()),
@@ -86003,19 +86235,12 @@ fn owned_identity_member_cursor<V: DocumentValue>(
     // #2435: a rebuilt mapping (`+`, `*`, `*c`) may replace a key's type (`7:` -> `"7":`,
     // `"5":` -> `5:`, `!custom 8:` -> `"8":`). Only reuse `base`'s key node when its note still
     // matches `parent`'s live key note (`Text` still matches a string key `Str`).
-    if is_yq {
-        if let Some(kc) = vc.prev_sibling() {
-            let base_note = key_note_of_cursor(key, key_text_may_mislead(key), &kc, None);
-            let live_note = obj.key_note(key);
-            if live_note != base_note.as_ref()
-                && !matches!(
-                    (live_note, base_note.as_ref()),
-                    (Some(KeyNote::Text), Some(KeyNote::Str))
-                )
-            {
-                return None;
-            }
-        }
+    if is_yq
+        && vc
+            .prev_sibling()
+            .is_some_and(|kc| !yq_key_cursor_matches_parent::<V>(parent, comp, &kc))
+    {
+        return None;
     }
     Some(vc)
 }
@@ -86031,10 +86256,17 @@ fn owned_identity_member_key<S: EvalSemantics, V: DocumentValue>(
     if id.key_node != KeyNode::None || !(in_mapping || id.placed_index) {
         return Ok(None);
     }
-    let key = (!id.parent_is_to_entries_entry())
-        .then(|| owned_identity_member_cursor(id, S::TAG == EvalTag::Yq))
+    let key = if id.parent_is_to_entries_entry() {
+        None
+    } else if let Some(kc) = (S::TAG == EvalTag::Yq)
+        .then(|| pos_tree_key_cursor(id))
         .flatten()
-        .map(owned_identity_key_cursor::<S, V>);
+    {
+        Some(Ok(Some(kc)))
+    } else {
+        owned_identity_member_cursor(id, S::TAG == EvalTag::Yq)
+            .map(owned_identity_key_cursor::<S, V>)
+    };
     let mut kid = id.clone().without_meta().with_key_node(true);
     if let Some(key) = key.transpose()?.flatten() {
         kid.meta_cursor = Some(key);
@@ -86123,27 +86355,8 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
         // yq mode only: `line`/`column` are not jq's, so `succinctly jq` keeps the `0` it always
         // answered here (ADR-0018 -- the allow-list was captured from yq, not from a reference
         // that has these builtins).
-        let kept_node = || {
-            (S::TAG == EvalTag::Yq)
-                .then(|| owned_identity_live_node(&id, node_getter_meta_bit(builtin)))
-                .flatten()
-                // `alias` answers the node's `Value` (#8560): a value a stage rebuilt
-                // (`.a + 1 | alias` is `"6"`) is read from the value, and only an alias node keeps
-                // its name there (`.b + 1 | alias` over `b: *x` is `"x"`). A `null` result keeps
-                // the node's answer too: yq's `null + X` is a copy of `X`'s node, so `.n + .n`
-                // over `n:` is `""` and `.t + .t` over `t: ~` is `"~"` (a literal `null` on the
-                // right, `.g + null`, is `"null"` there and `""` here: recorded). The anchor and
-                // the other getters keep the node's own answer.
-                .filter(|node| {
-                    !matches!(builtin, Builtin::Alias)
-                        || id.exact
-                        || id.exact_meta_cursor
-                        || node.alias().is_some()
-                        || matches!(&*value, owned_null!())
-                })
-        };
         if let Some(c) = (!id.uses_pos_tree(builtin))
-            .then(|| owned_identity_live_key_node(&id).or_else(kept_node))
+            .then(|| owned_identity_live_node_for(builtin, &value, &id, S::TAG == EvalTag::Yq))
             .flatten()
         {
             let outputs = if S::TAG == EvalTag::Yq
@@ -86356,8 +86569,11 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 && !id.parent_is_to_entries_entry()
                 && matches!(id.ancestors.last(), Some((parent, _)) if parent.as_object().is_some())
             {
-                if let Some(vc) = owned_identity_member_cursor(&id, true) {
-                    match resolve_key_cursor(vc) {
+                if let Some(res) = pos_tree_key_cursor(&id)
+                    .map(|kc| Ok(Some(kc)))
+                    .or_else(|| owned_identity_member_cursor(&id, true).map(resolve_key_cursor))
+                {
+                    match res {
                         Ok(Some(kc)) => {
                             let key = match key_at_node(&kc) {
                                 Ok(Some(key)) => key,
@@ -87230,10 +87446,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 let track = S::TAG == EvalTag::Yq && node_origin::tracking_active();
                 let live_detached = track && ambient_origin_detached();
                 let live_at_root = track && crate::jq::eval::yq_owned_at_doc_root::active();
-                let want_pos = S::TAG == EvalTag::Yq
-                    && (reads_node_metadata(rest) & META_POS != 0
-                        || (super::eval::alias_identity::active()
-                            && reads_node_metadata(rest) != 0));
+                let want_pos = S::TAG == EvalTag::Yq && reads_node_metadata(rest) != 0;
                 let flow = match owned_identity_after_stage::<S, V>(
                     stage, rule, &value, &id, &output, optional, want_pos,
                 ) {
@@ -87324,7 +87537,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                         } else {
                             id.has_yq_pos_children()
                                 && matches!(family, MapFamily::Map | MapFamily::MapValues)
-                                && expr_node_metadata_bits(f) & META_POS != 0
+                                && expr_reads_any_node_metadata(f)
                         };
                         (positioned && owned_identity_pipe_supported(owned_identity_body_stages(f)))
                             .then_some((family, f))
@@ -87348,7 +87561,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                                     (if exact {
                                         expr_reads_any_yq_node_getter(f)
                                     } else {
-                                        expr_node_metadata_bits(f) & META_POS != 0
+                                        expr_reads_any_node_metadata(f)
                                     }) && owned_identity_pipe_supported(owned_identity_body_stages(
                                         f,
                                     ))
