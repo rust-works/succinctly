@@ -2478,6 +2478,31 @@ fn yq_noted_member_key(parent: &OwnedValue, component: &OwnedValue) -> Option<Ow
     None
 }
 
+/// Explicit tag recorded on the owned mapping key named by `ancestors.last()` (#2435), e.g.
+/// `!custom` or `!!float` for a detached/mapped mapping key (`[.t] | map(.[8] | key | tag)`,
+/// `({} + .t) | .[8] | key | tag`).
+#[cold]
+#[inline(never)]
+fn yq_noted_key_tag(ancestors: &[(Rc<OwnedValue>, OwnedValue)]) -> Option<OwnedValue> {
+    let (parent, comp) = ancestors.last()?;
+    let OwnedValue::Object(members) = &**parent else {
+        return None;
+    };
+    let key_buf: Cow<'_, str> = match comp {
+        OwnedValue::String(k) => Cow::Borrowed(k.as_str()),
+        OwnedValue::Int(i) => Cow::Owned(i.to_string()),
+        _ => return None,
+    };
+    let key: &str = &key_buf;
+    if !members.contains_key(key) {
+        return None;
+    }
+    match members.key_note(key) {
+        Some(KeyNote::Tagged(tag)) => Some(OwnedValue::String((&**tag).into())),
+        _ => None,
+    }
+}
+
 /// What an element of `keys` is when it is not the key's own cursor: the text the reader put in
 /// place of bytes it could not decode (#4741), or the value of a bridged key that is no string.
 fn key_element_value<V: DocumentValue>(key: &V, cursor: &V::Cursor) -> Option<OwnedValue> {
@@ -69409,6 +69434,9 @@ fn yq_eval_node_meta_at<S: EvalSemantics, V: DocumentValue>(
                 _ => Ok(None), // patchcov: coverage tolerate-line reason="unreachable: eval_builtin for Tag/Kind/Type returns only Owned or Error (#9386)"
             };
         }
+        if matches!(builtin, Builtin::Tag) {
+            return Ok(id.yq_noted_key_node_tag());
+        }
         return Ok(None);
     }
     let bit = node_getter_meta_bit(builtin);
@@ -77771,10 +77799,21 @@ impl<V: DocumentValue> OwnedIdentity<V> {
         }
     }
 
+    /// Explicit tag carried in `ObjectMap`'s `KeyNotes` for a key node whose mapping has no live
+    /// cursor (`[.t] | map(.[8] | key | tag)`, `({} + .t) | .[8] | key | tag`, #2435).
+    fn yq_noted_key_node_tag(&self) -> Option<OwnedValue> {
+        self.key_node
+            .is_placed()
+            .then(|| yq_noted_key_tag(&self.ancestors))
+            .flatten()
+    }
+
     /// Whether this identity carries live unmodified document nodes (either itself or as
     /// slice/collection members) whose yq `tag`/`kind`/`type` getters need the cursor (#9386).
     fn has_yq_exact_node(&self) -> bool {
-        self.slice_members.is_some() || self.yq_exact_cursor().is_some()
+        self.slice_members.is_some()
+            || self.yq_exact_cursor().is_some()
+            || self.yq_noted_key_node_tag().is_some()
     }
 
     /// Whether this identity carries tracked child positions (`pos_tree`) so `map`, `map_values`,
@@ -85672,6 +85711,21 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                         }
                     });
                     return downstream.unwrap_or(flow);
+                } else if matches!(builtin, Builtin::Tag) {
+                    if let Some(tag) = id.yq_noted_key_node_tag() {
+                        let mut next = id.rebuilt().without_meta().with_key_node(false);
+                        next.meta &= META_UNPLACED;
+                        next.apply_yq_replace_at_parent();
+                        let _alias = crate::jq::eval::yq_update_target_is_alias_active()
+                            .then(|| crate::jq::eval::enter_yq_alias_target(false));
+                        return eval_owned_identity_stages::<S, V>(
+                            rest,
+                            Cow::Owned(tag),
+                            next,
+                            optional,
+                            tail,
+                        );
+                    }
                 }
             }
         }
