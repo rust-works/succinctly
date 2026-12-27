@@ -590,7 +590,7 @@ pub enum NodePosChildren {
     Map(Vec<(String, (usize, usize), NodePos)>),
 }
 
-/// Snapshotted YAML `(line, column)` tree node for placed yq update bodies (#9484, #9462).
+/// Snapshotted YAML `(line, column)` and source-node tree (#9484, #9462, #4712).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodePos {
     pub pos: (usize, usize),
@@ -598,6 +598,8 @@ pub struct NodePos {
     /// On the root: the identity of the document that has each node where it was read, after only
     /// writes that keep them there (#4712). `0` for none.
     pub settled: u64,
+    /// Source `(doc_token, node_and_meta, key_node)` for post-write child metadata (#4712).
+    pub meta: (usize, Option<(usize, u8)>, Option<usize>),
 }
 
 /// Whether an owned position stands on a key emitted by `key` (#2471, #9467).

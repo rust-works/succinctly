@@ -378,7 +378,9 @@ fn split_safe_alias_write_prefix(
         let prefix = wrap_func_defs(&defs, pipe_of(&stages[..=split]));
         if let Some(targets) = safe_alias_write_targets(&prefix, groups) {
             let tail = wrap_func_defs(&defs, pipe_of(&stages[split + 1..]));
-            return Some((prefix, tail, targets));
+            if !tail_reads_stream_context(&tail) {
+                return Some((prefix, tail, targets));
+            }
         }
     }
     None
