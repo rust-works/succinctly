@@ -53069,19 +53069,7 @@ fn crlf_empties_chunk(first_chunk: &str) -> Option<usize> {
             }
         }
         if !in_block && open_quote.is_none() && flow_depth == 0 {
-            let mut tail = line;
-            while let Some(end) = tail
-                .first()
-                .filter(|&&b| matches!(b, b'!' | b'&'))
-                .and_then(|_| bom_prop_len(tail, false))
-            {
-                let sp = tail[end..]
-                    .iter()
-                    .take_while(|&&b| matches!(b, b' ' | b'\t'))
-                    .count();
-                tail = &tail[end + sp..];
-            }
-            in_block = opens_block_collection(tail);
+            in_block = opens_block_collection(strip_bom_props(line));
         }
         let (end_kind, tok, last_quoted) =
             scan_bom_line_state(line, None, &mut open_quote, &mut flow_depth, None);
@@ -53121,6 +53109,21 @@ fn bom_prop_len(rest: &[u8], in_flow: bool) -> Option<usize> {
         })
         .unwrap_or(rest.len());
     first_token_scans(&rest[..end]).then_some(end)
+}
+
+fn strip_bom_props(mut rest: &[u8]) -> &[u8] {
+    while let Some(end) = rest
+        .first()
+        .filter(|&&b| matches!(b, b'!' | b'&'))
+        .and_then(|_| bom_prop_len(rest, false))
+    {
+        let sp = rest[end..]
+            .iter()
+            .take_while(|&&b| matches!(b, b' ' | b'\t'))
+            .count();
+        rest = &rest[end + sp..];
+    }
+    rest
 }
 
 /// Scans a `#` comment block (or its continuation from a break) in a BOM chunk; returns `None` on
@@ -53378,6 +53381,9 @@ fn apply_bom_body(
                     return Ok(None);
                 }
                 block_scalar = None;
+                if owner.is_none() && sp == 0 {
+                    out.push_str("...\n");
+                }
             }
             if shifted {
                 out.push(' ');
@@ -53598,9 +53604,9 @@ fn unseparated_second_token_scans(text: &[u8]) -> bool {
 
 fn scalar_ended_before(prefix: &[u8]) -> bool {
     let blank = |byte: &u8| matches!(byte, b' ' | b'\t');
-    prefix
-        .rsplit(|&byte| matches!(byte, b'\n' | b'\r'))
-        .find_map(|line| {
+    let mut lines = prefix
+        .split(|&byte| matches!(byte, b'\n' | b'\r'))
+        .filter_map(|line| {
             let start = line.iter().position(|byte| !blank(byte))?;
             let tail = line[start..]
                 .iter()
@@ -53608,12 +53614,19 @@ fn scalar_ended_before(prefix: &[u8]) -> bool {
                 .take_while(|byte| blank(byte))
                 .count();
             Some(&line[start..line.len() - tail])
-        })
-        .is_some_and(|line| {
-            line[0] == b'#'
-                || line.windows(2).any(|p| matches!(p, [b' ' | b'\t', b'#']))
-                || matches!(line.last(), Some(b'"' | b'\'' | b']' | b'}'))
-        })
+        });
+    lines.next_back().is_some_and(|last| {
+        last[0] == b'#'
+            || last.windows(2).any(|p| matches!(p, [b' ' | b'\t', b'#']))
+            || matches!(last.last(), Some(b'"' | b'\'' | b']' | b'}'))
+            || lines
+                .chain(core::iter::once(last))
+                .find(|line| line[0] != b'#')
+                .is_some_and(|first| {
+                    let head = strip_bom_props(first);
+                    matches!(head.first(), Some(b'|' | b'>')) && first_token_scans(head)
+                })
+    })
 }
 
 #[cold]
