@@ -103,21 +103,20 @@ fn test_3563_the_rest_of_the_document_is_kept() -> Result<()> {
     )
 }
 
-/// Not yq's answer: it drops every such container's content. Kept here if not written through,
-/// under `line`, with a comment between tag and anchor, or if an alias names it.
+/// Every non-root `!!null` container drops its content on a write, including untouched siblings,
+/// programs reading `line`, comments between tag and anchor, and aliases to the container itself.
+/// A document root keeps its members and tag, and a container whose inner anchor is aliased outside
+/// stays intact so the output remains readable YAML.
 #[test]
-fn test_3563_other_null_tagged_containers_keep_their_content() -> Result<()> {
+fn test_3563_other_null_tagged_containers_on_write() -> Result<()> {
     check(
         &[
-            (MAP, ".z = 1", "a: !!null {b: 1, d: 2}\nz: 1\n"),
-            (
-                "a: !!null {}\nq: !!null [2]\n",
-                ".a.c = 2|.q",
-                "!!null [2]\n",
-            ),
-            (MAP, ".a.c = (.z | line | . * 0) | .a.b", "1\n"),
-            ("a: !!null # t\n  &x {b: 1}\n", ".a.c = 2 | .a.b", "1\n"),
-            ("a: &x !!null {b: 1}\ny: *x\n", ".a.c = 2 | .a.b", "1\n"),
+            (MAP, ".z = 1", "a: !!null\nz: 1\n"),
+            ("a: !!null {}\nq: !!null [2]\n", ".a.c = 2|.q", "\n"),
+            (MAP, ".a.c = (.z | line | . * 0) | .a.b", "null\n"),
+            ("a: !!null # t\n  &x {b: 1}\n", ".a.c = 2 | .a.b", "null\n"),
+            ("a: &x !!null {b: 1}\ny: *x\n", ".a.c = 2 | .a.b", "null\n"),
+            ("a: !!null {b: &x 1}\ny: *x\n", ".a.c = 2 | .a.b", "1\n"),
             ("!!null {b: 1}\n", ".c = 2", "!!null {b: 1, c: 2}\n"),
         ],
         &[],
