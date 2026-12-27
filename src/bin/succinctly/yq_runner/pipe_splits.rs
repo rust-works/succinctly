@@ -199,9 +199,24 @@ fn split_write_then_collect(expr: &Expr, encodes_yaml: bool) -> Option<(Expr, Ex
         let rest = &stages[split + 1..];
         let tail = pipe_of(rest);
         let prefix = pipe_of(&stages[..=split]);
+        let lifted_meta = stages[..=split].iter().any(|stage| {
+            is_plain_write_stage(stage) && !matches!(strip_parens(stage), Expr::MetaAssign { .. })
+        }) && stages[..=split].iter().any(|stage| {
+            matches!(
+                strip_parens(stage),
+                Expr::MetaAssign {
+                    slot: MetaSlot::Tag
+                        | MetaSlot::LineComment
+                        | MetaSlot::HeadComment
+                        | MetaSlot::FootComment
+                        | MetaSlot::Comments,
+                    ..
+                }
+            )
+        });
         if !(rest.iter().any(|stage| is_array_collect_stage(stage))
             || (encodes_yaml && tail_encodes_yaml(&tail))
-            || count_meta_assigns(&prefix) > 0)
+            || lifted_meta)
         {
             return None;
         }

@@ -37,6 +37,7 @@ const EMBEDDED_STAGE_YAML: &[(&str, &str)] = &[
     (r#"(.n line_comment = (.s[0] = 9 | "c")) as $x | .s"#, "[9, 6]"),
     (r#"(.n line_comment = (.s[0] = 9 | "c")) as $x | $x"#, "n: 5 # c\ns: [9, 6]\nm: {p: 1, q: [2]}"),
     (r#"(.n head_comment = (.s[0] = 9 | "c")) as $x | $x"#, "n: 5\n# c\ns: [9, 6]\nm: {p: 1, q: [2]}"),
+    (r#"(.n style = (.s[0] = 9 | "double")) as $x | .n + 1"#, "6"),
     (r#"(.n tag = (.s[0] = 9 | "!!str")) as $x | [$x.n, .n, .s[0]]"#, "- \"5\"\n- \"5\"\n- 9"),
     (r#"[.n line_comment = (.s[0] = 9 | "c")]"#, "- n: 5 # c\n  s: [9, 6]\n  m: {p: 1, q: [2]}"),
     (r#"[.n tag = (.s[0] = 9 | "!!str")]"#, "- n: \"5\"\n  s: [9, 6]\n  m: {p: 1, q: [2]}"),
