@@ -788,7 +788,7 @@ pub(super) fn contains_pick(expr: &Expr) -> bool {
 /// the first entry, and so every mapping nested in it by mappings (`{"a": .a, "c": .c}` over
 /// `c: {k: {z: 1}, w: [1]}` is `c:` / `  k:` / `    z: 1` / `  w: [1]`): a sequence keeps its own
 /// style, and what it holds. An empty `{}` stays flow (#865).
-fn unflow_mappings(value: &OwnedValue, tree: &mut CommentTree) {
+pub(super) fn unflow_mappings(value: &OwnedValue, tree: &mut CommentTree) {
     let (OwnedValue::Object(fields), CommentTree::Object(meta, children, _)) = (value, tree) else {
         return;
     };
@@ -3796,11 +3796,15 @@ pub(super) fn carries_map_values_or_omit_leading(expr: &Expr) -> bool {
     )
 }
 
-/// Whether `expr` constructs a literal object or array holding the document root at its read
-/// position and reads that exact value back (`{"x": .} | .x`, `[.] | .[0]`, `[., .] | .[0]`,
-/// `[{"a": .}] | .[0].a`), keeping a scalar document's leading content as yq does (#7099).
-/// Only the first entry of an object inherits it in yq, and a shadowed key does not.
-pub(super) fn carries_scalar_root_roundtrip(expr: &Expr) -> bool {
+/// Classification of a literal construction placing the document root at its leading position (#7099).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RootConstructionKind {
+    Roundtrip,
+    ShadowedFirstKey,
+}
+
+/// Classify a literal construction that round-trips or shadows the document root (#7099).
+pub(super) fn root_construction_leading(expr: &Expr) -> Option<RootConstructionKind> {
     fn flatten<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
         match expr {
             Expr::Paren(inner) => flatten(inner, out),
@@ -3809,31 +3813,37 @@ pub(super) fn carries_scalar_root_roundtrip(expr: &Expr) -> bool {
             other => out.push(other),
         }
     }
-    fn matches_root(head: &Expr, rest: &[&Expr]) -> bool {
+    fn matches_root(head: &Expr, rest: &[&Expr], shadowed: bool) -> Option<RootConstructionKind> {
         match (unwrap_paren_expr(head), rest) {
-            (Expr::Identity, []) => true,
+            (Expr::Identity, []) => Some(if shadowed {
+                RootConstructionKind::ShadowedFirstKey
+            } else {
+                RootConstructionKind::Roundtrip
+            }),
             (Expr::Object(entries), [Expr::Field(want), tail @ ..]) => {
-                entries.split_first().is_some_and(|(first, others)| {
-                    matches!(&first.key, ObjectKey::Literal(key) if key == want)
-                        && !others
-                            .iter()
-                            .any(|e| matches!(&e.key, ObjectKey::Literal(k) if k == want))
-                        && matches_root(&first.value, tail)
-                })
+                let (first, others) = entries.split_first()?;
+                if !matches!(&first.key, ObjectKey::Literal(key) if key == want) {
+                    return None;
+                }
+                let dup = others
+                    .iter()
+                    .any(|e| matches!(&e.key, ObjectKey::Literal(k) if k == want));
+                matches_root(&first.value, tail, shadowed || dup)
             }
             (Expr::Array(inner), [Expr::Index { idx: 0, key: None }, tail @ ..]) => {
                 array_operands(inner)
                     .first()
-                    .is_some_and(|first| matches_root(first, tail))
+                    .and_then(|first| matches_root(first, tail, shadowed))
             }
-            _ => false,
+            _ => None,
         }
     }
     let mut parts = Vec::new();
     flatten(expr, &mut parts);
-    parts.split_first().is_some_and(|(head, tail)| {
-        matches!(head, Expr::Object(_) | Expr::Array(_)) && matches_root(head, tail)
-    })
+    let (head, tail) = parts.split_first()?;
+    matches!(head, Expr::Object(_) | Expr::Array(_))
+        .then(|| matches_root(head, tail, false))
+        .flatten()
 }
 
 /// Puts the head comment of the document `root` and the marker and comments before it on `rebuilt`,
@@ -4749,7 +4759,7 @@ fn trace_nested_update(
 
 /// Drop a document-level leading header or `---` preamble carried by a traced node before placing
 /// it inside a constructed array or mapping (`.c = [pick(["a"])]`, `.c = {"k": pick(["a"])}`, #5003).
-fn strip_document_leading(tree: &mut CommentTree) {
+pub(super) fn strip_document_leading(tree: &mut CommentTree) {
     if tree.meta().head_is_header() {
         drop_head_comment(tree);
     }

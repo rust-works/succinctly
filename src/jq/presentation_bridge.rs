@@ -94,21 +94,75 @@ pub(crate) fn same_tree(shared: &OwnedValue, fresh: &OwnedValue) -> bool {
     }
 }
 
-/// `container` with `node` as its own handle, its table (if any) kept beside it.
-pub(crate) fn with_own_node(container: OwnedValue, node: SrcRef) -> OwnedValue {
-    fn source(old: Option<&NodeSource>, node: SrcRef) -> alloc::rc::Rc<NodeSource> {
+/// `container` with `node` as its own handle, its table (if any) kept beside it; `unflow` marks
+/// extraction from a non-first object entry (#7099).
+pub(crate) fn with_own_node(container: OwnedValue, node: SrcRef, unflow: bool) -> OwnedValue {
+    fn source(old: Option<&NodeSource>, node: SrcRef, unflow: bool) -> alloc::rc::Rc<NodeSource> {
         let mut src = old.cloned().unwrap_or(NodeSource::origin(0, 0));
         src.node = Some(node);
+        // `source_presentation` and `concat_with_elem_sources` ignore `map_src` when
+        // `node.is_some()`, so `Some((node, true))` carries `unflow` without growing `NodeSource`.
+        src.map_src = unflow.then_some((node, true));
         alloc::rc::Rc::new(src)
     }
     match container {
         OwnedValue::Array(arr) => {
-            let src = source(arr.source(), node);
+            let src = source(arr.source(), node, unflow);
             OwnedValue::Array(arr.with_source(src))
         }
         OwnedValue::Object(map) => {
-            let src = source(map.source(), node);
+            let src = source(map.source(), node, unflow);
             OwnedValue::Object(map.with_source(src))
+        }
+        other => other,
+    }
+}
+
+/// Marks a container (and nested mappings, stopping at sequences) as non-first-entry extracted (#7099).
+#[cold]
+#[inline(never)]
+pub(crate) fn mark_object_unflow(value: OwnedValue, depth: usize) -> OwnedValue {
+    match value {
+        OwnedValue::Array(mut arr) => {
+            if let Some((mut src, node)) = arr.source().and_then(|s| Some((s.clone(), s.node?))) {
+                src.map_src = Some((node, true));
+                arr.set_source(alloc::rc::Rc::new(src));
+            }
+            OwnedValue::Array(arr)
+        }
+        OwnedValue::Object(mut obj) => {
+            if depth >= super::value::MAX_VALUE_TREE_DEPTH {
+                return OwnedValue::Object(obj);
+            }
+            let old_src = obj.source().cloned();
+            let needs_recurse = |v: &OwnedValue| match v {
+                OwnedValue::Object(_) => carries_handles(v),
+                OwnedValue::Array(a) => a.source().is_some_and(|s| s.node.is_some()),
+                _ => false,
+            };
+            if obj.values().any(needs_recurse) {
+                for child in obj.values_mut() {
+                    if needs_recurse(child) {
+                        let taken = core::mem::replace(child, OwnedValue::Null);
+                        *child = mark_object_unflow(taken, depth + 1);
+                    }
+                }
+            }
+            if let Some(mut src) = old_src {
+                if let Some(node) = src.node {
+                    src.map_src = Some((node, true));
+                }
+                if !obj.has_shadows() && src.elems.is_some() {
+                    let mut meta = src.entry_meta(obj.len()).map_or_else(
+                        || alloc::vec![super::value::EntrySource::default(); obj.len()],
+                        <[super::value::EntrySource]>::to_vec,
+                    );
+                    meta.iter_mut().for_each(|e| e.unflow = true);
+                    src = src.with_entry_meta(meta.into());
+                }
+                obj.set_source(alloc::rc::Rc::new(src));
+            }
+            OwnedValue::Object(obj)
         }
         other => other,
     }
@@ -130,6 +184,8 @@ mod imp {
         src: Option<SrcRef>,
         /// The source value: every container's, and a scalar's that a table names.
         value: Option<OwnedValue>,
+        /// Whether this node sits in a non-first mapping entry (or a mapping nested in one).
+        unflow: bool,
     }
 
     struct Registration {
@@ -190,12 +246,21 @@ mod imp {
         text: usize,
         position: usize,
     ) -> Option<(Option<SrcRef>, Option<OwnedValue>)> {
+        let (src, value, _) = lookup_with_unflow(text, position)?;
+        Some((src, value))
+    }
+
+    /// [`lookup`], also reporting whether the node sat in a non-first mapping entry (#7099).
+    pub(crate) fn lookup_with_unflow(
+        text: usize,
+        position: usize,
+    ) -> Option<(Option<SrcRef>, Option<OwnedValue>, bool)> {
         DOCS.with(|d| {
             let d = d.borrow();
             let reg = d.iter().rev().find(|r| r.text == text)?;
             let table = reg.table.get_or_init(|| table_of(&reg.source));
             let i = table.binary_search_by_key(&position, |n| n.position).ok()?;
-            Some((table[i].src, table[i].value.clone()))
+            Some((table[i].src, table[i].value.clone(), table[i].unflow))
         })
     }
 
@@ -238,6 +303,7 @@ mod imp {
         fn walk(
             value: &OwnedValue,
             src: Option<SrcRef>,
+            unflow: bool,
             depth: usize,
             k: &mut usize,
             out: &mut Vec<Node>,
@@ -250,10 +316,11 @@ mod imp {
                         position,
                         src: src.or_else(|| items.source().and_then(|s| s.node)),
                         value: Some(value.clone()),
+                        unflow,
                     });
                     let elems = items.source().and_then(|s| s.elem_refs(items.len()));
                     for (at, item) in items.iter().enumerate() {
-                        walk(item, elems.and_then(|e| e[at]), depth + 1, k, out);
+                        walk(item, elems.and_then(|e| e[at]), false, depth + 1, k, out);
                     }
                 }
                 OwnedValue::Object(map) => {
@@ -261,16 +328,26 @@ mod imp {
                         position,
                         src: src.or_else(|| map.source().and_then(|s| s.node)),
                         value: Some(value.clone()),
+                        unflow,
                     });
                     // A table is in entry order, which is occurrence order only without a
                     // repeated key; a mapping with one is walked for its positions alone.
-                    let elems = map
-                        .source()
-                        .filter(|_| !map.has_shadows())
-                        .and_then(|s| s.elem_refs(map.len()));
+                    let own_flow = map.source().is_some_and(|s| s.flow);
+                    let map_src = map.source().filter(|_| !map.has_shadows());
+                    let elems = map_src.and_then(|s| s.elem_refs(map.len()));
+                    let entry_meta = map_src.and_then(|s| s.entry_meta(map.len()));
                     for (at, (_, field)) in map.occurrences().enumerate() {
                         *k += 1; // the key's own node
-                        walk(field, elems.and_then(|e| e[at]), depth + 1, k, out);
+                        let child_unflow =
+                            unflow || (!own_flow && entry_meta.map_or(at > 0, |m| m[at].unflow));
+                        walk(
+                            field,
+                            elems.and_then(|e| e[at]),
+                            child_unflow,
+                            depth + 1,
+                            k,
+                            out,
+                        );
                     }
                 }
                 OwnedValue::String(s)
@@ -280,6 +357,7 @@ mod imp {
                         position,
                         src,
                         value: Some(value.clone()),
+                        unflow,
                     });
                 }
                 _ => {
@@ -288,18 +366,18 @@ mod imp {
                             position,
                             src,
                             value: Some(value.clone()),
+                            unflow,
                         });
                     }
                 }
             }
         }
-        let root = match source {
-            OwnedValue::Array(arr) => arr.source().and_then(|s| s.node),
-            OwnedValue::Object(map) => map.source().and_then(|s| s.node),
-            _ => None,
-        };
+        let root_src = source.source();
+        let root = root_src.and_then(|s| s.node);
+        let root_unflow =
+            root_src.is_some_and(|s| s.node.is_some() && s.map_src.is_some_and(|(_, u)| u));
         let mut out = Vec::new();
-        walk(source, root, 0, &mut 0, &mut out);
+        walk(source, root, root_unflow, 0, &mut 0, &mut out);
         out
     }
 }
@@ -335,6 +413,13 @@ mod imp {
         None
     }
 
+    pub(crate) fn lookup_with_unflow(
+        _text: usize,
+        _position: usize,
+    ) -> Option<(Option<SrcRef>, Option<OwnedValue>, bool)> {
+        None
+    }
+
     pub(crate) fn lookup_marked_string(
         _text: usize,
         _byte_start: usize,
@@ -344,7 +429,9 @@ mod imp {
     }
 }
 
-pub(crate) use imp::{active, has_document, lookup, lookup_marked_string, register, unregister};
+pub(crate) use imp::{
+    active, has_document, lookup, lookup_marked_string, lookup_with_unflow, register, unregister,
+};
 
 #[cfg(all(test, feature = "std"))]
 mod tests {

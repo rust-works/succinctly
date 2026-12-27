@@ -193,16 +193,22 @@ pub(super) fn carry_leading_presentation<W: AsRef<[u64]> + Clone>(
             .with_head_foot(Vec::new(), Vec::new());
         return;
     }
-    let scalar_document_leading =
-        (scalar_map_op || reshape_presentation::carries_scalar_root_roundtrip(expr)) && scalar_root;
+    let root_kind = reshape_presentation::root_construction_leading(expr);
+    let shadowed_root_leading = root_kind
+        == Some(reshape_presentation::RootConstructionKind::ShadowedFirstKey)
+        && (DocumentCursor::document_index(&cursor) == Some(0)
+            || matches!(docs[0].0, OwnedValue::Array(_) | OwnedValue::Object(_)));
+    let scalar_document_leading = (scalar_map_op || root_kind.is_some()) && scalar_root;
     if !cursor.index().after_bom()
         && !FRONT_MATTER_AFTER_BOM.load(std::sync::atomic::Ordering::Relaxed)
         && docs[0].1.meta().preamble().is_none()
         && (reshape_presentation::carries_document_leading(expr)
             || reshape_presentation::carries_map_values_or_omit_leading(expr)
             || matches!(split_reorder_read(expr), Some((None, _)))
-            || scalar_document_leading)
+            || scalar_document_leading
+            || shadowed_root_leading)
         && (scalar_document_leading
+            || shadowed_root_leading
             || matches!(docs[0].0, OwnedValue::Array(_) | OwnedValue::Object(_)))
     {
         if document_tree.is_none() {
@@ -213,6 +219,18 @@ pub(super) fn carry_leading_presentation<W: AsRef<[u64]> + Clone>(
         }
         if let Some(root) = document_tree.as_ref() {
             reshape_presentation::carry_document_leading(&mut docs[0].1, root);
+        }
+        if scalar_document_leading
+            && DocumentCursor::document_index(&cursor) != Some(0)
+            && docs[0].1.meta().head_comment().is_empty()
+            && WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
+            && DocumentCursor::document_has_standalone_comments(&cursor)
+        {
+            let foot = docs[0].1.meta().foot_comment().to_vec();
+            *docs[0].1.meta_mut() = docs[0]
+                .1
+                .meta()
+                .with_head_foot(DocumentCursor::head_comment_raw(&cursor), foot);
         }
     }
 }

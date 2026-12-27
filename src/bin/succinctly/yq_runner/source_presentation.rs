@@ -80,7 +80,13 @@ fn tree_at(
     }
     // A container read out of a built value at a place its table named a node (`[.b] | [.[0]]`)
     // carries that node as its own handle, and is that node's copy as a table entry is.
-    if let Some(tree) = own_node(value).and_then(|src| node_tree(src, value, depth == 0)) {
+    if let Some((mut tree, unflow)) = own_node(value)
+        .and_then(|(src, unflow)| node_tree(src, value, depth == 0 && !unflow).map(|t| (t, unflow)))
+    {
+        if unflow {
+            reshape_presentation::strip_document_leading(&mut tree);
+            reshape_presentation::unflow_mappings(value, &mut tree);
+        }
         return Some(tree);
     }
     // Step 5d of ADR-0034 (#6547) and #7018: a container carrying `NodeSource::flow` without a
@@ -276,13 +282,11 @@ fn resolve_key_entry<C: DocumentCursor>(
     (!head.is_empty() || !foot.is_empty() || meta.is_some()).then_some((head, foot, meta))
 }
 
-/// The node a container is itself a copy of, when one is named beside it.
-fn own_node(value: &OwnedValue) -> Option<SrcRef> {
-    match value {
-        OwnedValue::Array(arr) => arr.source()?.node,
-        OwnedValue::Object(map) => map.source()?.node,
-        _ => None,
-    }
+/// The node a container is itself a copy of, when one is named beside it, plus whether it was
+/// extracted from a non-first object entry (`unflow`, #7099).
+fn own_node(value: &OwnedValue) -> Option<(SrcRef, bool)> {
+    let src = value.source()?;
+    Some((src.node?, src.map_src.is_some_and(|(_, unflow)| unflow)))
 }
 
 #[cold]

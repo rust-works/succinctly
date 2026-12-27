@@ -5120,8 +5120,10 @@ fn bridged_tostring_double_style(
 #[cold]
 #[inline(never)]
 fn bridged_value_for_cursor<C: DocumentCursor>(cursor: &C) -> Option<OwnedValue> {
-    let (src, Some(shared)) =
-        super::presentation_bridge::lookup(cursor.doc_text().as_ptr() as usize, cursor.node_id())?
+    let (src, Some(shared), unflow) = super::presentation_bridge::lookup_with_unflow(
+        cursor.doc_text().as_ptr() as usize,
+        cursor.node_id(),
+    )?
     else {
         return None;
     };
@@ -5130,7 +5132,8 @@ fn bridged_value_for_cursor<C: DocumentCursor>(cursor: &C) -> Option<OwnedValue>
         return None;
     }
     Some(match src {
-        Some(node) => super::presentation_bridge::with_own_node(shared, node),
+        Some(node) => super::presentation_bridge::with_own_node(shared, node, unflow),
+        None if unflow => super::presentation_bridge::mark_object_unflow(shared, 0),
         None => shared,
     })
 }
@@ -9422,7 +9425,10 @@ pub(crate) fn concat_with_elem_sources(
         .source()
         .filter(|_| !a.is_empty())
         .map_or((0, None), |ns| {
-            let (ms, fo) = ns.map_src.map_or((None, false), |(s, f)| (Some(s), f));
+            let (ms, fo) = ns
+                .map_src
+                .filter(|_| ns.node.is_none())
+                .map_or((None, false), |(s, f)| (Some(s), f));
             (
                 u8::from(ns.flow) | (u8::from(ns.tagged_seq) << 1) | (u8::from(fo) << 2),
                 ms,
@@ -29217,7 +29223,12 @@ fn yq_try_stamped_owned_pipe<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
 ) -> Option<GenericResult<V>> {
     (S::TAG == EvalTag::Yq && !needs_path && crate::jq::presentation_src::stamped())
-        .then(|| cursor.filter(DocumentCursor::document_may_hold_bad_int))
+        .then(|| {
+            cursor.filter(|c| {
+                c.document_may_hold_bad_int()
+                    || (c.is_document_content() && !c.is_container() && !c.is_alias())
+            })
+        })
         .flatten()
         .and_then(|root| yq_step_stamped_owned_pipe::<V>(owned, stages, root, optional))
 }
@@ -29259,10 +29270,16 @@ fn yq_step_stamped_owned_pipe<V: DocumentValue>(
     root: V::Cursor,
     optional: bool,
 ) -> Option<GenericResult<V>> {
+    let check_bad_int = root.document_may_hold_bad_int();
+    let scalar_root = root.is_document_content()
+        && !root.is_container()
+        && !root.is_alias()
+        && !stages_read_origin_metadata(stages);
     let mut flat = Vec::new();
     flatten_pipe_steps(stages, &mut flat);
     let elem_src = |s: Option<&NodeSource>, len, p| s?.elem_refs(len)?[p];
     let mut cur = owned;
+    let mut in_non_first_obj = false;
     for (i, stage) in flat.iter().enumerate() {
         let (elem, slot_src) = match (*stage, cur) {
             (Expr::Index { idx, key: None }, OwnedValue::Array(arr)) => {
@@ -29270,10 +29287,19 @@ fn yq_step_stamped_owned_pipe<V: DocumentValue>(
                     arr.len()
                         .checked_sub(usize::try_from(idx.unsigned_abs()).ok()?)
                 })?;
+                in_non_first_obj = false;
                 (arr.get(pos)?, elem_src(arr.source(), arr.len(), pos))
             }
             (Expr::Field(name), OwnedValue::Object(map)) if !map.has_shadows() => {
                 let pos = map.get_index_of(name.as_str())?;
+                if !map.source().is_some_and(|s| s.flow)
+                    && map
+                        .source()
+                        .and_then(|s| s.entry_meta(map.len()))
+                        .map_or(pos > 0, |m| m[pos].unflow)
+                {
+                    in_non_first_obj = true;
+                }
                 (
                     map.get_index(pos)?.1,
                     elem_src(map.source(), map.len(), pos),
@@ -29286,15 +29312,27 @@ fn yq_step_stamped_owned_pipe<V: DocumentValue>(
             OwnedValue::Object(m) => m.source()?.node,
             _ => None,
         });
-        let node = src
-            .filter(|&s| {
-                matches!(
+        let node = src.and_then(|s| {
+            let id = crate::jq::presentation_src::resolve(s, root.document_token())?;
+            if scalar_root
+                && !in_non_first_obj
+                && id == root.node_id()
+                && !matches!(elem, OwnedValue::Array(_) | OwnedValue::Object(_))
+                // STYLE-0012: declining on a decode error leaves `fold_pipe_stages` to raise or
+                // suppress under `optional` as normal.
+                && to_owned_cursor::<YqSemantics, _>(&root)
+                    .is_ok_and(|rv| crate::jq::presentation_src::same_scalar(elem, &rv))
+            {
+                return Some(root);
+            }
+            (check_bad_int
+                && matches!(
                     yq_src_ref_json_int_error(s, elem, &root, 1),
                     Some(SrcIntCheck::Error(_))
-                )
-            })
-            .and_then(|s| crate::jq::presentation_src::resolve(s, root.document_token()))
-            .and_then(|id| root.at_node_id(id));
+                ))
+            .then(|| root.at_node_id(id))
+            .flatten()
+        });
         if let Some(node) = node {
             let rest = &flat[i + 1..];
             return Some(if rest.is_empty() {
