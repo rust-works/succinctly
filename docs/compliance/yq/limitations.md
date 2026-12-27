@@ -7485,7 +7485,8 @@ Three narrower residuals of the same fix, each captured live from v4.53.3:
   `succinctly jq` is unchanged (`line` and the rest are not jq's).
   Nested reads of those getters on a kept value — in a comma (`(line, column)`), array/object literal, arithmetic, comparison, interpolation, `select`, `//`, `as` binding, or nested pipe — now answer from the kept node too (Part of [#4712](https://github.com/rust-works/succinctly/issues/4712)).
   Direct and nested child `line`/`column` after writes or `del`, and root-level write-target bracket keys reading node metadata (such as `del(.n) | .a[.k | line] = 5`), now resolve from the position tree.
-  What is still `0`/`""` here and not in yq: the style of `tostring` (`double`) and of `map` over a non-empty flow container (yq keeps it), `map(line)` after a write (`.a | del(.b) | map(line)`), non-position child metadata after writes, and untouched fields of a `+` sum (remaining under [#4712](https://github.com/rust-works/succinctly/issues/4712)).
+  `tostring` now reports `"double"` style for non-string values ([#9492](https://github.com/rust-works/succinctly/issues/9492)), `map`/`filter` over a non-empty flow container keeps `"flow"` style, `map`/`map_values`/`sort_by`/`group_by`/`unique_by` read member `line`/`column` from the position tree after writes, and untouched fields and elements of a `+` sum keep their positions (Part of [#4712](https://github.com/rust-works/succinctly/issues/4712)).
+  What is still `0`/`""` here and not in yq: non-position child metadata after writes, members copied from a sourced right-hand operand of a `+` sum (such as `.a + .d | .e | line`), and `line`/`column` inside a `|=` body after an earlier write (`del(.a[0]) | .a[] |= line`, remaining under [#4712](https://github.com/rust-works/succinctly/issues/4712)).
   A later `=` or `del` whose target steps down and selects on a node's own line or column (`del(.a[0]) | del(.a[] | select(line < 2))`) now selects by the positions the earlier write left.
   So does a later `|=`, `with`, `+=`, `-=` or `*=` (`.b = 5 | (.a[] | select(line == 3)) |= 9`), but only where all of these hold; otherwise each `line` and `column` in its target is still `0`, and yq selects by the real ones.
   The program is a pipe whose stages before the update are only `.` and `=` of a string, number or boolean literal to a path of fields, such as `.b` or `.m.p`, that names a scalar which is there and is not `null`.
@@ -7504,7 +7505,7 @@ Three narrower residuals of the same fix, each captured live from v4.53.3:
   Where a resolved target selects only some of the nodes, what yq creates on the way to the others is not created.
   In yq `(.a[] | .k | select(line == 2)) = 9` also gives each mapping in `a` without a `k` a `k: null`, `(.a[] | .k[] | select(line == 2)) = 9` turns each `k` that is null or missing into `[]`, and an index past the end of a sequence pads it.
   Comments can still move to another item where two `del`s of items run in a pipe with a stage that is no write (`del(.a[0]) | del(.a[] | select(line == 6)) | select(.b == 0)`), or where the later one takes an index (`del(.a[0]) | del(.a[0] | select(line == 6))`), as they do for a condition on the value.
-  The body of `map`, `sort_by` and the like still reads `0` after a write, and the body of a `|=` after a write can read the line of another element (`del(.a[0]) | .a[] |= line`).
+  The body of a `|=` after a write can still read the line of another element (`del(.a[0]) | .a[] |= line`).
 
 ### Standalone comments print on both routes now (#2795, #798)
 

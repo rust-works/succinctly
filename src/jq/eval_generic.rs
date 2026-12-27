@@ -17230,6 +17230,21 @@ mod update_pos {
         out
     }
 
+    fn eval_unique(expr: &Expr, input: &OwnedValue) -> Option<OwnedValue> {
+        let mut out = None;
+        let mut multi = false;
+        let _ = eval_each_owned::<YqSemantics>(expr, input, false, Reentry::REBUILT, &mut |v| {
+            if out.is_some() {
+                multi = true;
+                Demand::Stop
+            } else {
+                out = Some(v);
+                Demand::Continue
+            }
+        });
+        (!multi).then_some(out).flatten()
+    }
+
     impl PosNode {
         fn new(pos: (usize, usize), children: PosChildren) -> Self {
             Self {
@@ -17483,6 +17498,7 @@ mod update_pos {
         io: (&OwnedValue, &OwnedValue),
         node: &mut PosNode,
         at_root: bool,
+        in_update: bool,
     ) {
         let (inp, out) = io;
         let stage = strip_parens(stage);
@@ -17506,7 +17522,7 @@ mod update_pos {
                     let n = (i + 1 == ss.len())
                         .then(|| out.clone())
                         .or_else(|| eval1(s, &c))?;
-                    transform_node(s, (&c, &n), node, at_root);
+                    transform_node(s, (&c, &n), node, at_root, in_update);
                     Some(n)
                 });
             }
@@ -17540,7 +17556,7 @@ mod update_pos {
                         (owned_at(inp, &p), owned_at(out, &p), node.at_mut(&p))
                     {
                         let saved = sn.pos;
-                        transform_node(filter, (si, so), sn, false);
+                        transform_node(filter, (si, so), sn, false, true);
                         sn.pos = saved;
                     }
                 }
@@ -17603,10 +17619,60 @@ mod update_pos {
                 .then(|| eval1(left, inp))
                 .flatten()
                 {
-                    transform_node(left, (inp, &lv), node, at_root);
+                    transform_node(left, (inp, &lv), node, at_root, in_update);
                 }
                 if let Some(rv) = eval1(right, inp) {
                     sync_merge(node, &rv, is_fresh_expr(right));
+                }
+            }
+            Expr::Arithmetic {
+                op: ArithOp::Add,
+                left,
+                right,
+                ..
+            } => {
+                if matches!(
+                    strip_parens(left),
+                    Expr::Arithmetic {
+                        op: ArithOp::Add,
+                        ..
+                    }
+                ) {
+                    match eval_unique(left, inp) {
+                        Some(lv) => transform_node(left, (inp, &lv), node, at_root, in_update),
+                        None => {
+                            node.children = PosChildren::Lost;
+                            return;
+                        }
+                    }
+                }
+                let fresh = is_fresh_expr(right);
+                match out {
+                    OwnedValue::Object(_) => match eval_unique(right, inp) {
+                        Some(rv) => mark_obj_add(node, right, &rv, fresh),
+                        None => node.children = PosChildren::Lost,
+                    },
+                    OwnedValue::Array(b) if !in_update => match &mut node.children {
+                        PosChildren::Seq(it) if fresh => {
+                            if b.len() > MAX_POS_NODES
+                                || it.try_reserve(b.len().saturating_sub(it.len())).is_err()
+                            {
+                                node.children = PosChildren::Lost; // patchcov: coverage tolerate-line reason="defensive: MAX_POS_NODES cap or OOM guard"
+                            } else {
+                                while it.len() < b.len() {
+                                    it.push(PosNode::new((0, 0), PosChildren::None));
+                                }
+                            }
+                        }
+                        PosChildren::Seq(it) => {
+                            if b.len() > MAX_POS_NODES || !pad_seq(it, b.len(), true) {
+                                node.children = PosChildren::Lost; // patchcov: coverage tolerate-line reason="defensive: MAX_POS_NODES cap or OOM guard"
+                            }
+                        }
+                        PosChildren::Lost => {}
+                        _ => node.children = fresh_children(fresh),
+                    },
+                    _ => node.children = PosChildren::Lost,
                 }
             }
             Expr::Builtin(Builtin::Pick(_) | Builtin::Omit(_) | Builtin::WithEntries(_)) => {
@@ -17644,7 +17710,7 @@ mod update_pos {
             .filter(|_| at_root && anc.is_empty() && yq_write_keeps_positions(stage, io.0))
             .unwrap_or(0);
         if let Some(t) = anc.iter().try_fold(&mut tree, |n, (_, s)| n.step_mut(s)) {
-            transform_node(stage, io, t, at_root);
+            transform_node(stage, io, t, at_root, false);
         }
         Rc::new(tree)
     }
@@ -18562,6 +18628,7 @@ pub(crate) fn resolve_path_context_at<S: EvalSemantics>(
             prefetch_catch_break: None,
             jq_meta: None,
             resolving: None,
+            allow_map_prefetch: false,
             key_as: if S::TAG == EvalTag::Yq {
                 KeyAs::LiteralOutsideUnions
             } else {
@@ -27605,6 +27672,7 @@ impl PlacedStep {
                 prefetch_catch_break: None,
                 jq_meta: Some(&node_meta),
                 resolving: None,
+                allow_map_prefetch: false,
                 key_as: KeyAs::LiteralOutsideUnions,
             },
         )?;
@@ -34520,7 +34588,8 @@ fn bind_origin_of_identity<V: DocumentValue>(id: &OwnedIdentity<V>, navigated: b
             .as_deref()
             .and_then(SliceMembers::to_bind)
             .map(Box::new),
-        meta_node: (id.exact_meta_cursor && id.key_node == KeyNode::None)
+        meta_node: ((id.exact_meta_cursor || (id.base.is_none() && id.meta & META_STYLE != 0))
+            && id.key_node == KeyNode::None)
             .then_some(id.meta_cursor)
             .flatten()
             .map(|c| (c.node_id(), c.document_token())),
@@ -34620,7 +34689,8 @@ fn identity_from_origin<V: DocumentValue>(
                     a.at_node_id(node)
                 })
                 .flatten();
-            let exact_meta_cursor = rehydrated_meta_cursor.is_some();
+            let exact_meta_cursor =
+                rehydrated_meta_cursor.is_some() && (*meta & META_ALL == META_ALL);
             Some(OwnedIdentity {
                 base: None,
                 anchor: anchor.copied(),
@@ -34634,6 +34704,8 @@ fn identity_from_origin<V: DocumentValue>(
                 root: *root,
                 meta: if exact_meta_cursor {
                     (*meta & META_UNPLACED) | META_ALL
+                } else if rehydrated_meta_cursor.is_some() {
+                    *meta & (META_UNPLACED | META_STYLE)
                 } else if *unplaced {
                     META_UNPLACED
                 } else {
@@ -46517,6 +46589,7 @@ fn yq_operand_needs_positioned_walk(stages: &[Expr], allow_absent: bool) -> bool
 fn yq_cross_result_identity<V: DocumentValue>(
     mut id: OwnedIdentity<V>,
     stage: &Expr,
+    input_shape: Option<NodeShape>,
     output: &OwnedValue,
     tag: YqContextTag,
 ) -> OwnedIdentity<V> {
@@ -46533,15 +46606,13 @@ fn yq_cross_result_identity<V: DocumentValue>(
         id.meta & META_UNPLACED
     } else {
         let mut keeps = stage_keeps_node_metadata(stage);
-        let style_cursor = id.meta_cursor.or(if id.ancestors.is_empty() {
-            id.base
-        } else {
-            None
+        let input_shape = input_shape.or_else(|| {
+            id.meta_cursor
+                .or_else(|| id.ancestors.is_empty().then_some(id.base).flatten())
+                .map(|c| NodeShape::of_document(&c.value()))
         });
         if keeps & META_STYLE != 0
-            && style_cursor.is_some_and(|c| {
-                stage_clears_empty_flow_style(stage, NodeShape::of_document(&c.value()), output)
-            })
+            && input_shape.is_some_and(|shape| stage_clears_empty_flow_style(stage, shape, output))
         {
             keeps &= !META_STYLE;
         }
@@ -46597,6 +46668,7 @@ fn cross_together<S: EvalSemantics, V: DocumentValue>(
     let noted_together = core::cell::Cell::new(false);
     let noted_detached = core::cell::Cell::new(true);
     let noted_at_root = core::cell::Cell::new(true);
+    let noted_shape: core::cell::Cell<Option<NodeShape>> = core::cell::Cell::new(None);
     let noted_id: core::cell::RefCell<Option<OwnedIdentity<V>>> = core::cell::RefCell::new(None);
     let read_only_operands = matches!(
         stage,
@@ -46652,6 +46724,12 @@ fn cross_together<S: EvalSemantics, V: DocumentValue>(
                     | GenericItem::OneCursorValue(c, _)
                     | GenericItem::OneCursorOwned(c, _) => c.document_parent().is_none(),
                     _ => crate::jq::eval::yq_owned_at_doc_root::active(),
+                });
+                noted_shape.set(match &item {
+                    GenericItem::Owned(v) | GenericItem::OneCursorOwned(_, v) => {
+                        Some(NodeShape::of_owned(v))
+                    }
+                    _ => None,
                 });
                 let saved_id = if cur.track_pos {
                     let existing = cur.clone_item_id();
@@ -46720,9 +46798,10 @@ fn cross_together<S: EvalSemantics, V: DocumentValue>(
             detached,
             at_doc_root,
         };
+        let input_shape = noted_seen.get().then(|| noted_shape.get()).flatten();
         let entry = match base_id.or_else(|| cur.track_pos.then(OwnedIdentity::unplaced)) {
             Some(id) => generic_item_into_owned::<_, S>(item).map(|v| {
-                let id = yq_cross_result_identity(id, stage, &v, tag);
+                let id = yq_cross_result_identity(id, stage, input_shape, &v, tag);
                 YqContextItem::new(YqContextNode::OwnedWithId(Box::new((v, id))), tag)
             }),
             None => yq_context_item::<_, S>(item, tag),
@@ -68600,6 +68679,7 @@ fn path_context_resolve_absent<S: EvalSemantics, V: DocumentValue>(
                 None
             },
             resolving: None,
+            allow_map_prefetch: false,
             key_as: KeyAs::Literal,
         },
     )
@@ -68658,6 +68738,9 @@ struct PathContextAt<'a> {
     /// The top-level stage currently being resolved by [`owned_identity_resolve_at`]: `other =>`
     /// never re-enters `prefetch` on the same pointer, preventing infinite recursion (#8611).
     resolving: Option<*const Expr>,
+    /// Whether a nested `map`/`map_values`/`sort_by`/`group_by`/`unique_by` reading `line`/`column`
+    /// may be prefetched eagerly here (`false` inside short-circuit/error-trapping branches, #4712).
+    allow_map_prefetch: bool,
     /// [`KeyAs::Tracked`]: a `key` here stays a read, which yields nothing behind a `select` that matched nothing
     /// where a literal would re-emit: the position is an ancestor a `parent` stage climbed to
     /// (yq, #9343), or the rewrite stands in a fold source (#9353).
@@ -68983,6 +69066,13 @@ fn path_context_resolve_constants<S: EvalSemantics>(
     let boxed = |e: &Expr| -> Result<Box<Expr>, EvalError> {
         Ok(Box::new(path_context_resolve_constants::<S>(e, at)?))
     };
+    let guarded = |e: &Expr| -> Result<Box<Expr>, EvalError> {
+        let at = PathContextAt {
+            allow_map_prefetch: false,
+            ..*at
+        };
+        Ok(Box::new(path_context_resolve_constants::<S>(e, &at)?))
+    };
     Ok(match expr {
         Expr::Builtin(b)
             if at.jq_meta.is_some()
@@ -69126,7 +69216,7 @@ fn path_context_resolve_constants<S: EvalSemantics>(
         {
             prefetch_whole_consumer(at, expr)?
         }
-        Expr::Optional(inner) => Expr::Optional(boxed(inner)?),
+        Expr::Optional(inner) => Expr::Optional(guarded(inner)?),
         Expr::FirstExpr(inner) => Expr::FirstExpr(boxed(inner)?),
         // #3639: `last` consumes its whole body, like `reduce` and an array:
         // an escape the body raised while it was prefetched means no `last`
@@ -69228,17 +69318,35 @@ fn path_context_resolve_constants<S: EvalSemantics>(
             Expr::Builtin(Builtin::GetPath(boxed(path_expr)?))
         }
         Expr::Error(msg) => Expr::Error(msg.as_deref().map(boxed).transpose()?),
-        // A map-family stage is left as written: its body is positioned per
-        // member by `eval_map_family_positioned`, never rewritten against
-        // the container's own position (#2471).
-        Expr::Builtin(Builtin::Map(_) | Builtin::MapValues(_) | Builtin::WithEntries(_)) => {
-            expr.clone()
+        // A map-family or by-key stage is left as written when it is the top-level stage: its body
+        // is positioned per member by `eval_map_family_positioned`/`eval_by_key_positioned`, never
+        // rewritten against the container's own position (#2471, #9446). When nested (e.g.
+        // `[line, map(line)]` after a write, #4712), prefetch through the owned identity pipe so
+        // each member reads from the position tree.
+        Expr::Builtin(
+            Builtin::Map(f)
+            | Builtin::MapValues(f)
+            | Builtin::SortBy(f)
+            | Builtin::GroupBy(f)
+            | Builtin::UniqueBy(f),
+        ) => {
+            if let Some(prefetch) = at.prefetch.filter(|_| {
+                S::TAG == EvalTag::Yq
+                    && at.allow_map_prefetch
+                    && at.jq_meta.is_some()
+                    && at
+                        .resolving
+                        .is_none_or(|p| !core::ptr::eq(p, core::ptr::from_ref::<Expr>(expr)))
+                    && expr_node_metadata_bits(f) & META_POS != 0
+                    && !crate::jq::walk::any_subexpr(f, &mut |n| matches!(n, Expr::Var(_)))
+                    && owned_identity_pipe_supported(owned_identity_body_stages(f))
+            }) {
+                prefetched_literal(prefetch(expr)?)
+            } else {
+                expr.clone()
+            }
         }
-        // So is a `sort_by`, `group_by` or `unique_by`, whose key filter stands at each element
-        // (#9446): `group_by(key)` is never the container's key.
-        Expr::Builtin(Builtin::SortBy(_) | Builtin::GroupBy(_) | Builtin::UniqueBy(_)) => {
-            expr.clone()
-        }
+        Expr::Builtin(Builtin::WithEntries(_)) => expr.clone(),
         // A definition is a transparent construct with no rewriter arm of
         // its own: evaluated at the position through the prefetch hook,
         // where the owned identity pipe binds it exactly as evaluation does.
@@ -69453,10 +69561,11 @@ fn path_context_resolve_constants<S: EvalSemantics>(
                     at.jq_meta
                 },
                 resolving: at.resolving,
+                allow_map_prefetch: false,
                 key_as: at.key_as,
             };
             Expr::Try {
-                expr: boxed(expr)?,
+                expr: guarded(expr)?,
                 catch: catch
                     .as_deref()
                     .map(|c| path_context_resolve_constants::<S>(c, &catch_at).map(Box::new))
@@ -69488,8 +69597,8 @@ fn path_context_resolve_constants<S: EvalSemantics>(
             else_branch,
         } => Expr::If {
             cond: boxed(cond)?,
-            then_branch: boxed(then_branch)?,
-            else_branch: boxed(else_branch)?,
+            then_branch: guarded(then_branch)?,
+            else_branch: guarded(else_branch)?,
         },
         Expr::Compare { op, left, right } => Expr::Compare {
             op: *op,
@@ -69509,8 +69618,8 @@ fn path_context_resolve_constants<S: EvalSemantics>(
             right: boxed(right)?,
             settle: ArithSettleMemo::default(),
         },
-        Expr::And(left, right) => Expr::And(boxed(left)?, boxed(right)?),
-        Expr::Or(left, right) => Expr::Or(boxed(left)?, boxed(right)?),
+        Expr::And(left, right) => Expr::And(boxed(left)?, guarded(right)?),
+        Expr::Or(left, right) => Expr::Or(boxed(left)?, guarded(right)?),
         // #2473: the rewriter's half of `path_context_resolvable`'s own
         // `Expr::Object` arm -- one rewrite per key and per value, so a
         // `{"k": key}` at an absent position comes out with no path context
@@ -69735,7 +69844,7 @@ fn path_context_resolve_constants<S: EvalSemantics>(
             bound: BoundBody::default(),
         },
         Expr::Shared(inner) => Expr::shared(path_context_resolve_constants::<S>(inner, at)?),
-        Expr::Alternative(left, right) => Expr::Alternative(boxed(left)?, boxed(right)?),
+        Expr::Alternative(left, right) => Expr::Alternative(boxed(left)?, guarded(right)?),
         // A `|=` is left as written: its filter stands at the *target* and is
         // positioned by `eval::update_path` from the prefix the caller
         // installs (#2522), never rewritten here -- and never prefetched,
@@ -69824,6 +69933,7 @@ fn path_context_resolve_climbed<S: EvalSemantics>(
         prefetch_catch_break: None,
         jq_meta: None,
         resolving: at.resolving,
+        allow_map_prefetch: false,
         key_as: KeyAs::Tracked,
     };
     path_context_resolve_constants::<S>(expr, &stage_at)
@@ -77246,6 +77356,12 @@ impl<V: DocumentValue> OwnedIdentity<V> {
         self.slice_members.is_some() || self.yq_exact_cursor().is_some()
     }
 
+    /// Whether this identity carries tracked child positions (`pos_tree`) so `map`, `map_values`,
+    /// `sort_by`, `group_by` and `unique_by` bodies reading `line`/`column` run per member (#4712).
+    fn has_yq_pos_children(&self) -> bool {
+        !self.is_unplaced() && self.meta & (META_POS | META_CHILD) != 0 && self.pos_tree.is_some()
+    }
+
     /// Whether the value stands at no position at all, not even the ambient one an enclosing
     /// update installed ([`META_UNPLACED`]).
     fn is_unplaced(&self) -> bool {
@@ -80058,6 +80174,7 @@ fn owned_identity_resolve_component<S: EvalSemantics, V: DocumentValue>(
             prefetch_catch_break: None,
             jq_meta: Some(&node_meta),
             resolving: None,
+            allow_map_prefetch: false,
             key_as: KeyAs::Literal,
         },
     )
@@ -81540,6 +81657,7 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
         // the few that hand their input on untouched.
         _ if stage_passes_input_through(stage) => placed,
         _ => {
+            let placed_exact = placed.exact;
             let mut out_id = placed
                 .rebuilt_by(stage, input_shape, output)
                 .with_key_node(rule == OwnedIdentityRule::KeyNode);
@@ -81567,7 +81685,9 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
                     && !out_id.exact_meta_cursor
                     && (out_id.meta & META_CHILD != 0
                         || crate::jq::eval::is_assignment_expr(stage)
-                        || (S::TAG == EvalTag::Yq && loses_child_positions(stage)));
+                        || (S::TAG == EvalTag::Yq
+                            && (loses_child_positions(stage)
+                                || is_add_pos_stage(stage, output, placed_exact))));
                 if let Some(t) = out_id.pos_tree.as_deref().cloned().or_else(|| {
                     need.then(|| out_id.base.as_ref().and_then(update_pos::build_if_sourced))
                         .flatten()
@@ -81754,6 +81874,7 @@ fn stage_keeps_node_metadata(stage: &Expr) -> u8 {
             META_STYLE | META_LINE_COMMENT
         }
         Expr::Builtin(Builtin::ToEntries) => META_LINE_COMMENT,
+        Expr::Builtin(Builtin::Filter(_)) => META_STYLE,
         Expr::TrackedVar(tv) => match &tv.node {
             Some(BindOrigin::Owned {
                 pos_tree: Some(_), ..
@@ -81762,6 +81883,34 @@ fn stage_keeps_node_metadata(stage: &Expr) -> u8 {
         },
         _ => 0,
     }
+}
+
+/// Whether `stage` is a container `+` sum whose single-node left operand keeps untouched
+/// children's source positions in a freshly built `pos_tree` (#4712).
+#[cold]
+#[inline(never)]
+fn is_add_pos_stage(stage: &Expr, output: &OwnedValue, placed_exact: bool) -> bool {
+    fn left_ok(expr: &Expr, allow_add: bool) -> bool {
+        match strip_parens(expr) {
+            Expr::Identity | Expr::Field(_) | Expr::Index { .. } => true,
+            Expr::Pipe(stages) => stages.iter().all(|s| left_ok(s, false)),
+            Expr::Arithmetic {
+                op: ArithOp::Add,
+                left,
+                ..
+            } if allow_add => left_ok(left, true),
+            _ => false,
+        }
+    }
+    matches!(output, OwnedValue::Object(_) | OwnedValue::Array(_))
+        && matches!(
+            strip_parens(stage),
+            Expr::Arithmetic {
+                op: ArithOp::Add,
+                left,
+                ..
+            } if left_ok(left, !placed_exact)
+        )
 }
 
 /// Whether `stage`, run over `input` and producing `output`, leaves an *empty* flow container
@@ -81918,14 +82067,19 @@ fn owned_identity_placed_by<S: EvalSemantics, V: DocumentValue>(
             if value.as_array().is_some_and(|items| !items.is_empty())
                 || value.as_object().is_some_and(|fields| !fields.is_empty())
             {
-                Some((
-                    if id.is_jq_ext() {
-                        id.unplaced_jq()
-                    } else {
-                        OwnedIdentity::unplaced_anchored(id.anchor.or(id.base))
-                    },
-                    default_shape,
-                ))
+                let mut det = if id.is_jq_ext() {
+                    id.unplaced_jq()
+                } else {
+                    OwnedIdentity::unplaced_anchored(id.anchor.or(id.base))
+                };
+                if let Some(c) = (S::TAG == EvalTag::Yq)
+                    .then(|| owned_identity_live_node(id, META_STYLE))
+                    .flatten()
+                {
+                    det.meta_cursor = Some(c);
+                    det.meta |= META_STYLE;
+                }
+                Some((det, default_shape))
             } else {
                 Some((id.clone(), default_shape))
             }
@@ -84057,7 +84211,8 @@ fn owned_identity_resolve_at<S: EvalSemantics, V: DocumentValue>(
             prefetch_escaped: Some(&prefetch_escaped),
             prefetch_catch_break: Some(&prefetch_catch_break),
             jq_meta: Some(&node_meta),
-            resolving: Some(core::ptr::from_ref::<Expr>(stage)),
+            resolving: Some(core::ptr::from_ref::<Expr>(strip_parens(stage))),
+            allow_map_prefetch: true,
             key_as: KeyAs::Literal,
         },
     )
@@ -86102,18 +86257,22 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             let positioned = with_owned_identity_origin::<S, V, _>(&id, || {
                 map_family_positioned_in::<S>(stage)
                     .or_else(|| {
-                        if S::TAG == EvalTag::Yq && id.has_yq_exact_node() {
-                            if let Expr::Builtin(builtin) = strip_parens(stage) {
-                                let (family, f) = map_family_body(builtin)?;
-                                return ((expr_reads_any_yq_node_getter(f)
-                                    || expr_has_recursive_descent(f))
-                                    && owned_identity_pipe_supported(owned_identity_body_stages(
-                                        f,
-                                    )))
-                                .then_some((family, f));
-                            }
+                        if S::TAG != EvalTag::Yq {
+                            return None;
                         }
-                        None
+                        let Expr::Builtin(builtin) = strip_parens(stage) else {
+                            return None;
+                        };
+                        let (family, f) = map_family_body(builtin)?;
+                        let positioned = if id.has_yq_exact_node() {
+                            expr_reads_any_yq_node_getter(f) || expr_has_recursive_descent(f)
+                        } else {
+                            id.has_yq_pos_children()
+                                && matches!(family, MapFamily::Map | MapFamily::MapValues)
+                                && expr_node_metadata_bits(f) & META_POS != 0
+                        };
+                        (positioned && owned_identity_pipe_supported(owned_identity_body_stages(f)))
+                            .then_some((family, f))
                     })
                     .and_then(|(family, f)| {
                         eval_map_family_positioned::<S, V>(
@@ -86126,14 +86285,18 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                             return None;
                         }
                         let (builtin, f) = by_key_positioned(stage).or_else(|| {
-                            id.has_yq_exact_node()
+                            let exact = id.has_yq_exact_node();
+                            (exact || id.has_yq_pos_children())
                                 .then(|| by_key_filter(stage))
                                 .flatten()
                                 .filter(|(_, f)| {
-                                    expr_reads_any_yq_node_getter(f)
-                                        && owned_identity_pipe_supported(
-                                            owned_identity_body_stages(f),
-                                        )
+                                    (if exact {
+                                        expr_reads_any_yq_node_getter(f)
+                                    } else {
+                                        expr_node_metadata_bits(f) & META_POS != 0
+                                    }) && owned_identity_pipe_supported(owned_identity_body_stages(
+                                        f,
+                                    ))
                                 })
                         })?;
                         let list =
@@ -88324,9 +88487,13 @@ fn owned_identity_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
         // a child and no members.
         OwnedIdentityRule::DetachesContainer => {
             if non_empty_container {
-                OwnedIdentity::unplaced_anchored(Some(cursor))
+                let mut oid = OwnedIdentity::unplaced_anchored(Some(cursor));
+                oid.meta_cursor = Some(cursor);
+                oid.meta |= META_STYLE;
+                oid
             } else {
-                id.clone().rebuilt()
+                id.clone()
+                    .rebuilt_by(stage, NodeShape::of_document(&node_value), output)
             }
         }
         OwnedIdentityRule::LeftOperand
