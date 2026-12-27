@@ -117,11 +117,12 @@ fn test_4476_del_union_and_built_once_map_with_trailing_stage() -> Result<()> {
         @want {"arr":[1,2,3],"e":[],"m":{"a":1,"b":2},"o":[{"a":1,"b":10},{"a":2,"b":20}],"s":"x","n":null}
         del(.z, (.e[] | map(., .) | .[0]))
         del((.o | map({}) | length == 2) // .z)
+        del((.o | map({.a}) | length == 1) // .z)
         del(1 as $v | (.o | map($v, .a) | length == 4) // .z)
         del(.n | map(., .) | .[0]) => {"arr":[1,2,3],"z":1,"e":[],"m":{"a":1,"b":2},"o":[{"a":1,"b":10},{"a":2,"b":20}],"s":"x","n":[]}
         del(.o | select((map({}) | length) == 1)) => {"arr":[1,2,3],"z":1,"e":[],"m":{"a":1,"b":2},"s":"x","n":null}
         del(.o | map(env(SUCCINCTLY_NO_SUCH_VAR_4476)) | .[0]) !> SUCCINCTLY_NO_SUCH_VAR_4476
-        del((.o | map({.a}) | length == 1) // .z) !> Invalid path expression
+        del(.o | map({.a}) | .[0]) !> Invalid path expression
         del(.o | map(eval("."), 1) | .[0]) !> Invalid path expression
     "#;
     suite(spec)
