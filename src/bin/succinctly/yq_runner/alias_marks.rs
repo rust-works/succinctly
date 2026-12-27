@@ -1821,27 +1821,19 @@ pub(super) fn has_dynamic_target(expr: &Expr) -> bool {
 /// Whether `expr` reads only values from its input node (no writes, side effects, variables, or
 /// context/presentation builtins such as `key`, `alias`, `anchor`, `tag`, `line`, `parent`).
 fn is_pure_target_expr(expr: &Expr) -> bool {
+    use Expr::{
+        Alternative, And, Arithmetic, Compare, Field, Identity, If, Index, IndexExpr, Iterate,
+        Literal, Negate, Not, Optional, Or, Paren, Pipe,
+    };
     !jq::walk::any_subexpr(expr, &mut |e| {
-        !matches!(
+        !(matches!(
             e,
-            Expr::Identity
-                | Expr::Literal(_)
-                | Expr::Field(_)
-                | Expr::Index { .. }
-                | Expr::IndexExpr { .. }
-                | Expr::Iterate
-                | Expr::Pipe(_)
-                | Expr::Paren(_)
-                | Expr::Optional(_)
-                | Expr::Compare { .. }
-                | Expr::And(..)
-                | Expr::Or(..)
-                | Expr::Not
-                | Expr::Negate(_)
-                | Expr::Arithmetic { .. }
-                | Expr::Alternative(..)
-                | Expr::If { .. }
-        )
+            Identity | Literal(_) | Field(_) | Index { .. } | IndexExpr { .. }
+        ) || matches!(
+            e,
+            Iterate | Pipe(_) | Paren(_) | Optional(_) | Compare { .. }
+        ) || matches!(e, And(..) | Or(..) | Not | Negate(_) | Arithmetic { .. })
+            || matches!(e, Alternative(..) | If { .. }))
     })
 }
 
@@ -1949,13 +1941,13 @@ pub(super) fn expand_iterated_targets(
                     return None;
                 }
                 for prefix in prefixes {
-                    let idx_vals = evaluate_input_quiet(read_owned_at(doc, &prefix)?, key)?;
+                    let ivs = evaluate_input_quiet(read_owned_at(doc, &prefix)?, key)?;
                     let base = if matches!(**target, Expr::Identity) {
                         vec![prefix]
                     } else {
                         step(target, ctx, vec![prefix])?
                     };
-                    if idx_vals.is_empty() {
+                    if ivs.is_empty() {
                         out.extend(step(&Expr::Iterate, ctx, base)?);
                         continue;
                     }
@@ -1966,31 +1958,29 @@ pub(super) fn expand_iterated_targets(
                             .is_some_and(|n| {
                                 n.meta().merge_record().is_some() || is_tree_merge_key(n)
                             });
-                        for iv in &idx_vals {
-                            let step = match (node, iv) {
+                        for iv in &ivs {
+                            let s = match (node, iv) {
                                 (Some(OwnedValue::Object(fs)), OwnedValue::String(k))
                                     if !fs.has_shadows() && !merged =>
                                 {
                                     PathStep::Key(k.to_string())
                                 }
                                 (
-                                    Some(OwnedValue::Array(items)),
+                                    Some(OwnedValue::Array(a)),
                                     OwnedValue::Int(i)
                                     | OwnedValue::NumberLiteral(NumberRepr::Int(i), _),
                                 ) => PathStep::Index(if *i >= 0 {
                                     *i
                                 } else {
-                                    resolve_index(*i, items.len())? as i64
+                                    resolve_index(*i, a.len())? as i64
                                 }),
-                                (node, iv)
-                                    if node.is_none_or(OwnedValue::is_null) && iv.is_null() =>
-                                {
+                                (n, iv) if n.is_none_or(OwnedValue::is_null) && iv.is_null() => {
                                     continue;
                                 }
                                 _ => return None,
                             };
                             let mut p = b.clone();
-                            p.push(step);
+                            p.push(s);
                             out.push(p);
                         }
                     }
@@ -2131,11 +2121,7 @@ fn propagate_assign_alias_marks_with_compound(
                 let safe_count = if targets_len > 1 {
                     let mut reads = Vec::new();
                     rhs_nav_reads(&resolved_rhs, &mut reads);
-                    if reads.is_empty() {
-                        targets_len
-                    } else {
-                        safe_target_prefix(&targets, &reads)
-                    }
+                    safe_target_prefix(&targets, &reads)
                 } else {
                     targets_len
                 };
@@ -2207,7 +2193,7 @@ fn propagate_assign_alias_marks_with_compound(
                     work_desynced = true;
                     continue;
                 };
-                let path_targets = resolve_stage_targets(
+                let Some(path_targets) = resolve_stage_targets(
                     path_expr,
                     Some(&v),
                     (!work_desynced).then_some(&work),
@@ -2216,8 +2202,7 @@ fn propagate_assign_alias_marks_with_compound(
                 .map(|(p, _)| p)
                 .or_else(|| {
                     matches!(strip_parens(path_expr), Expr::Identity).then(|| vec![Vec::new()])
-                });
-                let Some(path_targets) = path_targets else {
+                }) else {
                     work_desynced = true;
                     continue;
                 };
