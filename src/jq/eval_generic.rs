@@ -7695,7 +7695,9 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
             None => to_owned_at_depth::<S, _>(value, cursor, depth)?,
         };
         let own_meta = match cursor {
-            Some(cursor) if !child_under_alias => {
+            Some(cursor)
+                if !child_under_alias || (!under_alias && cursor.document_may_hold_bad_int()) =>
+            {
                 let spelling = source_spelling(cursor, value, &owned);
                 if spelling.is_some() {
                     own_meta.with_spelling(spelling)
@@ -7725,14 +7727,24 @@ fn source_spelling<C: DocumentCursor>(
     value: &OwnedValue,
 ) -> Option<String> {
     let bad_int_doc = !cursor.canonicalize_numbers() && cursor.document_may_hold_bad_int();
+    if cursor.is_alias() {
+        let target = bad_int_doc
+            .then(|| cursor.alias_target_cursor())
+            .flatten()?;
+        let tv = target.value();
+        return target
+            .plain_scalar_source(&tv)
+            .filter(|sp| {
+                yq_bad_int_spelling(sp)
+                    && (matches!(value, OwnedValue::NumberLiteral(NumberRepr::Float(_), _))
+                        || matches!(value, OwnedValue::String(s) if **sp == **s))
+            })
+            .map(Cow::into_owned);
+    }
     if let OwnedValue::String(s) = value {
-        if !bad_int_doc {
-            return None;
-        }
-        let src = cursor.alias_target_cursor().unwrap_or(*cursor);
-        let sv = cursor.is_alias().then(|| src.value());
-        return src
-            .plain_scalar_source(sv.as_ref().unwrap_or(raw))
+        return bad_int_doc
+            .then(|| cursor.plain_scalar_source(raw))
+            .flatten()
             .filter(|sp| **sp == **s && yq_bad_int_spelling(sp))
             .map(Cow::into_owned);
     }
@@ -7749,17 +7761,7 @@ fn source_spelling<C: DocumentCursor>(
     ) {
         return None;
     }
-    let alias_target = (bad_int_doc && cursor.is_alias())
-        .then(|| cursor.alias_target_cursor())
-        .flatten();
-    let alias_val = alias_target.as_ref().map(DocumentCursor::value);
-    let plain_source = match (&alias_target, &alias_val) {
-        (Some(t), Some(tv)) => t
-            .plain_scalar_source(tv)
-            .filter(|sp| yq_bad_int_spelling(sp)),
-        _ => cursor.plain_scalar_source(raw),
-    };
-    let source = match plain_source {
+    let source = match cursor.plain_scalar_source(raw) {
         Some(source) => source,
         None => {
             let tag = cursor.explicit_tag()?;
