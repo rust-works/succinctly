@@ -88626,14 +88626,9 @@ fn bind_select_alias(cond: &Expr, frame: &Frame) -> Option<Expr> {
 /// derived value rather than the alias node itself and runs untouched.
 #[inline(never)]
 fn yq_del_bind_select_alias(cond: &Expr, node: &YqDelNode, doc: &OwnedValue) -> Option<Expr> {
-    let YqDelNode::Live {
-        path,
-        value_override: None,
-        ..
-    } = node
-    else {
-        return None;
-    };
+    let path = node
+        .origin_path()
+        .filter(|p| !p.is_empty() || matches!(node, YqDelNode::Live { .. }))?;
     let mut at = vec_with_capacity(path.len());
     for step in path {
         match step {
@@ -149141,6 +149136,40 @@ impl YqDelKeyState {
     }
 }
 
+/// Element provenance for derived arrays (`slice`, `map`, `filter`, `[...]`) under aliases (#4476).
+#[derive(Debug)]
+enum YqDelElemOrigins {
+    Slice(Vec<YqDelPathStep>, usize),
+    PerElem(Vec<Option<Vec<YqDelPathStep>>>),
+}
+
+impl YqDelElemOrigins {
+    fn origin_at(&self, slot: usize) -> Option<Vec<YqDelPathStep>> {
+        match self {
+            Self::Slice(base, start) => {
+                let mut orig = base.clone();
+                orig.push(YqDelPathStep::Index(start.saturating_add(slot)));
+                Some(orig)
+            }
+            Self::PerElem(elems) => elems.get(slot).cloned().flatten(),
+        }
+    }
+
+    fn slice(&self, range: core::ops::Range<usize>) -> Option<Self> {
+        match self {
+            Self::Slice(base, start) => {
+                Some(Self::Slice(base.clone(), start.saturating_add(range.start)))
+            }
+            Self::PerElem(elems) => {
+                let sub = elems.get(range)?.to_vec();
+                sub.iter()
+                    .any(Option::is_some)
+                    .then_some(Self::PerElem(sub))
+            }
+        }
+    }
+}
+
 /// One node in yq's `del()` walk context (#8728), mirroring yq's `CandidateNode`:
 /// - `Live` sits at a concrete slot in `doc` (empty `path` = document root `.`). A
 ///   `CreateReplacement` stage (`[]`, `.[s:e]`, `tostring`, `length`, `not`, `@json`, etc.)
@@ -149157,7 +149186,7 @@ enum YqDelNode {
         /// When `alias_identity::active()` and `value_override` came from slicing a live
         /// sequence (or a slice of a slice), records `(base_path, range_start)` so an indexed
         /// child that crosses an alias or merged member upgrades back to its anchor (#8139).
-        slice_source: Option<(Vec<YqDelPathStep>, usize)>,
+        slice_source: Option<Rc<YqDelElemOrigins>>,
         /// Whether this node is a `...` mapping-key scalar or was retargeted from one (#4476).
         key_state: YqDelKeyState,
     },
@@ -149165,7 +149194,7 @@ enum YqDelNode {
         value: OwnedValue,
         /// When `alias_identity::active()` and this parentless node came from slicing the root
         /// sequence (or a slice of a slice of it), records `(base_path, range_start)` (#8139).
-        slice_source: Option<(Vec<YqDelPathStep>, usize)>,
+        slice_source: Option<Rc<YqDelElemOrigins>>,
     },
     Detached {
         value: OwnedValue,
@@ -149226,6 +149255,21 @@ impl YqDelNode {
         }
     }
 
+    fn origin_path(&self) -> Option<&[YqDelPathStep]> {
+        match self {
+            Self::Live {
+                path,
+                value_override: None,
+                ..
+            } => Some(path),
+            Self::Detached {
+                slice_origin: Some(orig),
+                ..
+            } => Some(orig),
+            _ => None,
+        }
+    }
+
     fn value<'a>(&'a self, doc: &'a OwnedValue) -> &'a OwnedValue {
         match self {
             Self::Parentless { value: v, .. } | Self::Detached { value: v, .. } => v,
@@ -149250,7 +149294,7 @@ impl YqDelNode {
     fn replace_with_slice_source(
         self,
         new_val: OwnedValue,
-        slice_source: Option<(Vec<YqDelPathStep>, usize)>,
+        slice_source: Option<Rc<YqDelElemOrigins>>,
     ) -> Self {
         match self {
             Self::Live {
@@ -149326,11 +149370,9 @@ impl YqDelNode {
 
 /// Whether `node` in yq's `del()` walker stands directly on an untouched alias node (#8462).
 fn yq_del_node_is_alias(node: &YqDelNode, doc: &OwnedValue) -> bool {
-    let YqDelNode::Live {
-        path,
-        value_override: None,
-        ..
-    } = node
+    let Some(path) = node
+        .origin_path()
+        .filter(|p| !p.is_empty() || matches!(node, YqDelNode::Live { .. }))
     else {
         return false;
     };
@@ -149572,14 +149614,60 @@ fn yq_del_upgrade_slice_origin(
         .collect()
 }
 
-/// Computes the `(base_path, range_start)` provenance for slicing `node` under
-/// `alias_identity::active()` (#8139).
+/// Canonical per-element document origins for derived sequences (`map`, `filter`, `[...]`, #4476).
+#[cold]
+#[inline(never)]
+fn yq_del_copied_elem_origins(
+    nodes: &[YqDelNode],
+    doc: &OwnedValue,
+) -> Option<Rc<YqDelElemOrigins>> {
+    let mut any = false;
+    let mut origins = vec_with_capacity(nodes.len());
+    for node in nodes {
+        let origin = node.origin_path().and_then(|path| {
+            if yq_del_steps_to_owned(path).is_some_and(|p| alias_identity::is_rebuilt_path(&p)) {
+                return None;
+            }
+            Some(yq_del_upgrade_slice_origin(doc, path).unwrap_or_else(|| path.to_vec()))
+        });
+        any |= origin.is_some();
+        origins.push(origin);
+    }
+    any.then(|| Rc::new(YqDelElemOrigins::PerElem(origins)))
+}
+
+fn yq_del_parentless_array(nodes: Vec<YqDelNode>, doc: &OwnedValue) -> YqDelNode {
+    let slice_source = alias_identity::active()
+        .then(|| yq_del_copied_elem_origins(&nodes, doc))
+        .flatten();
+    let vals: Vec<OwnedValue> = nodes.into_iter().map(|n| n.value(doc).clone()).collect();
+    YqDelNode::Parentless {
+        value: OwnedValue::Array(vals.into()),
+        slice_source,
+    }
+}
+
+fn yq_del_elem_child(
+    origins: Option<&YqDelElemOrigins>,
+    slot: usize,
+    item: OwnedValue,
+    parent: YqDelParent,
+) -> YqDelNode {
+    YqDelNode::Detached {
+        value: item,
+        slice_origin: origins.and_then(|o| o.origin_at(slot)),
+        parent,
+    }
+}
+
+/// Computes the element provenance for slicing `node` under `alias_identity::active()`
+/// (#8139, #4476).
 fn yq_del_slice_provenance(
     node: &YqDelNode,
     doc: &OwnedValue,
     start: Option<i64>,
     end: Option<i64>,
-) -> Option<(Vec<YqDelPathStep>, usize)> {
+) -> Option<Rc<YqDelElemOrigins>> {
     if !alias_identity::active() {
         return None;
     }
@@ -149597,19 +149685,20 @@ fn yq_del_slice_provenance(
                 return None;
             };
             let range = literal_array_slice_range(arr.len(), start, end);
-            Some((path.clone(), range.start))
+            let base = yq_del_upgrade_slice_origin(doc, path).unwrap_or_else(|| path.clone());
+            Some(Rc::new(YqDelElemOrigins::Slice(base, range.start)))
         }
         YqDelNode::Live {
             value_override: Some(OwnedValue::Array(arr)),
-            slice_source: Some((base, base_start)),
+            slice_source: Some(origins),
             ..
         }
         | YqDelNode::Parentless {
             value: OwnedValue::Array(arr),
-            slice_source: Some((base, base_start)),
+            slice_source: Some(origins),
         } => {
             let range = literal_array_slice_range(arr.len(), start, end);
-            Some((base.clone(), base_start.saturating_add(range.start)))
+            origins.slice(range).map(Rc::new)
         }
         _ => None,
     }
@@ -149977,33 +150066,7 @@ fn yq_del_detaches_builtin(builtin: &Builtin, check_args: Option<&[&str]>) -> bo
 /// `select(...)`/`filter(...)` conditions that read differently on expanded `OwnedValue` under
 /// `#8020`) fall back to the general resolver.
 fn yq_del_walk_admitted(expr: &Expr) -> bool {
-    yq_del_walk_admitted_in(expr, &[], false) || yq_del_ends_in_list_map(expr)
-}
-
-/// Whether `expr` is admitted only because a target in it ends in a `map` over the list of members
-/// ([`yq_del_map_over_the_list`]). Only at the end of a target: the walk runs the body once per
-/// member and keeps every answer, where yq builds `{}`, `env(X)`, `now` and `$v` once per list and
-/// answers a union's repeated node once, so a later stage would read a different array.
-fn yq_del_ends_in_list_map(expr: &Expr) -> bool {
-    if native_stack_exhausted() {
-        return false;
-    }
-    match expr {
-        Expr::Paren(inner) | Expr::Optional(inner) => yq_del_ends_in_list_map(inner),
-        Expr::Comma(branches) => branches.iter().all(yq_del_walk_admitted),
-        Expr::Pipe(stages) => {
-            let admitted = |s: &Expr| yq_del_walk_admitted_in(s, &[], false);
-            let split = stages.len().saturating_sub(2);
-            if let Some(body) = yq_del_map_over_the_list(&stages[split..]) {
-                stages[..split].iter().all(admitted) && yq_del_walk_admitted_in(body, &[], true)
-            } else {
-                stages.split_last().is_some_and(|(last, prefix)| {
-                    prefix.iter().all(admitted) && yq_del_ends_in_list_map(last)
-                })
-            }
-        }
-        _ => false,
-    }
+    yq_del_walk_admitted_in(expr, &[], false)
 }
 
 #[inline(never)]
@@ -150052,7 +150115,8 @@ fn yq_del_walk_admitted_in(expr: &Expr, bound_vars: &[&str], in_subexpr: bool) -
             yq_del_subexpr_admitted(&entry.value)
                 && match &entry.key {
                     ObjectKey::Expr(k) => yq_del_subexpr_admitted(k),
-                    ObjectKey::Literal(_) | ObjectKey::Bare => true,
+                    ObjectKey::Literal(_) => true,
+                    ObjectKey::Bare => !in_subexpr,
                 }
         }),
         Expr::StringInterpolation(parts) => parts.iter().all(|part| match part {
@@ -150074,6 +150138,13 @@ fn yq_del_walk_admitted_in(expr: &Expr, bound_vars: &[&str], in_subexpr: bool) -
             };
             let mut i = 0;
             while i < prefix_len {
+                if let Some(body) = yq_del_map_over_the_list(&stages[i..prefix_len]) {
+                    if !yq_del_walk_admitted_in(body, bound_vars, true) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
                 if let Some(branch) = match_yq_var_stage_once_branch(&stages[i..prefix_len]) {
                     if !yq_del_walk_admitted_in(branch.prefix, bound_vars, in_subexpr)
                         || !yq_del_walk_admitted_in(branch.then_branch, bound_vars, in_subexpr)
@@ -150639,7 +150710,7 @@ fn yq_del_walk_empty_context(
             let mut i = 0;
             while i < stages.len() && current.is_empty() {
                 // yq's `map` over no node answers none, where its `if` rewrite would not.
-                if !mode.is_subexpr() && yq_del_map_over_the_list(&stages[i..]).is_some() {
+                if yq_del_map_over_the_list(&stages[i..]).is_some() {
                     i += 2;
                     continue;
                 }
@@ -151017,16 +151088,16 @@ fn yq_del_step_index(
                     };
                     let parent_node = parent_shell.with_value(OwnedValue::Array(arr));
                     if let Some(slot) = in_bounds_slot {
-                        let next_origin = if let Some((mut base, base_start)) = slice_source {
-                            base.push(YqDelPathStep::Index(base_start.saturating_add(slot)));
-                            Some(base)
-                        } else if let Some(mut orig) = slice_origin {
+                        if let Some(origins) = slice_source.as_deref() {
+                            return Ok(Some(yq_del_elem_child(
+                                Some(origins),
+                                slot,
+                                elem,
+                                YqDelParent::new(parent_node),
+                            )));
+                        }
+                        if let Some(mut orig) = slice_origin {
                             orig.push(YqDelPathStep::Index(slot));
-                            Some(orig)
-                        } else {
-                            None
-                        };
-                        if let Some(orig) = next_origin {
                             if let Some(anchor) = yq_del_upgrade_slice_origin(doc, &orig) {
                                 return Ok(Some(YqDelNode::Live {
                                     path: anchor,
@@ -151601,8 +151672,12 @@ fn yq_del_walk_recursive_descent(
                             }
                         }
                         OwnedValue::Object(map) => {
-                            let entries: Vec<(String, OwnedValue)> =
-                                map.iter().map(|(k, v)| (k.to_owned(), v.clone())).collect();
+                            let merged_keys = yq_del_merged_keys_at(doc, origin);
+                            let entries: Vec<(String, OwnedValue)> = map
+                                .iter()
+                                .filter(|(k, _)| !merged_keys.iter().any(|mk| mk == *k))
+                                .map(|(k, v)| (k.to_owned(), v.clone()))
+                                .collect();
                             for (k, item) in entries.into_iter().rev() {
                                 let mut child_orig = origin.clone();
                                 child_orig.push(YqDelPathStep::Field(k.clone()));
@@ -151654,34 +151729,15 @@ fn yq_del_walk_recursive_descent(
                     match other.value(doc) {
                         OwnedValue::Array(arr) => {
                             for (i, item) in arr.iter().enumerate().rev() {
-                                let child = if let Some((ref base, base_start)) = slice_source {
-                                    let mut child_orig = base.clone();
-                                    child_orig
-                                        .push(YqDelPathStep::Index(base_start.saturating_add(i)));
-                                    if let Some(anchor) =
-                                        yq_del_upgrade_slice_origin(doc, &child_orig)
-                                    {
-                                        YqDelNode::Live {
-                                            path: anchor,
-                                            value_override: None,
-                                            slice_source: None,
-                                            key_state: YqDelKeyState::Normal,
-                                        }
-                                    } else {
-                                        YqDelNode::Detached {
-                                            value: item.clone(),
-                                            slice_origin: Some(child_orig),
-                                            parent: parent_link.clone(),
-                                        }
-                                    }
-                                } else {
-                                    YqDelNode::Detached {
-                                        value: item.clone(),
-                                        slice_origin: None,
-                                        parent: parent_link.clone(),
-                                    }
-                                };
-                                stack.push((child, false));
+                                stack.push((
+                                    yq_del_elem_child(
+                                        slice_source.as_deref(),
+                                        i,
+                                        item.clone(),
+                                        parent_link.clone(),
+                                    ),
+                                    false,
+                                ));
                             }
                         }
                         OwnedValue::Object(map) => {
@@ -151850,8 +151906,7 @@ fn yq_del_walk_map(
                 Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
                 Err(other) => return Err(other),
             };
-            let vals: Vec<OwnedValue> = mapped.into_iter().map(|n| n.value(doc).clone()).collect();
-            out.push(YqDelNode::parentless(OwnedValue::Array(vals.into())));
+            out.push(yq_del_parentless_array(mapped, doc));
         } else {
             let val = node.value(doc).clone();
             out.push(node.replace(val));
@@ -151912,8 +151967,7 @@ fn yq_del_walk_map_over_the_list(
             Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
             Err(other) => return Err(other),
         };
-        let vals: Vec<OwnedValue> = mapped.into_iter().map(|n| n.value(doc).clone()).collect();
-        out.push(YqDelNode::parentless(OwnedValue::Array(vals.into())));
+        out.push(yq_del_parentless_array(mapped, doc));
     }
     Ok(out)
 }
@@ -151972,8 +152026,7 @@ fn yq_del_walk_filter(
                 Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
                 Err(other) => return Err(other),
             };
-            let vals: Vec<OwnedValue> = kept.into_iter().map(|n| n.value(doc).clone()).collect();
-            out.push(YqDelNode::parentless(OwnedValue::Array(vals.into())));
+            out.push(yq_del_parentless_array(kept, doc));
         } else {
             out.push(YqDelNode::parentless(OwnedValue::array()));
         }
@@ -152107,10 +152160,7 @@ fn yq_del_walk_expr_inner(
                     };
                     return yq_del_walk_empty_context(&tail, doc, optional, mode);
                 }
-                // Not in a subexpression, whose value is read: it keeps the `if` route below.
-                if let Some(body) =
-                    yq_del_map_over_the_list(&stages[i..]).filter(|_| !mode.is_subexpr())
-                {
+                if let Some(body) = yq_del_map_over_the_list(&stages[i..]) {
                     current = yq_del_walk_map_over_the_list(body, current, doc, optional, mode)?;
                     prev_was_key = false;
                     i += 2;
@@ -152307,34 +152357,12 @@ fn yq_del_walk_expr_inner(
                         match other.value(doc).clone() {
                             OwnedValue::Array(arr) => {
                                 for (i, item) in arr.into_iter().enumerate() {
-                                    if let Some((ref base, base_start)) = slice_source {
-                                        let mut child_orig = base.clone();
-                                        child_orig.push(YqDelPathStep::Index(
-                                            base_start.saturating_add(i),
-                                        ));
-                                        if let Some(anchor) =
-                                            yq_del_upgrade_slice_origin(doc, &child_orig)
-                                        {
-                                            out.push(YqDelNode::Live {
-                                                path: anchor,
-                                                value_override: None,
-                                                slice_source: None,
-                                                key_state: YqDelKeyState::Normal,
-                                            });
-                                            continue;
-                                        }
-                                        out.push(YqDelNode::Detached {
-                                            value: item,
-                                            slice_origin: Some(child_orig),
-                                            parent: parent_link.clone(),
-                                        });
-                                    } else {
-                                        out.push(YqDelNode::Detached {
-                                            value: item,
-                                            slice_origin: None,
-                                            parent: parent_link.clone(),
-                                        });
-                                    }
+                                    out.push(yq_del_elem_child(
+                                        slice_source.as_deref(),
+                                        i,
+                                        item,
+                                        parent_link.clone(),
+                                    ));
                                 }
                             }
                             OwnedValue::Object(map) => {
@@ -152737,27 +152765,45 @@ fn yq_del_walk_expr_inner(
         }
         Expr::Array(inner) => {
             let empty_lit = matches!(&**inner, Expr::Comma(branches) if branches.is_empty());
+            let track_aliases = alias_identity::active();
             let mut out = Vec::new();
             for node in nodes {
                 if empty_lit {
                     out.push(node.replace(OwnedValue::array()));
                     continue;
                 }
-                let values = match yq_del_eval_subexpr_with(
-                    inner,
-                    &node,
-                    doc,
-                    mode.absent_field_is_null(),
-                ) {
-                    Ok(vals) => vals,
+                let res = if track_aliases {
+                    yq_del_walk_expr_inner(
+                        inner,
+                        vec![node.clone()],
+                        doc,
+                        false,
+                        YqDelWalkMode::Subexpr {
+                            absent_field_is_null: mode.absent_field_is_null(),
+                        },
+                    )
+                    .map(|ns| {
+                        let origins = yq_del_copied_elem_origins(&ns, doc);
+                        let vals = ns.into_iter().map(|n| n.value(doc).clone()).collect();
+                        (vals, origins)
+                    })
+                } else {
+                    yq_del_eval_subexpr_with(inner, &node, doc, mode.absent_field_is_null())
+                        .map(|vals| (vals, None))
+                };
+                let (values, origins) = match res {
+                    Ok(pair) => pair,
                     Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
                     Err(other) => return Err(other),
                 };
-                out.push(node.replace(OwnedValue::Array(values.into())));
+                out.push(node.replace_with_slice_source(OwnedValue::Array(values.into()), origins));
             }
             Ok(out)
         }
         Expr::Object(entries) => {
+            if entries.is_empty() {
+                return Ok(vec![YqDelNode::parentless(OwnedValue::object())]);
+            }
             let mut out = Vec::new();
             for node in nodes {
                 let qr = {
@@ -152815,6 +152861,16 @@ fn yq_del_walk_expr_inner(
             Ok(out)
         }
         Expr::Literal(_) => yq_del_eval_owned_nodes(expr, nodes, doc, optional, mode, false),
+        Expr::Builtin(Builtin::EnvObject(_) | Builtin::StrEnv(_) | Builtin::Now) => {
+            yq_del_eval_owned_nodes(
+                expr,
+                vec![YqDelNode::parentless(OwnedValue::Null)],
+                doc,
+                optional,
+                mode,
+                false,
+            )
+        }
         Expr::Builtin(b) if yq_del_detaches_builtin(b, None) => {
             yq_del_eval_owned_nodes(expr, nodes, doc, optional, mode, false)
         }
@@ -153065,13 +153121,17 @@ fn yq_del_walk_as(
             for bn in bound_nodes {
                 let slot = yq_bind_slot_from_del_node(&bn);
                 let v = bn.value(doc).clone();
-                let bound = if slot.is_some() {
-                    substitute_bound_var_from_with_yq_slot::<YqSemantics>(
-                        rhs, body, var, &v, None, slot,
-                    )
-                } else {
-                    substitute_var_for::<YqSemantics>(body, var, &v)
-                };
+                let node_origin = slot
+                    .is_none()
+                    .then(super::eval_generic::unplaced_bind_origin);
+                let bound = substitute_bound_var_from_with_yq_slot::<YqSemantics>(
+                    rhs,
+                    body,
+                    var,
+                    &v,
+                    node_origin,
+                    slot,
+                );
                 out.extend(yq_del_walk_expr_inner(
                     &bound,
                     vec![node.clone()],
