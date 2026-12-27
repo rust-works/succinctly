@@ -92689,16 +92689,6 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
         // downstream, so the terminal `path()` check (`resolve_terminal`)
         // refuses the first untracked output before the fold pulls its
         // source again, exactly as jq's generator does.
-        // #2643: inside a yq var-write prefix or `//` left operand, unwrap a nested `#6821`
-        // synthetic drain `reduce INNER as $_ (null; null)` so inner navigated paths vivify.
-        Expr::Reduce { input, .. }
-            if S::TAG == EvalTag::Yq
-                && frame.yq_in_alt_left
-                && frame.yq_alt_vivify.is_some()
-                && is_yq_var_stage_once_prefix(expr).is_some() =>
-        {
-            resolve_node_sink::<S>(input, value, trackable, snapshot, frame, keep, sink)
-        }
         Expr::Reduce {
             input,
             patterns,
@@ -124422,6 +124412,16 @@ fn yq_vivify_var_write_prefix(
     frame: &Frame,
 ) -> Result<Vec<OwnedValue>, EvalEscape> {
     if let Some(vivify) = &frame.yq_alt_vivify {
+        fn unwrap_drains(expr: &Expr) -> Cow<'_, Expr> {
+            if let Some(inner) = is_yq_var_stage_once_prefix(expr) {
+                return Cow::Owned(unwrap_drains(inner).into_owned());
+            }
+            if !any_subexpr(expr, &mut |e| is_yq_var_stage_once_prefix(e).is_some()) {
+                return Cow::Borrowed(expr);
+            }
+            Cow::Owned(map_subexprs(expr, &mut |e| unwrap_drains(e).into_owned()))
+        }
+        let prefix = unwrap_drains(prefix);
         let abs_path = yq_branch_abs_path(branch, frame);
         let mut prefix_frame = frame.clone();
         prefix_frame.at.clone_from(&abs_path);
@@ -124429,7 +124429,7 @@ fn yq_vivify_var_write_prefix(
         let before_entries = vivify.borrow().entries.len();
         let mut vals = Vec::new();
         let flow = resolve_node_sink::<YqSemantics>(
-            prefix,
+            &prefix,
             branch.value.as_ref(),
             true,
             &Snapshot::No,
