@@ -1240,7 +1240,15 @@ fn unbind_read_vars_cold(expr: &Expr) -> Option<Expr> {
         cur = unwrap_paren_expr(body);
     }
     let unbound = sub_read_vars(cur, &bindings)?;
-    (navigation_construction(&unbound) || needed(&unbound)).then_some(unbound)
+    // Top-level `*` stays on `source_presentation` (#6933), which unflows RHS flow mappings.
+    let top_mul = matches!(
+        unwrap_paren_expr(&unbound),
+        Expr::Arithmetic {
+            op: ArithOp::Mul(_),
+            ..
+        }
+    );
+    (!top_mul && (navigation_construction(&unbound) || needed(&unbound))).then_some(unbound)
 }
 
 fn contains_var(expr: &Expr) -> bool {

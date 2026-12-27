@@ -137,26 +137,28 @@ fn test_arithmetic_keeps_an_anchor_once_per_result_5429() -> Result<()> {
 
 #[test]
 fn test_value_changing_arithmetic_on_a_bound_scalar_stays_plain_5429() -> Result<()> {
-    // ADR-0030 P2 point 10, recorded in the limitations page: yq keeps the left node's
-    // presentation on a changed value too (`- 6 # n`, `- 1.5 # f` for a float literal it
-    // respells); a bound operand's result keeps none.
+    // ADR-0030 P2 point 10: #9171 replays leading-`as` scalar/collection arithmetic through
+    // `reshape_presentation`, keeping the left node's presentation on changed values and spellings.
     check(
         "n: 5 # n\nf: 1.50 # f\n",
         &[
-            (".n as $v | [$v + 1]", "- 6\n"),
-            (".f as $v | [$v + 0]", "- 1.5\n"),
+            (".n as $v | [$v + 1]", "- 6 # n\n"),
+            (".f as $v | [$v + 0]", "- 1.5 # f\n"),
         ],
     )?;
     // The same for a value whose node spells it another way (yq: `- !!int 0 # k`, `- 5 # p`).
     check(
         "k: !!int -0 # k\np: +5 # p\n",
         &[
-            (".k as $v | [$v - 0]", "- 0\n"),
-            (".p as $v | [$v + 0]", "- 5\n"),
+            (".k as $v | [$v - 0]", "- !!int 0 # k\n"),
+            (".p as $v | [$v + 0]", "- 5 # p\n"),
         ],
     )?;
     // A collection carries its own handle, which arithmetic does not hand on (yq: `- {a: 1} # m`).
-    check("m: {a: 1} # m\n", &[(".m as $v | [$v + {}]", "- a: 1\n")])
+    check(
+        "m: {a: 1} # m\n",
+        &[(".m as $v | [$v + {}]", "- {a: 1} # m\n")],
+    )
 }
 
 #[test]
@@ -317,28 +319,28 @@ fn test_rows_the_scalars_slice_leaves_plain_5429() -> Result<()> {
     check(
         "z: &a null # z\nw: null # w\nn: 5 # n\ns: hi # s\nk: ~ # k\n",
         &[
-            (".z as $v | .w as $u | [$v + $u]", "- null\n"),
-            (".z as $v | [$v - .w]", "- null\n"),
-            (".z as $v | [$v + .n]", "- 5\n"),
-            (".z as $v | [$v - .n]", "- 5\n"),
-            (".z as $v | [$v + .s]", "- hi\n"),
+            (".z as $v | .w as $u | [$v + $u]", "- null # w\n"),
+            (".z as $v | [$v - .w]", "- null # w\n"),
+            (".z as $v | [$v + .n]", "- 5 # n\n"),
+            (".z as $v | [$v - .n]", "- 5 # n\n"),
+            (".z as $v | [$v + .s]", "- hi # s\n"),
             (".z as $v | [$v + (.n, .s)]", "- 5\n- hi\n"),
-            (".z as $v | [$v + .k]", "- ~\n"),
-            (".n as $u | [null + $u]", "- 5\n"),
+            (".z as $v | [$v + .k]", "- ~ # k\n"),
+            (".n as $u | [null + $u]", "- 5 # n\n"),
         ],
     )?;
     check(
         "z: ~ # z\nn: 5 # n\n",
         &[
-            (".z as $v | [$v + .n]", "- 5\n"),
-            (".z as $v | [$v - .n]", "- 5\n"),
+            (".z as $v | [$v + .n]", "- 5 # n\n"),
+            (".z as $v | [$v - .n]", "- 5 # n\n"),
         ],
     )?;
     check(
         "b: !!binary aGk= # b\nm: !!merge x # m\n",
         &[
-            (".b as $v | [$v + \"\"]", "- aGk=\n"),
-            (".m as $v | [$v + \"\"]", "- x\n"),
+            (".b as $v | [$v + \"\"]", "- !!str aGk= # b\n"),
+            (".m as $v | [$v + \"\"]", "- !!str x # m\n"),
         ],
     )
 }
@@ -355,10 +357,10 @@ fn test_a_float_spelled_as_yq_prints_it_keeps_its_node_5429() -> Result<()> {
             (".f as $v | [$v + 0.0]", "- 1.5 # f\n"),
             (".f as $v | [$v * 1]", "- 1.5 # f\n"),
             (".f as $v | [$v - 0]", "- 1.5 # f\n"),
-            (".g as $v | [$v + 0]", "- 1.5\n"),
-            (".h as $v | [$v + 0]", "- 1.5\n"),
-            (".x as $v | [$v + 0]", "- !!float 2\n"),
-            (".f as $v | [$v + 1]", "- 2.5\n"),
+            (".g as $v | [$v + 0]", "- 1.5 # g\n"),
+            (".h as $v | [$v + 0]", "- 1.5 # h\n"),
+            (".x as $v | [$v + 0]", "- !!float 2 # x\n"),
+            (".f as $v | [$v + 1]", "- 2.5 # f\n"),
         ],
     )
 }
