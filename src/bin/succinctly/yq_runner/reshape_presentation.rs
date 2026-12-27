@@ -4023,18 +4023,24 @@ fn trace_map_seq(
 
 /// Whether `expr` is a static read landing on an absent mapping key in `value` (#9171).
 fn absent_static_read(expr: &Expr, value: &OwnedValue) -> bool {
-    fn walk<'a>(expr: &Expr, cur: Option<&'a OwnedValue>) -> Option<Option<&'a OwnedValue>> {
+    enum Step<'a> {
+        At(&'a OwnedValue),
+        Absent,
+    }
+    fn walk<'a>(expr: &Expr, cur: Step<'a>) -> Option<Step<'a>> {
         match unwrap_paren_expr(expr) {
             Expr::Identity => Some(cur),
             Expr::Field(k) => match cur {
-                Some(OwnedValue::Object(m)) => Some(m.get(k.as_str())),
-                Some(v) if !v.is_null() => None,
-                _ => Some(None),
+                Step::At(OwnedValue::Object(m)) => {
+                    Some(m.get(k.as_str()).map_or(Step::Absent, Step::At))
+                }
+                Step::At(v) if !v.is_null() => None,
+                _ => Some(Step::Absent),
             },
             Expr::Index { idx, .. } => match cur {
-                Some(OwnedValue::Array(a)) => {
+                Step::At(OwnedValue::Array(a)) => {
                     let i = usize::try_from(if *idx < 0 { a.len() as i64 + idx } else { *idx });
-                    Some(Some(i.ok().and_then(|i| a.get(i))?))
+                    Some(Step::At(i.ok().and_then(|i| a.get(i))?))
                 }
                 _ => None,
             },
@@ -4042,7 +4048,7 @@ fn absent_static_read(expr: &Expr, value: &OwnedValue) -> bool {
             _ => None,
         }
     }
-    matches!(walk(expr, Some(value)), Some(None))
+    matches!(walk(expr, Step::At(value)), Some(Step::Absent))
 }
 
 fn trace_at_depth(
