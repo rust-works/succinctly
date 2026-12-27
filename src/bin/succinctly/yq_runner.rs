@@ -491,6 +491,11 @@ static HEADER_PREPROCESS: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 static FRONT_MATTER_AFTER_BOM: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the front matter being indexed held no document and was synthesized as yq's empty
+/// document (#7099): set by [`apply_front_matter`] and restored by [`enter_gathered_front_matter`].
+static FRONT_MATTER_SYNTHESIZED_EMPTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// How an arm of [`run_yq_inner`] that is a function of its own ended.
 struct ArmEnd {
     /// Whether the arm printed a match, for `-e`.
@@ -513,7 +518,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     HEADER_PREPROCESS.store(args.header_preprocess, std::sync::atomic::Ordering::Relaxed);
     succinctly::jq::set_yq_header_preprocess(args.header_preprocess);
     FRONT_MATTER_AFTER_BOM.store(false, std::sync::atomic::Ordering::Relaxed);
+    FRONT_MATTER_SYNTHESIZED_EMPTY.store(false, std::sync::atomic::Ordering::Relaxed);
     MARKED_FRONT_MATTERS.with(|files| files.borrow_mut().clear());
+    SYNTHESIZED_FRONT_MATTER.with(|cell| cell.set(false));
     // #7025: yq's `--string-interpolation` is a process-wide setting of its lexer.
     succinctly::jq::set_yq_string_interpolation(args.string_interpolation);
     // #7025: yq's `--yaml-fix-merge-anchor-to-spec` is a process-wide setting of its traversal.
@@ -1274,9 +1281,12 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // comma, each as a query of its own (a node keeps what its cursor carries), else the query.
     let stream_branches: Vec<&Expr> = comma_branches.unwrap_or_else(|| vec![&program.expr]);
     let reorders_root_sequence = reorders_a_sequence(&program.expr);
-    // #7099: `map`, `map_values` and `omit` over a scalar or null document stream the node itself,
-    // which has no header of its own to keep.
-    let scalar_document_head = reshape_presentation::carries_scalar_document_leading(&program.expr);
+    // #7099: `map`, `map_values` and `omit` over a null document produce `[]` without a cursor,
+    // which has no header of its own to keep; tracked per branch for streamed commas.
+    let branch_scalar_head: Vec<bool> = stream_branches
+        .iter()
+        .map(|branch| reshape_presentation::carries_scalar_document_leading(branch))
+        .collect();
     // #6986: the navigation in front of a `NAV | map(f)`, whose result prints in flow when the node
     // it maps is a flow-style one.
     let map_read_nav = split_map_read(&program.expr).map(|(nav, _)| nav);
@@ -1698,7 +1708,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                             Vec::new().into_iter(),
                         )
                     };
-                    for result in branch_results {
+                    for (branch_idx, result) in branch_results.into_iter().enumerate() {
                         let origin = result_origins.next();
                         // Separated as yq's printer would (#2427), whatever was printed before.
                         let mut origin_separates =
@@ -1764,6 +1774,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                         } else {
                             yaml_indent
                         };
+                        let scalar_document_head = !origins_route
+                            && branch_scalar_head.get(branch_idx).copied().unwrap_or(false)
+                            && !matches!(result, GenericResult::OneCursor(_));
                         let stats = stream_maybe_colored(
                             $writer,
                             $use_color,
@@ -2402,9 +2415,6 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
             ) else {
                 continue;
             };
-            // #5721: entered once the file is read, which is when the run learns whether
-            // its document is the synthesized empty one (that has no file to name).
-            let _file_index_scope = file_index_scope_for(file_index);
             // #8172: where this file's documents start in `--doc`'s run-wide count.
             let first_doc_of_file = global_doc_index;
             let (input_bytes, format, front_matter_body) = apply_front_matter(
@@ -2414,6 +2424,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                 file_path,
                 raw_bom,
             )?;
+            // #5721, #7099: entered once the file and any front matter are split, which is when
+            // the run learns whether its document is the synthesized empty one (no file to name).
+            let _file_index_scope = file_index_scope_for(file_index);
             // #1616: `-i` rewrites the file with the substitution only when
             // its output is JSON.
             let input_bytes = substitute_json_utf8(input_bytes, format, args.output_format);

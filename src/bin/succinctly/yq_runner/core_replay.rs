@@ -167,29 +167,80 @@ pub(super) fn carry_leading_presentation<W: AsRef<[u64]> + Clone>(
     need_comments: bool,
     document_tree: &mut Option<CommentTree>,
 ) {
-    let scalar_document_leading = (reshape_presentation::carries_scalar_document_leading(expr)
-        || reshape_presentation::carries_scalar_root_roundtrip(expr))
-        && !cursor.index().synthesized_empty()
-        && !matches!(
-            cursor.value(),
-            YamlValue::Mapping(_) | YamlValue::Sequence(_)
-        );
-    if need_comments
-        && !cursor.index().after_bom()
+    if !need_comments || docs.len() != 1 || cursor.index().synthesized_empty() {
+        return;
+    }
+    let scalar_root = !matches!(
+        cursor.value(),
+        YamlValue::Mapping(_) | YamlValue::Sequence(_)
+    );
+    let scalar_map_op = reshape_presentation::carries_scalar_document_leading(expr);
+    if scalar_root
+        && scalar_map_op
+        && matches!(&docs[0].0, OwnedValue::Array(items) if items.is_empty())
+    {
+        carry_null_map_presentation(&mut docs[0].1, cursor, document_tree);
+        return;
+    }
+    let scalar_document_leading =
+        (scalar_map_op || reshape_presentation::carries_scalar_root_roundtrip(expr)) && scalar_root;
+    if !cursor.index().after_bom()
+        && !FRONT_MATTER_AFTER_BOM.load(std::sync::atomic::Ordering::Relaxed)
+        && docs[0].1.meta().preamble().is_none()
         && (reshape_presentation::carries_document_leading(expr)
+            || reshape_presentation::carries_map_values_or_omit_leading(expr)
             || matches!(split_reorder_read(expr), Some((None, _)))
             || scalar_document_leading)
-        && docs.len() == 1
         && (scalar_document_leading
             || matches!(docs[0].0, OwnedValue::Array(_) | OwnedValue::Object(_)))
     {
-        let root = document_tree.take().or_else(|| {
-            to_owned_with_comments_pruned::<_, YqSemantics>(&cursor.value(), Some(&cursor))
-                .ok()
-                .map(|(_, tree)| tree)
-        });
-        if let Some(root) = root {
-            reshape_presentation::carry_document_leading(&mut docs[0].1, &root);
+        if document_tree.is_none() {
+            *document_tree =
+                to_owned_with_comments_pruned::<_, YqSemantics>(&cursor.value(), Some(&cursor))
+                    .ok()
+                    .map(|(_, tree)| tree);
+        }
+        if let Some(root) = document_tree.as_ref() {
+            reshape_presentation::carry_document_leading(&mut docs[0].1, root);
         }
     }
+}
+
+/// Preserves a null document's anchor, line comment, foot comment, and head/preamble on the `[]`
+/// that `map` and `map_values` turn it into (#7099).
+#[cold]
+#[inline(never)]
+fn carry_null_map_presentation<W: AsRef<[u64]> + Clone>(
+    rebuilt: &mut CommentTree,
+    cursor: YamlCursor<'_, W>,
+    document_tree: &mut Option<CommentTree>,
+) {
+    let standalone = DocumentCursor::document_has_standalone_comments(&cursor);
+    let foot = if standalone {
+        DocumentCursor::foot_comment_raw(&cursor)
+    } else {
+        Vec::new()
+    };
+    let mut meta = NodeMeta::empty().with_style("flow");
+    meta.comment = DocumentCursor::joined_line_comments_raw(&cursor);
+    meta.anchor = DocumentCursor::anchor(&cursor).map(|a| AnchorMark::Declares(a.to_string()));
+    if DocumentCursor::document_index(&cursor) == Some(0)
+        && !cursor.index().after_bom()
+        && !FRONT_MATTER_AFTER_BOM.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        if document_tree.is_none() {
+            *document_tree =
+                to_owned_with_comments_pruned::<_, YqSemantics>(&cursor.value(), Some(&cursor))
+                    .ok()
+                    .map(|(_, t)| t);
+        }
+        if let Some(root) = document_tree.as_ref() {
+            meta = meta
+                .with_head_foot_of(root.meta().head_comment().to_vec(), foot, root.meta())
+                .with_preamble(root.meta().preamble().map(str::to_string));
+        }
+    } else if standalone {
+        meta = meta.with_head_foot(DocumentCursor::head_comment_raw(&cursor), foot);
+    }
+    *rebuilt.meta_mut() = meta;
 }

@@ -3778,6 +3778,17 @@ pub(super) fn carries_scalar_document_leading(expr: &Expr) -> bool {
     }
 }
 
+/// Whether `expr` is `map_values(f)` or `omit(keys)` on the whole document (#7099).
+pub(super) fn carries_map_values_or_omit_leading(expr: &Expr) -> bool {
+    let mut parts = Vec::new();
+    flatten_pipe(expr, &mut parts);
+    parts.retain(|p| !matches!(p, Expr::Identity));
+    matches!(
+        parts.as_slice(),
+        [Expr::Builtin(Builtin::MapValues(_) | Builtin::Omit(_))]
+    )
+}
+
 /// Whether `expr` constructs a literal object or array holding the document root at its read
 /// position and reads that exact value back (`{"x": .} | .x`, `[.] | .[0]`, `[., .] | .[0]`,
 /// `[{"a": .}] | .[0].a`), keeping a scalar document's leading content as yq does (#7099).
