@@ -4359,9 +4359,10 @@ pub fn yq_cursor_json_int_error<V: DocumentValue>(
     yq_cursor_json_int_error_at_depth::<V>(c?, 1)
 }
 
+#[doc(hidden)]
 #[cold]
 #[inline(never)]
-fn yq_cursor_json_int_error_msg_at_depth<V: DocumentValue>(
+pub fn yq_cursor_json_int_error_msg_at_depth<V: DocumentValue>(
     c: &V::Cursor,
     base_depth: usize,
 ) -> Option<String> {
@@ -4435,14 +4436,13 @@ fn resolve_src_node_id(mut src: SrcRef, token: usize) -> Option<usize> {
     crate::jq::presentation_src::resolve(src, token)
 }
 
-fn yq_src_ref_json_int_error<C: DocumentCursor>(
-    src: SrcRef,
+#[cold]
+#[inline(never)]
+fn yq_node_json_int_error<C: DocumentCursor>(
+    node: C,
     val: &OwnedValue,
-    root: &C,
     depth: usize,
 ) -> Option<SrcIntCheck> {
-    let id = resolve_src_node_id(src, root.document_token())?;
-    let node = root.at_node_id(id)?;
     let target = node.alias_target_cursor().unwrap_or(node);
     match (val, target.is_container()) {
         (OwnedValue::Array(_), true) if target.value().as_array().is_some() => Some(
@@ -4476,13 +4476,12 @@ fn yq_src_ref_json_int_error<C: DocumentCursor>(
 #[doc(hidden)]
 #[cold]
 #[inline(never)]
-pub fn yq_owned_json_int_error_msg<C: DocumentCursor>(
+pub fn yq_owned_json_int_error_msg_with<C: DocumentCursor>(
     value: &OwnedValue,
-    root: &C,
+    resolve: &dyn Fn(SrcRef) -> Option<C>,
     base_depth: usize,
 ) -> Option<String> {
-    if root.canonicalize_numbers()
-        || !crate::jq::presentation_src::stamped()
+    if !crate::jq::presentation_src::stamped()
         || !matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
     {
         return None;
@@ -4495,8 +4494,8 @@ pub fn yq_owned_json_int_error_msg<C: DocumentCursor>(
             OwnedValue::Object(m) => m.source()?.node,
             _ => None,
         });
-        if let Some(src) = src {
-            match yq_src_ref_json_int_error::<C>(src, val, root, depth) {
+        if let Some(node) = src.and_then(resolve) {
+            match yq_node_json_int_error::<C>(node, val, depth) {
                 Some(SrcIntCheck::Error(msg)) => return Some(msg),
                 Some(SrcIntCheck::Clean) => continue,
                 None => {}
@@ -4525,6 +4524,19 @@ pub fn yq_owned_json_int_error_msg<C: DocumentCursor>(
         }
     }
     None
+}
+
+#[doc(hidden)]
+pub fn yq_owned_json_int_error_msg<C: DocumentCursor>(
+    v: &OwnedValue,
+    r: &C,
+    d: usize,
+) -> Option<String> {
+    if r.canonicalize_numbers() {
+        return None;
+    }
+    let f = |s| r.at_node_id(resolve_src_node_id(s, r.document_token())?);
+    yq_owned_json_int_error_msg_with(v, &f, d)
 }
 
 /// Core tag (`"!!int"` or `"!!float"`) of a `#7141` bad int/float spelling.
@@ -29954,13 +29966,13 @@ fn yq_step_stamped_owned_pipe<V: DocumentValue>(
             {
                 return Some(root);
             }
+            let node = root.at_node_id(id)?;
             (check_bad_int
                 && matches!(
-                    yq_src_ref_json_int_error(s, elem, &root, 1),
+                    yq_node_json_int_error(node, elem, 1),
                     Some(SrcIntCheck::Error(_))
                 ))
-            .then(|| root.at_node_id(id))
-            .flatten()
+            .then_some(node)
         });
         if let Some(node) = node {
             let rest = &flat[i + 1..];
@@ -42048,6 +42060,10 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
                 .iter()
                 .any(|item| matches!(item.node, YqContextNode::OwnedWithId(_)))
                 && owned_identity_pipe_supported(stages)
+                && !cur
+                    .anchors
+                    .iter()
+                    .any(|(a, _)| a.document_may_hold_bad_int())
             {
                 return collect_yq_context_owned_with_id::<S, V>(
                     stages,
@@ -43618,6 +43634,14 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             })
         {
             return eval_yq_context_owned_union::<S, V>(stages, inputs, optional, cur, sink);
+        }
+        if S::TAG == EvalTag::Yq
+            && crate::jq::presentation_src::is_open_for_documents()
+            && !stages.is_empty()
+        {
+            if let Some(flow) = eval_yq_stamped_step::<V>(stages, inputs, optional, cur, sink) {
+                return flow;
+            }
         }
         // No stage left for the walk -- or one it declines (see
         // [`yq_list_stage`]) -- so back to the ordinary per-value pipe, which
@@ -47855,7 +47879,18 @@ fn fold_together<S: EvalSemantics, V: DocumentValue>(
     let to_owned_list = |items: &[YqContextItem<V>]| -> Result<Vec<OwnedValue>, Flow> {
         items
             .iter()
-            .map(|item| generic_item_into_owned::<_, S>(item.to_generic_item()))
+            .map(|item| {
+                if S::TAG == EvalTag::Yq && super::presentation_src::is_open_for_documents() {
+                    if let Some(r) = item
+                        .cursor()
+                        .filter(DocumentCursor::document_may_hold_bad_int)
+                        .and_then(|c| stamped_add_array_cursor::<V>(c, true, true))
+                    {
+                        return r;
+                    }
+                }
+                generic_item_into_owned::<_, S>(item.to_generic_item())
+            })
             .collect::<Result<Vec<_>, _>>()
             .map_err(Flow::Escaped)
     };
@@ -48946,6 +48981,193 @@ pub(crate) fn eval_yq_documents_together<S: EvalSemantics, C: DocumentCursor>(
     partial_generic(owned, control)
 }
 
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn eval_yaml_documents_together<'out>(
+    expr: &Expr,
+    cursors: &[Option<crate::yaml::YamlCursor<'_, Vec<u64>>>],
+    documents: &[(OwnedValue, usize, usize, bool)],
+    origins: Option<&mut Vec<ResultOrigin>>,
+    result_nodes: Option<&mut Vec<Option<SrcRef>>>,
+) -> super::eval::QueryResult<'out, Vec<u64>> {
+    let docs: Vec<_> = cursors
+        .iter()
+        .zip(documents)
+        .map(|(&cursor, (v, file, d, json_sourced))| YqDocument {
+            cursor,
+            value: v.clone(),
+            origin: NodeOrigin {
+                file: *file,
+                document: Some(*d),
+                document_fallback: None,
+                json_sourced: *json_sourced,
+                detached: false,
+                synthetic: false,
+            },
+        })
+        .collect();
+    let mut out = Vec::new();
+    match fold_generic_owned_values::<_, YqSemantics>(
+        eval_yq_documents_together::<YqSemantics, _>(expr, &docs, origins, result_nodes),
+        &mut |v, _| out.push(v),
+    ) {
+        None => super::eval::QueryResult::ManyOwned(out),
+        Some(c) => super::eval::QueryResult::Partial(out, c),
+    }
+}
+
+fn item_owned<V: DocumentValue>(n: &YqContextNode<V>) -> Option<&OwnedValue> {
+    match n {
+        YqContextNode::Owned(v) => Some(v),
+        YqContextNode::OwnedWithId(b) => Some(&b.0),
+        _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn step_stamped_owned<V: DocumentValue>(
+    stage: &Expr,
+    val: &OwnedValue,
+    anchors: &[(V::Cursor, Option<NodeOrigin>)],
+) -> Option<Vec<YqContextNode<V>>> {
+    let src = val.source()?;
+    let to_node = |ch: &OwnedValue, s: Option<SrcRef>| {
+        s.or_else(|| ch.source()?.node)
+            .and_then(super::presentation_src::resolve_document)
+            .and_then(|(f, id)| {
+                anchors.iter().find_map(|(a, o)| {
+                    o.filter(|orig| orig.file == f)
+                        .and_then(|_| a.at_node_id(id))
+                })
+            })
+            .map_or_else(|| YqContextNode::Owned(ch.clone()), YqContextNode::Cursor)
+    };
+    let hit = match (stage, val) {
+        (Expr::Iterate, OwnedValue::Array(a)) => {
+            let r = src.elem_refs(a.len()).unwrap_or(&[]);
+            return Some(
+                a.iter()
+                    .enumerate()
+                    .map(|(i, c)| to_node(c, r.get(i).copied().flatten()))
+                    .collect(),
+            );
+        }
+        (Expr::Iterate, OwnedValue::Object(m)) if !m.has_shadows() => {
+            let r = src.elem_refs(m.len()).unwrap_or(&[]);
+            return Some(
+                m.iter()
+                    .enumerate()
+                    .map(|(i, (_, c))| to_node(c, r.get(i).copied().flatten()))
+                    .collect(),
+            );
+        }
+        (Expr::Field(k), OwnedValue::Object(m)) if !m.has_shadows() => (
+            m.get_index_of(k)
+                .and_then(|p| m.get_index(p).map(|(_, v)| (v, p))),
+            src.elem_refs(m.len()).unwrap_or(&[]),
+        ),
+        (Expr::Index { idx, .. }, OwnedValue::Array(a)) => {
+            let p = if *idx < 0 {
+                a.len().checked_add_signed(isize::try_from(*idx).ok()?)
+            } else {
+                usize::try_from(*idx).ok().filter(|&p| p < a.len())
+            };
+            (p.map(|p| (&a[p], p)), src.elem_refs(a.len()).unwrap_or(&[]))
+        }
+        _ => return None,
+    };
+    Some(match hit.0 {
+        Some((c, p)) => alloc::vec![to_node(c, hit.1.get(p).copied().flatten())],
+        None if yq_read_only_context::active() => Vec::new(),
+        None => alloc::vec![YqContextNode::Owned(OwnedValue::Null)],
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn eval_yq_stamped_step<V: DocumentValue>(
+    stages: &[Expr],
+    inputs: &[YqContextItem<V>],
+    optional: bool,
+    cur: &YqContextCursor<'_, V::Cursor>,
+    sink: &mut dyn Sink<V>,
+) -> Option<Flow> {
+    if !cur
+        .anchors
+        .iter()
+        .any(|(a, _)| a.document_may_hold_bad_int())
+        || !inputs.iter().any(|i| item_owned(&i.node).is_some())
+    {
+        return None;
+    }
+    let stage = unwrap_paren(&stages[0]);
+    let one = core::slice::from_ref;
+    let next: Result<Vec<YqContextItem<V>>, Flow> = match stage {
+        Expr::Arithmetic { .. } | Expr::Compare { .. } => {
+            inputs.iter().try_fold(Vec::new(), |mut out, item| {
+                out.extend(cross_together::<YqSemantics, V>(
+                    stage,
+                    one(item),
+                    optional,
+                    cur,
+                )?);
+                Ok(out)
+            })
+        }
+        Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => {
+            let mut out = Vec::new();
+            for item in inputs {
+                let ns = item_owned(&item.node)
+                    .and_then(|v| step_stamped_owned::<V>(stage, v, cur.anchors))?;
+                out.extend(ns.into_iter().map(|n| YqContextItem::new(n, item.tag)));
+            }
+            Ok(out)
+        }
+        Expr::Builtin(Builtin::Map(body))
+            if inputs.iter().all(|i| {
+                matches!(item_owned(&i.node), Some(OwnedValue::Array(a)) if a.source().is_some())
+            }) =>
+        {
+            let mut ms = alloc::vec![Expr::Iterate];
+            yq_flatten_pipe_stages(core::slice::from_ref(body), &mut ms);
+            inputs
+                .iter()
+                .map(|item| {
+                    let (mut vals, mut refs) = (Vec::new(), Vec::new());
+                    for it in collect_yq_context::<YqSemantics, V>(&ms, one(item), optional, cur)
+                        .map_err(Flow::Escaped)?
+                    {
+                        refs.push(
+                            it.cursor()
+                                .and_then(|c| stamp_cursor(&c))
+                                .or_else(|| item_owned(&it.node)?.source()?.node),
+                        );
+                        vals.push(
+                            generic_item_into_owned::<_, YqSemantics>(it.to_generic_item())
+                                .map_err(Flow::Escaped)?,
+                        );
+                    }
+                    let mut arr = OwnedValue::array_from(vals);
+                    if refs.iter().any(Option::is_some) {
+                        arr = with_elem_sources(arr, refs);
+                    }
+                    Ok(YqContextItem::new(
+                        YqContextNode::Owned(arr),
+                        YqContextTag::fresh(),
+                    ))
+                })
+                .collect()
+        }
+        _ => return None,
+    };
+    Some(match next {
+        Ok(out) => eval_yq_context_pipe::<YqSemantics, V>(&stages[1..], &out, optional, cur, sink),
+        Err(flow) => flow,
+    })
+}
+
 /// An `ireduce` step's UPDATE over the whole list of accumulators (#6802), the owned-value twin of
 /// [`eval_yq_documents_together`]'s walk without its `EvaluateTogether` flag.
 ///
@@ -49693,7 +49915,13 @@ fn fanout_operand_into_owned<V: DocumentValue, S: EvalSemantics>(
 ) -> Result<OwnedValue, Control> {
     if S::TAG == EvalTag::Yq {
         let add = matches!(rules.empty, Some(EmptyOperandOp::Arith(ArithOp::Add)));
-        let mul = rules.keeps_left_node
+        let mul = (rules.keeps_left_node
+            || (crate::jq::presentation_src::is_open_for_documents()
+                && matches!(
+                    &item,
+                    GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _)
+                        if c.document_may_hold_bad_int()
+                )))
             && matches!(
                 rules.empty,
                 Some(EmptyOperandOp::Arith(ArithOp::Mul(f))) if f == super::expr::MergeFlags::default()

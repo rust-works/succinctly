@@ -142,7 +142,9 @@ pub(super) fn gather_and_evaluate(
             // whole document list, so it stays on the list route rather than rerouting per doc.
             let multi_doc_computed_key = all_docs.len() > 1
                 && jq::walk::any_subexpr(expr, &mut |e| matches!(e, Expr::IndexExpr { .. }));
-            let presents_or_tag = eval_all_presents(args, input_files) || writes_tag(filter_expr);
+            let presents_or_tag = eval_all_presents(args, input_files)
+                || writes_tag(filter_expr)
+                || ea_presentation::any_bad_int_bytes(&gathered.0);
             let per_document_by_list = by_shape
                 && (per_document_by_shape
                     || (single_doc_write
@@ -214,6 +216,7 @@ pub(super) fn gather_and_evaluate(
                     run.presented.as_mut(),
                     &gathered.0,
                     alias_tables,
+                    &gathered.0,
                 );
                 let results = query_result_to_owned_values(query_result, sink);
                 run.result_origins = origins;
@@ -424,6 +427,7 @@ pub(super) fn finish(
                 run.presented.as_mut(),
                 &input_sources,
                 alias_tables,
+                &input_sources,
             );
             let results = query_result_to_owned_values(query_result, sink);
             run.result_origins = origins;
@@ -438,6 +442,7 @@ pub(super) fn finish(
     // says about its nodes; the replay is used when it gives the value the evaluator gave.
     let merged_tree = (results.len() == 1 && args.document.is_none())
         .then_some(())
+        .filter(|()| !run.presented.as_ref().is_some_and(|p| p.direct_yaml))
         .filter(|()| reshape_presentation::merge_idiom(expr))
         .and_then(|()| eval_all_documents_with_trees(&input_sources))
         .and_then(|docs| reshape_presentation::trace_eval_all_merge(expr, &docs))

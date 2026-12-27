@@ -3017,12 +3017,16 @@ fn eval_documents_together_noting_origins<'a>(
     presentation: Option<&mut ea_presentation::EaPresentation>,
     sources: &[GatheredSource],
     alias_tables: EaAliasTables,
+    sources: &[GatheredSource],
 ) -> (QueryResult<'a, Vec<u64>>, Option<Vec<jq::ResultOrigin>>) {
     let _ea_aliases =
         (!alias_tables.is_empty()).then(|| alias_identity::enter_eval_all_tables(alias_tables));
     // ADR-0030 P2 (#5429): under the presentation gate the reindexed documents are kept, since
     // the handles the results carry name their nodes.
     if let Some(presentation) = presentation {
+        if presentation.direct_yaml {
+            return presentation.eval_direct(expr, documents, origins, sources);
+        }
         let mut nodes = Vec::new();
         let (result, origins, kept) = if jq::presentation_src::expr_encodes_yaml(expr) {
             let pres: &ea_presentation::EaPresentation = presentation;
@@ -3239,6 +3243,15 @@ fn render_eval_all_results<W: Write>(
                 own_marker,
             })
         };
+        if render.output_config.output_format == OutputFormat::Json {
+            if let Some(msg) = render
+                .presented
+                .and_then(|(p, s)| p.json_int_error(i, &value, results.len(), s))
+            {
+                writer.flush()?;
+                anyhow::bail!("{msg}");
+            }
+        }
         any_truthy |= !jq::yq_owned_no_match(result);
         emitted_string |= matches!(result, OwnedValue::String(_));
         output_value(writer, &value, &tree, render.output_config, separator)?;
