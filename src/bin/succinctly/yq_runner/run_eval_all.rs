@@ -108,7 +108,7 @@ pub(super) fn gather_and_evaluate(
         ..EvalAllRun::default()
     };
     if args.eval_all && (!args.inplace || one_file_rewrite) {
-        let gathered = gather_input_sources(
+        let mut gathered = gather_input_sources(
             input_files,
             args.input_format,
             args.front_matter,
@@ -118,6 +118,7 @@ pub(super) fn gather_and_evaluate(
             false,
         )?;
         if gathered.1.is_none() {
+            strip_null_containers_from_sources(expr, &mut gathered.0);
             // ADR-0030 P2 (#5429): the sources whose presentation the results may name keep the
             // index they are read through.
             let split_keep_all = split_expr.is_some_and(split_reads_context);
@@ -335,7 +336,8 @@ pub(super) fn finish(
         results_have_no_document,
         check_inplace_yaml_readback,
     } = print;
-    let (input_sources, validate_exit_code) = match run.pregathered.take() {
+    let pregathered = run.pregathered.is_some();
+    let (mut input_sources, validate_exit_code) = match run.pregathered.take() {
         Some(gathered) => gathered,
         None => gather_input_sources(
             input_files,
@@ -347,6 +349,9 @@ pub(super) fn finish(
             false,
         )?,
     };
+    if !pregathered && validate_exit_code.is_none() {
+        strip_null_containers_from_sources(expr, &mut input_sources);
+    }
     if let Some(code) = validate_exit_code {
         // #1564: --eval-all combines every source into one evaluation
         // (see below), so a partial set missing the file that failed

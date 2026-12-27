@@ -1,37 +1,63 @@
-//! Writes that go through a container tagged `!!null`, which yq reads as a null (#3563).
+//! Writes over documents with containers tagged `!!null`, which yq reads as a null (#3563).
 //!
-//! yq v4.53.3 drops the content of `a: !!null {b: 1}`, so `.a.c = 2` gives `a: {c: 2}`. Here the
-//! source text of a container the program writes through is cut down to its tag before it runs.
+//! yq v4.53.3 drops the content of every non-root `!!null` container (`a: !!null {b: 1}`), so
+//! `.a.c = 2` gives `a: {c: 2}` and `.z = 1` leaves `a: !!null`. Here the source text of every
+//! non-root `!!null` container is cut down to its tag before a write runs.
 
 use super::*;
 use std::ops::Range;
 
 type NodePath = Vec<MetaPathStep>;
+type NullCandidate<'a> = (usize, usize, YamlCursor<'a, Vec<u64>>);
+type Cut = (Range<usize>, bool);
 
-/// The input `bytes` with each `!!null` container `expr` writes through cut down to a null, and its
-/// index, or `None` when there is none. The bytes are scanned for the tag only for a write over an
-/// input that has some tag. Not for a program that asks where a node stands in the source.
+/// The input `bytes` with each non-root `!!null` container cut down to a null, and its index, or
+/// `None` when there is none or the program does not write. Zero-cost on untagged YAML and JSON.
 pub(super) fn without_written_null_containers(
     expr: &Expr,
     index: &YamlIndex,
     bytes: &[u8],
     header: (bool, bool),
 ) -> Option<(YamlIndex, Vec<u8>)> {
-    const TAG: &[u8] = b"!!null";
-    let reads_place = |b: &Builtin| {
-        matches!(
-            b,
-            Builtin::Line | Builtin::Column | Builtin::AtOffset(_) | Builtin::AtPosition(..)
-        )
-    };
-    if index.has_explicit_tags()
-        && holds_write(expr)
-        && bytes.windows(TAG.len()).any(|at| at == TAG)
-        && !jq::walk::contains_builtin(expr, reads_place)
+    if !index.has_explicit_null_tag()
+        || !holds_write(expr)
+        || jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::AtOffset(_)))
     {
-        cut_written_null_containers(expr, index, bytes, header)
-    } else {
-        None
+        return None;
+    }
+    let preserve_pos = jq::walk::contains_builtin(expr, |b| {
+        matches!(b, Builtin::Line | Builtin::Column | Builtin::AtPosition(..))
+    });
+    cut_written_null_containers(index, bytes, header, preserve_pos)
+}
+
+/// Strips non-root `!!null` containers from YAML `--eval-all` sources before list evaluation.
+pub(super) fn strip_null_containers_from_sources(expr: &Expr, sources: &mut [GatheredSource]) {
+    if holds_write(expr)
+        && sources
+            .iter()
+            .any(|s| matches!(s.1, InputFormat::Yaml | InputFormat::Auto) && s.0.contains(&b'!'))
+    {
+        strip_null_containers_from_sources_cold(expr, sources);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn strip_null_containers_from_sources_cold(expr: &Expr, sources: &mut [GatheredSource]) {
+    for (bytes, format, _, after_bom, file_idx) in sources {
+        if !matches!(*format, InputFormat::Yaml | InputFormat::Auto) || !bytes.contains(&b'!') {
+            continue;
+        }
+        let no_head = !glue_leading_marker_for(true, *file_idx);
+        if let Some((_, text)) = build_yq_source_with_controls(bytes, *after_bom, no_head)
+            .ok()
+            .and_then(|idx| {
+                without_written_null_containers(expr, &idx, bytes, (*after_bom, no_head))
+            })
+        {
+            *bytes = text;
+        }
     }
 }
 
@@ -40,48 +66,44 @@ pub(super) fn without_written_null_containers(
 #[cold]
 #[inline(never)]
 fn cut_written_null_containers(
-    expr: &Expr,
     index: &YamlIndex,
     bytes: &[u8],
     (after_bom, controls_no_head): (bool, bool),
+    preserve_pos: bool,
 ) -> Option<(YamlIndex, Vec<u8>)> {
     let mut cuts = Vec::new();
     let mut expected = Vec::new();
     for (nth, document) in documents(index, bytes).enumerate() {
-        let (mut value, tree) =
+        let (mut candidates, aliases) = scan_document(document, index);
+        candidates.sort_by_key(|(bp, ..)| *bp);
+        candidates.dedup_by_key(|(bp, ..)| *bp);
+        if index.has_aliases() {
+            candidates.retain(|(bp, close, _)| {
+                !aliases
+                    .iter()
+                    .any(|&(a, t)| !(*bp..=*close).contains(&a) && (*bp + 1..*close).contains(&t))
+            });
+        }
+        if candidates.is_empty() {
+            continue;
+        }
+        for &(_, _, node) in &candidates {
+            content_cuts(node, bytes, &mut cuts)?;
+        }
+        let cut_bps: Vec<usize> = candidates.iter().map(|(bp, ..)| *bp).collect();
+        let (mut value, _) =
             to_owned_with_comments::<_, YqSemantics>(&document.value(), Some(&document)).ok()?;
-        let mut walk = WriteWalk {
-            value: &value,
-            tree: &tree,
-            written: Vec::new(),
-        };
-        walk.nodes(expr, vec![Vec::new()], false);
-        let written = walk.written;
-        for path in &written {
-            let node = reshape_presentation::land_meta_path(&document, path)?;
-            cuts.push(content_range(node, bytes)?);
-        }
-        if !written.is_empty() {
-            set_null(&mut value, &written);
-            expected.push((nth, value, written));
-        }
+        let mut nulled = Vec::new();
+        collect_nulled_paths(&value, document, &cut_bps, &mut Vec::new(), &mut nulled)?;
+        set_null(&mut value, &nulled);
+        expected.push((nth, value, nulled));
     }
     if cuts.is_empty() {
         return None;
     }
-    cuts.sort_by_key(|cut| cut.start);
+    cuts.sort_by_key(|(range, _)| range.start);
     cuts.dedup();
-    // yq prints the null as the bare tag. A comment after a bare tag is read as the next node's, so
-    // the null is spelled out in an input that has one.
-    let null: &[u8] = if index.has_comments() { b" null" } else { b" " };
-    let mut text = Vec::with_capacity(bytes.len());
-    let mut kept = 0;
-    for cut in cuts {
-        text.extend_from_slice(bytes.get(kept..cut.start)?);
-        text.extend_from_slice(null);
-        kept = cut.end;
-    }
-    text.extend_from_slice(&bytes[kept..]);
+    let text = apply_cuts(bytes, &cuts, index.has_comments(), preserve_pos)?;
     let nulled = build_yq_source_with_controls(&text, after_bom, controls_no_head).ok()?;
     // A cut that ran past its document would swallow the next one.
     if documents(&nulled, &text).count() != documents(index, bytes).count() {
@@ -127,17 +149,18 @@ fn set_null(value: &mut OwnedValue, paths: &[NodePath]) -> bool {
     scalars
 }
 
-/// The bytes between the properties (`!!null`, `&anchor`) of the container `node` and its end.
-fn content_range(node: YamlCursor<'_, Vec<u64>>, text: &[u8]) -> Option<Range<usize>> {
+/// The bytes between the properties (`!!null`, `&anchor`) of the container `node` and its end,
+/// plus any comment gap between two properties.
+fn content_cuts(node: YamlCursor<'_, Vec<u64>>, text: &[u8], out: &mut Vec<Cut>) -> Option<()> {
     let mut start = node.index().property_start(node.bp_position())?;
+    let mut gap: Option<Range<usize>> = None;
     let open = loop {
         let next = skip_space_and_comments(text, start);
         if !matches!(text.get(next)?, b'&' | b'!') {
             break next;
         }
-        // A comment between two properties would be read as the null's.
         if text[start..next].contains(&b'#') {
-            return None;
+            gap = Some(start..next);
         }
         start = next + text[next..].iter().position(u8::is_ascii_whitespace)?;
     };
@@ -146,7 +169,11 @@ fn content_range(node: YamlCursor<'_, Vec<u64>>, text: &[u8]) -> Option<Range<us
     } else {
         block_end(text, open)
     };
-    Some(start..end)
+    if let Some(range) = gap {
+        out.push((range, true));
+    }
+    out.push((start..end, false));
+    Some(())
 }
 
 fn skip_space_and_comments(text: &[u8], mut at: usize) -> usize {
@@ -234,96 +261,154 @@ fn block_end(text: &[u8], open: usize) -> usize {
     last.map_or(end, |c| c.1)
 }
 
-/// Follows a program's navigation over a document, noting the `!!null` containers it writes
-/// through.
-struct WriteWalk<'d> {
-    value: &'d OwnedValue,
-    tree: &'d CommentTree,
-    written: Vec<NodePath>,
+/// Collects every non-root physical container tagged `!!null` and every physical alias in
+/// `document`. Does not descend into aliases or inside a `!!null` container.
+fn scan_document<'a>(
+    document: YamlCursor<'a, Vec<u64>>,
+    index: &YamlIndex,
+) -> (Vec<NullCandidate<'a>>, Vec<(usize, usize)>) {
+    let collect_aliases = index.has_aliases();
+    let mut candidates = Vec::new();
+    let mut aliases = Vec::new();
+    let mut stack = vec![(document, false)];
+    while let Some((cursor, can_cut)) = stack.pop() {
+        if cursor.is_alias() {
+            if let Some(target) = cursor.resolve_alias_target_cursor() {
+                aliases.push((cursor.bp_position(), target.bp_position()));
+            }
+            continue;
+        }
+        let val = cursor.value();
+        let bp = cursor.bp_position();
+        if can_cut
+            && matches!(val, YamlValue::Mapping(_) | YamlValue::Sequence(_))
+            && matches!(
+                index.get_tag(bp),
+                Some("!!null" | "!<tag:yaml.org,2002:null>")
+            )
+        {
+            if let Some(close) = index.bp().find_close(bp) {
+                candidates.push((bp, close, cursor));
+            }
+            continue;
+        }
+        match val {
+            YamlValue::Mapping(fields) => {
+                for field in fields {
+                    stack.push((field.value_cursor(), true));
+                    if collect_aliases {
+                        stack.push((field.key_cursor(), false));
+                    }
+                }
+            }
+            YamlValue::Sequence(mut elements) => {
+                while let Some((elem, rest)) = elements.uncons_resolved_cursor() {
+                    stack.push((elem, true));
+                    elements = rest;
+                }
+            }
+            _ => {}
+        }
+    }
+    (candidates, aliases)
 }
 
-impl WriteWalk<'_> {
-    /// The nodes `expr` answers over the nodes `at`. Only plain navigation and writes are followed:
-    /// what any other stage answers is not known here, so nothing is noted behind it. `write` is
-    /// whether `expr` is a write's target: a read stops at such a container without noting it.
-    fn nodes(&mut self, expr: &Expr, at: Vec<NodePath>, write: bool) -> Vec<NodePath> {
-        match expr {
-            Expr::Identity => at,
-            Expr::Paren(inner) | Expr::Optional(inner) => self.nodes(inner, at, write),
-            Expr::Pipe(stages) => stages
-                .iter()
-                .fold(at, |at, stage| self.nodes(stage, at, write)),
-            Expr::Comma(branches) => branches
-                .iter()
-                .flat_map(|branch| self.nodes(branch, at.clone(), write))
-                .collect(),
-            Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => self
-                .without_null_containers(at, write)
-                .iter()
-                .flat_map(|path| self.children(path, expr))
-                .collect(),
-            // The target itself is replaced, whatever it held.
-            Expr::Assign { path, .. }
-            | Expr::MetaAssign { target: path, .. }
-            | Expr::Builtin(Builtin::Del(path)) => {
-                self.nodes(path, at.clone(), true);
-                at
+/// Collects every logical path in `value` that lands on (or aliases) a cut `!!null` container.
+fn collect_nulled_paths(
+    value: &OwnedValue,
+    cursor: YamlCursor<'_, Vec<u64>>,
+    cut_bps: &[usize],
+    path: &mut NodePath,
+    nulled: &mut Vec<NodePath>,
+) -> Option<()> {
+    let resolved = cursor.resolve_alias_target_cursor()?;
+    if !path.is_empty() && cut_bps.binary_search(&resolved.bp_position()).is_ok() {
+        nulled.push(path.clone());
+        return Some(());
+    }
+    match (value, resolved.value()) {
+        (OwnedValue::Object(map), YamlValue::Mapping(fields)) => {
+            for (k, v) in map {
+                let child = fields.find_cursor(k)?;
+                path.push(MetaPathStep::Key(k.to_owned()));
+                collect_nulled_paths(v, child, cut_bps, path, nulled)?;
+                path.pop();
             }
-            // These read the target too.
-            Expr::CompoundAssign { path, .. }
-            | Expr::AlternativeAssign { path, .. }
-            | Expr::Update { path, .. } => {
-                let targets = self.nodes(path, at.clone(), true);
-                let targets = self.without_null_containers(targets, true);
-                if let Expr::Update { filter, .. } = expr {
-                    self.nodes(filter, targets, false);
+        }
+        (OwnedValue::Array(items), YamlValue::Sequence(mut elements)) => {
+            for (i, item) in items.iter().enumerate() {
+                let (child, rest) = elements.uncons_resolved_cursor()?;
+                elements = rest;
+                path.push(MetaPathStep::Index(i));
+                collect_nulled_paths(item, child, cut_bps, path, nulled)?;
+                path.pop();
+            }
+        }
+        _ => {}
+    }
+    Some(())
+}
+
+/// Applies `cuts` to `bytes`, preserving line breaks and column offsets when `preserve_pos` is set.
+fn apply_cuts(
+    bytes: &[u8],
+    cuts: &[Cut],
+    has_comments: bool,
+    preserve_pos: bool,
+) -> Option<Vec<u8>> {
+    // Spell out `null` only when a comment survives outside the cuts (bare tag shifts comments).
+    let has_outside_comment = has_comments && {
+        let mut kept = 0;
+        let mut found = false;
+        for (range, _) in cuts {
+            found |= bytes.get(kept..range.start)?.contains(&b'#');
+            kept = range.end;
+        }
+        found || bytes.get(kept..)?.contains(&b'#')
+    };
+    let blank = |out: &mut Vec<u8>, slice: &[u8]| {
+        out.extend(
+            slice
+                .iter()
+                .map(|&b| if matches!(b, b'\n' | b'\r') { b } else { b' ' }),
+        );
+    };
+    let mut text = Vec::with_capacity(bytes.len() + 8);
+    let mut kept = 0;
+    for (range, is_gap) in cuts {
+        text.extend_from_slice(bytes.get(kept..range.start)?);
+        let slice = bytes.get(range.clone())?;
+        if preserve_pos {
+            if has_outside_comment && !*is_gap {
+                let first_nl = slice
+                    .iter()
+                    .position(|&b| matches!(b, b'\n' | b'\r'))
+                    .unwrap_or(slice.len());
+                let tail_clear = matches!(
+                    bytes[range.end..]
+                        .iter()
+                        .find(|&&b| !matches!(b, b' ' | b'\t')),
+                    None | Some(b'\n' | b'\r' | b'#')
+                );
+                if first_nl >= 5 || first_nl < slice.len() || tail_clear {
+                    text.extend_from_slice(b" null");
+                    if first_nl > 5 {
+                        text.resize(text.len() + first_nl - 5, b' ');
+                    }
+                    blank(&mut text, &slice[first_nl..]);
+                } else {
+                    blank(&mut text, slice);
                 }
-                at
+            } else {
+                blank(&mut text, slice);
             }
-            _ => Vec::new(),
+        } else if *is_gap {
+            text.push(b' ');
+        } else {
+            text.extend_from_slice(if has_outside_comment { b" null" } else { b" " });
         }
+        kept = range.end;
     }
-
-    /// `at` without the containers tagged `!!null`, which are noted for a `write`. A document's
-    /// root keeps its content, as in yq.
-    fn without_null_containers(&mut self, at: Vec<NodePath>, write: bool) -> Vec<NodePath> {
-        let (nulls, rest): (Vec<_>, Vec<_>) = at.into_iter().partition(|path| {
-            let node = path.iter().fold(self.tree, |node, step| match step {
-                MetaPathStep::Key(k) => node.field(k),
-                MetaPathStep::Index(i) => node.at_index(*i),
-            });
-            !path.is_empty()
-                && node.meta().tag() == Some("!!null")
-                && owned_value_at(self.value, path).is_some_and(is_collection)
-        });
-        if write {
-            self.written.extend(nulls);
-        }
-        rest
-    }
-
-    /// The children of the node at `path` that the navigation step `step` answers.
-    fn children(&self, path: &[MetaPathStep], step: &Expr) -> Vec<NodePath> {
-        let any = matches!(step, Expr::Iterate);
-        let steps: Vec<MetaPathStep> = match owned_value_at(self.value, path) {
-            Some(OwnedValue::Object(map)) => map
-                .keys()
-                .filter(|key| any || matches!(step, Expr::Field(name) if *key == name))
-                .map(|key| MetaPathStep::Key(key.to_string()))
-                .collect(),
-            Some(OwnedValue::Array(items)) => {
-                let len = items.len() as i64;
-                (0..len)
-                    .filter(|i| match step {
-                        Expr::Index { idx, .. } => *idx == *i || *idx == *i - len,
-                        _ => any,
-                    })
-                    .map(|i| MetaPathStep::Index(i as usize))
-                    .collect()
-            }
-            _ => Vec::new(),
-        };
-        let child = |step: MetaPathStep| [path, &[step]].concat();
-        steps.into_iter().map(child).collect()
-    }
+    text.extend_from_slice(bytes.get(kept..)?);
+    Some(text)
 }

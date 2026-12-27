@@ -1254,6 +1254,17 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
         !self.tags.is_empty()
     }
 
+    /// Whether any node carries an explicit `!!null` tag (including `%TAG` and verbatim forms).
+    #[inline]
+    #[must_use]
+    pub fn has_explicit_null_tag(&self) -> bool {
+        !self.tags.is_empty()
+            && self
+                .tags
+                .values()
+                .any(|t| t == "!!null" || t == "!<tag:yaml.org,2002:null>")
+    }
+
     /// Whether the document has a comment recorded anywhere (a line, head or foot comment),
     /// which lets a writer skip the scan for an element's comment in a comment-free document.
     #[inline]
