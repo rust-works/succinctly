@@ -446,12 +446,11 @@ pub(super) fn has_alias_write_remainder_shape(
             .is_some_and(|branches| any_safe_comma_write(&branches, &defs, groups))
             || (0..stages.len() - 1).rev().any(|split| {
                 let p = wrap_func_defs(&defs, pipe_of(&stages[..=split]));
+                let r = &stages[split + 1..];
                 safe_alias_write_targets(&p, groups).is_some()
                     || (is_alias_sensitive_assign(&p)
-                        && stages[split + 1..].iter().any(|s| expr_has_descent(s))
-                        && !stages[split + 1..]
-                            .iter()
-                            .any(|s| tail_reads_stream_context(s)))
+                        && r.iter().any(|s| expr_has_descent(s))
+                        && !r.iter().any(|s| tail_reads_stream_context(s)))
             }))
 }
 
@@ -1344,8 +1343,7 @@ pub(super) fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
     if let Some(Expr::Object(es)) = has_aliases.then(|| strip_parens(stages[0])) {
         let tail = wrap_func_defs(&defs, pipe_of(&stages[1..]));
         if expr_has_descent(&tail) && !tail_reads_stream_context(&tail) {
-            let start = sink.report_count();
-            let inner = AliasEvalFlags::INNER;
+            let (start, inner) = (sink.report_count(), AliasEvalFlags::INNER);
             if let Some(docs) =
                 eval_alias_object_construction(cursor, &defs, es, &groups, sink, inner, true)?
             {

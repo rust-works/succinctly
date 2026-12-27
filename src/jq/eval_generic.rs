@@ -84705,7 +84705,7 @@ fn continue_owned_identity_ancestor<S: EvalSemantics, V: DocumentValue>(
             // materialization does in `path_context_resolve_parent` -- the
             // climb has to answer with *some* node, and suppressing here
             // would silently end the pipe at a position that exists.
-            pairs @ OwnedIdentityTail::Pairs(_) => match to_owned_cursor::<S, _>(&c) {
+            pairs => match to_owned_cursor::<S, _>(&c) {
                 Ok(v) => eval_owned_identity_stages::<S, V>(
                     rest,
                     Cow::Owned(v),
@@ -85524,6 +85524,7 @@ enum OwnedIdentityTail<'a, V: DocumentValue> {
     /// whole subtree upfront. The deep copy then happens exactly once, at
     /// the one place a value genuinely becomes an output.
     Pairs(&'a mut dyn FnMut(Cow<'_, OwnedValue>, OwnedIdentity<V>) -> Flow),
+    SlotPairs(&'a mut dyn FnMut(Cow<'_, OwnedValue>, OwnedIdentity<V>) -> Flow),
 }
 
 impl<V: DocumentValue> OwnedIdentityTail<'_, V> {
@@ -85531,6 +85532,7 @@ impl<V: DocumentValue> OwnedIdentityTail<'_, V> {
         match self {
             OwnedIdentityTail::Sink(sink) => OwnedIdentityTail::Sink(&mut **sink),
             OwnedIdentityTail::Pairs(pairs) => OwnedIdentityTail::Pairs(&mut **pairs),
+            OwnedIdentityTail::SlotPairs(pairs) => OwnedIdentityTail::SlotPairs(&mut **pairs),
         }
     }
 
@@ -85548,7 +85550,9 @@ impl<V: DocumentValue> OwnedIdentityTail<'_, V> {
                 }
                 push_one_generic(GenericItem::Owned(value.into_owned()), &mut **sink)
             }),
-            OwnedIdentityTail::Pairs(pairs) => pairs(value, id),
+            OwnedIdentityTail::Pairs(pairs) | OwnedIdentityTail::SlotPairs(pairs) => {
+                pairs(value, id)
+            }
         }
     }
 }
@@ -89027,7 +89031,6 @@ fn yq_ok(e: &Expr) -> bool {
     }) && owned_identity_pipe_supported(owned_identity_body_stages(e))
 }
 
-#[cold]
 #[inline(never)]
 fn yq_seq_slots<V: DocumentValue>(len: usize, slot: &SliceSlot<V>) -> Option<Vec<SliceSlot<V>>> {
     match slot {
@@ -89053,14 +89056,12 @@ fn yq_seq_slots<V: DocumentValue>(len: usize, slot: &SliceSlot<V>) -> Option<Vec
                     })
                     .collect(),
             ),
-            // patchcov: coverage tolerate-line reason="unreachable: OwnedValue::Array only carries Range/Items/ToEntries SliceMembers (#4223)"
-            _ => None,
+            _ => None, // patchcov: coverage tolerate-line reason="unreachable: OwnedValue::Array only carries Range/Items/ToEntries SliceMembers (#4223)"
         },
         _ => None,
     }
 }
 
-#[cold]
 #[inline(never)]
 fn yq_obj_slots<V: DocumentValue>(
     o: &ObjectMapOf<OwnedValue>,
@@ -89096,14 +89097,17 @@ fn yq_obj_slots<V: DocumentValue>(
     }
 }
 
-#[cold]
+fn yq_oom() -> Flow {
+    Flow::Escaped(Control::Error(cannot_reserve_cross_product(&[1]))) // patchcov: coverage tolerate-line reason="OOM guard (#1670)"
+}
+
 #[inline(never)]
 fn yq_merge_obj<V: DocumentValue>(
     (mut a, ls): (ObjectMapOf<OwnedValue>, SliceSlot<V>),
     (b, rs): (ObjectMapOf<OwnedValue>, SliceSlot<V>),
     deep: bool,
     depth: usize,
-) -> Option<(OwnedValue, SliceSlot<V>)> {
+) -> Option<(OwnedValue, Option<Rc<SliceMembers<V>>>)> {
     guard_nesting_depth(depth).ok()?;
     let (a_raw, b_s) = (yq_obj_slots(&a, &ls)?, yq_obj_slots(&b, &rs)?);
     let mut a_s: Vec<_> = a.iter_stored().map(|(k, _)| k.clone()).zip(a_raw).collect();
@@ -89121,7 +89125,8 @@ fn yq_merge_obj<V: DocumentValue>(
                         && !matches!(os, SliceSlot::Cursor(c) if c.is_alias())
                         && !matches!(rs, SliceSlot::Cursor(c) if c.is_alias()) =>
                 {
-                    yq_merge_obj((oa, os), (ob.clone(), rs), true, depth + 1)?
+                    let (v, m) = yq_merge_obj((oa, os), (ob.clone(), rs), true, depth + 1)?;
+                    (v, m.map_or(SliceSlot::None, SliceSlot::Nested))
                 }
                 _ => (rv.clone(), rs),
             };
@@ -89131,16 +89136,13 @@ fn yq_merge_obj<V: DocumentValue>(
         }
         a.set_key_note(ks, b.key_note(ks).cloned());
     }
-    let s = a_s
+    let m = a_s
         .iter()
         .any(|(_, s)| !matches!(s, SliceSlot::None))
-        .then(|| Rc::new(SliceMembers::Object(a_s)))
-        .map_or(SliceSlot::None, SliceSlot::Nested);
-    Some((OwnedValue::Object(a), s))
+        .then(|| Rc::new(SliceMembers::Object(a_s)));
+    Some((OwnedValue::Object(a), m))
 }
 
-#[cold]
-#[inline(never)]
 fn yq_seq_pair<V: DocumentValue>(
     items: Vec<OwnedValue>,
     slots: Vec<SliceSlot<V>>,
@@ -89166,7 +89168,7 @@ fn collect_yq_slots<V: DocumentValue>(
         Cow::Borrowed(val),
         id.clone(),
         opt,
-        OwnedIdentityTail::Pairs(&mut |v, vid| {
+        OwnedIdentityTail::SlotPairs(&mut |v, vid| {
             let s = match (vid.yq_exact_cursor(), &vid.slice_members) {
                 (Some(c), _) => SliceSlot::Cursor(c),
                 (None, Some(m)) => SliceSlot::Nested(Rc::clone(m)),
@@ -89218,10 +89220,17 @@ fn try_yq_alias_descent_sink<V: DocumentValue>(
                 )
         })
     };
+    let plain_descent = |s: &Expr| {
+        crate::jq::walk::any_subexpr(s, &mut |e| {
+            matches!(e, Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys)
+        })
+    };
     if crate::jq::eval::alias_identity::active()
         || exprs.len() < 2
-        || !exprs.iter().any(expr_has_recursive_descent)
-        || !exprs.iter().any(builds)
+        || exprs
+            .iter()
+            .rposition(plain_descent)
+            .map_or(true, |at| !exprs[..at].iter().any(builds))
         || exprs.iter().any(writes)
         || !owned_identity_pipe_supported(exprs)
     {
@@ -89299,9 +89308,8 @@ fn try_yq_alias_stage<V: DocumentValue>(
     tail: &mut OwnedIdentityTail<'_, V>,
 ) -> Option<Flow> {
     use Builtin as B;
-    if !(matches!(tail, OwnedIdentityTail::Pairs(_))
-        || rest.iter().any(expr_has_recursive_descent)
-        || expr_has_recursive_descent(stage))
+    if !(matches!(tail, OwnedIdentityTail::SlotPairs(_))
+        || rest.iter().any(expr_has_recursive_descent))
     {
         return None;
     }
@@ -89346,17 +89354,13 @@ fn eval_yq_alias_object<V: DocumentValue>(
     tail: &mut OwnedIdentityTail<'_, V>,
 ) -> Option<Flow> {
     use super::eval::ObjectRoute as R;
-    if !matches!(
-        super::eval::yq_object_route::<YqSemantics>(entries, opt),
-        R::Fanout | R::FanoutThenUnion
-    ) || !entries.iter().all(|e| {
+    let route = super::eval::yq_object_route::<YqSemantics>(entries, opt);
+    let ok = |e: &ObjectEntry| {
         yq_ok(&e.value)
-            && match &e.key {
-                ObjectKey::Literal(_) => true,
-                ObjectKey::Expr(ke) => yq_ok(ke),
-                ObjectKey::Bare => false,
-            }
-    }) {
+            && (matches!(&e.key, ObjectKey::Literal(_))
+                || matches!(&e.key, ObjectKey::Expr(k) if yq_ok(k)))
+    };
+    if !matches!(route, R::Fanout | R::FanoutThenUnion) || !entries.iter().all(ok) {
         return None;
     }
     let is_alias = |sl: &SliceSlot<V>| matches!(sl, SliceSlot::Cursor(c) if c.is_alias());
@@ -89364,23 +89368,19 @@ fn eval_yq_alias_object<V: DocumentValue>(
     for e in entries {
         let keys: Vec<LitKey> = match &e.key {
             ObjectKey::Literal(k) => vec![LitKey::from(k.as_str())],
-            ObjectKey::Expr(ke) => {
-                let raw = match collect_yq_slots::<V>(ke, val, id, opt) {
-                    Ok(ps) if !ps.is_empty() => ps,
-                    Ok(_) => return None,
-                    Err(c) => return Some(Flow::Escaped(c)),
-                };
-                let mut ks = vec_with_capacity(raw.len());
-                for (kv, _) in raw {
-                    if let OwnedValue::String(s) = kv {
-                        ks.push(LitKey::of_entry(&e.key, s));
-                    } else {
-                        let s = yq_construction_key::<YqSemantics>(&kv)?;
-                        ks.push(LitKey::of_non_string(s));
-                    }
+            ObjectKey::Expr(ke) => match collect_yq_slots::<V>(ke, val, id, opt) {
+                Ok(ps) if !ps.is_empty() => {
+                    ps.into_iter()
+                        .map(|(kv, _)| match kv {
+                            OwnedValue::String(s) => Some(LitKey::of_entry(&e.key, s)),
+                            other => yq_construction_key::<YqSemantics>(&other)
+                                .map(LitKey::of_non_string),
+                        })
+                        .collect::<Option<_>>()?
                 }
-                ks
-            }
+                Ok(_) => return None,
+                Err(c) => return Some(Flow::Escaped(c)),
+            },
             ObjectKey::Bare => return None, // patchcov: coverage tolerate-line reason="all entry keys verified Literal/Expr above (#4223)"
         };
         let vals = match collect_yq_slots::<V>(&e.value, val, id, opt) {
@@ -89400,7 +89400,8 @@ fn eval_yq_alias_object<V: DocumentValue>(
                         (OwnedValue::Object(oa), OwnedValue::Object(ob))
                             if !is_alias(&os) && !is_alias(s) =>
                         {
-                            yq_merge_obj((oa, os), (ob.clone(), s.clone()), true, 0)?
+                            let (v, m) = yq_merge_obj((oa, os), (ob.clone(), s.clone()), true, 0)?;
+                            (v, m.map_or(SliceSlot::None, SliceSlot::Nested))
                         }
                         _ => (v.clone(), s.clone()),
                     };
@@ -89409,10 +89410,7 @@ fn eval_yq_alias_object<V: DocumentValue>(
                     sls.push((SharableString::from(k.as_str()), s.clone()));
                 }
                 if next.try_reserve(1).is_err() {
-                    // patchcov: coverage tolerate-line reason="OOM guard (#1670)"
-                    return Some(Flow::Escaped(Control::Error(cannot_reserve_cross_product(
-                        &[1],
-                    ))));
+                    return Some(yq_oom()); // patchcov: coverage tolerate-line reason="OOM guard (#1670)"
                 }
                 next.push((ps, sls));
             }
@@ -89454,23 +89452,17 @@ fn eval_yq_alias_arith<V: DocumentValue>(
     }
     let (ls, rs) = {
         let _ro = yq_read_only_context::enter();
-        let ls = match collect_yq_slots::<V>(left, val, id, opt) {
-            Ok(ps) if !ps.is_empty() => ps,
-            Ok(_) => return None,
-            Err(c) => return Some(Flow::Escaped(c)),
-        };
-        let rs = match collect_yq_slots::<V>(right, val, id, opt) {
-            Ok(ps) if !ps.is_empty() => ps,
-            Ok(_) => return None,
-            Err(c) => return Some(Flow::Escaped(c)),
-        };
-        (ls, rs)
+        match (
+            collect_yq_slots::<V>(left, val, id, opt),
+            collect_yq_slots::<V>(right, val, id, opt),
+        ) {
+            (Err(c), _) | (_, Err(c)) => return Some(Flow::Escaped(c)),
+            (Ok(l), Ok(r)) if !l.is_empty() && !r.is_empty() => (l, r),
+            _ => return None,
+        }
     };
-    if !ls
-        .iter()
-        .chain(&rs)
-        .any(|(_, s)| !matches!(s, SliceSlot::None))
-    {
+    let has = |(_, s): &(_, SliceSlot<V>)| !matches!(s, SliceSlot::None);
+    if !ls.iter().any(has) && !rs.iter().any(has) {
         return None;
     }
     let mut out = Vec::new();
@@ -89478,17 +89470,8 @@ fn eval_yq_alias_arith<V: DocumentValue>(
         for (rv, r) in &rs {
             let pair = match (op, lv, rv) {
                 (A::Add | A::Mul(_), O::Object(lhs), O::Object(rhs)) => {
-                    let (val, slot) = yq_merge_obj(
-                        (lhs.clone(), l.clone()),
-                        (rhs.clone(), r.clone()),
-                        matches!(op, A::Mul(_)),
-                        0,
-                    )?;
-                    let nested = match slot {
-                        SliceSlot::Nested(m) => Some(m),
-                        _ => None,
-                    };
-                    (val, nested)
+                    let deep = matches!(op, A::Mul(_));
+                    yq_merge_obj((lhs.clone(), l.clone()), (rhs.clone(), r.clone()), deep, 0)?
                 }
                 (A::Add, O::Array(a), O::Array(b)) => {
                     let mut sls = yq_seq_slots(a.len(), l)?;
@@ -89498,10 +89481,7 @@ fn eval_yq_alias_arith<V: DocumentValue>(
                 _ => return None,
             };
             if out.try_reserve(1).is_err() {
-                // patchcov: coverage tolerate-line reason="OOM guard (#1670)"
-                return Some(Flow::Escaped(Control::Error(cannot_reserve_cross_product(
-                    &[1],
-                ))));
+                return Some(yq_oom()); // patchcov: coverage tolerate-line reason="OOM guard (#1670)"
             }
             out.push(pair);
         }
@@ -89515,8 +89495,6 @@ fn eval_yq_alias_arith<V: DocumentValue>(
     Some(Flow::Exhausted)
 }
 
-#[cold]
-#[inline(never)]
 fn eval_yq_alias_map<V: DocumentValue>(
     f: &Expr,
     val: &OwnedValue,
@@ -89524,11 +89502,8 @@ fn eval_yq_alias_map<V: DocumentValue>(
     opt: bool,
 ) -> Option<YqBuiltSeq<V>> {
     use OwnedValue as O;
-    if id
-        .yq_exact_cursor()
-        .as_ref()
-        .is_some_and(yq_unexploded_alias)
-    {
+    let cur = id.yq_exact_cursor();
+    if cur.as_ref().is_some_and(yq_unexploded_alias) {
         return None;
     }
     let (p, mut vs, mut sls) = (Rc::new(val.clone()), Vec::new(), Vec::new());
@@ -89545,12 +89520,10 @@ fn eval_yq_alias_map<V: DocumentValue>(
             .iter()
             .enumerate()
             .try_for_each(|(i, e)| add(O::Int(i as i64), e)),
-        O::Object(fs)
-            if !fs.is_empty()
-                && !fs.has_shadows()
-                && fs.json_merge_view().is_none()
-                && fs.key_notes().is_none() =>
-        {
+        O::Object(fs) if !fs.is_empty() && !fs.has_shadows() => {
+            if fs.json_merge_view().is_some() || fs.key_notes().is_some() {
+                return None;
+            }
             fs.iter_stored()
                 .try_for_each(|(k, e)| add(O::String(k.clone()), e))
         }
@@ -89586,6 +89559,8 @@ fn eval_yq_alias_reorder<V: DocumentValue>(
                 Ok(yq_seq_pair(vs, sls))
             })),
             GenericResult::Error(e) => Some(Err(Control::Error(e))),
+            GenericResult::Break(l) => Some(Err(Control::Break(l))),
+            GenericResult::Halt(h) => Some(Err(Control::Halt(h))),
             _ => None,
         };
     }
@@ -89593,6 +89568,12 @@ fn eval_yq_alias_reorder<V: DocumentValue>(
         return None;
     };
     let sls = yq_seq_slots(es.len(), &SliceSlot::Nested(Rc::clone(m)))?;
+    let uniq_key = |v: Option<&OwnedValue>, s: Option<&SliceSlot<V>>| match (v, s) {
+        (Some(kv), Some(SliceSlot::Cursor(kc))) => {
+            yq_unique_key::<YqSemantics, V>(&SortKey::Own(kv.clone()), kc, true)
+        }
+        (first, _) => yq_dedup_key::<YqSemantics>(first, false),
+    };
     let (vs, sls): (Vec<OwnedValue>, Vec<SliceSlot<V>>) = match b {
         Builtin::Reverse => es.iter().cloned().zip(sls).rev().unzip(),
         Builtin::Sort => {
@@ -89600,45 +89581,35 @@ fn eval_yq_alias_reorder<V: DocumentValue>(
             yq_sort_by(&mut ps, |(v, _)| core::slice::from_ref(v));
             ps.into_iter().unzip()
         }
-        Builtin::Unique => {
-            let key = |(v, s): &(OwnedValue, SliceSlot<V>)| match s {
-                SliceSlot::Cursor(c) => {
-                    yq_unique_key::<YqSemantics, V>(&SortKey::Own(v.clone()), c, true)
-                }
-                _ => yq_dedup_key::<YqSemantics>(Some(v), false),
-            };
-            yq_first_of_each_key(es.iter().cloned().zip(sls).map(|p| (key(&p), p)))
-                .into_iter()
-                .unzip()
-        }
+        Builtin::Unique => yq_first_of_each_key(
+            es.iter()
+                .cloned()
+                .zip(sls)
+                .map(|p| (uniq_key(Some(&p.0), Some(&p.1)), p)),
+        )
+        .into_iter()
+        .unzip(),
         Builtin::SortBy(f) | Builtin::UniqueBy(f) if yq_ok(f) => {
             let (parent, _scope) = (Rc::new(val.clone()), by_key_scope::<YqSemantics>());
             let mut keyed = vec_with_capacity(es.len());
             for (i, (e, s)) in es.iter().zip(sls).enumerate() {
                 let cid = id.child_for::<YqSemantics>(&parent, OwnedValue::Int(i as i64));
-                match collect_yq_slots::<V>(f, e, &cid, opt) {
-                    Ok(ps) => {
-                        let ks = ps.first().map(|(_, s)| s.clone());
-                        let kv: Vec<_> = ps.into_iter().map(|(v, _)| v).collect();
-                        keyed.push((kv, ks, e.clone(), s));
-                    }
+                let ps = match collect_yq_slots::<V>(f, e, &cid, opt) {
+                    Ok(ps) => ps,
                     Err(c) => return Some(Err(c)),
-                }
+                };
+                let ks = ps.first().map(|(_, s)| s.clone());
+                let kv: Vec<_> = ps.into_iter().map(|(v, _)| v).collect();
+                keyed.push((kv, ks, e.clone(), s));
             }
             if matches!(b, Builtin::SortBy(_)) {
                 yq_sort_by(&mut keyed, |(k, _, _, _)| k.as_slice());
                 keyed.into_iter().map(|(_, _, v, s)| (v, s)).unzip()
             } else {
-                let dedup = keyed.into_iter().map(|(k, ks, v, s)| {
-                    let dk = match (k.first(), ks.as_ref()) {
-                        (Some(kv), Some(SliceSlot::Cursor(kc))) => {
-                            yq_unique_key::<YqSemantics, V>(&SortKey::Own(kv.clone()), kc, true)
-                        }
-                        (first, _) => yq_dedup_key::<YqSemantics>(first, false),
-                    };
-                    (dk, (v, s))
-                });
-                yq_first_of_each_key(dedup).into_iter().unzip()
+                let it = keyed
+                    .into_iter()
+                    .map(|(k, ks, v, s)| (uniq_key(k.first(), ks.as_ref()), (v, s)));
+                yq_first_of_each_key(it).into_iter().unzip()
             }
         }
         _ => return None,
