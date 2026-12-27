@@ -89,19 +89,20 @@ pub(super) fn gather_and_evaluate(
     // #4380: a pure write whose right side reads the document (`.a = .l`, `.b = .a`, `.c = .a |
     // .d = .l`) matches per-document evaluation only when the whole run holds one YAML document.
     let single_doc_write = eval_all_single_doc_write_per_document(filter_expr);
+    let nav_meta_write = split_leading_filtering_nav(filter_expr)
+        .is_some_and(|s| writes_only_closed_values(&s.rest) && count_meta_assigns(&s.rest) > 0);
+    let by_per_doc = per_document_by_shape || key_rename || single_doc_write || nav_meta_write;
     // #8054: or a `del()` of its own that selects by node metadata, which the owned value
     // answers with defaults and the per-document route resolves on each document's cursor.
     let by_shape = resolve_run_input_format(args.input_format, input_files) == InputFormat::Yaml
-        && (per_document_by_shape || key_rename || single_doc_write || is_lone_write(filter_expr));
+        && (by_per_doc || is_lone_write(filter_expr));
     // `-i` writes the one evaluation's results to the first file (#7042). With one file that is the
     // file the per-document route writes back, so a filter of a per-document shape takes the
     // rewrite too (#8748, #8132, #4380); with several files, or another filter, it never does.
     // Every run without `-i` is read here, whatever its filter, because a list that holds one null
     // document takes the plain route too (#5721, below); a run that does not hands its sources and
     // its results on to [`finish`], which evaluates them the same way.
-    let one_file_rewrite = input_files.len() == 1
-        && by_shape
-        && (per_document_by_shape || key_rename || single_doc_write);
+    let one_file_rewrite = input_files.len() == 1 && by_shape && by_per_doc;
     let mut run = EvalAllRun {
         reports_before: sink.report_count(),
         ..EvalAllRun::default()
@@ -122,7 +123,7 @@ pub(super) fn gather_and_evaluate(
             let split_keep_all = split_expr.is_some_and(split_reads_context);
             let presented_sources = ea_presentation::presented_sources(
                 eval_all_presents(args, input_files) || split_for_enc,
-                split_keep_all,
+                split_keep_all || nav_meta_write,
                 &gathered.0,
             );
             let (all_docs, presented_indexes, alias_tables) =
@@ -139,12 +140,22 @@ pub(super) fn gather_and_evaluate(
             // whole document list, so it stays on the list route rather than rerouting per doc.
             let multi_doc_computed_key = all_docs.len() > 1
                 && jq::walk::any_subexpr(expr, &mut |e| matches!(e, Expr::IndexExpr { .. }));
+            let presents_or_tag = eval_all_presents(args, input_files) || writes_tag(filter_expr);
             let per_document_by_list = by_shape
                 && (per_document_by_shape
                     || (single_doc_write
                         && all_docs.len() == 1
                         && args.document.is_none()
-                        && eval_all_presents(args, input_files))
+                        && presents_or_tag)
+                    || (nav_meta_write
+                        && !all_docs.is_empty()
+                        && presents_or_tag
+                        && all_docs_take_filtering_nav_route(
+                            &gathered.0,
+                            &presented_indexes,
+                            args.document,
+                            filter_expr,
+                        ))
                     || (key_rename
                         && !all_docs.is_empty()
                         && aliases_safe_for_key_rename(&gathered.0))
@@ -217,6 +228,31 @@ pub(super) fn gather_and_evaluate(
         run.pregathered = Some(gathered);
     }
     Ok(run)
+}
+
+#[cold]
+#[inline(never)]
+fn all_docs_take_filtering_nav_route(
+    sources: &[GatheredSource],
+    indexes: &[Option<YamlIndex<Vec<u64>>>],
+    doc_filter: Option<usize>,
+    expr: &Expr,
+) -> bool {
+    let mut idx = 0usize;
+    for (at, (bytes, ..)) in sources.iter().enumerate() {
+        let Some(index) = indexes.get(at).and_then(Option::as_ref) else {
+            return false; // patchcov: coverage tolerate-line reason="defensive: every source under a YAML run keeps its index when nav_meta_write is set (#4380)"
+        };
+        let mut docs = source_documents(index, bytes);
+        while let Some((cursor, rest)) = docs.uncons_cursor() {
+            if doc_filter.is_none_or(|t| t == idx) && filtering_nav_route(cursor, expr).is_none() {
+                return false;
+            }
+            idx += 1;
+            docs = rest;
+        }
+    }
+    true
 }
 
 /// Whether no source has a key alias, anchored key, or merge key that a key rename answered on
