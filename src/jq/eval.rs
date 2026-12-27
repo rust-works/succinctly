@@ -44004,54 +44004,35 @@ fn map_over<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     f: &Expr,
     elements: impl Iterator<Item = StandardJson<'a, W>>,
     optional: bool,
-    meta: super::eval_generic::SeqMeta,
 ) -> QueryResult<'a, W> {
-    let collect_refs = S::TAG == EvalTag::Yq && super::presentation_bridge::active();
-    let (mut results, mut refs) = (Vec::new(), Vec::new());
-    let push_borrowed = |v: &StandardJson<'_, W>,
-                         results: &mut Vec<OwnedValue>,
-                         refs: &mut Vec<Option<super::value::SrcRef>>|
-     -> Result<(), EvalError> {
+    let mut results = Vec::new();
+    for elem in elements {
         // STYLE-0012: `map(f)` is `[.[] | f]` -- array construction, atomic in
         // jq for the same reason `eval_array_construction` is (this function's
         // own `Partial` arm below already says so). `optional` is forwarded
         // into `f`'s evaluation and never consulted here; the inner filter's
         // own `QueryResult::Error` arm returns bare too.
-        let owned = to_owned::<S, _>(v)?;
-        if collect_refs {
-            let (owned, src) = match standard_json_node_cursor(v) {
-                Some(c) => presented_at::<S, _>(&c, owned),
-                None => (owned, None),
-            };
-            results.push(owned);
-            refs.push(src);
-        } else {
-            results.push(owned);
-        }
-        Ok(())
-    };
-    for elem in elements {
-        let pushed = match eval_single::<W, S>(f, elem, optional).materialize_cursor() {
-            QueryResult::One(v) => push_borrowed(&v, &mut results, &mut refs),
+        match eval_single::<W, S>(f, elem, optional).materialize_cursor() {
+            // STYLE-0012: atomic array construction -- see the `map(f)` comment
+            // at the top of this loop.
+            QueryResult::One(v) => match to_owned::<S, _>(&v) {
+                Ok(owned) => results.push(owned),
+                Err(e) => return QueryResult::Error(e),
+            },
             QueryResult::OneCursor(_) => unreachable!(),
-            QueryResult::Owned(v) => {
-                results.push(v);
-                if collect_refs {
-                    refs.push(None);
+            QueryResult::Owned(v) => results.push(v),
+            QueryResult::Many(vs) => {
+                for v in &vs {
+                    // STYLE-0012: same array-construction atomicity as the
+                    // `One` arm above.
+                    match to_owned::<S, _>(v) {
+                        Ok(owned) => results.push(owned),
+                        Err(e) => return QueryResult::Error(e),
+                    }
                 }
-                Ok(())
             }
-            QueryResult::Many(vs) => vs
-                .iter()
-                .try_for_each(|v| push_borrowed(v, &mut results, &mut refs)),
-            QueryResult::ManyOwned(vs) => {
-                if collect_refs {
-                    refs.extend(core::iter::repeat_n(None, vs.len()));
-                }
-                results.extend(vs);
-                Ok(())
-            }
-            QueryResult::None => Ok(()),
+            QueryResult::ManyOwned(vs) => results.extend(vs),
+            QueryResult::None => {}
             QueryResult::Error(e) => return QueryResult::Error(e),
             QueryResult::Break(label) => return QueryResult::Break(label),
             QueryResult::Halt(code) => return QueryResult::Halt(code),
@@ -44061,19 +44042,9 @@ fn map_over<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             QueryResult::Partial(_, Control::Error(e)) => return QueryResult::Error(e),
             QueryResult::Partial(_, Control::Break(label)) => return QueryResult::Break(label),
             QueryResult::Partial(_, Control::Halt(code)) => return QueryResult::Halt(code),
-        };
-        if let Err(e) = pushed {
-            return QueryResult::Error(e);
         }
     }
-    let arr = OwnedValue::array_from(results);
-    if S::TAG == EvalTag::Yq && (meta != (0, None) || refs.iter().any(Option::is_some)) {
-        QueryResult::Owned(super::eval_generic::with_elem_sources_and_flow(
-            arr, refs, meta,
-        ))
-    } else {
-        QueryResult::Owned(arr)
-    }
+    QueryResult::Owned(OwnedValue::array_from(results))
 }
 
 #[cold]
@@ -44114,13 +44085,19 @@ fn builtin_map<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     } else {
         (0, None)
     };
+    let finish = |res: QueryResult<'a, W>| match res {
+        QueryResult::Owned(v) if meta != (0, None) => QueryResult::Owned(
+            super::eval_generic::with_elem_sources_and_flow(v, Vec::new(), meta),
+        ),
+        other => other,
+    };
     // map(f) is [.[] | f], and .[] over an object iterates its values, so jq
     // accepts an object here as readily as an array (#422).
     match value {
-        StandardJson::Array(elements) => map_over::<W, S>(f, elements, optional, meta),
+        StandardJson::Array(elements) => finish(map_over::<W, S>(f, elements, optional)),
         // #8325: the members of the object jq iterates, a repeated key once.
         StandardJson::Object(fields) => match object_values::<W, S>(fields) {
-            Ok(members) => map_over::<W, S>(f, members, optional, meta),
+            Ok(members) => finish(map_over::<W, S>(f, members, optional)),
             Err(e) => QueryResult::Error(e),
         },
         // #1907: real yq no-ops a scalar target for `map` entirely -- `f`
@@ -133593,6 +133570,16 @@ fn eval_owned_input_bridge<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         }
     };
     let cursor = doc.root();
+    if S::TAG == EvalTag::Yq
+        && !optional
+        && super::presentation_bridge::active()
+        && super::presentation_src::expr_encodes_yaml(expr)
+    {
+        let _throwaway = super::eval_generic::enter_throwaway_document(cursor.document_token());
+        if let Some(result) = super::eval_generic::try_eval_bridged_yq_presentation(expr, cursor) {
+            return detach_from_reindexed_input::<_, S>(result);
+        }
+    }
 
     detach_from_reindexed_input::<_, S>(eval_single::<Vec<u64>, S>(expr, cursor.value(), optional))
 }

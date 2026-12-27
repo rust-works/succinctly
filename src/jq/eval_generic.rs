@@ -11701,7 +11701,8 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
     // is what lets a real failure, if this invariant is ever violated by a
     // future change, surface as a normal `EvalError` instead of a panic.
     let qr = if S::TAG == EvalTag::Yq && super::presentation_bridge::active() {
-        eval_bridged_yq_presentation(&expr, cursor)
+        try_eval_bridged_yq_presentation(&expr, cursor)
+            .unwrap_or_else(|| full_eval::<Vec<u64>, S>(&expr, cursor))
     } else {
         full_eval::<Vec<u64>, S>(&expr, cursor)
     };
@@ -11728,7 +11729,10 @@ fn bridged_presentation_shape(expr: &Expr) -> bool {
     );
     outer_ok
         && crate::jq::walk::any_subexpr(expr, &mut |e| {
-            matches!(e, Expr::Array(_) | Expr::Object(_))
+            matches!(
+                e,
+                Expr::Array(_) | Expr::Object(_) | Expr::Builtin(Builtin::Map(_))
+            )
         })
         && !needs_path_context(expr)
         && !expr_reads_any_yq_node_getter(expr)
@@ -11751,25 +11755,25 @@ fn bridged_presentation_shape(expr: &Expr) -> bool {
 }
 
 /// Evaluate a bridged yq stage through `eval_generic` when `cursor` is registered in
-/// `presentation_bridge` and `expr` constructs a collection out of its elements (#9171), keeping
-/// each copied scalar's `JsonCursor` alive until stamping; otherwise run `full_eval`.
+/// `presentation_bridge` and `expr` constructs or maps a collection out of its elements (#9171,
+/// #7018), keeping each copied scalar's `JsonCursor` alive until stamping; otherwise return `None`.
 #[cold]
 #[inline(never)]
-fn eval_bridged_yq_presentation<'a>(
+pub(crate) fn try_eval_bridged_yq_presentation<'a>(
     expr: &Expr,
     cursor: crate::json::light::JsonCursor<'a, Vec<u64>>,
-) -> QueryResult<'a, Vec<u64>> {
-    if crate::jq::presentation_src::is_open()
+) -> Option<QueryResult<'a, Vec<u64>>> {
+    if !(crate::jq::presentation_src::is_open()
         && super::presentation_bridge::has_document(cursor.doc_text().as_ptr() as usize)
-        && bridged_presentation_shape(expr)
+        && bridged_presentation_shape(expr))
     {
-        let result = eval_with_cursor_unscoped::<YqSemantics, _>(expr, cursor);
-        return super::eval::generic_to_query_result::<Vec<u64>, YqSemantics>(result);
+        return None;
     }
-    full_eval::<Vec<u64>, YqSemantics>(expr, cursor)
+    let result = eval_with_cursor_unscoped::<YqSemantics, _>(expr, cursor);
+    Some(super::eval::generic_to_query_result::<Vec<u64>, YqSemantics>(result))
 }
 
-/// Sink-route twin of [`eval_bridged_yq_presentation`] for `eval::owned_bridge` (#9171), keeping
+/// Sink-route twin of [`try_eval_bridged_yq_presentation`] for `eval::owned_bridge` (#9171), keeping
 /// element handles when a bridged construction stage runs inside `as`/`,`/`if` (`1 as $i |
 /// .a[$i:] | [.[0]]`, `[.a[]] as $b | $b[1:] | [.[0]]`).
 #[cold]
@@ -12176,13 +12180,17 @@ fn stamp_owned_tree_for_bridge<C: DocumentCursor>(
 /// so `EaPresentation` resolves its YAML source presentation (`!foo []`, `&x []`, `# lc`, #7018).
 #[cold]
 #[inline(never)]
-fn stamp_ea_container_cursor(owned: OwnedValue, doc_node: Option<(usize, usize)>) -> OwnedValue {
+fn stamp_ea_container_cursor<C: DocumentCursor>(owned: &mut OwnedValue, cursor: &Option<C>) {
     if !matches!(owned, OwnedValue::Array(_) | OwnedValue::Object(_)) || owned.source().is_some() {
-        return owned;
+        return;
     }
-    match doc_node.and_then(|(tok, id)| crate::jq::presentation_src::stamp(tok, id)) {
-        Some(src) => super::presentation_bridge::with_own_node(owned, src, false),
-        None => owned,
+    if let Some(src) = cursor
+        .as_ref()
+        .filter(|c| c.kind().is_none())
+        .and_then(|c| crate::jq::presentation_src::stamp(c.document_token(), c.node_id()))
+    {
+        let val = core::mem::replace(owned, OwnedValue::Null);
+        *owned = super::presentation_bridge::with_own_node(val, src, false);
     }
 }
 
@@ -12190,17 +12198,23 @@ fn stamp_ea_container_cursor(owned: OwnedValue, doc_node: Option<(usize, usize)>
 /// to `eval.rs` (for example `.a as $m | "\($m | map(. == 1))"`, #7018).
 #[cold]
 #[inline(never)]
-fn stamp_bound_map_var(
+fn stamp_bound_map_var<C: DocumentCursor>(
     body: &Expr,
-    bound_val: OwnedValue,
-    doc_node: Option<(usize, usize)>,
-) -> OwnedValue {
-    if !crate::jq::walk::contains_builtin(body, |b| matches!(b, Builtin::Map(_))) {
-        return bound_val;
+    bound_val: &mut OwnedValue,
+    bound_c: &Option<C>,
+) {
+    if !matches!(bound_val, OwnedValue::Array(_) | OwnedValue::Object(_))
+        || bound_val.source().is_some()
+        || !crate::jq::walk::contains_builtin(body, |b| matches!(b, Builtin::Map(_)))
+    {
+        return;
     }
-    match doc_node.and_then(|(tok, id)| crate::jq::presentation_src::stamp(tok, id)) {
-        Some(src) => super::presentation_bridge::with_own_node(bound_val, src, false),
-        None => bound_val,
+    if let Some(src) = bound_c
+        .as_ref()
+        .and_then(|c| crate::jq::presentation_src::stamp(c.document_token(), c.node_id()))
+    {
+        let val = core::mem::replace(bound_val, OwnedValue::Null);
+        *bound_val = super::presentation_bridge::with_own_node(val, src, false);
     }
 }
 
@@ -30639,7 +30653,8 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         Expr::Format(format_type @ (FormatType::Yaml | FormatType::YqYaml(_)))
             if S::TAG == EvalTag::Yq =>
         {
-            let owned = owned_or_suppress!(to_owned_with_cursor::<_, S>(&value, cursor), optional);
+            let mut owned =
+                owned_or_suppress!(to_owned_with_cursor::<_, S>(&value, cursor), optional);
             // `to_yaml(N)` takes the indent as yq's encoder reads it.
             let indent = match format_type {
                 FormatType::YqYaml(n) => crate::jq::stream::yq_to_yaml_indent_width(*n),
@@ -30695,16 +30710,9 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
                         GenericResult::Owned(OwnedValue::String(text.into()))
                     }
                     None => {
-                        let owned = if crate::jq::presentation_src::is_open_for_documents() {
-                            stamp_ea_container_cursor(
-                                owned,
-                                cursor
-                                    .filter(|c| c.kind().is_none())
-                                    .map(|c| (c.document_token(), c.node_id())),
-                            )
-                        } else {
-                            owned
-                        };
+                        if crate::jq::presentation_src::is_open_for_documents() {
+                            stamp_ea_container_cursor(&mut owned, &cursor);
+                        }
                         format_result::<S, _>(format_type, &owned, optional)
                     }
                 }
@@ -36469,16 +36477,8 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
                             None
                         };
                         let bound_c = cursor.and_then(|a| bind_origin_cursor(&origin, &a));
-                        if S::TAG == EvalTag::Yq
-                            && crate::jq::presentation_src::is_open()
-                            && matches!(bound_val, OwnedValue::Array(_) | OwnedValue::Object(_))
-                            && bound_val.source().is_none()
-                        {
-                            bound_val = stamp_bound_map_var(
-                                body,
-                                bound_val,
-                                bound_c.map(|c| (c.document_token(), c.node_id())),
-                            );
+                        if S::TAG == EvalTag::Yq && crate::jq::presentation_src::is_open() {
+                            stamp_bound_map_var(body, &mut bound_val, &bound_c);
                         }
                         let origin = yq_unplaced_elem_origin::<S, V>(bound_c, expr_vc).or(origin);
                         let mut substituted_body = substitute_bound_var_from_with_yq_slot::<S>(
@@ -77821,7 +77821,8 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
             // same way `eval.rs`'s pre-#2184 sites did. Same non-live-
             // reachable defensive-consistency class as the rest of this
             // lineage.
-            let owned = owned_or_suppress!(to_owned_with_cursor::<_, S>(&value, cursor), optional);
+            let mut owned =
+                owned_or_suppress!(to_owned_with_cursor::<_, S>(&value, cursor), optional);
             // #6901: yq's `tostring` of a document node is the node as it was written, its trailing
             // comment included; a block node's nested flow collections stay flow.
             let width = super::eval::yq_tostring_indent();
@@ -77857,18 +77858,10 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                         ));
                     }
                     // #1130: a container the source wrote in flow style stringifies in flow style.
-                    let owned = if S::TAG == EvalTag::Yq
-                        && crate::jq::presentation_src::is_open_for_documents()
+                    if S::TAG == EvalTag::Yq && crate::jq::presentation_src::is_open_for_documents()
                     {
-                        stamp_ea_container_cursor(
-                            owned,
-                            cursor
-                                .filter(|c| c.kind().is_none())
-                                .map(|c| (c.document_token(), c.node_id())),
-                        )
-                    } else {
-                        owned
-                    };
+                        stamp_ea_container_cursor(&mut owned, &cursor);
+                    }
                     let flow = cursor.is_some_and(|c| c.style() == "flow");
                     GenericResult::Owned(tostring_owned_styled::<S>(owned, flow))
                 }
