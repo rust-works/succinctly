@@ -712,7 +712,10 @@ pub(super) fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
                 return Ok(results);
             }
         }
-        if need_comments || (!cursor.index().is_json_sourced() && tail_encodes_yaml(expr)) {
+        if need_comments
+            || (!cursor.index().is_json_sourced() && tail_encodes_yaml(expr))
+            || (cursor.index().has_aliases() && expr_has_descent(expr))
+        {
             let flags = AliasEvalFlags {
                 need_comments,
                 strip_style,
@@ -1128,6 +1131,18 @@ pub(super) fn navigated_write_may_share<W: AsRef<[u64]> + Clone>(
         .is_some_and(|nav| answers_hold_an_alias(nav, cursor, include_self))
 }
 
+fn expr_has_descent(expr: &Expr) -> bool {
+    use Builtin as B;
+    jq::walk::any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            Expr::RecursiveDescent
+                | Expr::RecursiveDescentWithKeys
+                | Expr::Builtin(B::Recurse | B::RecurseDown | B::RecurseF(_) | B::RecurseCond(..))
+        )
+    })
+}
+
 /// Whether `expr` starts by navigating to several nodes of the document (`.svcs[] | .env.X += 1`)
 /// and one of them holds an alias, so a write on one can show in another (#9384).
 fn leads_to_several_aliases<W: AsRef<[u64]> + Clone>(
@@ -1136,11 +1151,17 @@ fn leads_to_several_aliases<W: AsRef<[u64]> + Clone>(
 ) -> bool {
     let mut stages = Vec::new();
     flatten_plain_pipe(expr, &mut stages);
-    let lead = stages
-        .iter()
-        .take_while(|stage| is_one_navigation(stage))
-        .count();
-    let nav = &stages[..lead];
+    let lead = stages.iter().take_while(|s| is_one_navigation(s)).count();
+    let (nav, rest) = stages.split_at(lead);
+    let writes = rest.iter().take_while(|s| keeps_position(s)).count();
+    if lead > 0
+        && writes > 0
+        && rest[writes..].iter().any(|s| expr_has_descent(s))
+        && !rest[writes..].iter().any(|s| holds_write(s))
+        && answers_hold_an_alias(&pipe_of(nav), cursor, true)
+    {
+        return true;
+    }
     nav.iter().any(|stage| iterates(stage))
         && holds_write(expr)
         && answers_hold_an_alias(&pipe_of(nav), cursor, false)
