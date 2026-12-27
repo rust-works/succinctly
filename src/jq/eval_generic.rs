@@ -29026,7 +29026,7 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
         return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
     }
     if S::TAG == EvalTag::Yq && !V::Cursor::HAS_DELIMITER_CHECKS {
-        if let Some(c) = cursor.filter(|c| c.document_has_aliases()) {
+        if let Some(c) = cursor.filter(DocumentCursor::document_has_aliases) {
             if let Some(r) = try_yq_alias_descent_walk::<V>(exprs, c) {
                 return r;
             }
@@ -39510,7 +39510,7 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
         return eval_each_pipe_flattened_yq::<S, V>(exprs, value, optional, cursor, sink);
     }
     if S::TAG == EvalTag::Yq && !V::Cursor::HAS_DELIMITER_CHECKS {
-        if let Some(c) = cursor.filter(|c| c.document_has_aliases()) {
+        if let Some(c) = cursor.filter(DocumentCursor::document_has_aliases) {
             if let Some(f) = try_yq_alias_descent_sink::<V>(exprs, c, optional, sink) {
                 return f;
             }
