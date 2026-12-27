@@ -70,6 +70,11 @@ const REFUSED: &[(&str, &str)] = &[
     (MAP, ".y | with_entries(.key |= \"k_\" + .)"),
     (MAP, ".y | with_entries(.value |= type)"),
     (MAP, ".l[] | with_entries(.value = 2)"),
+    // Direct writes and post-write reads (#8519).
+    (MAP, ".y |= with_entries(.)"),
+    (MAP, ".z = (.y | with_entries(.))"),
+    (MAP, "with(.y; with_entries(.))"),
+    (MAP, ".a.p = 9 | .y | with_entries(.)"),
 ];
 
 #[test]
@@ -255,11 +260,7 @@ fn where_yq_answers_nothing_new_is_raised_8174() -> Result<()> {
 /// yq raises `has no keys` for each of these too, and they still answer here, as
 /// `limitations.md` records.
 const LEFT: &[&str] = &[
-    // The program writes, so the node may no longer be an alias to yq.
-    ".y |= with_entries(.)",
-    ".z = (.y | with_entries(.))",
-    "with(.y; with_entries(.))",
-    ".a.p = 9 | .y | with_entries(.)",
+    // Scoped or non-direct writes, so the node may no longer be an alias to yq.
     "(.zz = 1) as $x | .y | with_entries(.)",
     "del(.a) as $x | .y | with_entries(.)",
     "sort_keys(.) | .y | with_entries(.)",

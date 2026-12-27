@@ -6,7 +6,7 @@
 
 use anyhow::Result;
 
-use crate::run_yq_stdin;
+use crate::{run_yq_stdin, run_yq_stdin_with_stderr};
 
 const SVCS: &str = "common: &c {X: 1, l: [1, 2, 3]}\nsvcs:\n  - n: one\n    env: *c\n  - n: two\n    env: *c\n  - n: three\n    env: {X: 5, l: [7, 8]}\nz: *c\n";
 
@@ -359,7 +359,7 @@ fn a_body_that_copies_a_node_into_itself_adds_one_level_9311() -> Result<()> {
         ".e.prev = .",
         ".e.prev = [{\"k\": .e}]",
         ".e |= (.prev = .)",
-        ".e.prev = (.e | to_entries)",
+        ".e.prev = (. | to_entries)",
         ".f = .e | .e.prev = .f",
         ".f = .e | .g = {\"k\": .f} | .e.prev = .g",
     ] {
@@ -375,6 +375,15 @@ fn a_body_that_copies_a_node_into_itself_adds_one_level_9311() -> Result<()> {
             stdout.len()
         );
     }
+    let (out, err, code) = run_yq_stdin_with_stderr(
+        ".refs[] |= (.e.prev = (.e | to_entries))",
+        &doc,
+        &["-o=json", "-I=0"],
+    )?;
+    assert_eq!(
+        (out.as_str(), err.trim_end(), code),
+        ("", "Error:  has no keys", 1)
+    );
     Ok(())
 }
 
