@@ -366,7 +366,7 @@ fn resolve_lhs_targets_at_stage(
     }
 }
 
-fn path_steps_to_tree_steps(steps: &[PathStep]) -> Option<Vec<TreeStep<'_>>> {
+pub(super) fn path_steps_to_tree_steps(steps: &[PathStep]) -> Option<Vec<TreeStep<'_>>> {
     steps
         .iter()
         .map(|step| match step {
@@ -1346,10 +1346,16 @@ pub(super) fn propagate_assign_alias_marks(
                 );
                 return;
             }
-            if all_stages
-                .iter()
-                .any(|s| matches!(s, AliasMarkStage::CompoundAssign(..)))
-            {
+            let replay = all_stages.iter().any(|s| match s {
+                AliasMarkStage::CompoundAssign(..) => true,
+                AliasMarkStage::Assign(p, v) => {
+                    has_iterate(p)
+                        || (all_stages.len() > 1
+                            && (has_negative_index(p) || has_negative_index(v)))
+                }
+                _ => false,
+            });
+            if replay {
                 propagate_assign_alias_marks_with_compound(
                     all_stages,
                     pristine_value,
@@ -1793,12 +1799,144 @@ fn apply_compound_alias_writes(
 }
 
 /// Whether `expr` contains a negative array index (direct or spelled).
-fn has_negative_index(expr: &Expr) -> bool {
+pub(super) fn has_negative_index(expr: &Expr) -> bool {
     jq::walk::any_subexpr(expr, &mut |e| match e {
         Expr::Index { idx, .. } => *idx < 0,
         Expr::IndexExpr { .. } => e.spelled_int_bracket().is_some_and(|(_, idx, _)| idx < 0),
         _ => false,
     })
+}
+
+/// Whether `expr` contains an element iteration step (`.[]`).
+pub(super) fn has_iterate(expr: &Expr) -> bool {
+    jq::walk::any_subexpr(expr, &mut |e| matches!(e, Expr::Iterate))
+}
+
+/// Expand a target path holding `.[]` into concrete [`PathStep`] paths against `doc`
+/// (skipping YAML `<<` merge keys when `tree` marks one, #2505).
+#[cold]
+#[inline(never)]
+pub(super) fn expand_iterated_targets(
+    expr: &Expr,
+    doc: &OwnedValue,
+    tree: Option<&CommentTree>,
+    for_copy: bool,
+) -> Option<Vec<Vec<PathStep>>> {
+    fn step(
+        expr: &Expr,
+        ctx: (&OwnedValue, Option<&CommentTree>, bool),
+        prefixes: Vec<Vec<PathStep>>,
+    ) -> Option<Vec<Vec<PathStep>>> {
+        let (doc, tree, for_copy) = ctx;
+        let mut out = Vec::new();
+        match expr {
+            Expr::Paren(e) | Expr::Optional(e) => return step(e, ctx, prefixes),
+            Expr::Pipe(ss) => return ss.iter().try_fold(prefixes, |acc, s| step(s, ctx, acc)),
+            Expr::Comma(xs) => {
+                for x in xs {
+                    if !(for_copy && matches!(x, Expr::Literal(_))) {
+                        out.extend(step(x, ctx, prefixes.clone())?);
+                    }
+                }
+            }
+            Expr::Field(name) => {
+                for mut p in prefixes {
+                    p.push(PathStep::Key(name.clone()));
+                    out.push(p);
+                }
+            }
+            Expr::Index { idx, .. } => {
+                for mut p in prefixes {
+                    let node = read_owned_at(doc, &p);
+                    let s = if for_copy && *idx >= 0 && matches!(node, Some(OwnedValue::Object(_)))
+                    {
+                        PathStep::Key(idx.to_string())
+                    } else if *idx >= 0 {
+                        PathStep::Index(*idx)
+                    } else {
+                        let OwnedValue::Array(items) = node? else {
+                            return None;
+                        };
+                        PathStep::Index(resolve_index(*idx, items.len())? as i64)
+                    };
+                    p.push(s);
+                    out.push(p);
+                }
+            }
+            Expr::Iterate => {
+                for prefix in prefixes {
+                    match read_owned_at(doc, &prefix) {
+                        Some(OwnedValue::Array(items)) => {
+                            for i in 0..items.len() {
+                                let mut p = prefix.clone();
+                                p.push(PathStep::Index(i as i64));
+                                out.push(p);
+                            }
+                        }
+                        Some(OwnedValue::Object(fields)) => {
+                            if fields.has_shadows() {
+                                return None;
+                            }
+                            let merge = tree
+                                .and_then(|t| {
+                                    comment_tree_at_path(t, &path_steps_to_tree_steps(&prefix)?)
+                                })
+                                .is_some_and(is_tree_merge_key);
+                            for k in fields.keys() {
+                                if !(k == "<<" && merge) {
+                                    let mut p = prefix.clone();
+                                    p.push(PathStep::Key(k.to_owned()));
+                                    out.push(p);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some(out)
+    }
+    step(expr, (doc, tree, for_copy), vec![Vec::new()])
+}
+
+/// Number of leading targets safe to update from a snapshot read of `reads`: stops after the
+/// first target overlapping a different read path (`.m[] = .m.a.k?` vs `.[] = .a`).
+pub(super) fn safe_target_prefix(
+    targets: &[Vec<TreeStep<'_>>],
+    reads: &[Vec<TreeStep<'_>>],
+) -> usize {
+    let rps: Vec<Vec<MetaPathStep>> = reads.iter().map(|r| meta_path_of(r)).collect();
+    targets
+        .iter()
+        .position(|t| {
+            let tm = meta_path_of(t);
+            rps.iter()
+                .any(|rm| *rm != tm && meta_paths_overlap(rm, &tm))
+        })
+        .map_or(targets.len(), |i| i + 1)
+}
+
+/// Resolve an assignment target (iterated `.[]` or static/negative-index) into concrete paths.
+pub(super) fn resolve_stage_targets(
+    path_expr: &Expr,
+    doc: Option<&OwnedValue>,
+    tree: Option<&CommentTree>,
+    for_copy: bool,
+) -> Option<(Vec<Vec<PathStep>>, bool)> {
+    if has_iterate(path_expr) {
+        return Some((
+            expand_iterated_targets(path_expr, doc?, tree, for_copy)?,
+            true,
+        ));
+    }
+    let resolved = doc.and_then(|v| resolve_static_steps(path_expr, v, for_copy));
+    let paths = static_nav_targets(resolved.as_ref().unwrap_or(path_expr), for_copy)?
+        .iter()
+        .map(|s| tree_steps_to_path_steps(s))
+        .collect();
+    Some((paths, false))
 }
 
 /// Resolve spelled keys and negative indices in every static-navigation leaf of `value_expr`
@@ -1855,22 +1993,36 @@ fn propagate_assign_alias_marks_with_compound(
     for stage in stages {
         match stage {
             AliasMarkStage::Assign(path_expr, value_expr) => {
-                let resolved_path = cur_value
-                    .as_ref()
-                    .and_then(|v| resolve_static_steps(path_expr, v, false))
-                    .or_else(|| resolve_spelled_brackets(path_expr, pristine_value, false));
-                let path_expr = resolved_path.as_ref().unwrap_or(path_expr);
-                let Some(targets) = static_nav_targets(path_expr, false) else {
+                let spelled = cur_value
+                    .is_none()
+                    .then(|| resolve_spelled_brackets(path_expr, pristine_value, false))
+                    .flatten();
+                let Some((path_targets, iterated)) = resolve_stage_targets(
+                    spelled.as_ref().unwrap_or(path_expr),
+                    cur_value.as_ref(),
+                    (!work_desynced).then_some(&work),
+                    false,
+                ) else {
                     cur_value = None;
                     work_desynced = true;
                     continue;
                 };
+                let targets: Vec<Vec<TreeStep<'_>>> = path_targets
+                    .iter()
+                    .filter_map(|p| path_steps_to_tree_steps(p))
+                    .collect();
                 let targets_len = targets.len();
                 let resolved_rhs = resolve_rhs_against_value(value_expr, cur_value.as_ref());
-                let (source, slots) = if !work_desynced {
-                    let source = last_read_node(&work, &resolved_rhs)
-                        .filter(|node| contains_alias_mark(node))
-                        .cloned();
+                let safe_count = if targets_len > 1 {
+                    static_nav_targets(&resolved_rhs, false)
+                        .map_or(targets_len, |reads| safe_target_prefix(&targets, &reads))
+                } else {
+                    targets_len
+                };
+                let active_targets = &targets[..safe_count];
+                let (source, slots, read_present) = if !work_desynced {
+                    let read_node = last_read_node(&work, &resolved_rhs);
+                    let source = read_node.filter(|node| contains_alias_mark(node)).cloned();
                     let slots: Option<Vec<(Vec<PathStep>, CommentTree)>> =
                         construction_alias_slots(&work, &resolved_rhs).map(|found| {
                             found
@@ -1880,17 +2032,34 @@ fn propagate_assign_alias_marks_with_compound(
                                 })
                                 .collect()
                         });
-                    (source, slots)
+                    (source, slots, read_node.is_some())
                 } else if !is_rhs_tree_read(value_expr) {
-                    (None, None)
+                    (None, None, false)
                 } else {
                     cur_value = None;
                     continue;
                 };
+                let no_alias = source.is_none() && slots.is_none();
+                let clear_all = no_alias
+                    && (read_present
+                        || is_closed_literal(value_expr)
+                        || matches!(strip_parens(value_expr), Expr::Arithmetic { .. }));
+                let opaque_rhs = no_alias && !clear_all && !is_static_read(&resolved_rhs);
+                let eff_len = if clear_all {
+                    1
+                } else if iterated {
+                    0
+                } else {
+                    targets_len
+                };
+                let writes_shared = writes_through_pristine_alias(&work, &targets);
+                if safe_count < targets_len || opaque_rhs {
+                    work_desynced = true;
+                }
                 if !work_desynced {
                     apply_resolved_alias_marks(
-                        &targets,
-                        targets_len,
+                        active_targets,
+                        eff_len,
                         source.as_ref(),
                         slots.as_deref(),
                         true,
@@ -1898,21 +2067,18 @@ fn propagate_assign_alias_marks_with_compound(
                     );
                 }
                 apply_resolved_alias_marks(
-                    &targets,
-                    targets_len,
+                    active_targets,
+                    eff_len,
                     source.as_ref(),
                     slots.as_deref(),
-                    false,
+                    clear_all,
                     tree,
                 );
-                let path_targets: Vec<Vec<PathStep>> = targets
-                    .iter()
-                    .map(|steps| tree_steps_to_path_steps(steps))
-                    .collect();
-                if cur_value
-                    .as_mut()
-                    .is_some_and(|v| !advance_owned_assign(v, &path_targets, value_expr))
-                {
+                if cur_value.as_mut().is_some_and(|v| {
+                    safe_count < targets_len
+                        || writes_shared
+                        || !advance_owned_assign(v, &path_targets, value_expr)
+                }) {
                     cur_value = None;
                 }
             }
@@ -1923,10 +2089,13 @@ fn propagate_assign_alias_marks_with_compound(
                 };
                 let resolved_path = resolve_static_steps(path_expr, &v, false);
                 let path_expr = resolved_path.as_ref().unwrap_or(path_expr);
-                let Some(targets) = static_nav_targets(path_expr, false) else {
+                let Some(targets) = static_nav_targets(path_expr, false).or_else(|| {
+                    matches!(strip_parens(path_expr), Expr::Identity).then(|| vec![Vec::new()])
+                }) else {
                     work_desynced = true;
                     continue;
                 };
+                let writes_shared = writes_through_pristine_alias(&work, &targets);
                 let path_targets: Vec<Vec<PathStep>> = targets
                     .iter()
                     .map(|steps| tree_steps_to_path_steps(steps))
@@ -1938,7 +2107,7 @@ fn propagate_assign_alias_marks_with_compound(
                     apply_compound_alias_writes(&writes, true, &mut work);
                     apply_compound_alias_writes(&writes, false, tree);
                 }
-                if advance_owned_compound(&mut v, op, &path_targets, value_expr) {
+                if !writes_shared && advance_owned_compound(&mut v, op, &path_targets, value_expr) {
                     cur_value = Some(v);
                 }
             }
