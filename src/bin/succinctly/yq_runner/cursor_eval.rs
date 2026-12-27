@@ -694,7 +694,12 @@ pub(super) fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
         None
     };
     let Some((prefix, nav, steps)) = split else {
-        if cursor.index().has_aliases() && !is_alias_sensitive_assign(expr) {
+        let bad_int_write_tail = !cursor.index().is_json_sourced()
+            && holds_write(expr)
+            && DocumentCursor::document_may_hold_bad_int(&cursor)
+            && succinctly::jq::yq_cursor_json_int_error(&cursor.value(), Some(&cursor)).is_some();
+        if (cursor.index().has_aliases() || bad_int_write_tail) && !is_alias_sensitive_assign(expr)
+        {
             let flags = AliasEvalFlags {
                 need_comments,
                 strip_style,
@@ -1641,6 +1646,12 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // plain assignment from a read copies a source subtree's presentation.
     // The gate is read only when the snapshot is taken: a read, or a run with no use for
     // comments, does not walk the expression for it.
+    let json_sourced = cursor.index().is_json_sourced();
+    let bad_int_write = !json_sourced
+        && check_json_ints
+        && is_alias_sensitive_assign(expr)
+        && DocumentCursor::document_may_hold_bad_int(&cursor)
+        && succinctly::jq::yq_cursor_json_int_error(&cursor.value(), Some(&cursor)).is_some();
     let prune_silent_subtrees = || {
         !has_aliases
             && count_meta_assigns(expr) == 0
@@ -1653,10 +1664,11 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         && (succinctly::yaml::may_hold_merge_keys(cursor) || prints_loaded_document(expr));
     let snapshot_overridden = pristine_override.is_some();
     let sorts_alias_keys = has_aliases && sort_alias_keys::expr_sorts_keys(expr);
-    let takes_snapshot = (need_comments || writes_tag(expr) || keep_merge_tree || sorts_alias_keys)
-        && is_alias_sensitive_assign(expr);
+    let takes_snapshot =
+        (need_comments || writes_tag(expr) || keep_merge_tree || sorts_alias_keys || bad_int_write)
+            && is_alias_sensitive_assign(expr);
     let pruned = takes_snapshot && !snapshot_overridden && prune_silent_subtrees();
-    let sparse_fields = pruned && uses_sparse_presentation(expr);
+    let sparse_fields = pruned && !bad_int_write && uses_sparse_presentation(expr);
     let presentation_sync_ctx = match takes_snapshot.then(|| match pristine_override {
         Some(sub) => Ok(sub),
         // #6955: such a write only reconciles against the snapshot, a field at a time by its key,
@@ -1683,7 +1695,6 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // A write reconciles its own presentation by position and is not given handles; nor is a run
     // whose output is no YAML unless it encodes a YAML string (`to_yaml`, `@yaml`, `tostring`,
     // #6933). JSON-sourced input carries no YAML flow style to preserve.
-    let json_sourced = cursor.index().is_json_sourced();
     // #6879: the evaluator's own reads of the document take the snapshot's value. Not a JSON-sourced
     // one, whose numbers the evaluator reads another way, nor one with aliases or merges, where a
     // write asks which positions are one node.
@@ -2438,6 +2449,20 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 return Ok(Vec::new());
             }
         }
+    }
+    if let Some(msg) = (bad_int_write && presentation_sync_ctx.is_some())
+        .then(|| {
+            docs.iter()
+                .find_map(|(v, t)| succinctly::jq::yq_comment_tree_json_int_error(v, t, 1))
+        })
+        .flatten()
+    {
+        sink.report(
+            DiagStyle::Yq,
+            &jq::EvalError::decode_failure(msg),
+            &no_location(),
+        );
+        return Ok(Vec::new());
     }
 
     // A bare top-level/navigated scalar result drops all its own styling,

@@ -4434,6 +4434,113 @@ pub fn yq_owned_json_int_error_msg<C: DocumentCursor>(
     None
 }
 
+/// Whether a plain YAML scalar spelling is a `#7141` `[2^63, 2^64)` integer or underscore-run
+/// float that yq's JSON encoder rejects.
+#[doc(hidden)]
+#[must_use]
+pub fn yq_bad_int_spelling(text: &str) -> bool {
+    crate::yaml::int_past_i64_failure(text).is_some()
+        || crate::yaml::underscored_float_failure(text).is_some()
+}
+
+fn collect_declared_anchors<'a>(tree: &'a CommentTree, out: &mut Vec<&'a str>) {
+    let mut stack = alloc::vec![tree];
+    while let Some(node) = stack.pop() {
+        if let Some(AnchorMark::Declares(name)) = &node.meta().anchor {
+            out.push(name.as_str());
+        }
+        match node {
+            CommentTree::Array(_, items) => stack.extend(items),
+            CommentTree::Object(_, fields, _) => stack.extend(fields.values()),
+            CommentTree::Leaf(_) | CommentTree::Silent(_) => {}
+        }
+    }
+}
+
+/// Walks a written `(value, tree)` depth-first for a `#7141` `!!int`/`!!float` JSON parse failure,
+/// wrapping `MarshalJSON` from `base_depth` (#7141).
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn yq_comment_tree_json_int_error(
+    value: &OwnedValue,
+    tree: &CommentTree,
+    base_depth: usize,
+) -> Option<String> {
+    use crate::yaml::{self as y, ResolvedScalar as Rs};
+    let mut declared = Vec::new();
+    collect_declared_anchors(tree, &mut declared);
+    let mut stack = alloc::vec![(base_depth, value, tree)];
+    while let Some((depth, val, node)) = stack.pop() {
+        if matches!(node, CommentTree::Silent(_)) {
+            continue;
+        }
+        let meta = node.meta();
+        if matches!(
+            &meta.anchor,
+            Some(AnchorMark::Aliases(name)) if declared.contains(&name.as_str())
+        ) {
+            continue;
+        }
+        let tag = meta
+            .head_foot_comment
+            .as_deref()
+            .and_then(|hf| {
+                hf.tag
+                    .as_deref()
+                    .or_else(|| hf.alias_target.as_ref()?.tag.as_deref())
+            })
+            .filter(|t| !y::is_non_specific_tag(t));
+        let skip = matches!(tag, Some("!!null" | "!<tag:yaml.org,2002:null>"))
+            || depth >= MAX_PATH_WALK_DEPTH;
+        match val {
+            OwnedValue::Array(arr) if !skip => {
+                stack.extend(
+                    (0..arr.len())
+                        .rev()
+                        .map(|i| (depth + 1, &arr[i], node.at_index(i))),
+                );
+            }
+            OwnedValue::Object(map) if !skip => {
+                let start = stack.len();
+                stack.extend(map.iter().map(|(k, v)| (depth + 1, v, node.field(k))));
+                stack[start..].reverse();
+            }
+            OwnedValue::Array(_) | OwnedValue::Object(_) => {}
+            _ => {
+                let err = match tag {
+                    Some("!!int" | "!<tag:yaml.org,2002:int>") => match val {
+                        OwnedValue::String(s)
+                            if matches!(y::resolve_tagged(s, "!!int"), Some(Rs::Str))
+                                && y::spelled_int_value(s).is_none() =>
+                        {
+                            Some(y::tagged_int_failure(s))
+                        }
+                        _ => None,
+                    },
+                    None => meta
+                        .spelling()
+                        .filter(|sp| match val {
+                            OwnedValue::String(s) => *sp == &**s,
+                            OwnedValue::NumberLiteral(NumberRepr::Float(b), _) => {
+                                matches!(y::resolve_plain_yq(sp), Rs::Float(a) if a == *b)
+                            }
+                            _ => false,
+                        })
+                        .and_then(|sp| {
+                            y::int_past_i64_failure(sp).or_else(|| y::underscored_float_failure(sp))
+                        }),
+                    Some(_) => None,
+                };
+                if let Some(msg) = err {
+                    return Some(format!("{}{msg}", YQ_MARSHAL_JSON_WRAP.repeat(depth)));
+                }
+            }
+        }
+    }
+    None
+}
+
 fn yq_lazy_elem_json_int_error<V: DocumentValue>(elem: &LazyElem<V>) -> Option<EvalError> {
     match elem {
         LazyElem::Cursor(c) => yq_cursor_json_int_error_at_depth::<V>(c, 2),
@@ -7617,6 +7724,18 @@ fn source_spelling<C: DocumentCursor>(
     raw: &C::Value,
     value: &OwnedValue,
 ) -> Option<String> {
+    let bad_int_doc = !cursor.canonicalize_numbers() && cursor.document_may_hold_bad_int();
+    if let OwnedValue::String(s) = value {
+        if !bad_int_doc {
+            return None;
+        }
+        let src = cursor.alias_target_cursor().unwrap_or(*cursor);
+        let sv = cursor.is_alias().then(|| src.value());
+        return src
+            .plain_scalar_source(sv.as_ref().unwrap_or(raw))
+            .filter(|sp| **sp == **s && yq_bad_int_spelling(sp))
+            .map(Cow::into_owned);
+    }
     // The cheap, allocation-free answers first: the overwhelmingly common scalar is
     // spelled the canonical way, and most of them are decided by one comparison.
     if !matches!(
@@ -7630,7 +7749,17 @@ fn source_spelling<C: DocumentCursor>(
     ) {
         return None;
     }
-    let source = match cursor.plain_scalar_source(raw) {
+    let alias_target = (bad_int_doc && cursor.is_alias())
+        .then(|| cursor.alias_target_cursor())
+        .flatten();
+    let alias_val = alias_target.as_ref().map(DocumentCursor::value);
+    let plain_source = match (&alias_target, &alias_val) {
+        (Some(t), Some(tv)) => t
+            .plain_scalar_source(tv)
+            .filter(|sp| yq_bad_int_spelling(sp)),
+        _ => cursor.plain_scalar_source(raw),
+    };
+    let source = match plain_source {
         Some(source) => source,
         None => {
             let tag = cursor.explicit_tag()?;
@@ -7683,7 +7812,9 @@ fn source_spelling<C: DocumentCursor>(
         {
             false
         }
-        OwnedValue::NumberLiteral(_, literal) => source == **literal,
+        OwnedValue::NumberLiteral(_, literal) => {
+            source == **literal && !(bad_int_doc && yq_bad_int_spelling(&source))
+        }
         // A document `.inf`/`.nan` is a `NumberLiteral` since #1071 (matched above), so a bare
         // non-finite here (a 400-digit integer) never spells as its source does: it falls to
         // the generic arm, which keeps the source text.
@@ -28776,7 +28907,13 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
                     eval_single_pipe::<S, _>(rest, &rest_whole, c.value(), optional, Some(c))
                 })
             }
-            other => fold_pipe_stages::<S, V>(other, &exprs[1..], optional),
+            other => fold_pipe_stages_or_stamped::<S, V>(
+                other,
+                &exprs[1..],
+                cursor,
+                needs_path,
+                optional,
+            ),
         };
         if S::TAG == EvalTag::Yq && loaded_alias_guard.transitioned() {
             if generic_result_produced_value(&out) {
@@ -28789,7 +28926,95 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
         out
     }
     #[cfg(not(feature = "std"))]
-    fold_pipe_stages::<S, V>(current, &exprs[1..], optional)
+    fold_pipe_stages_or_stamped::<S, V>(current, &exprs[1..], cursor, needs_path, optional)
+}
+
+#[inline]
+fn fold_pipe_stages_or_stamped<S: EvalSemantics, V: DocumentValue>(
+    current: GenericResult<V>,
+    stages: &[Expr],
+    cursor: Option<V::Cursor>,
+    needs_path: bool,
+    optional: bool,
+) -> GenericResult<V> {
+    if let GenericResult::Owned(ref owned) = current {
+        let bad = S::TAG == EvalTag::Yq && !needs_path && crate::jq::presentation_src::stamped();
+        if let Some(res) = bad
+            .then(|| cursor.filter(DocumentCursor::document_may_hold_bad_int))
+            .flatten()
+            .and_then(|root| yq_step_stamped_owned_pipe::<V>(owned, stages, root, optional))
+        {
+            return res;
+        }
+    }
+    fold_pipe_stages::<S, V>(current, stages, optional)
+}
+
+fn flatten_pipe_steps<'a>(stages: &'a [Expr], out: &mut Vec<&'a Expr>) {
+    for stage in stages {
+        match unwrap_paren(stage) {
+            Expr::Pipe(inner) => flatten_pipe_steps(inner, out),
+            other => out.push(other),
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn yq_step_stamped_owned_pipe<V: DocumentValue>(
+    owned: &OwnedValue,
+    stages: &[Expr],
+    root: V::Cursor,
+    optional: bool,
+) -> Option<GenericResult<V>> {
+    let mut flat = Vec::new();
+    flatten_pipe_steps(stages, &mut flat);
+    let elem_src = |s: Option<&NodeSource>, len, p| s?.elem_refs(len)?[p];
+    let mut cur = owned;
+    for (i, stage) in flat.iter().enumerate() {
+        let (elem, slot_src) = match (*stage, cur) {
+            (Expr::Index { idx, key: None }, OwnedValue::Array(arr)) => {
+                let pos = usize::try_from(*idx).ok().or_else(|| {
+                    arr.len()
+                        .checked_sub(usize::try_from(idx.unsigned_abs()).ok()?)
+                })?;
+                (arr.get(pos)?, elem_src(arr.source(), arr.len(), pos))
+            }
+            (Expr::Field(name), OwnedValue::Object(map)) if !map.has_shadows() => {
+                let pos = map.get_index_of(name.as_str())?;
+                (
+                    map.get_index(pos)?.1,
+                    elem_src(map.source(), map.len(), pos),
+                )
+            }
+            _ => return None,
+        };
+        let src = slot_src.or_else(|| match elem {
+            OwnedValue::Array(a) => a.source()?.node,
+            OwnedValue::Object(m) => m.source()?.node,
+            _ => None,
+        });
+        let node = src
+            .filter(|&s| {
+                matches!(
+                    yq_src_ref_json_int_error(s, elem, &root, 1),
+                    Some(SrcIntCheck::Error(_))
+                )
+            })
+            .and_then(|s| crate::jq::presentation_src::resolve(s, root.document_token()))
+            .and_then(|id| root.at_node_id(id));
+        if let Some(node) = node {
+            let rest = &flat[i + 1..];
+            return Some(if rest.is_empty() {
+                GenericResult::OneCursor(node)
+            } else {
+                let tail: Vec<Expr> = rest.iter().copied().cloned().collect();
+                fold_pipe_stages::<YqSemantics, V>(GenericResult::OneCursor(node), &tail, optional)
+            });
+        }
+        cur = elem;
+    }
+    None
 }
 
 /// Evaluate a single expression against a value with optional cursor context.

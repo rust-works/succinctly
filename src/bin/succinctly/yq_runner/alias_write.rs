@@ -644,16 +644,16 @@ fn eval_static_nav_on_written_doc(
     let Some(steps) = static_nav_steps_in(nav, Some(value)) else {
         return Ok(None);
     };
-    if !succinctly::yaml::merge_anchor_to_spec() && nav_crosses_multi_merge(tree, &steps) {
+    if (!succinctly::yaml::merge_anchor_to_spec() && nav_crosses_multi_merge(tree, &steps))
+        || (JSON_OUTPUT_MODE.with(core::cell::Cell::get)
+            && succinctly::jq::yq_comment_tree_json_int_error(value, tree, 1).is_some())
+    {
         return Ok(None);
     }
     let navigated = match descend_value_and_tree(value, tree, &steps) {
         Some((mut nv, mut sub)) => {
-            if !matches!(nv, OwnedValue::Object(_) | OwnedValue::Array(_)) {
-                sub = CommentTree::leaf(NodeMeta::from_comment_and_style(
-                    sub.own().map(str::to_string),
-                    "",
-                ));
+            if !WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst) {
+                unwrap_bare_scalar_tree(&nv, &mut sub, false);
             }
             finalize_written_doc(&mut nv, &mut sub, flags);
             vec![(nv, sub)]
@@ -1144,18 +1144,24 @@ pub(super) fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
         return Ok(None);
     }
     let (defs, inner) = peel_and_expand(expr);
-    let groups = collect_alias_groups(cursor);
+    let has_aliases = cursor.index().has_aliases();
+    let groups = if has_aliases {
+        collect_alias_groups(cursor)
+    } else {
+        Vec::new()
+    };
+    let alias_inner = has_aliases.then_some(&*inner);
 
     // 1. `EXPR as $var | BODY`: evaluate `EXPR` against the pre-write document, substitute `$var`
     //    into `BODY` (before re-wrapping outer `def`s so `$var` cannot leak into outer definitions),
     //    and re-enter the document route so `BODY` gets the full alias-write handling.
-    if let Some((source, var, body, outer)) = match &*inner {
-        Expr::As {
+    if let Some((source, var, body, outer)) = match alias_inner {
+        Some(Expr::As {
             expr: source,
             var,
             body,
-        } => Some((source.as_ref(), var.as_str(), body.as_ref(), None)),
-        Expr::YqAsWithOuter(b) => Some((&b.expr, b.var.as_str(), &b.body, Some(&b.outer))),
+        }) => Some((source.as_ref(), var.as_str(), body.as_ref(), None)),
+        Some(Expr::YqAsWithOuter(b)) => Some((&b.expr, b.var.as_str(), &b.body, Some(&b.outer))),
         _ => None,
     } {
         let wrapped_body = wrap_func_defs(&defs, body.clone());
@@ -1250,7 +1256,7 @@ pub(super) fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
     }
 
     // 2. Top-level comma (`.y[0] = 9, .x`, `.x, .y[0] = 9`, `del(.y[0]), .x`, ...).
-    if let Some(raw_branches) = top_level_comma_branches(&inner) {
+    if let Some(raw_branches) = alias_inner.and_then(top_level_comma_branches) {
         let branches: Vec<Expr> = raw_branches
             .into_iter()
             .map(|b| {
@@ -1263,7 +1269,7 @@ pub(super) fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
     }
 
     // 3. Array construction (`[.y[0] = 9, .x]`, `[.y[0] = 9 | .x]`, `[.a.p = 2 | .b]`).
-    if let Expr::Array(body) = &*inner {
+    if let Some(Expr::Array(body)) = alias_inner {
         let wrapped = wrap_func_defs(&defs, (**body).clone());
         if safe_alias_write_targets(&wrapped, &groups).is_some()
             || has_alias_write_remainder_shape(&wrapped, &groups)
@@ -1282,7 +1288,7 @@ pub(super) fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
     }
 
     // 4. Literal-key object construction (`{"v": (.y[0] = 9 | .x)}`).
-    if let Expr::Object(entries) = &*inner {
+    if let Some(Expr::Object(entries)) = alias_inner {
         let mut entries = entries.clone();
         for entry in &mut entries {
             if let Some(moved) = writes_moved_before_navigation(&entry.value, true, &|nav| {
@@ -1302,7 +1308,7 @@ pub(super) fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
     if stages.len() < 2 {
         return Ok(None);
     }
-    if let Some(raw_branches) = top_level_comma_branches(stages[0]) {
+    if let Some(raw_branches) = top_level_comma_branches(stages[0]).filter(|_| has_aliases) {
         let branches: Vec<Expr> = raw_branches
             .into_iter()
             .map(|b| {

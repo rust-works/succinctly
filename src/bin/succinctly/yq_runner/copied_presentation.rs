@@ -1781,7 +1781,14 @@ pub(super) fn copied_scalar_presentation(
     fn scalar_type<'a>(tree: &'a CommentTree, value: &OwnedValue) -> &'a str {
         match tree.meta().tag() {
             Some(tag) if !is_custom_tag(tag) => tag,
-            _ => core_tag_of(value),
+            _ => match tree
+                .meta()
+                .spelling()
+                .filter(|s| succinctly::jq::yq_bad_int_spelling(s))
+            {
+                Some(sp) => go_yaml_resolved_tag(sp),
+                None => core_tag_of(value),
+            },
         }
     }
     let old_scalar = old.filter(|(tree, value)| {
@@ -1804,7 +1811,20 @@ pub(super) fn copied_scalar_presentation(
     )
     .map(str::to_string);
     let meta = if takes_style {
-        meta.with_style(source.meta().style)
+        let mut meta = meta.with_style(source.meta().style);
+        if let Some(sp) = source
+            .meta()
+            .spelling()
+            .filter(|s| succinctly::jq::yq_bad_int_spelling(s))
+        {
+            meta = meta.with_spelling(Some(sp.to_string()));
+        } else if meta
+            .spelling()
+            .is_some_and(succinctly::jq::yq_bad_int_spelling)
+        {
+            meta = meta.with_spelling(None);
+        }
+        meta
     } else {
         meta
     };
