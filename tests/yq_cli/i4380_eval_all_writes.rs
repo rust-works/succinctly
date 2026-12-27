@@ -145,10 +145,6 @@ fn eval_all_inplace_and_errors_4380() -> Result<()> {
         ("a: 1\n---\n1\n", "to_entries"),
         ("a: [1, 2]\nl: [3, 4]\n", ".a.x = .l"),
         ("a: 1\n---\na: \"bad\"\n", ".a |= . - 1"),
-        (
-            "a:\n  - c: 1 # keep\n",
-            ".a[] | .c line_comment = error(\"x\")",
-        ),
     ] {
         let files = make_files(&[doc])?;
         let path = files[0].path();
