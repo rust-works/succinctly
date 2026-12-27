@@ -55,7 +55,7 @@ fn object_and_reorder_recursive_descent_stop_at_aliases_4223() -> Result<()> {
         (r#"{"a": .anchors.copy} | [recurse(.[]?)] | length"#, "2"),
         (r#"{"a": .anchors.copy, "b": 1} | [recurse(.[]?; . != 1)] | length"#, "2"),
         (r#"{"a": .anchors.copy, "b": 1} | [recurse(.[]?; . == 1)] | length"#, "2"),
-        (r#"first({"a": .anchors.copy, "b": 1} | (.. | kind))"#, r#""map""#),
+        (r#"limit(1; {"a": .anchors.copy, "b": 1} | (.. | kind))"#, r#""map""#),
         (r#"[limit(2; {"a": .anchors.copy, "b": 1} | ...)] | length"#, "2"),
     ])?;
     check(JQ_EXT, SEQ_DOC, &[("[limit(2; .s | reverse | ..)] | length", "2")])?;
