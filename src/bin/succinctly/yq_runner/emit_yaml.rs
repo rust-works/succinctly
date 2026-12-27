@@ -2100,12 +2100,18 @@ fn yaml_quote_string_with_style(s: &str, style: &str, in_flow: bool, json_source
     }
 }
 
-/// The note `key` is written by: that it is a string counts only where its text is an integer as a
-/// number prints one. Any other such key is written as the presentation says, and bare without one:
-/// under `--jq-extensions` the bare key of `{true: 5}`, which yq writes plain, is noted as a string.
+/// The note `key` is written by: under `--jq-extensions`, a bare identifier key (`{true: 5}`) is
+/// parsed as a literal string key even though yq writes it plain, so non-integer `KeyNote::Str`
+/// notes stay ignored there (#8137). Everywhere else, every `KeyNote::Str` counts so string keys
+/// that read as another type (`"1.50"`, `"True"`, `"null"`, `"~"`, `"0x1"`) stay quoted (#4136).
 fn written_note<'a>(key: &str, note: Option<&'a KeyNote>) -> Option<&'a KeyNote> {
-    let integer = || key.parse::<i64>().is_ok_and(|n| n.to_string() == key);
-    note.filter(|note| **note != KeyNote::Str || integer())
+    if JQ_EXTENSION_KEYS.load(std::sync::atomic::Ordering::Relaxed)
+        && matches!(note, Some(KeyNote::Str))
+        && !key.parse::<i64>().is_ok_and(|n| n.to_string() == key)
+    {
+        return None;
+    }
+    note
 }
 
 /// Whether the run writes with `-P`, which puts every collection key in block style: yq keeps a flow
@@ -2181,7 +2187,12 @@ fn emit_quoted_key(
     if k == "<<" && style.is_empty() && kc.key_tag(k).is_some() {
         return String::from("<<");
     }
-    yaml_quote_key(k, style, flow, json_sourced)
+    yaml_quote_key(
+        k,
+        style,
+        flow,
+        json_sourced && note != Some(&KeyNote::Plain),
+    )
 }
 
 /// Quote a YAML key if needed.

@@ -10178,11 +10178,24 @@ impl<'a> Parser<'a> {
             .and_then(|()| self.parse_object_value());
         self.release_yq_minus_owner(claimed);
         let value = value?;
-        let key = match first {
-            Expr::Literal(Literal::String(s)) => ObjectKey::Literal(s.into_string()),
-            other => ObjectKey::Expr(Box::new(other)),
+        let key = match Self::peel_string_literal(first) {
+            Ok(s) => ObjectKey::Literal(s),
+            Err(other) => ObjectKey::Expr(Box::new(other)),
         };
         Ok((ObjectEntry { key, value }, tildes))
+    }
+
+    /// Unwraps parentheses around a string literal so `{("5"): 1}` and `{("True"): 1}` keep the
+    /// same literal-string key shape as `{"5": 1}` and `{"True": 1}` (#4136), without touching
+    /// parenthesized non-string literals like `{(~): 1}` or `{(1): 1}`.
+    fn peel_string_literal(expr: Expr) -> Result<String, Expr> {
+        match expr {
+            Expr::Literal(Literal::String(s)) => Ok(s.into_string()),
+            Expr::Paren(inner) => {
+                Self::peel_string_literal(*inner).map_err(|inner| Expr::Paren(Box::new(inner)))
+            }
+            other => Err(other),
+        }
     }
 
     /// Spell the `~` keys of one object's `entries` (#8125), and those written `Null`, `NULL` or

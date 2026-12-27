@@ -69,7 +69,7 @@ use super::eval::{
     classify_skip_n, clear_nonretryable_stop, collapse_vec, collect_pattern_var_names,
     compare_key_arrays, compare_values, debug_assert_materialization_error, def_spine_len,
     demote_for_reentry, descriptor_slice_bounds, each_path_on_owned, each_pattern_binding_set,
-    each_range_batches, each_recurse_walk, enter_def_call, enter_def_call_in, entries_to_object,
+    each_range_batches, each_recurse_walk, enter_def_call, enter_def_call_in, entries_to_map,
     eval_each_owned, eval_each_owned_answered, eval_full_unrouted as full_eval, finish_fork_flow,
     finish_fork_from_flow, finish_short_circuit, fold_escaped_generator_prefix, foreach_forks,
     format_owned, has_live_yq_bind_slot, has_type_mismatch_is_permissive, index_component_value,
@@ -2087,6 +2087,13 @@ impl<V: Clone + Teardown> ObjectBuilder<V> {
         if S::TAG == EvalTag::Yq {
             self.push_key_note(key, key_note_of_value(key, value));
         }
+    }
+
+    /// [`note_key_value`](Self::note_key_value) in yq mode when the key is known to be a genuine
+    /// string (`with_entries(.key = "true")`, `with_entries(.key |= tostring)`, #4136).
+    #[inline]
+    pub(crate) fn note_string_key(&mut self, key: &str) {
+        self.push_key_note(key, string_key_note(key));
     }
 
     #[inline]
@@ -38741,7 +38748,7 @@ fn each_object_entries_generic<S: EvalSemantics, V: DocumentValue, const ON: boo
                         Err(control) => return escape.stop(control),
                     };
                     match each_object_value_generic::<S, V, ON>(
-                        ObjectKeySlot::Computed(key_owned),
+                        ObjectKeySlot::Computed(&entry.key, key_owned),
                         &entry.value,
                         rest,
                         value.clone(),
@@ -38768,7 +38775,7 @@ fn each_object_entries_generic<S: EvalSemantics, V: DocumentValue, const ON: boo
 /// check cannot run any earlier.
 enum ObjectKeySlot<'a> {
     Literal(&'a str),
-    Computed(OwnedValue),
+    Computed(&'a ObjectKey, OwnedValue),
 }
 
 /// [`each_object_entries_generic`]'s value-slot half -- see that function's
@@ -38802,8 +38809,8 @@ fn each_object_value_generic<S: EvalSemantics, V: DocumentValue, const ON: bool>
             };
             let key_str = match &key {
                 ObjectKeySlot::Literal(s) => LitKey::from(*s),
-                ObjectKeySlot::Computed(key_owned) => match key_owned {
-                    OwnedValue::String(s) => LitKey::of_string(s.clone()),
+                ObjectKeySlot::Computed(entry_key, key_owned) => match key_owned {
+                    OwnedValue::String(s) => LitKey::of_entry(entry_key, s.clone()),
                     _ => match yq_construction_key::<S>(key_owned) {
                         Some(s) => LitKey::of_non_string(s),
                         None => {
@@ -65780,7 +65787,7 @@ fn each_object_entries_yq_generic<V: DocumentValue, const ON: bool>(
                     };
                     let _outer = outer.enter();
                     match each_object_value_yq_generic::<V, ON>(
-                        ObjectKeySlot::Computed(key_owned),
+                        ObjectKeySlot::Computed(&entry.key, key_owned),
                         &entry.value,
                         rest,
                         value.clone(),
@@ -65830,8 +65837,8 @@ fn each_object_value_yq_generic<V: DocumentValue, const ON: bool>(
             };
             let key_str = match &key {
                 ObjectKeySlot::Literal(s) => LitKey::from(*s),
-                ObjectKeySlot::Computed(key_owned) => match key_owned {
-                    OwnedValue::String(s) => LitKey::of_string(s.clone()),
+                ObjectKeySlot::Computed(entry_key, key_owned) => match key_owned {
+                    OwnedValue::String(s) => LitKey::of_entry(entry_key, s.clone()),
                     _ => match yq_construction_key::<YqSemantics>(key_owned) {
                         Some(s) => LitKey::of_non_string(s),
                         None => {
@@ -76303,7 +76310,7 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
             let Some(OwnedValue::Array(mapped)) = outputs.pop() else {
                 return GenericResult::None; // patchcov: coverage tolerate-line reason="unreachable: `map(f)` over an array emits exactly one array; kept so a future `map` shape produces no output rather than a panic (#2785)"
             };
-            match entries_to_object::<S, _>(mapped) {
+            match entries_to_map::<S, _>(f, mapped) {
                 Ok(fields) => GenericResult::Owned(OwnedValue::Object(fields)),
                 Err(e) => GenericResult::Error(e),
             }
@@ -84526,7 +84533,7 @@ fn eval_map_family_positioned<S: EvalSemantics, V: DocumentValue>(
             OwnedValue::Array(_) => OwnedValue::array_from(array),
             _ => OwnedValue::Object(object),
         },
-        MapFamily::WithEntries => match entries_to_object::<S, _>(array) {
+        MapFamily::WithEntries => match entries_to_map::<S, _>(f, array) {
             Ok(fields) => OwnedValue::Object(fields),
             Err(_) if optional => return Some(Flow::Exhausted),
             Err(e) => return Some(Flow::Escaped(Control::Error(e))),

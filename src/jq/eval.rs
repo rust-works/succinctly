@@ -2466,6 +2466,69 @@ pub(crate) mod yq_pathless_noop {
     }
 }
 
+/// Whether `insert_field` is writing along a static path with no `IndexExpr` or `getpath`, so a
+/// newly created field step other than `~`/`Null`/`NULL` (#8107) gets [`KeyNote::Str`] (#4136).
+mod yq_static_field_keys {
+    #[cfg(feature = "std")]
+    std::thread_local! {
+        static ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    #[cfg(not(feature = "std"))]
+    static ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+    pub(crate) fn active() -> bool {
+        #[cfg(feature = "std")]
+        {
+            ACTIVE.with(std::cell::Cell::get)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            ACTIVE.load(core::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[must_use]
+    pub(crate) struct Guard(bool);
+
+    pub(crate) fn enter(on: bool) -> Guard {
+        #[cfg(feature = "std")]
+        {
+            Guard(ACTIVE.with(|c| c.replace(on)))
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            Guard(ACTIVE.swap(on, core::sync::atomic::Ordering::Relaxed))
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            #[cfg(feature = "std")]
+            ACTIVE.with(|c| c.set(self.0));
+            #[cfg(not(feature = "std"))]
+            ACTIVE.store(self.0, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Whether `path_expr` has only static field/index steps (no `IndexExpr` or `getpath`) (#4136).
+#[inline(never)]
+fn path_has_only_static_fields(path_expr: &Expr) -> bool {
+    !any_subexpr(path_expr, &mut |e| {
+        matches!(
+            e,
+            Expr::IndexExpr { .. } | Expr::Builtin(Builtin::GetPath(_))
+        )
+    })
+}
+
+/// Enters [`yq_static_field_keys`] when in yq mode and `path_expr` has only static field/index
+/// steps, so newly created fields get [`KeyNote::Str`] (#4136).
+#[inline]
+fn enter_static_field_keys<S: EvalSemantics>(path_expr: &Expr) -> yq_static_field_keys::Guard {
+    yq_static_field_keys::enter(S::TAG == EvalTag::Yq && path_has_only_static_fields(path_expr))
+}
+
 /// Suppresses `yq_assign_targets_from`'s Pass 2 re-read when `--eval-all`
 /// (`eval_yq_index_keys_stage`) has already performed Pass 1 + Pass 2 across the document list
 /// (#8466), preventing a third pass when `pass2_path` still contains an unresolved dynamic
@@ -20658,6 +20721,7 @@ impl LitKey {
     pub(crate) fn of_entry(key: &ObjectKey, text: SharableString) -> Self {
         match key {
             ObjectKey::Literal(_) => Self::from(text),
+            ObjectKey::Expr(expr) if expr_produces_string(expr) => Self::from(text),
             _ => Self::of_string(text),
         }
     }
@@ -20694,6 +20758,76 @@ impl<T: Into<SharableString>> From<T> for LitKey {
             text: text.into(),
             from: KeySource::Literal,
         }
+    }
+}
+
+/// Whether `expr` always yields a genuine string (`!!str`), never an untyped key from
+/// `to_entries`/`keys` or a plain YAML timestamp/binary scalar (#4136). Deliberately excludes a
+/// bare `Literal::String`, because yq's parser rewrites `{~: 1}`/`{Null: 1}` into
+/// `ObjectKey::Expr(Literal::String(_))` (#8125, #8182); real string literals (`{"~": 1}`,
+/// `{("~"): 1}`) are already `ObjectKey::Literal`.
+#[cold]
+#[inline(never)]
+fn expr_produces_string(expr: &Expr) -> bool {
+    match expr {
+        Expr::Paren(inner) => expr_produces_string(inner),
+        Expr::Pipe(stages) => stages.last().is_some_and(expr_produces_string),
+        Expr::StringInterpolation(_)
+        | Expr::Format(_)
+        | Expr::Builtin(
+            Builtin::ToString
+            | Builtin::ToJson
+            | Builtin::AsciiDowncase
+            | Builtin::AsciiUpcase
+            | Builtin::Downcase
+            | Builtin::Upcase
+            | Builtin::Join(_)
+            | Builtin::Sub(..)
+            | Builtin::SubFlags(..)
+            | Builtin::Gsub(..)
+            | Builtin::GsubFlags(..)
+            | Builtin::Trim
+            | Builtin::Ltrim
+            | Builtin::Rtrim
+            | Builtin::Type
+            | Builtin::Tag
+            | Builtin::Kind
+            | Builtin::Style
+            | Builtin::HeadComment
+            | Builtin::LineComment
+            | Builtin::FootComment
+            | Builtin::StrEnv(_),
+        ) => true,
+        Expr::Arithmetic {
+            op: ArithOp::Add,
+            left,
+            right,
+            ..
+        } => {
+            is_string_value_expr(left)
+                || matches!(unwrap_paren(right), Expr::Literal(Literal::String(s)) if s.is_empty())
+        }
+        _ => false,
+    }
+}
+
+/// Whether `expr` is a string literal or [`expr_produces_string`] (#4136).
+fn is_string_value_expr(expr: &Expr) -> bool {
+    matches!(unwrap_paren(expr), Expr::Literal(Literal::String(_))) || expr_produces_string(expr)
+}
+
+/// Whether a `with_entries(f)` body unconditionally rewrites `.key` to a genuine string (#4136).
+#[cold]
+#[inline(never)]
+fn with_entries_sets_string_key(f: &Expr) -> bool {
+    fn is_key_path(path: &Expr) -> bool {
+        matches!(unwrap_paren(path), Expr::Field(name) if name == "key")
+    }
+    match unwrap_paren(f) {
+        Expr::Assign { path, value } => is_key_path(path) && is_string_value_expr(value),
+        Expr::Update { path, filter } => is_key_path(path) && is_string_value_expr(filter),
+        Expr::Pipe(stages) => stages.last().is_some_and(with_entries_sets_string_key),
+        _ => false,
     }
 }
 
@@ -24249,7 +24383,7 @@ fn each_object_entries_yq<'a, W: Clone + AsRef<[u64]>>(
                         Err(e) => return escape.stop(Control::Error(e)),
                     };
                     let key_str = match key_owned {
-                        OwnedValue::String(s) => Ok(LitKey::of_string(s)),
+                        OwnedValue::String(s) => Ok(LitKey::of_entry(&entry.key, s)),
                         other => yq_construction_key::<YqSemantics>(&other)
                             .map(LitKey::of_non_string)
                             .ok_or(other),
@@ -26660,7 +26794,7 @@ fn each_object_entries<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 // #5915: a key that is no string (and that yq does not stringify) is kept as it is
                 // and raised by `each_object_value` once the entry's value yields one.
                 let key_str = match key_owned {
-                    OwnedValue::String(s) => Ok(LitKey::of_string(s)),
+                    OwnedValue::String(s) => Ok(LitKey::of_entry(&entry.key, s)),
                     other => yq_construction_key::<S>(&other)
                         .map(LitKey::of_non_string)
                         .ok_or(other),
@@ -33136,7 +33270,7 @@ fn with_entries_owned<S: EvalSemantics>(
         }
     }
     Some(flow_from_owned_result(
-        entries_to_object::<S, _>(transformed).map(OwnedValue::Object),
+        entries_to_map::<S, _>(&f, transformed).map(OwnedValue::Object),
         sink,
     ))
 }
@@ -36310,6 +36444,7 @@ fn owned_assign_step<S: EvalSemantics>(
                 return Some(owned_grow::<S>(owned_slot_mut(&key, state)?, right));
             }
             let new_value = owned_assign_new_value::<S>(expr, rhs, old, yq_shape)?;
+            let _static_keys = enter_static_field_keys::<S>(path);
             Some(match key {
                 StepKey::Field(name) => set_field::<S>(state, name.into_owned(), new_value)
                     .map_err(|_| unreachable_owned_assign_write()),
@@ -36363,6 +36498,7 @@ fn owned_assign_step<S: EvalSemantics>(
                 for step in parents {
                     slot = owned_slot_mut(step, slot)?;
                 }
+                let _static_keys = enter_static_field_keys::<S>(path);
                 return Some(match last {
                     StepKey::Field(name) => set_field::<S>(slot, name.to_string(), new_value)
                         .map_err(|_| unreachable_owned_assign_write()),
@@ -47772,6 +47908,23 @@ fn yq_entry_key_and_value(
 pub(crate) fn entries_to_object<S: EvalSemantics, I: IntoIterator<Item = OwnedValue>>(
     entries: I,
 ) -> Result<ObjectMapOf<OwnedValue>, EvalError> {
+    entries_to_object_impl::<S, I>(entries, false)
+}
+
+/// [`entries_to_object`] for `with_entries(f)`: promotes string keys to [`KeyNote::Str`] when `f`
+/// unconditionally rewrites `.key` to a genuine string (#4136).
+pub(crate) fn entries_to_map<S: EvalSemantics, I: IntoIterator<Item = OwnedValue>>(
+    f: &Expr,
+    entries: I,
+) -> Result<ObjectMapOf<OwnedValue>, EvalError> {
+    let string_keys = S::TAG == EvalTag::Yq && with_entries_sets_string_key(f);
+    entries_to_object_impl::<S, I>(entries, string_keys)
+}
+
+fn entries_to_object_impl<S: EvalSemantics, I: IntoIterator<Item = OwnedValue>>(
+    entries: I,
+    string_keys: bool,
+) -> Result<ObjectMapOf<OwnedValue>, EvalError> {
     // yq's `from_entries` keeps a repeated key's earlier entry (ADR-0027, #1344); jq's replaces it.
     let mut result = super::eval_generic::ObjectBuilder::new();
     // ADR-0030 P2 (#5429): the handle each entry's table names for its value, once one does.
@@ -47787,18 +47940,28 @@ pub(crate) fn entries_to_object<S: EvalSemantics, I: IntoIterator<Item = OwnedVa
             entry_key_and_value(&entry)?
         };
         let k = match &key {
-            OwnedValue::String(s) => s.clone(),
+            OwnedValue::String(s) => {
+                if string_keys {
+                    result.note_string_key(s);
+                } else {
+                    result.note_key_value::<S>(s, &key);
+                }
+                s.clone()
+            }
             // A list or mapping is a collection key, whose text is `""` and whose note holds it
             // (step 5 of ADR-0034).
             OwnedValue::Array(_) | OwnedValue::Object(_) if S::TAG == EvalTag::Yq => {
+                result.note_key_value::<S>("", &key);
                 String::new().into()
             }
             _ => match yq_object_key_stringify::<S>(&key) {
-                Some(s) => s.into(),
+                Some(s) => {
+                    result.note_key_value::<S>(&s, &key);
+                    s.into()
+                }
                 None => return Err(EvalError::cannot_use_as_object_key(&key)),
             },
         };
-        result.note_key_value::<S>(&k, &key);
         result.push_shared::<S>(k, value);
         if !srcs.is_empty() && srcs.len() <= position {
             srcs.push(None);
@@ -48014,7 +48177,7 @@ fn builtin_with_entries<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
 
     // from_entries
-    match entries_to_object::<S, _>(transformed) {
+    match entries_to_map::<S, _>(f, transformed) {
         Ok(result) => QueryResult::Owned(OwnedValue::Object(result)),
         Err(_) if optional => QueryResult::None,
         Err(e) => e.into(),
@@ -66019,6 +66182,7 @@ fn yq_resolve_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     scalar_slice_noop: ScalarNoop,
     plain_assign: bool,
 ) -> Result<Option<YqAssignTargets>, QueryResult<'a, W>> {
+    let _static_keys = enter_static_field_keys::<S>(path_expr);
     let resolved =
         match yq_assign_noop_check::<W, S>(path_expr, input, scalar_slice_noop, plain_assign) {
             Ok(YqAssignNoopCheck::Skip(unchanged)) => return Err(QueryResult::Owned(unchanged)),
@@ -67141,6 +67305,7 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             &reread,
         )
     };
+    let static_keys = S::TAG == EvalTag::Yq && path_has_only_static_fields(path_expr);
     fork_rhs_over_paths::<W, _>(
         pristine,
         &paths,
@@ -67162,6 +67327,7 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             } else {
                 value.clone()
             };
+            let _static_keys = yq_static_field_keys::enter(static_keys);
             set_path::<S>(result, path, value, ScalarNoop::from(yq_noop), yq_noop)
                 .map_err(EvalEscape::from)
         },
@@ -68362,6 +68528,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         return QueryResult::Owned(result);
     }
 
+    let _static_keys = enter_static_field_keys::<S>(path_expr);
     // #2522: whether the filter reads its target's position, and the prefix
     // it stands under -- see the eager loop below.
     // In yq a write passes its node on, so a `key` or `path` read after one is still the
@@ -76768,6 +76935,7 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // `-=` no-ops for any right side and `*=` for a container one (a scalar `*=` raises the
     // arithmetic's own error) -- see `compound_scalar_noop` and `through_slice`'s seed. Either
     // way `update_path` runs the filter normally and only skips the final write.
+    let _static_keys = enter_static_field_keys::<S>(path_expr);
     eval_update_multi::<W, S>(
         optional,
         compound_scalar_noop(op),
@@ -76856,6 +77024,7 @@ fn eval_alternative_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // extends to yq mode's "take the last value" collapse below: real yq
     // has no oracle for this operator, so it's judged by consistency with
     // `|=`'s own already-correct multi-output-filter behavior instead.
+    let _static_keys = enter_static_field_keys::<S>(path_expr);
     eval_update_multi::<W, S>(
         optional,
         ScalarNoop::On,
@@ -78264,7 +78433,13 @@ fn set_field<S: EvalSemantics>(
 /// ([`path_key_note`](super::eval_generic::path_key_note)).
 fn insert_field<S: EvalSemantics>(map: &mut ObjectMap, name: String, value: OwnedValue) {
     let note = match S::TAG {
-        EvalTag::Yq => super::eval_generic::path_key_note(&name),
+        EvalTag::Yq => {
+            if yq_static_field_keys::active() && !matches!(name.as_str(), "~" | "Null" | "NULL") {
+                super::eval_generic::string_key_note(&name)
+            } else {
+                super::eval_generic::path_key_note(&name)
+            }
+        }
         EvalTag::Jq => None,
     };
     if note.is_some() && !map.contains_key(name.as_str()) {
