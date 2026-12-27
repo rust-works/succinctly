@@ -52880,7 +52880,8 @@ fn scan_bom_line_state(
 #[inline(never)]
 fn apply_bom_block_collection(chunk: &str, mut at: usize, first_col: usize, out: &mut String) {
     let bytes = chunk.as_bytes();
-    let (mut open_quote, mut flow_depth, mut block_scalar) = (None, 0usize, None);
+    let (mut open_quote, mut flow_depth, mut block_scalar) =
+        (None, 0usize, None::<(usize, Option<usize>)>);
     let (mut open_plain, mut comment_block, mut bom_active, mut first) = (false, false, true, true);
     while at < bytes.len() {
         let (mut line_indent, mut shifted) = (first_col, !first);
