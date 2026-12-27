@@ -1203,6 +1203,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     };
     let mut eval_all =
         run_eval_all::gather_and_evaluate(eval_all_input, filter_expr, split_for_enc, &mut sink)?;
+    if let Some(rewritten) = eval_all.rewritten_expr.take() {
+        program.expr = rewritten;
+    }
     // `--eval-all` runs no metadata pass on its owned-value list route: a `tag =` that was not
     // rerouted to the per-document path would be dropped without a word (#2796, #4380).
     if args.eval_all
@@ -2305,7 +2308,13 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         }
     } else if args.eval_all && !eval_all.per_document {
         let end = run_eval_all::finish(
-            eval_all_input,
+            run_eval_all::EvalAllInput {
+                args: &args,
+                expr: &program.expr,
+                input_files: &input_files,
+                split_expr: split_expr.as_ref(),
+                eval_all_origins,
+            },
             run_eval_all::EvalAllPrint {
                 output_config: &output_config,
                 split_encoder: split_encoder.as_ref(),
