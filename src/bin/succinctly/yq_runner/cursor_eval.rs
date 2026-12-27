@@ -1489,15 +1489,14 @@ pub(super) fn format_yaml_scalar_from_tree(
     let body = match value {
         OwnedValue::String(s) if unwrap_scalar => s.as_str().to_string(),
         _ => {
-            let indent_str = " ".repeat(indent);
+            let config = OutputConfig {
+                indent_str: " ".repeat(indent),
+                ..OutputConfig::read_back_probe(false)
+            };
             let root_indent = if matches!(value, OwnedValue::String(_)) {
-                indent_str.as_str()
+                config.indent_str.as_str()
             } else {
                 ""
-            };
-            let config = OutputConfig {
-                indent_str,
-                ..OutputConfig::read_back_probe(false)
             };
             emit_yaml_value(value, tree, &config, root_indent, false)
         }
