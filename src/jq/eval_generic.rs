@@ -49026,14 +49026,13 @@ fn step_stamped_owned<V: DocumentValue>(
         s.or_else(|| ch.source()?.node)
             .and_then(super::presentation_src::resolve_document)
             .and_then(|(f, id)| {
-                anchors.iter().find_map(|(a, o)| {
-                    o.filter(|orig| orig.file == f)
-                        .and_then(|_| a.at_node_id(id))
-                })
+                anchors
+                    .iter()
+                    .find_map(|(a, o)| o.filter(|x| x.file == f).and_then(|_| a.at_node_id(id)))
             })
             .map_or_else(|| YqContextNode::Owned(ch.clone()), YqContextNode::Cursor)
     };
-    let hit = match (stage, val) {
+    let (found, refs) = match (stage, val) {
         (Expr::Iterate, OwnedValue::Array(a)) => {
             let r = src.elem_refs(a.len()).unwrap_or(&[]);
             return Some(
@@ -49067,8 +49066,8 @@ fn step_stamped_owned<V: DocumentValue>(
         }
         _ => return None,
     };
-    Some(match hit.0 {
-        Some((c, p)) => alloc::vec![to_node(c, hit.1.get(p).copied().flatten())],
+    Some(match found {
+        Some((c, p)) => alloc::vec![to_node(c, refs.get(p).copied().flatten())],
         None if yq_read_only_context::active() => Vec::new(),
         None => alloc::vec![YqContextNode::Owned(OwnedValue::Null)],
     })
@@ -49078,11 +49077,11 @@ fn yq_item_into_owned<S: EvalSemantics, V: DocumentValue>(
     item: &YqContextItem<V>,
 ) -> Result<OwnedValue, Control> {
     if S::TAG == EvalTag::Yq && super::presentation_src::is_open_for_documents() {
-        let hit = item
+        if let Some(r) = item
             .cursor()
             .filter(DocumentCursor::document_may_hold_bad_int)
-            .and_then(|c| stamped_add_array_cursor::<V>(c, true, true));
-        if let Some(r) = hit {
+            .and_then(|c| stamped_add_array_cursor::<V>(c, true, true))
+        {
             return r;
         }
     }
@@ -49111,28 +49110,20 @@ fn eval_yq_stamped_step<V: DocumentValue>(
     let next: Result<Vec<YqContextItem<V>>, Flow> = match stage {
         Expr::Arithmetic { .. } | Expr::Compare { .. } => {
             inputs.iter().try_fold(Vec::new(), |mut out, item| {
-                out.extend(cross_together::<YqSemantics, V>(
-                    stage,
-                    one(item),
-                    optional,
-                    cur,
-                )?);
+                out.extend(cross_together::<YqSemantics, V>(stage, one(item), optional, cur)?);
                 Ok(out)
             })
         }
         Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => {
             let mut out = Vec::new();
             for item in inputs {
-                let ns = item_owned(&item.node)
-                    .and_then(|v| step_stamped_owned::<V>(stage, v, cur.anchors))?;
+                let ns = item_owned(&item.node).and_then(|v| step_stamped_owned::<V>(stage, v, cur.anchors))?;
                 out.extend(ns.into_iter().map(|n| YqContextItem::new(n, item.tag)));
             }
             Ok(out)
         }
         Expr::Builtin(Builtin::Map(body))
-            if inputs.iter().all(|i| {
-                matches!(item_owned(&i.node), Some(OwnedValue::Array(a)) if a.source().is_some())
-            }) =>
+            if inputs.iter().all(|i| matches!(item_owned(&i.node), Some(OwnedValue::Array(a)) if a.source().is_some())) =>
         {
             let mut ms = alloc::vec![Expr::Iterate];
             yq_flatten_pipe_stages(core::slice::from_ref(body), &mut ms);
@@ -49157,10 +49148,7 @@ fn eval_yq_stamped_step<V: DocumentValue>(
                     if refs.iter().any(Option::is_some) {
                         arr = with_elem_sources(arr, refs);
                     }
-                    Ok(YqContextItem::new(
-                        YqContextNode::Owned(arr),
-                        YqContextTag::fresh(),
-                    ))
+                    Ok(YqContextItem::new(YqContextNode::Owned(arr), YqContextTag::fresh()))
                 })
                 .collect()
         }

@@ -349,10 +349,11 @@ impl EaPresentation {
             return None;
         }
         let cur = |s| self.direct_cursor(s, srcs);
-        if self.result_nodes.len() == total {
-            if let Some(n) = self.result_nodes[i].and_then(cur) {
-                return jq::yq_cursor_json_int_error_msg_at_depth::<YamlValue<'_>>(&n, 1);
-            }
+        if let Some(n) = (self.result_nodes.len() == total)
+            .then(|| self.result_nodes[i].and_then(cur))
+            .flatten()
+        {
+            return jq::yq_cursor_json_int_error_msg_at_depth::<YamlValue<'_>>(&n, 1);
         }
         jq::yq_owned_json_int_error_msg_with(item, &cur, 1)
     }
