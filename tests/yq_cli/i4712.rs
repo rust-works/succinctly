@@ -703,10 +703,8 @@ fn test_nested_metadata_jq_extensions_and_jq_mode_untouched_4712() -> Result<()>
         (".a | del(.b) | (try error(\"boom\") catch .) | line", "0\n"),
         (".a | del(.b) | def f: line; f", "4\n"),
         (".a | del(.b) | def f(x): x + 1; f(line)", "5\n"),
-        // Live yq v4.53.3 returns `[4,[5]]` (each element's line; children of a written value are
-        // still out of scope on #4712). `[4,[0]]` pins that `line` inside `map(...)` is NOT
-        // mis-rewritten to `.a`'s `4`.
-        (".a | del(.b) | [line, map(line)]", "[4,[0]]\n"),
+        // Live yq v4.53.3: `.a`'s line (`4`) alongside each remaining member's line (`[5]`).
+        (".a | del(.b) | [line, map(line)]", "[4,[5]]\n"),
     ];
     for &(filter, expected) in ext_rows {
         let (stdout, stderr, code) =
