@@ -7036,6 +7036,9 @@ impl CommentTree {
         if let Self::Object(_, _, keys) = self {
             if let Some(meta) = keys.get_mut(key) {
                 meta.alias = None;
+                for leaf in &mut meta.shadow_keys {
+                    leaf.clear_key_alias(key);
+                }
             }
         }
     }

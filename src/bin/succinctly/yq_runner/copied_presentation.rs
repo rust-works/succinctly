@@ -1998,6 +1998,7 @@ fn strip_anchor_marks(node: &mut CommentTree) {
     if node.anchor_mark().is_some() {
         node.meta_mut().clear_alias_mark();
     }
+    node.clear_own_key_anchors(false);
     match node {
         CommentTree::Leaf(_) | CommentTree::Silent(_) => {}
         CommentTree::Array(_, items) => items.iter_mut().for_each(strip_anchor_marks),
