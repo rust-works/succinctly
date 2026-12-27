@@ -15,7 +15,7 @@ use super::{
     reads_parent, unwrap_paren, vec_with_capacity, without_missing_keys, Builtin, EvalSemantics,
     Expr, ObjectKey, OwnedValue, StringPart,
 };
-use crate::jq::expr::MetaSlot;
+use crate::jq::expr::{FormatType, MetaSlot};
 
 /// Writes to make first, and the expression that is left.
 type Lifted = (Vec<Expr>, Expr);
@@ -343,6 +343,21 @@ impl Scope<'_> {
                 }
                 self.hold(&entry.value, false)
             }),
+            Expr::Pipe(stages)
+                if stages.len() >= 2
+                    && matches!(
+                        stages.last().map(unwrap_paren),
+                        Some(
+                            Expr::Builtin(Builtin::ToString)
+                                | Expr::Format(FormatType::Yaml | FormatType::YqYaml(_))
+                        )
+                    ) =>
+            {
+                self.hold(
+                    &flatten_components(stages[..stages.len() - 1].to_vec()),
+                    false,
+                )
+            }
             _ if is_path(expr) => {
                 if let Some(doc) = self.doc {
                     let place = Place::new(path_below(&self.at, expr), doc)?;

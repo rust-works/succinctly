@@ -109,6 +109,7 @@ fn mid_pipe_and_nested_yaml_encoding_of_nav_writes_6933() -> Result<()> {
         (BASIC, &["-P"], "{\"s\": (.o | .p = 5 | tostring)}", "s: '{p: 5, q: [1]}'\n"),
         (BASIC, &["-o=json"], "{\"s\": (.o | .p = 5 | tostring)}", "{\n  \"s\": \"{p: 5, q: [1]}\"\n}\n"),
         (COMMENTED, &[], "{\"s\": (.o | .p = 5 | to_yaml)}", "s: |\n  {p: 5, q: [1]} # oc\n"),
+        (COMMENTED, &[], "{\"s\": (.o | .p = 5 | to_yaml), \"t\": (.l | .[0] = 9 | to_yaml)}", "s: |\n  {p: 5, q: [1]} # oc\nt: |\n  [9, 2] # lc\n"),
         (COMMENTED, &["-o=json"], "{\"s\": (.o | .p = 5 | to_yaml)}", "{\n  \"s\": \"{p: 5, q: [1]} # oc\\n\"\n}\n"),
         (COMMENTED, &["-o=props"], "{\"s\": (.o | .p = 5 | to_yaml)}", "s = {p: 5, q: [1]} # oc\\n\n"),
         (COMMENTED, &[], "[.o | .p = 5 | to_yaml]", "- |\n  {p: 5, q: [1]} # oc\n"),

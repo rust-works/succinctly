@@ -234,6 +234,19 @@ fn split_write_then_collect(expr: &Expr, encodes_yaml: bool) -> Option<(Expr, Ex
     (!tail_reads_stream_context(&tail) && !condition_has_effect(&prefix)).then_some((prefix, tail))
 }
 
+/// Move navigated writes to the front for mid-pipe or array-collected YAML encoding (#6933).
+fn move_nav_writes_for_yaml<W: AsRef<[u64]> + Clone>(
+    expr: &Expr,
+    cursor: YamlCursor<'_, W>,
+) -> Option<Expr> {
+    let reaches = |n: &Expr| reaches_containers(n, cursor);
+    if let Expr::Array(inner) = strip_parens(expr) {
+        return writes_moved_before_navigation(inner, true, &reaches)
+            .map(|moved| Expr::Array(Box::new(moved)));
+    }
+    writes_moved_before_navigation(expr, true, &reaches)
+}
+
 /// Evaluate a write prefix with presentation reconciliation and run its array-collecting tail on
 /// the re-indexed written document (#9463).
 #[cold]
@@ -250,7 +263,7 @@ pub(super) fn evaluate_write_then_collect<W: AsRef<[u64]> + Clone>(
     let Some((prefix, tail)) = split_write_then_collect(expr, encodes_yaml).or_else(|| {
         encodes_yaml
             .then(|| {
-                writes_moved_before_navigation(expr, true, &|n| reaches_containers(n, cursor))
+                move_nav_writes_for_yaml(expr, cursor)
                     .and_then(|moved| split_write_then_collect(&moved, true))
             })
             .flatten()
