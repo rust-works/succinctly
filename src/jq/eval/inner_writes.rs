@@ -221,7 +221,9 @@ impl Scope<'_> {
                 if creates && any_subexpr(value, &mut from_the_end) {
                     return None;
                 }
-                let (writes, rest) = self.lift::<S>(value, true)?;
+                let (writes, rest) = self
+                    .lift_stages::<S>(value, true)
+                    .or_else(|| self.lift::<S>(value, true))?;
                 if self.doc.is_some_and(|doc| {
                     creates
                         && (!(matches!(unwrap_paren(&rest), Expr::Identity)
@@ -267,22 +269,16 @@ impl Scope<'_> {
                 return None;
             }
             let nav_path = flatten_components(cloned(&nav));
-            let nav_place = match self.doc {
-                Some(doc) if !nav.is_empty() => {
-                    Some(Place::new(path_below(&self.at, &nav_path), doc)?)
-                }
-                _ => None,
-            };
             let mut places: Vec<(&Expr, Place)> = vec_with_capacity(writes.len());
             for &stage in self.doc.map_or(&[][..], |_| &writes) {
                 let doc = self.doc?;
+                if !nav.is_empty() && deletes_root(stage) {
+                    return None;
+                }
                 let path = path_below(&nav_path, &write_target_path(stage)?);
                 let at = Place::new(path_below(&self.at, &path), doc)?;
                 if !at.lands(doc)
                     || shifts_a_shared_node(stage, &at, doc)
-                    || nav_place
-                        .as_ref()
-                        .is_some_and(|nav_place| !keeps(stage, &at, nav_place, doc))
                     || places
                         .iter()
                         .any(|(stage, first)| !keeps(stage, first, &at, doc))
@@ -497,6 +493,15 @@ const fn is_meta_slot(slot: MetaSlot) -> bool {
 
 const fn from_the_end(expr: &Expr) -> bool {
     matches!(expr, Expr::Index { idx: ..0, .. })
+}
+
+fn deletes_root(stage: &Expr) -> bool {
+    let Expr::Builtin(Builtin::Del(target)) = unwrap_paren(stage) else {
+        return false;
+    };
+    let mut stages = Vec::new();
+    flatten_stages(target, &mut stages);
+    stages.is_empty()
 }
 
 fn has_top_meta_assign(stages: &[&Expr]) -> bool {
