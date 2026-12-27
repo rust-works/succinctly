@@ -95,6 +95,9 @@ pub struct YamlIndex<W = Vec<u64>> {
     /// Index in the first document root's `head` comments where its attached block joins the
     /// detached block(s) above it with no line break (#7089): see [`SemiIndex::first_doc_head_glue`].
     first_doc_head_glue: Option<usize>,
+    /// Index in the first document root's `foot` comments where the content node's foot joins the
+    /// document node's foot with no line break (#7089): see [`SemiIndex::first_doc_foot_glue`].
+    first_doc_foot_glue: Option<usize>,
     /// Line starts for line/column lookup (built lazily on first use).
     /// Only needed by `to_line_column()` and `to_offset()` (used by the
     /// `yq-locate` CLI and the `at_position` jq builtin).
@@ -582,6 +585,7 @@ impl YamlIndex<Vec<u64>> {
             has_line_comments: semi.comments.values().any(|c| !c.line.is_empty()),
             comments: semi.comments,
             first_doc_head_glue: semi.first_doc_head_glue,
+            first_doc_foot_glue: semi.first_doc_foot_glue,
             lines: OnceCell::new(),
             presentation_blocks: OnceCell::new(),
             canonicalize_numbers: false,
@@ -672,6 +676,7 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
             // given an explicit parameter then.
             comments: BTreeMap::new(),
             first_doc_head_glue: None,
+            first_doc_foot_glue: None,
             has_standalone_comments: false,
             has_line_comments: false,
             lines: OnceCell::new(),
@@ -1313,6 +1318,17 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
     pub(crate) fn head_comment_glue_at(&self, bp_pos: usize) -> Option<usize> {
         if bp_pos == FIRST_DOCUMENT_BP {
             self.first_doc_head_glue
+        } else {
+            None
+        }
+    }
+
+    /// Index in [`Self::get_foot_comments`] for `bp_pos` where the scalar root's content foot joins
+    /// the document node's foot above it with no line break (#7089), if any.
+    #[inline]
+    pub(crate) fn foot_comment_glue_at(&self, bp_pos: usize) -> Option<usize> {
+        if bp_pos == FIRST_DOCUMENT_BP {
+            self.first_doc_foot_glue
         } else {
             None
         }

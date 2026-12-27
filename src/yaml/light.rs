@@ -726,7 +726,31 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         if !self.index.has_standalone_comments() {
             return Ok(false);
         }
-        write_foot_comment_lines(out, indent, self.text, self.index.get_foot_comments(bp))
+        write_foot_comment_lines(
+            out,
+            indent,
+            self.text,
+            self.index.get_foot_comments(bp),
+            self.index.foot_comment_glue_at(bp),
+        )
+    }
+
+    /// Write a mapping entry's standalone foot comments: any foot attached to its value node
+    /// (from a body foot after a first-marker detached key foot, #7089) prints first, separated
+    /// from the key's own foot by a blank line.
+    fn write_entry_foot_comments_at<Out: core::fmt::Write>(
+        &self,
+        out: &mut Out,
+        indent: &str,
+        key_bp: usize,
+        value_bp: usize,
+    ) -> Result<bool, core::fmt::Error> {
+        let val_had = self.write_foot_comments_at(out, indent, value_bp)?;
+        if val_had && !self.index.get_foot_comments(key_bp).is_empty() {
+            out.write_char('\n')?;
+        }
+        let key_had = self.write_foot_comments_at(out, indent, key_bp)?;
+        Ok(val_had || key_had)
     }
 
     /// [`Self::write_head_comments_at`] for a sequence item, reading both
@@ -3154,8 +3178,12 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                                     }
                                 }
                             }
-                            prev_had_foot =
-                                self.write_foot_comments_at(out, indent, key_cursor.bp_pos)?;
+                            prev_had_foot = self.write_entry_foot_comments_at(
+                                out,
+                                indent,
+                                key_cursor.bp_pos,
+                                value.bp_pos,
+                            )?;
                             if value_has_head && !value_embeds_head {
                                 let next_has_head = items.get(field_idx + 1).is_some_and(|next| {
                                     !self
@@ -12586,6 +12614,13 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
 
     #[inline]
     fn foot_comment_raw(&self) -> Vec<String> {
+        if let Some(glue_at) = self.index.foot_comment_glue_at(self.bp_pos) {
+            return foot_comment_lines_with_glue(
+                self.text,
+                self.index.get_foot_comments(self.bp_pos),
+                glue_at,
+            );
+        }
         YamlCursor::foot_comment_raw(self)
             .map(ToString::to_string)
             .collect()
@@ -15149,6 +15184,26 @@ fn write_head_comment_lines<Out: core::fmt::Write>(
     Ok(())
 }
 
+/// Decode foot comment line ranges, gluing index `glue_at` directly onto the previous line with
+/// no line break (#7089: `doc.FootComment + content.FootComment` on a scalar root).
+#[cold]
+#[inline(never)]
+fn foot_comment_lines_with_glue(text: &[u8], ranges: &[(u32, u32)], glue_at: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(ranges.len());
+    for (idx, line) in ranges.iter().enumerate().filter_map(|(idx, &(s, e))| {
+        core::str::from_utf8(&text[s as usize..e as usize])
+            .ok()
+            .map(|line| (idx, line))
+    }) {
+        if let Some(last) = out.last_mut().filter(|_| idx == glue_at) {
+            last.push_str(line);
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    out
+}
+
 /// Write a node's standalone *foot* comment lines (#2795), each on its own
 /// line at `indent`, after the node (and its trailing comment) has been
 /// written. Returns whether anything was written: real yq separates a foot
@@ -15164,6 +15219,7 @@ fn write_foot_comment_lines<Out: core::fmt::Write>(
     indent: &str,
     text: &[u8],
     ranges: &[(u32, u32)],
+    glue_at: Option<usize>,
 ) -> Result<bool, core::fmt::Error> {
     // A single trailing empty range records a blank line after the block for `foot_comment`
     // (#5053); the caller writes the blank line before a following sibling, and EOF / `---` take
@@ -15173,15 +15229,24 @@ fn write_foot_comment_lines<Out: core::fmt::Write>(
         _ => ranges,
     };
     let mut wrote = false;
-    for &(start, end) in ranges {
+    let mut prev_empty = false;
+    for (idx, &(start, end)) in ranges.iter().enumerate() {
         let Ok(line) = core::str::from_utf8(&text[start as usize..end as usize]) else {
             continue;
         };
-        out.write_char('\n')?;
-        if !line.is_empty() {
-            out.write_str(indent)?;
+        if wrote && glue_at == Some(idx) {
+            if prev_empty {
+                out.write_str(indent)?;
+            }
             out.write_str(line)?;
+        } else {
+            out.write_char('\n')?;
+            if !line.is_empty() {
+                out.write_str(indent)?;
+                out.write_str(line)?;
+            }
         }
+        prev_empty = line.is_empty();
         wrote = true;
     }
     Ok(wrote)

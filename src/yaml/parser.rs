@@ -34,6 +34,7 @@ use std::collections::BTreeMap;
 
 use super::block_unicode;
 use super::error::YamlError;
+use super::light::FIRST_DOCUMENT_BP;
 use super::line_break::{
     blank_line_between, crlf_comment_blank_between, is_line_break, line_break_len,
 };
@@ -319,6 +320,10 @@ pub struct SemiIndex {
     /// detached block(s) above it with no line break (#7089), for a scalar or flow-collection root
     /// read without a header (`yq_no_head`).
     pub first_doc_head_glue: Option<usize>,
+    /// Index in the first document root's `foot` comments where the content node's foot joins the
+    /// document node's foot above it with no line break (#7089): for a scalar root with both a
+    /// content foot and a document foot, yq concatenates `doc.FootComment + content.FootComment`.
+    pub first_doc_foot_glue: Option<usize>,
 }
 
 /// Where yq's `line` and `column` place a null that stands for no text: an empty document (#8618),
@@ -866,6 +871,23 @@ struct Parser<'a, const HAS_CR: bool> {
     /// Index in the first document root's `head` comments where its attached block joins the
     /// detached block(s) above it with no line break (#7089): see [`SemiIndex::first_doc_head_glue`].
     first_doc_head_glue: Option<usize>,
+    /// Whether the lines currently in [`Self::deferred_foot_lines`] came from the detached block
+    /// under the first `---` marker ([`Self::take_block_under_first_marker_as_foot`], #7089).
+    deferred_foot_from_first_marker: bool,
+    /// BP position of the node that claimed the detached foot under the first `---` marker (#7089).
+    first_marker_foot_bp: Option<usize>,
+    /// When [`Self::first_marker_foot_bp`] is a mapping key with a value, that value node's BP
+    /// position (#7089): a following foot attaches to the value rather than appending to the key.
+    first_marker_foot_value_bp: Option<usize>,
+    /// Whether the first document's root is a scalar node (not a mapping, sequence, or flow
+    /// collection), for splitting `doc.FootComment` and `content.FootComment` (#7089).
+    first_doc_is_scalar_root: bool,
+    /// Number of trailing ranges in `comments[FIRST_DOCUMENT_BP].foot` that belong to the scalar
+    /// root's own `content.FootComment` rather than the document node's `doc.FootComment` (#7089).
+    first_doc_content_foot_len: usize,
+    /// Index in the first document root's `foot` comments where `content.FootComment` glues onto
+    /// `doc.FootComment` (#7089): see [`SemiIndex::first_doc_foot_glue`].
+    first_doc_foot_glue: Option<usize>,
 }
 
 impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
@@ -984,6 +1006,12 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             first_document_marker: core::cell::OnceCell::new(),
             first_marker_comment: false,
             first_doc_head_glue: None,
+            deferred_foot_from_first_marker: false,
+            first_marker_foot_bp: None,
+            first_marker_foot_value_bp: None,
+            first_doc_is_scalar_root: false,
+            first_doc_content_foot_len: 0,
+            first_doc_foot_glue: None,
             #[cfg(debug_assertions)]
             wrapper_slots: Vec::with_capacity(estimated_opens),
             #[cfg(debug_assertions)]
@@ -1678,8 +1706,14 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     && !heads_next_sibling
                     && !self.first_node_takes_no_foot_quirk(prev, prev_indent, next.is_some())
                 {
-                    self.drain_pending_into_foot(prev);
-                    return;
+                    let valueless_at_eof = self.first_marker_foot_bp == Some(prev)
+                        && self.first_marker_foot_value_bp.is_none()
+                        && next.is_none()
+                        && self.follows_valueless_key(prev, prev_indent);
+                    if !valueless_at_eof {
+                        self.drain_prev_foot(prev);
+                        return;
+                    }
                 }
                 // Falls through to the head/root arms below.
             } else if let Some(old_root) = (!self.pending_block.blank_before)
@@ -1796,7 +1830,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             }
             None if self.saw_head_foot_node || self.documents_started > 1 => {
                 self.mark_blank_runs_in_pending(self.input.len());
-                self.drain_pending_into_foot(root);
+                self.drain_doc_foot_into_root(root);
             }
             None => {
                 if self.yq_no_head && self.bp_pos == self.document_start_bp_pos {
@@ -1823,7 +1857,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         if owner.is_some() || target == old_root {
             self.mark_blank_runs_in_pending(self.pos);
         }
-        self.drain_pending_into_foot(target);
+        self.drain_doc_foot_into_root(target);
     }
 
     /// Drain the pending blocks into the foot of the key that owns the blocks a run's first block closed
@@ -1981,7 +2015,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// `    - 1` / `   # c` is `. | foot_comment`, measured).
     fn settle_dedented_block(&mut self, next: Option<(usize, usize)>, root: usize) {
         if let Some(target) = self.positional_foot_target(next) {
-            self.drain_pending_into_foot(target);
+            self.drain_dedented_foot_target(target);
         } else if next.is_some() {
             // The owner is the first key/scalar of the item opening now
             // (`- a:` / `    - 1` / ` # c` / blank / `- k: v` is `.[1].k`'s
@@ -1990,7 +2024,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             let pending = &mut self.pending_head_lines;
             self.deferred_foot_lines.append(pending);
         } else {
-            self.drain_pending_into_foot(root);
+            self.drain_doc_foot_into_root(root);
         }
     }
 
@@ -2140,7 +2174,12 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         prev_indent: usize,
         next_is_some: bool,
     ) -> bool {
-        if self.first_head_foot_bp != Some(prev) {
+        if self.first_head_foot_bp != Some(prev)
+            || (self.yq_no_head
+                && self.input[..self.first_node_pos]
+                    .iter()
+                    .any(|&b| matches!(b, b'\n' | b'\r')))
+        {
             return false;
         }
         if prev_indent != 0 && next_is_some {
@@ -2236,10 +2275,77 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         self.comments.entry(bp).or_default().foot.append(pending);
     }
 
+    /// Drain `pending_head_lines` onto `prev` (or onto its value node when `prev` is a mapping key
+    /// that already received the detached foot under the first `---` marker, #7089), tracking the
+    /// content-node foot length of a first-document scalar root.
+    fn drain_prev_foot(&mut self, prev: usize) {
+        let target = if self.first_marker_foot_bp == Some(prev) {
+            self.first_marker_foot_value_bp.unwrap_or(prev)
+        } else {
+            prev
+        };
+        let added = self.pending_head_lines.len();
+        self.drain_pending_into_foot(target);
+        if target == FIRST_DOCUMENT_BP
+            && self.first_doc_is_scalar_root
+            && self.documents_started == 1
+            && self.first_doc_foot_glue.is_none()
+        {
+            self.first_doc_content_foot_len += added;
+        }
+    }
+
+    /// Settle a dedented foot block onto `target`, replacing a detached first-marker foot instead
+    /// of appending to it (`# c1` / `---` / `# c2` / blank / `a:\n  b: 1\n# f1`, #7089).
+    fn drain_dedented_foot_target(&mut self, target: usize) {
+        if self.first_marker_foot_bp == Some(target) {
+            self.first_marker_foot_bp = None;
+            self.first_marker_foot_value_bp = None;
+            self.replace_pending_into_foot(target);
+        } else {
+            self.drain_pending_into_foot(target);
+        }
+    }
+
+    /// Merge incoming document-level foot lines ahead of a first-document scalar root's existing
+    /// `content.FootComment` and record the glue index between them (#7089).
+    #[cold]
+    #[inline(never)]
+    fn merge_first_doc_scalar_foot(&mut self, replace_doc_foot: bool) {
+        self.floated_item_comment = None;
+        self.block_passed_absent_item = false;
+        let foot = &mut self.comments.entry(FIRST_DOCUMENT_BP).or_default().foot;
+        let content_start = foot.len().saturating_sub(self.first_doc_content_foot_len);
+        let content = foot.split_off(content_start);
+        if replace_doc_foot {
+            foot.clear();
+        }
+        foot.append(&mut self.pending_head_lines);
+        let glue = foot.len();
+        foot.extend(content);
+        self.first_doc_foot_glue = (glue > 0).then_some(glue);
+    }
+
+    /// Drain document-level foot lines onto `root`, keeping a first-document scalar root's own
+    /// `content.FootComment` glued after them (#7089).
+    fn drain_doc_foot_into_root(&mut self, root: usize) {
+        if root == FIRST_DOCUMENT_BP && self.first_doc_content_foot_len > 0 {
+            self.merge_first_doc_scalar_foot(false);
+        } else {
+            self.drain_pending_into_foot(root);
+        }
+    }
+
     /// Like [`Self::drain_pending_into_foot`], but replaces `bp`'s existing foot comment: when a
     /// block directly after `---`/`...` reaches back across the boundary onto the closing
     /// document's root, go-yaml overwrites that document's foot instead of appending (#8788).
+    /// When `bp` is a first-document scalar root with a `content.FootComment`, only its document
+    /// foot prefix is replaced and the content foot stays glued after it (#7089).
     fn replace_pending_into_foot(&mut self, bp: usize) {
+        if bp == FIRST_DOCUMENT_BP && self.first_doc_content_foot_len > 0 {
+            self.merge_first_doc_scalar_foot(true);
+            return;
+        }
         self.floated_item_comment = None;
         self.block_passed_absent_item = false;
         let pending = &mut self.pending_head_lines;
@@ -2514,7 +2620,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                         .filter(|&bp| bp != usize::MAX)
                         .map(|t| (t, closed_at))
                 }) {
-                    self.drain_pending_into_foot(target);
+                    self.drain_dedented_foot_target(target);
                     return Some(closed_at);
                 }
             }
@@ -2573,7 +2679,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             return; // patchcov: coverage tolerate-line reason="unreachable: this function's sole caller (record_standalone_comment) only invokes it from inside a match on `pending_head_lines.last()`, so pending_head_lines is already known non-empty here (#798)"
         }
         if let Some(prev) = self.attached_prev() {
-            self.drain_pending_into_foot(prev);
+            if !self.first_node_takes_no_foot_quirk(prev, self.pending_block.prev_indent, true) {
+                self.drain_prev_foot(prev);
+            }
         } else if let Some(old_root) = (!self.pending_block.blank_before)
             .then(|| self.document_boundary_fallback_bp.take())
             .flatten()
@@ -2640,6 +2748,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         if self.opens_flow_collection(self.pos, false) {
             self.pending_head_lines.drain(above..first_block_end);
         } else {
+            self.deferred_foot_from_first_marker = true;
             self.deferred_foot_lines
                 .extend(self.pending_head_lines.drain(above..first_block_end));
         }
@@ -2809,8 +2918,18 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// item's first key/scalar lands on `bp` (#2811).
     fn claim_deferred_foot(&mut self, bp: usize) {
         if !self.deferred_foot_lines.is_empty() {
+            if core::mem::take(&mut self.deferred_foot_from_first_marker) {
+                self.first_marker_foot_bp = Some(bp);
+            }
             let deferred = &mut self.deferred_foot_lines;
+            let added = deferred.len();
             self.comments.entry(bp).or_default().foot.append(deferred);
+            if bp == FIRST_DOCUMENT_BP
+                && self.first_doc_is_scalar_root
+                && self.documents_started == 1
+            {
+                self.first_doc_content_foot_len += added;
+            }
         }
     }
 
@@ -2923,6 +3042,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// `  x`, #8783).
     fn attach_document_root_node(&mut self, column: usize) {
         if self.type_stack.len() <= 1 {
+            if self.documents_started == 1 && !self.opens_flow_collection(self.pos, false) {
+                self.first_doc_is_scalar_root = true;
+            }
             self.document_root_node_taken = true;
             self.attach_head_foot_at(self.bp_pos, column);
         } else if self.current_type == Some(NodeType::SequenceItem) {
@@ -3263,6 +3385,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// the start of the *next* line, where the lookahead leaves the cursor, read a quoted or flow key
     /// there as the value (`a:` / `"b": 1` was `{"a": "b"}`).
     fn write_null_value_at(&mut self, at: usize) {
+        if self.first_marker_foot_value_bp == Some(self.bp_pos) {
+            self.first_marker_foot_value_bp = None;
+        }
         self.set_ib_at(at);
         self.write_bp_open_at(at);
         self.write_bp_close();
@@ -5017,6 +5142,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // rather than `document_start_bp_pos`, which the overwrite below
         // is about to repoint at the new document.
         if let Some(old_root) = old_root_bp {
+            self.deferred_foot_from_first_marker = false;
             if !self.deferred_foot_lines.is_empty() {
                 let deferred = &mut self.deferred_foot_lines;
                 self.comments
@@ -6772,6 +6898,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         self.write_bp_open();
         // Standalone comments attach to a mapping entry's *key* (#798).
         self.attach_head_foot_to_key(indent);
+        let key_bp = self.last_open_bp_pos;
 
         // Check for a property on the key (`- &a k: v` / `- !!str k: v`) -
         // record it pointing to this key.
@@ -6803,6 +6930,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
         // Close key node
         self.write_bp_close();
+        if self.first_marker_foot_bp == Some(key_bp) {
+            self.first_marker_foot_value_bp = Some(self.bp_pos);
+        }
 
         // Skip optional whitespace between key and colon, as the block mapping's site does: a
         // quoted or alias key ends at its closing quote or name, so `- "k" : 1` and `- *a : 1`
@@ -7048,6 +7178,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         self.write_bp_open();
         // Standalone comments attach to a mapping entry's *key* (#798).
         self.attach_head_foot_to_key(indent);
+        let key_bp = self.last_open_bp_pos;
 
         // Check for a property on the key - record it pointing to this key BP
         self.record_key_properties()?;
@@ -7091,6 +7222,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
         // Close key node
         self.write_bp_close();
+        if self.first_marker_foot_bp == Some(key_bp) {
+            self.first_marker_foot_value_bp = Some(self.bp_pos);
+        }
 
         // Skip optional whitespace between key and colon (e.g., 'key' : value)
         self.skip_inline_whitespace();
@@ -8100,6 +8234,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         }
 
         // Skip `:`
+        if self.first_marker_foot_bp.is_some()
+            && self.first_marker_foot_bp == self.last_head_foot_bp
+        {
+            self.first_marker_foot_value_bp = Some(self.bp_pos);
+        }
         let colon = self.pos;
         self.advance();
 
@@ -8145,6 +8284,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             // or the key is paired with whatever the next sibling is (`? a` / `:` / `? b` / `: 1`
             // was `{a: b}`) or has no value at all and the entry is dropped (`? a` / `:` was `{}`).
             if self.following_value_is_null_unless_sequence_at(indent) {
+                if self.first_marker_foot_value_bp == Some(self.bp_pos) {
+                    self.first_marker_foot_value_bp = None;
+                }
                 self.set_ib();
                 self.mark_empty_node(colon + 1);
                 self.write_bp_open();
@@ -11676,6 +11818,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 listed
             },
             first_doc_head_glue: self.first_doc_head_glue,
+            first_doc_foot_glue: self.first_doc_foot_glue,
         })
     }
 
@@ -11741,6 +11884,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 }
                 if self.in_document {
                     let old_root = self.document_start_bp_pos;
+                    self.deferred_foot_from_first_marker = false;
                     if !self.deferred_foot_lines.is_empty() {
                         let deferred = &mut self.deferred_foot_lines;
                         self.comments
