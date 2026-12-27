@@ -85412,7 +85412,9 @@ fn owned_identity_member_cursor<V: DocumentValue>(
     if id.meta & META_POS == 0 {
         return None;
     }
-    let obj = parent.as_object()?;
+    let OwnedValue::Object(obj) = parent else {
+        return None;
+    };
     let key_buf: Cow<'_, str> = match comp {
         OwnedValue::String(k) => Cow::Borrowed(k.as_str()),
         OwnedValue::Int(i) => Cow::Owned(i.to_string()),
