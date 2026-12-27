@@ -713,6 +713,7 @@ pub(super) fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
             }
         }
         if need_comments
+            || writes_tag(expr)
             || (!cursor.index().is_json_sourced() && tail_encodes_yaml(expr))
             || (cursor.index().has_aliases() && expr_has_descent(expr))
         {

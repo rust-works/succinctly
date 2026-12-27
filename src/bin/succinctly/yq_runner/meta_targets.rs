@@ -2291,11 +2291,23 @@ pub(super) fn stage_needs_cursor_metadata(stage: &Expr) -> bool {
 pub(super) fn split_staged_metadata_write(expr: &Expr) -> Option<(Expr, Expr)> {
     let mut stages = Vec::new();
     flatten_plain_pipe(expr, &mut stages);
-    let at = stages
-        .iter()
-        .enumerate()
-        .skip(1)
-        .find_map(|(i, s)| stage_needs_cursor_metadata(s).then_some(i))?;
+    let at = stages.iter().enumerate().skip(1).find_map(|(i, s)| {
+        if stage_needs_cursor_metadata(s) {
+            return Some(i);
+        }
+        let Expr::Builtin(Builtin::Select(cond)) = strip_parens(s) else {
+            return None;
+        };
+        let earlier = &stages[..i];
+        let needs = !matches!(strip_parens(cond), Expr::Identity)
+            && !stages[i..]
+                .iter()
+                .any(|stage| tail_reads_stream_context(stage))
+            && earlier.iter().any(|e| count_meta_assigns(e) > 0)
+            && (earlier.iter().copied().any(writes_tag)
+                || jq::walk::uses_cursor_metadata_builtins(cond));
+        needs.then_some(i)
+    })?;
     Some((pipe_of(&stages[..at]), pipe_of(&stages[at..])))
 }
 

@@ -31,6 +31,10 @@ const KEPT_WRITES: &[(&str, &str)] = &[
     (r#".m | .p line_comment = (.q[0] = 9 | "c")"#, r#"{"p":1,"q":[9]}"#),
     (r#".s[5] line_comment = (.s[0] = 9 | "c") | .s[0]"#, "9"),
     (".n line_comment = (.s[0] = 9) | .s", "[9,6]"),
+    (r#"select(.n line_comment = (.s[0] = 9 | "c")) | .s"#, "[9,6]"),
+    (r#"(.n line_comment = (.s[0] = 9 | "c")) as $x | .s"#, "[9,6]"),
+    (r#".n foot_comment = (.n = {"a": 1} | "c") | .n"#, r#"{"a":1}"#),
+    (r#".m head_comment = (.m = 9 | "c") | .m"#, "9"),
 ];
 
 #[rustfmt::skip]
@@ -49,17 +53,6 @@ const KEPT_WRITES_YAML: &[(&str, &str)] = &[
 const DROPPED_AS_IN_YQ: &[(&str, &str)] = &[
     (r#".n tag |= (.s[0] = 9 | "!!str")"#, r#"{"n":"5","s":[4,6],"m":{"p":1,"q":[2]}}"#),
     (r#".n line_comment = (.new = 9 | "c")"#, r#"{"n":5,"s":[4,6],"m":{"p":1,"q":[2]}}"#),
-];
-
-/// Left as they were, though yq keeps each write: a metadata write that is part of a stage
-/// (`select`, a binding's source), and a comment slot above or below the node that the write
-/// changes. yq keeps each of these writes.
-#[rustfmt::skip]
-const STILL_DROPPED: &[(&str, &str)] = &[
-    (r#"select(.n line_comment = (.s[0] = 9 | "c")) | .s"#, "[4,6]"),
-    (r#"(.n line_comment = (.s[0] = 9 | "c")) as $x | .s"#, "[4,6]"),
-    (r#".n foot_comment = (.n = {"a": 1} | "c") | .n"#, "5"),
-    (r#".m head_comment = (.m = 9 | "c") | .m.p"#, "1"),
 ];
 
 /// An anchor written on an alias is left as it was: the lifted write is declined.
@@ -84,6 +77,5 @@ fn metadata_right_side_keeps_its_writes() -> Result<()> {
 
 #[test]
 fn metadata_right_side_writes_that_stay_dropped() -> Result<()> {
-    check(&["-o=json", "-I=0"], DROPPED_AS_IN_YQ)?;
-    check(&["-o=json", "-I=0"], STILL_DROPPED)
+    check(&["-o=json", "-I=0"], DROPPED_AS_IN_YQ)
 }
