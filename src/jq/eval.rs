@@ -73161,11 +73161,9 @@ fn yq_prepare_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             Err(EvalEscape::Error(_)) if optional => return Err(QueryResult::None),
             Err(escape) => return Err(escape.into()),
         };
-        if seq.paths.is_empty()
-            && !seq.changed
-            && yq_write_has_no_targets(path_expr, &pristine, plain_assign)
-        {
-            return Err(QueryResult::Owned(pristine));
+        let check_doc = if plain_assign { &seq.doc } else { &pristine };
+        if seq.paths.is_empty() && yq_write_has_no_targets(path_expr, check_doc, plain_assign) {
+            return Err(QueryResult::Owned(seq.doc));
         }
         let rhs_reads_doc = !matches!(
             super::eval_generic::strip_parens(value_expr),
@@ -73248,7 +73246,7 @@ fn yq_prepare_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         }
     };
     let keep_original = yq_detach_safe(path_expr);
-    match yq_assign_targets_from::<S>(
+    let targets = match yq_assign_targets_from::<S>(
         pristine,
         paths,
         alt_vivify_paths,
@@ -73257,10 +73255,19 @@ fn yq_prepare_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         scalar_slice_noop,
         keep_original,
     ) {
-        Ok(targets) => Ok(Some(targets)),
-        Err(EvalEscape::Error(_)) if optional => Err(QueryResult::None),
-        Err(other) => Err(other.into()),
+        Ok(targets) => targets,
+        Err(EvalEscape::Error(_)) if optional => return Err(QueryResult::None),
+        Err(other) => return Err(other.into()),
+    };
+    if targets.paths.is_empty()
+        && targets.pre_vivify.as_ref().is_some_and(|pre| {
+            let check_doc = if plain_assign { &targets.doc } else { pre };
+            yq_write_has_no_targets(path_expr, check_doc, plain_assign)
+        })
+    {
+        return Err(QueryResult::Owned(targets.doc));
     }
+    Ok(Some(targets))
 }
 
 /// Apply Pass 1 or Pass 2 auto-creation (`path |= .`) to `doc` in left-to-right key order,
@@ -85833,8 +85840,9 @@ pub(crate) struct Frame {
     /// it. In yq, `X as $y` binds a copy, so `Expr::TrackedVar` never certifies as a live document
     /// path when resolving a write target.
     yq_write_target: YqWriteTarget,
-    /// Collector for yq `//` left-side paths that auto-create while resolving a write target
-    /// (#8935, #8953). `None` outside yq writes or when the target has no `//`.
+    /// Collector for yq `//` left-side paths (#8935, #8953) and variable-rooted write-target
+    /// prefixes (#2643) that auto-create while resolving a write target. `None` outside yq writes
+    /// or when the target has neither `//` nor a variable.
     yq_alt_vivify: Option<Rc<core::cell::RefCell<YqAltVivify>>>,
     /// Whether the resolver is currently walking the left operand of a yq `//` write target
     /// (#8935, #8953).
@@ -91869,6 +91877,9 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
         )
         && is_yq_tracked_var_headed_write(expr)
     {
+        if let (Some(vivify), Some(at)) = (&frame.yq_alt_vivify, &frame.at) {
+            vivify.borrow_mut().push(at);
+        }
         let mode = yq_headed_tracked_var_mode(expr, frame.yq_write_target);
         return emit_yq_var_noop_values(expr, value, mode, sink);
     }
@@ -93086,6 +93097,9 @@ fn resolve_node_eager<'a, S: EvalSemantics>(
         // can't silently diverge.
         Expr::TrackedVar(marker) => {
             if trackable && S::TAG == EvalTag::Yq && frame.yq_write_target.is_write() {
+                if let (Some(vivify), Some(at)) = (&frame.yq_alt_vivify, &frame.at) {
+                    vivify.borrow_mut().push(at);
+                }
                 let mode = if frame.yq_write_target == YqWriteTarget::PlainAssign
                     && matches!(marker.yq_bind_slot, Some(YqBindSlot::PlainAssignInner))
                 {
@@ -120085,15 +120099,13 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
     // `PathBranch::yq_var_noop` values carrying the evaluated result(s) for `//` and updates.
     if S::TAG == EvalTag::Yq
         && frame.yq_write_target.is_write()
-        && branch.trackable
+        && !branch.yq_var_noop.is_noop()
         && stage_index < flat.len()
+        && (branch.trackable || flat[..stage_index].iter().all(is_yq_var_write_subexpr))
     {
-        if let Some(flow) = try_resolve_yq_var_write_stages(
-            &flat[stage_index..],
-            &branch.value,
-            frame.yq_write_target,
-            sink,
-        ) {
+        if let Some(flow) =
+            try_resolve_yq_var_write_stages(&flat[stage_index..], &branch, frame, sink)
+        {
             return flow;
         }
     }
@@ -120662,6 +120674,16 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
                 .clone()
                 .map_or(BranchRegister::None, BranchRegister::Unmoved)
         };
+        if S::TAG == EvalTag::Yq
+            && frame.yq_in_alt_left
+            && branch_trackable
+            && !trackable
+            && !step_yq_var_noop.is_noop()
+        {
+            if let (Some(vivify), Some(at)) = (&frame.yq_alt_vivify, &stage_frame.at) {
+                vivify.borrow_mut().push(at);
+            }
+        }
         let placed = PathBranch {
             register,
             path,
@@ -123437,12 +123459,13 @@ fn yq_has_computed_update_target(path_expr: &Expr) -> bool {
 
 /// Whether every subexpression in `expr` is admitted for a yq variable-rooted write target
 /// (#2643): yq-grammar navigation, constructors, literals, operators, `as`, `select`, and `#6821`
-/// drain prefixes, excluding `parent`/`parent(n)` (which can climb back to the live document) and
-/// jq-only constructs (`def`, `last`, `reduce`, `foreach`, `try`, `getpath`, `to_entries`, `map`).
-fn is_yq_var_write_subexpr(expr: &Expr) -> bool {
+/// drain prefixes, excluding `parent`/`parent(n)` unless `allow_parent` is set (for variable-free
+/// prefixes ahead of `$v`) and jq-only constructs (`def`, `last`, `reduce`, `foreach`, `try`,
+/// `getpath`, `to_entries`, `map`).
+fn is_yq_var_write_subexpr_with(expr: &Expr, allow_parent: bool) -> bool {
     !search_subexpr(expr, &mut |node| {
         if let Some(prefix) = is_yq_var_stage_once_prefix(node) {
-            return if is_yq_var_write_subexpr(prefix) {
+            return if is_yq_var_write_prefix(prefix) {
                 Visit::Skip
             } else {
                 Visit::Found
@@ -123452,7 +123475,7 @@ fn is_yq_var_write_subexpr(expr: &Expr) -> bool {
             let mut i = 0;
             while i < stages.len() {
                 if let Some(branch) = match_yq_var_stage_once_branch(&stages[i..]) {
-                    if !is_yq_var_write_subexpr(branch.prefix)
+                    if !is_yq_var_write_prefix(branch.prefix)
                         || !is_yq_var_write_subexpr(branch.then_branch)
                         || !is_yq_var_write_subexpr(branch.else_branch)
                     {
@@ -123461,7 +123484,7 @@ fn is_yq_var_write_subexpr(expr: &Expr) -> bool {
                     i += 2;
                     continue;
                 }
-                if !is_yq_var_write_subexpr(&stages[i]) {
+                if !is_yq_var_write_subexpr_with(&stages[i], allow_parent) {
                     return Visit::Found;
                 }
                 i += 1;
@@ -123504,9 +123527,25 @@ fn is_yq_var_write_subexpr(expr: &Expr) -> bool {
                 | Builtin::Key
                 | Builtin::Select(_),
             ) => Visit::Descend,
+            Expr::Builtin(Builtin::Parent | Builtin::ParentN(_)) if allow_parent => Visit::Descend,
             _ => Visit::Found,
         }
     })
+}
+
+fn is_yq_var_write_subexpr(expr: &Expr) -> bool {
+    is_yq_var_write_subexpr_with(expr, false)
+}
+
+/// Whether `prefix` (ahead of a `$v`-headed stage in a `#6821`/`#8933` synthetic drain) is
+/// admitted for yq variable-write prefix draining (#2643): permits live-document `parent` /
+/// `parent(n)` climbs only when `prefix` contains no variable reference (so `$v | parent` still
+/// refuses loudly per `#8951`).
+fn is_yq_var_write_prefix(prefix: &Expr) -> bool {
+    is_yq_var_write_subexpr(prefix)
+        || (!any_subexpr(prefix, &mut |e| {
+            matches!(e, Expr::Var(_) | Expr::TrackedVar(_))
+        }) && is_yq_var_write_subexpr_with(prefix, true))
 }
 
 /// Whether `expr` is headed by a substituted [`Expr::TrackedVar`] and every subexpression stays
@@ -124168,6 +124207,13 @@ fn resolve_yq_parent_write_sink<'a, S: EvalSemantics>(
         // navigation observe the exact vivified ancestor shape yq built.
         if hops > 0 {
             yq_vivify_parent_tail::<S>(&mut target_val, &steps[target_steps.len()..])?;
+            if frame.yq_in_alt_left {
+                if let Some(vivify) = &frame.yq_alt_vivify {
+                    vivify
+                        .borrow_mut()
+                        .push(&PathPrefix::from_components(steps.clone()));
+                }
+            }
         }
         Ok(sink(PathBranch::absolute(
             PathPrefix::from_components(target_steps),
@@ -124346,18 +124392,105 @@ fn emit_yq_var_noop_values<'a>(
     ResolveFlow::Exhausted
 }
 
+/// Absolute document path of `branch` relative to `frame` for yq write-prefix vivification (#2643).
+fn yq_branch_abs_path(branch: &PathBranch<'_>, frame: &Frame) -> Option<Rc<PathPrefix>> {
+    if branch.absolute_path {
+        Some(Rc::clone(&branch.path))
+    } else {
+        frame.extend(&branch.path).at
+    }
+}
+
+/// Drain `prefix` (the input of a `#6821` or `#8933` synthetic variable-stage drain) over
+/// `branch`, recording every navigated document path in `frame.yq_alt_vivify` when vivification
+/// is active (#2643).
+#[cold]
+#[inline(never)]
+fn yq_vivify_var_write_prefix(
+    prefix: &Expr,
+    branch: &PathBranch<'_>,
+    frame: &Frame,
+) -> Result<Vec<OwnedValue>, EvalEscape> {
+    if let Some(vivify) = &frame.yq_alt_vivify {
+        fn unwrap_drains(expr: &Expr) -> Cow<'_, Expr> {
+            if let Some(inner) = is_yq_var_stage_once_prefix(expr) {
+                return Cow::Owned(unwrap_drains(inner).into_owned());
+            }
+            if !any_subexpr(expr, &mut |e| is_yq_var_stage_once_prefix(e).is_some()) {
+                return Cow::Borrowed(expr);
+            }
+            Cow::Owned(map_subexprs(expr, &mut |e| unwrap_drains(e).into_owned()))
+        }
+        let prefix = unwrap_drains(prefix);
+        let abs_path = yq_branch_abs_path(branch, frame);
+        let mut prefix_frame = frame.clone();
+        prefix_frame.at.clone_from(&abs_path);
+        prefix_frame.yq_in_alt_left = true;
+        let before_entries = vivify.borrow().entries.len();
+        let mut vals = Vec::new();
+        let flow = resolve_node_sink::<YqSemantics>(
+            &prefix,
+            branch.value.as_ref(),
+            true,
+            &Snapshot::No,
+            &prefix_frame,
+            Keep::First,
+            &mut |pb| {
+                if !pb.yq_var_noop.is_noop() {
+                    if let Some(path) = yq_branch_abs_path(&pb, &prefix_frame) {
+                        vivify.borrow_mut().push(&path);
+                    }
+                }
+                vals.push(pb.value.into_owned());
+                Demand::Continue
+            },
+        );
+        let push_abs_if_none = || {
+            if let Some(path) = abs_path
+                .as_deref()
+                .filter(|_| vivify.borrow().entries.len() == before_entries)
+            {
+                vivify.borrow_mut().push(path);
+            }
+        };
+        match flow {
+            ResolveFlow::Exhausted | ResolveFlow::Stopped => {
+                push_abs_if_none();
+                return Ok(vals);
+            }
+            ResolveFlow::Escaped(EvalEscape::Error(e)) if e.is_untracked_navigation_error() => {
+                push_abs_if_none();
+            }
+            ResolveFlow::Escaped(esc) => return Err(esc),
+        }
+    }
+    let (vals, esc) = eval_owned_multi_keep_partial::<YqSemantics>(prefix, branch.value.as_ref());
+    if let Some(esc) = esc {
+        return Err(esc);
+    }
+    Ok(vals)
+}
+
 /// If `tail` (the remaining pipe stages in [`resolve_seq_stage`]) is a yq variable-rooted write
 /// target (either directly `$v...` or preceded by `#6821`'s synthetic drain prefix), validate it
-/// for errors and emit [`PathBranch::yq_var_noop`] branches for its evaluated values (#2643).
+/// for errors, record any navigated prefix path for vivification, and emit
+/// [`PathBranch::yq_var_noop`] branches for its evaluated values (#2643).
 #[cold]
 #[inline(never)]
 fn try_resolve_yq_var_write_stages<'a>(
     tail: &[Expr],
-    value: &OwnedValue,
-    write_target: YqWriteTarget,
+    in_branch: &PathBranch<'a>,
+    frame: &Frame,
     sink: &mut dyn FnMut(PathBranch<'a>) -> Demand,
 ) -> Option<ResolveFlow> {
+    let value = in_branch.value.as_ref();
+    let write_target = frame.yq_write_target;
     if is_yq_tracked_var_headed_write_stages(tail) {
+        if let Some(vivify) = &frame.yq_alt_vivify {
+            if let Some(path) = yq_branch_abs_path(in_branch, frame) {
+                vivify.borrow_mut().push(&path);
+            }
+        }
         let tail_expr: Cow<'_, Expr> = if tail.len() == 1 {
             Cow::Borrowed(&tail[0])
         } else {
@@ -124371,12 +124504,11 @@ fn try_resolve_yq_var_write_stages<'a>(
         .flatten()
     {
         let after = &tail[1..];
-        if is_yq_var_write_subexpr(prefix) && is_yq_tracked_var_headed_write_stages(after) {
-            // #6821: yq's `GET_VARIABLE` emits `$v` once after the preceding stage regardless of
-            // whether `prefix` produced 0 or N outputs; drain `prefix` for errors and then
-            // evaluate the variable-headed tail once.
-            let (_, esc) = eval_owned_multi_keep_partial::<YqSemantics>(prefix, value);
-            if let Some(esc) = esc {
+        if is_yq_var_write_prefix(prefix) && is_yq_tracked_var_headed_write_stages(after) {
+            // #6821, #2643: yq's `GET_VARIABLE` emits `$v` once after the preceding stage
+            // regardless of whether `prefix` produced 0 or N outputs; drain `prefix` for errors
+            // and vivify any navigated document paths before evaluating the variable-headed tail.
+            if let Err(esc) = yq_vivify_var_write_prefix(prefix, in_branch, frame) {
                 return Some(ResolveFlow::Escaped(esc));
             }
             let after_expr: Cow<'_, Expr> = if after.len() == 1 {
@@ -124395,18 +124527,18 @@ fn try_resolve_yq_var_write_stages<'a>(
     }
     if let Some(branch) = match_yq_var_stage_once_branch(tail) {
         let rest = &tail[2..];
-        if is_yq_var_write_subexpr(branch.prefix)
+        if is_yq_var_write_prefix(branch.prefix)
             && is_yq_tracked_var_headed_write(branch.else_branch)
             && is_yq_var_write_subexpr(branch.then_branch)
             && rest.iter().all(is_yq_var_write_subexpr)
         {
-            // #8933: drain `prefix` on `value` for errors and branch on whether it produced any
-            // output: empty context takes the splatted `else_branch`; non-empty takes `then_branch`.
-            let (prefix_vals, esc) =
-                eval_owned_multi_keep_partial::<YqSemantics>(branch.prefix, value);
-            if let Some(esc) = esc {
-                return Some(ResolveFlow::Escaped(esc));
-            }
+            // #8933, #2643: drain `prefix` on `value` for errors and vivification, then branch on
+            // whether it produced any output: empty takes the splatted `else_branch`; non-empty
+            // takes `then_branch`.
+            let prefix_vals = match yq_vivify_var_write_prefix(branch.prefix, in_branch, frame) {
+                Ok(vals) => vals,
+                Err(esc) => return Some(ResolveFlow::Escaped(esc)),
+            };
             let (chosen, branch_input) = if prefix_vals.is_empty() {
                 (branch.else_branch, OwnedValue::Null)
             } else if branch.needs_first_node {
@@ -124539,10 +124671,15 @@ fn yq_path_only_tracked_targets(expr: &Expr) -> bool {
     }
 }
 
-/// Fast syntactic precheck for whether `expr` may contain a yq `//` write target whose left
-/// operand auto-creates missing paths (#8935, #8953).
+/// Fast syntactic precheck for whether `expr` may contain a yq `//` write target (#8935, #8953)
+/// or a variable-rooted write target whose navigated prefix auto-creates missing paths (#2643).
 fn yq_may_have_alt_vivify(expr: &Expr) -> bool {
-    any_subexpr(expr, &mut |e| matches!(e, Expr::Alternative(..)))
+    any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            Expr::Alternative(..) | Expr::TrackedVar(_) | Expr::As { .. } | Expr::YqAsWithOuter(_)
+        )
+    })
 }
 
 /// Whether `path_expr` may produce built-collection-headed (#8454), computed (#9298),
@@ -148595,7 +148732,7 @@ fn yq_del_arg_is_pure_owned(arg: &Expr, bound_vars: &[&str]) -> bool {
 /// `CreateReplacement` (`OwnedIdentityRule::Keeps`) and is evaluated in `yq_del_walk_expr`
 /// (#4476). When `check_args` is `Some(bound_vars)`, also validates that every argument is safe
 /// to evaluate directly on `OwnedValue`.
-fn yq_del_keeps_builtin(builtin: &Builtin, check_args: Option<&[&str]>) -> bool {
+pub(super) fn yq_del_keeps_builtin(builtin: &Builtin, check_args: Option<&[&str]>) -> bool {
     let pure = |arg: &Expr| check_args.is_none_or(|bv| yq_del_arg_is_pure_owned(arg, bv));
     match builtin {
         Builtin::ToString

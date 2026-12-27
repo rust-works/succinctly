@@ -65985,22 +65985,17 @@ fn yq_flatten_bind_stages<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
 /// Whether `stage` preserves its input node's yq parent/key slot (matches yq's `CreateReplacement`
 /// / `select` behavior as modeled in `yq_del_walk_expr_inner`, #8454).
 fn yq_bind_stage_preserves_slot(stage: &Expr) -> bool {
-    matches!(
-        strip_parens(stage),
+    match strip_parens(stage) {
         Expr::Identity
-            | Expr::Slice { .. }
-            | Expr::SliceExpr { .. }
-            | Expr::Not
-            | Expr::Format(FormatType::Json | FormatType::YqJson(_) | FormatType::YqYaml(_))
-            | Expr::Array(_)
-            | Expr::Builtin(
-                Builtin::ToString
-                    | Builtin::Length
-                    | Builtin::ToJson
-                    | Builtin::Type
-                    | Builtin::Select(_)
-            )
-    )
+        | Expr::Slice { .. }
+        | Expr::SliceExpr { .. }
+        | Expr::Not
+        | Expr::Format(FormatType::Json | FormatType::YqJson(_) | FormatType::YqYaml(_))
+        | Expr::Array(_)
+        | Expr::Builtin(Builtin::Select(_)) => true,
+        Expr::Builtin(b) => super::eval::yq_del_keeps_builtin(b, None),
+        _ => false,
+    }
 }
 
 /// Whether `stage` steps into a child of its input node (so stepping into a copied variable or a
