@@ -97,28 +97,42 @@ impl Place {
 
     /// Whether a write here changes a node of `doc`, or pads a list, and creates no key.
     pub(super) fn lands(&self, doc: &OwnedValue) -> bool {
-        fn lands(node: &OwnedValue, steps: &[Step]) -> bool {
+        self.lands_inner(doc, true)
+    }
+
+    /// Whether every branch of `self` hits an existing node of `doc` without creating keys or
+    /// padding a list.
+    pub(super) fn exists(&self, doc: &OwnedValue) -> bool {
+        self.lands_inner(doc, false)
+    }
+
+    fn lands_inner(&self, doc: &OwnedValue, allow_pad: bool) -> bool {
+        fn walk(node: &OwnedValue, steps: &[Step], allow_pad: bool) -> bool {
             let Some((step, rest)) = steps.split_first() else {
                 return true;
             };
             match (step, node) {
-                (Step::Key(name), OwnedValue::Object(map)) => {
-                    map.get(name.as_str()).is_some_and(|node| lands(node, rest))
-                }
+                (Step::Key(name), OwnedValue::Object(map)) => map
+                    .get(name.as_str())
+                    .is_some_and(|node| walk(node, rest, allow_pad)),
                 (Step::At(at), OwnedValue::Array(items)) => match items.get(*at) {
-                    Some(node) => lands(node, rest),
-                    None => rest.is_empty(),
+                    Some(node) => walk(node, rest, allow_pad),
+                    None => allow_pad && rest.is_empty(),
                 },
-                (Step::Each, OwnedValue::Array(items)) => items.iter().all(|n| lands(n, rest)),
-                (Step::Each, OwnedValue::Object(map)) => map.values().all(|n| lands(n, rest)),
+                (Step::Each, OwnedValue::Array(items)) => {
+                    items.iter().all(|n| walk(n, rest, allow_pad))
+                }
+                (Step::Each, OwnedValue::Object(map)) => {
+                    map.values().all(|n| walk(n, rest, allow_pad))
+                }
                 _ => false,
             }
         }
-        lands(doc, &self.steps)
+        walk(doc, &self.steps, allow_pad)
     }
 
     /// Whether a write here pads a list first.
-    pub(super) fn pads(&self, doc: &OwnedValue) -> bool {
+    fn pads(&self, doc: &OwnedValue) -> bool {
         let mut node = Some(doc);
         for step in &self.steps {
             node = match (step, node) {
@@ -132,6 +146,12 @@ impl Place {
             };
         }
         false
+    }
+
+    /// Whether `stage` removes an item from a sequence rather than a mapping key.
+    pub(super) fn removes_list_item(&self, stage: &Expr) -> bool {
+        matches!(stage, Expr::Builtin(Builtin::Del(_)))
+            && !matches!(self.steps.last(), Some(Step::Key(_)))
     }
 
     /// Whether a write here changes the node at `other` itself, or one that holds it.
@@ -178,9 +198,7 @@ pub(super) fn keeps(stage: &Expr, at: &Place, other: &Place, doc: &OwnedValue) -
 
 /// Whether the write `stage` takes an item out of a list that has a shared node in it.
 pub(super) fn shifts_a_shared_node(stage: &Expr, at: &Place, doc: &OwnedValue) -> bool {
-    if !matches!(stage, Expr::Builtin(Builtin::Del(_)))
-        || matches!(at.steps.last(), Some(Step::Key(_)))
-    {
+    if !at.removes_list_item(stage) {
         return false;
     }
     let mut list = Vec::new();
