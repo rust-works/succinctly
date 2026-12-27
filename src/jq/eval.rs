@@ -41820,6 +41820,46 @@ pub fn yq_sort_permutation(items: &[OwnedValue], key_expr: Option<&Expr>) -> Opt
     Some(keyed.into_iter().map(|(_, i)| i).collect())
 }
 
+/// Indices of `items` kept by yq's `unique`/`unique_by` in first-occurrence order (#9215).
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn yq_unique_indices(items: &[OwnedValue], key_expr: Option<&Expr>) -> Option<Vec<usize>> {
+    let dk = |vl| yq_dedup_key::<YqSemantics>(vl, false);
+    let mut cur = key_expr;
+    while let Some(Expr::Paren(inner)) = cur {
+        cur = Some(inner);
+    }
+    let Some(key_fn) = cur.filter(|ex| !matches!(ex, Expr::Identity)) else {
+        return Some(yq_first_of_each_key(
+            items.iter().enumerate().map(|(ix, vl)| (dk(Some(vl)), ix)),
+        ));
+    };
+    let _scope = by_key_scope::<YqSemantics>();
+    let mut keyed = vec_with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let doc = Rc::new(item.reindexed_without_provenance::<JqSemantics>().ok()?);
+        let key = super::eval_generic::with_reindexed_document(&doc, || {
+            collect_array_items::<Vec<u64>, YqSemantics>(key_fn, doc.root().value(), false).ok()
+        })?;
+        keyed.push((dk(key.first()), idx));
+    }
+    Some(yq_first_of_each_key(keyed.into_iter()))
+}
+
+/// Indices of `items` kept by yq's array subtraction `items - rhs` (#9215).
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn yq_array_sub_indices(items: &[OwnedValue], rhs: &[OwnedValue]) -> Vec<usize> {
+    let eq = array_subtract_elements_equal::<YqSemantics>;
+    items
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, vl)| rhs.iter().all(|sb| !eq(vl, sb)).then_some(ix))
+        .collect()
+}
+
 /// Resolve a yq computed slice `.[start:end]` over an `OwnedValue::Array` to its element
 /// `Range<usize>` (#8485).
 ///

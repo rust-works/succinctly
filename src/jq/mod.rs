@@ -231,7 +231,9 @@ pub use eval::{
     with_stderr_muted,
 };
 #[doc(hidden)]
-pub use eval::{yq_resolve_slice_expr_range, yq_sort_permutation};
+pub use eval::{
+    yq_array_sub_indices, yq_resolve_slice_expr_range, yq_sort_permutation, yq_unique_indices,
+};
 #[doc(hidden)]
 pub use eval::{yq_self_delete_log, RemovalOp};
 // #8315: the call machine is on by default in the library too; this is its opt-out.

@@ -190,15 +190,14 @@ fn non_exact_reorders_and_pipes_never_misattribute_mistagged_text() {
         "{\"d\":[false,false]}\n",
     );
 
-    // Repro 2: non-bare piped reverse is conservatively dropped rather than relying on
-    // value-based alignment that would put `maybe`/`maybe2` on the wrong elements.
+    // Repro 2: piped reverse moves each element's text by exact index (#9215).
     let doc2 = "d: [!!bool maybe, !!bool maybe2, false]\n";
     let filter2 = ".d |= (. | reverse)";
-    let (out2, code2) = run_yq_stdin(filter2, doc2, &[]).unwrap();
-    assert_eq!(code2, 0);
-    assert!(
-        !out2.contains("maybe") && !out2.contains("maybe2"),
-        "{filter2} left mistagged text on non-bare reverse: {out2:?}"
+    assert_yq(
+        doc2,
+        &[],
+        filter2,
+        "d: [false, !!bool maybe2, !!bool maybe]\n",
     );
     assert_yq(
         doc2,
@@ -280,14 +279,10 @@ fn a_compound_or_with_write_keeps_the_text_it_does_not_write() {
     }
 }
 
-/// Where a later stage may have moved the elements, the text is given up rather than misplaced,
-/// where yq keeps it.
+/// Array subtraction keeps surviving elements' mis-tagged text by exact index (#9215).
 #[test]
-fn a_removing_write_still_gives_the_text_up() {
-    let (out, code) = run_yq_stdin(".d -= [1]", DOC_WRITES, &[]).unwrap();
-    assert_eq!(code, 0);
-    assert!(out.contains("c: !!bool maybe\n"), "{out:?}");
-    assert!(!out.contains("zzz") && !out.contains("yes"), "{out:?}");
+fn a_removing_write_keeps_surviving_tagged_text() {
+    assert_yq(DOC_WRITES, &[], ".d -= [1]", DOC_WRITES);
 }
 
 /// A write next to a `del` that moves elements, through an alias, or through a key that names an

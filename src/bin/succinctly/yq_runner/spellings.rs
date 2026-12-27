@@ -433,6 +433,25 @@ pub(super) fn tree_has_any_mistagged_spelling(tree: &CommentTree) -> bool {
         }
 }
 
+/// Whether any node in `tree` carries an untagged non-canonical null (`""`/`~`/`Null`/`NULL`) or
+/// an explicit `!!null` tag with a non-canonical spelling (#9215).
+pub(super) fn tree_null_spellings(tree: &CommentTree) -> (bool, bool) {
+    let meta = tree.meta();
+    let untagged = meta.tag().is_none()
+        && meta.style.is_empty()
+        && matches!(meta.spelling(), Some("" | "~" | "Null" | "NULL"));
+    let explicit = meta.tag() == Some("!!null") && meta.spelling().is_some_and(|sp| sp != "null");
+    let fold = |acc: (bool, bool), ch: &CommentTree| {
+        let (un, ex) = tree_null_spellings(ch);
+        (acc.0 || un, acc.1 || ex)
+    };
+    match tree {
+        CommentTree::Array(_, items) => items.iter().fold((untagged, explicit), fold),
+        CommentTree::Object(_, fields, _) => fields.values().fold((untagged, explicit), fold),
+        CommentTree::Leaf(_) | CommentTree::Silent(_) => (untagged, explicit),
+    }
+}
+
 /// Whether `expr` is a bare single-stage exact-index sequence reshape (`|= reverse`, `|= .[S:E]`,
 /// `= (.d | reverse)`, `= (.d | .[S:E])`), where [`array_sources`] aligns every element by exact
 /// index without value matching (#8770, #9215).

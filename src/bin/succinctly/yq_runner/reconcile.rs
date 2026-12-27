@@ -2115,12 +2115,22 @@ pub(super) fn array_rewrite_pipe<'e>(
         |path: &[PathStep]| matches!(read_owned_at(pristine, path), Some(OwnedValue::Array(_)));
     let is_map_drop =
         |stage: &Expr| map_stage_drop_meta(stage).is_some_and(|(path, _)| holds_array(&path));
+    let mistagged_rebuild = |stages: &[&Expr]| {
+        tree_has_any_mistagged_spelling(pristine_tree)
+            && !tree_has_anchor_or_alias(pristine_tree)
+            && !has_unfollowed_write(expr)
+            && stages.iter().any(|st| is_seq_rebuild_trigger(st))
+    };
     if !matches!(strip_parens(expr), Expr::Pipe(_)) {
-        return (!matches!(pristine_tree, CommentTree::Silent(_)) && is_map_drop(expr))
-            .then(|| vec![expr]);
+        return (!matches!(pristine_tree, CommentTree::Silent(_))
+            && (is_map_drop(expr) || mistagged_rebuild(&[expr])))
+        .then(|| vec![expr]);
     }
     let mut stages = Vec::new();
     flat(expr, &mut stages);
+    if mistagged_rebuild(&stages) {
+        return Some(stages);
+    }
     let mut rewrites = Vec::new();
     for (i, stage) in stages.iter().enumerate().skip(1) {
         if let Some(path) = array_rewrite_target(stage) {
@@ -2192,7 +2202,7 @@ fn prepend_prefix_trees(
     left: &Expr,
     is_update: bool,
     steps: &[TreeStep<'_>],
-    offset: usize,
+    prefix_vals: &[OwnedValue],
     cur_val: &OwnedValue,
     cur_tree: &CommentTree,
 ) -> (Vec<CommentTree>, bool, Option<String>) {
@@ -2203,20 +2213,31 @@ fn prepend_prefix_trees(
         cur_val: &OwnedValue,
         buf: &'a mut Vec<PathStep>,
     ) -> Option<Vec<TreeStep<'a>>> {
-        if is_update && matches!(expr, Expr::Identity) {
-            Some(steps.to_vec())
-        } else if static_path_steps(expr, buf) {
-            resolved_tree_steps(cur_val, buf)
+        static_path_steps(expr, buf).then_some(())?;
+        let base = if is_update {
+            owned_value_at(cur_val, &meta_path_of(steps))?
         } else {
-            None
-        }
+            cur_val
+        };
+        let tail = resolved_tree_steps(base, buf)?;
+        Some(if is_update {
+            [steps, &tail].concat()
+        } else {
+            tail
+        })
     }
+    let offset = prefix_vals.len();
     let left = strip_parens(left);
     let mut src_steps = Vec::new();
     if let Some(src_steps) = resolve(left, is_update, steps, cur_val, &mut src_steps) {
         let meta_path = meta_path_of(&src_steps);
         if let Some(OwnedValue::Array(src_items)) = owned_value_at(cur_val, &meta_path) {
-            if src_items.len() == offset {
+            if src_items.len() == offset
+                && src_items
+                    .iter()
+                    .zip(prefix_vals)
+                    .all(|(s, r)| values_align_eq(s, r))
+            {
                 let src_node = comment_tree_at_path(cur_tree, &src_steps);
                 let left_is_flow = src_node.is_some_and(|n| n.style() == "flow");
                 let left_comment = src_node
@@ -2234,11 +2255,16 @@ fn prepend_prefix_trees(
         if items.len() == offset {
             let trees = items
                 .into_iter()
-                .map(|item| {
+                .zip(prefix_vals)
+                .map(|(item, exp)| {
                     let mut buf = Vec::new();
                     let Some((item_steps, mut node)) =
                         resolve(strip_parens(item), is_update, steps, cur_val, &mut buf).and_then(
-                            |s| comment_tree_at_path(cur_tree, &s).map(|n| (s, n.clone())),
+                            |s| {
+                                owned_value_at(cur_val, &meta_path_of(&s))
+                                    .filter(|v| values_align_eq(v, exp))?;
+                                comment_tree_at_path(cur_tree, &s).map(|n| (s, n.clone()))
+                            },
                         )
                     else {
                         return CommentTree::empty();
@@ -2333,8 +2359,9 @@ fn reconcile_array_prepend_at(
             .zip(p_items)
             .all(|(r, p)| values_align_eq(r, p))
     })?;
+    let pref = &r_items[..offset];
     let (mut items, left_is_flow, left_comment) =
-        prepend_prefix_trees(left, is_update, &steps, offset, cur_val, cur_tree);
+        prepend_prefix_trees(left, is_update, &steps, pref, cur_val, cur_tree);
     let old_node = comment_tree_at_path_mut(cur_tree, &steps)?;
     let mut own_meta = grown_container_meta(
         old_node.meta(),
@@ -2390,6 +2417,259 @@ fn reconcile_map_elem_meta_at(
     Some(())
 }
 
+/// Exact-provenance sequence rebuild operation on a static non-negative path (#9215).
+enum SeqRebuildOp<'e> {
+    Sub(&'e Expr, bool),
+    Sort(Option<&'e Expr>),
+    Unique(Option<&'e Expr>),
+    Shape(ArrayWriteShape),
+    Filter(&'e Expr),
+    MapWrite(&'e Expr),
+}
+
+fn peel_id_pipe(mut expr: &Expr) -> &Expr {
+    while let Expr::Paren(inner) | Expr::Optional(inner) = expr {
+        expr = inner;
+    }
+    if let Expr::Pipe(st) = expr {
+        let mut it = st
+            .iter()
+            .filter(|el| !matches!(strip_parens(el), Expr::Identity));
+        if let (Some(only), None) = (it.next(), it.next()) {
+            return peel_id_pipe(only);
+        }
+    }
+    expr
+}
+
+fn nonneg_steps(expr: &Expr) -> Option<Vec<TreeStep<'_>>> {
+    let expr = peel_id_pipe(expr);
+    matches!(expr, Expr::Identity)
+        .then(Vec::new)
+        .or_else(|| static_nav_steps(expr))
+}
+
+fn arith_parts(expr: &Expr) -> Option<(ArithOp, &Expr, &Expr)> {
+    match strip_parens(expr) {
+        Expr::Arithmetic {
+            op, left, right, ..
+        } => Some((*op, left, right)),
+        _ => None,
+    }
+}
+
+fn classify_seq_op(op: &Expr, is_upd: bool) -> Option<SeqRebuildOp<'_>> {
+    use {Builtin as B, Expr as E, SeqRebuildOp as Op};
+    let op = peel_id_pipe(op);
+    let pure =
+        |ex: &Expr| !holds_a_write(ex) && !rereads_differently(ex) && !jq::needs_path_context(ex);
+    match op {
+        E::Builtin(B::Sort) => Some(Op::Sort(None)),
+        E::Builtin(B::SortBy(kf)) if pure(kf) => Some(Op::Sort(Some(kf))),
+        E::Builtin(B::Unique) => Some(Op::Unique(None)),
+        E::Builtin(B::UniqueBy(kf)) if pure(kf) => Some(Op::Unique(Some(kf))),
+        E::Builtin(B::Map(inner)) => match peel_id_pipe(inner) {
+            E::Builtin(B::Select(cond)) if filters_items(op) => Some(Op::Filter(cond)),
+            body if is_write_chain(body)
+                && !has_unfollowed_write(body)
+                && !may_move_items(body)
+                && !rereads_differently(body)
+                && !jq::needs_path_context(body) =>
+            {
+                Some(Op::MapWrite(body))
+            }
+            _ => None,
+        },
+        _ => match arith_parts(op) {
+            Some((ArithOp::Sub, left, right))
+                if is_upd && matches!(peel_id_pipe(left), E::Identity) && pure(right) =>
+            {
+                Some(Op::Sub(right, false))
+            }
+            _ => Some(ArrayWriteShape::of_reshape(op))
+                .filter(ArrayWriteShape::is_reshape)
+                .map(Op::Shape),
+        },
+    }
+}
+
+fn classify_seq_stage(
+    stage: &Expr,
+) -> Option<(Vec<TreeStep<'_>>, Vec<TreeStep<'_>>, SeqRebuildOp<'_>)> {
+    use {Expr as E, SeqRebuildOp as Op};
+    let safe_rhs = |ex: &Expr| !holds_a_write(ex) && !rereads_differently(ex);
+    match strip_parens(stage) {
+        E::CompoundAssign { path, op, value } if *op == AssignOp::Sub && safe_rhs(value) => {
+            let dst = nonneg_steps(path)?;
+            Some((dst.clone(), dst, Op::Sub(value, true)))
+        }
+        E::Update { path, filter } => {
+            let dst = nonneg_steps(path)?;
+            Some((dst.clone(), dst, classify_seq_op(filter, true)?))
+        }
+        E::Assign { path, value } => {
+            let dst = nonneg_steps(path)?;
+            match strip_parens(value) {
+                E::Pipe(parts) => {
+                    let (last, pre) = parts.split_last()?;
+                    let mut src = Vec::new();
+                    for pt in pre.iter().map(peel_id_pipe) {
+                        (matches!(pt, E::Identity) || push_static_nav_steps(pt, None, &mut src))
+                            .then_some(())?;
+                    }
+                    Some((dst, src, classify_seq_op(last, false)?))
+                }
+                E::Array(_) => Some(ArrayWriteShape::of_self_reshape(path, value))
+                    .filter(ArrayWriteShape::is_reshape)
+                    .map(|sh| (dst.clone(), dst, Op::Shape(sh))),
+                _ => match arith_parts(value) {
+                    Some((ArithOp::Sub, left, right)) if safe_rhs(right) => {
+                        Some((dst, nonneg_steps(left)?, Op::Sub(right, true)))
+                    }
+                    _ => None,
+                },
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_seq_rebuild_trigger(stage: &Expr) -> bool {
+    if classify_seq_stage(stage).is_some() {
+        return true;
+    }
+    let (path, val, upd) = match strip_parens(stage) {
+        Expr::Assign { path, value } => (path, value, false),
+        Expr::Update { path, filter } => (path, filter, true),
+        _ => return false,
+    };
+    let Some((ArithOp::Add, left, right)) = arith_parts(val) else {
+        return false;
+    };
+    !holds_a_write(left)
+        && !rereads_differently(left)
+        && (!upd || !jq::needs_path_context(left))
+        && nonneg_steps(path).is_some_and(|dst| {
+            (upd && matches!(peel_id_pipe(right), Expr::Identity))
+                || (!upd && nonneg_steps(right) == Some(dst))
+        })
+}
+
+/// Exact element-provenance reconciliation for a rebuilt/reordered sequence stage (#9215).
+#[cold]
+#[inline(never)]
+fn reconcile_seq_at(
+    stage: &Expr,
+    cur_val: &OwnedValue,
+    next_val: &OwnedValue,
+    cur_tree: &mut CommentTree,
+    live_int_keys: &[Vec<OwnedValue>],
+) -> Option<()> {
+    let (dst, src, op) = classify_seq_stage(stage)?;
+    let (src_meta, dst_meta) = (meta_path_of(&src), meta_path_of(&dst));
+    let pre = owned_value_at(cur_val, &src_meta)?.as_array()?;
+    let res = owned_value_at(next_val, &dst_meta)?.as_array()?;
+    let anc_ok = (1..dst.len()).all(|dep| {
+        owned_value_at(cur_val, &meta_path_of(&dst[..dep]))
+            .is_none_or(|val| matches!(val, OwnedValue::Object(_) | OwnedValue::Array(_)))
+    });
+    let int_hit = live_int_keys.iter().any(|en| {
+        en.len() > dst.len()
+            && dst.iter().zip(en).all(|pair| match pair {
+                (TreeStep::Key(nm), OwnedValue::String(tx)) => tx.as_str() == *nm,
+                (TreeStep::Index(ix), OwnedValue::Int(num)) => *num == *ix as i64,
+                _ => false,
+            })
+    });
+    (anc_ok && !int_hit).then_some(())?;
+    let src_node = comment_tree_at_path(cur_tree, &src)?.clone();
+    let eval_one = |val: &OwnedValue, expr: &Expr| {
+        <[OwnedValue; 1]>::try_from(evaluate_input_quiet(val, expr)?)
+            .ok()
+            .map(|[out]| out)
+    };
+    let indexed = |ids: &[usize]| -> Option<Vec<CommentTree>> {
+        let eq = |(&ix, rv): (&usize, &OwnedValue)| values_align_eq(&pre[ix], rv);
+        let at = |&ix: &usize| src_node.at_index(ix).clone();
+        (ids.len() == res.len() && ids.iter().zip(res).all(eq))
+            .then(|| ids.iter().map(at).collect())
+    };
+    let mut src_flow = true;
+    let items: Vec<CommentTree> = match op {
+        SeqRebuildOp::Sub(rhs, on_root) => {
+            let inp = on_root
+                .then_some(cur_val)
+                .or_else(|| owned_value_at(cur_val, &src_meta))?;
+            let rhs_v = eval_one(inp, rhs)?;
+            indexed(&jq::yq_array_sub_indices(pre, rhs_v.as_array()?))?
+        }
+        SeqRebuildOp::Sort(kf) => {
+            let mut trees = indexed(&jq::yq_sort_permutation(pre, kf)?)?;
+            let has_null = |item: &&OwnedValue| match kf {
+                None => item.is_null(),
+                Some(ex) => evaluate_input_quiet(item, ex)
+                    .is_some_and(|ks| ks.iter().any(OwnedValue::is_null)),
+            };
+            let (untagged_null, explicit_null) = tree_null_spellings(&src_node);
+            if (untagged_null || explicit_null) && pre.iter().filter(has_null).count() >= 2 {
+                if untagged_null {
+                    return None;
+                }
+                trees.iter_mut().for_each(drop_tagged_text);
+            }
+            trees
+        }
+        SeqRebuildOp::Unique(kf) => indexed(&jq::yq_unique_indices(pre, kf)?)?,
+        SeqRebuildOp::Filter(cond) => {
+            let mut keep = Vec::with_capacity(pre.len());
+            for (ix, item) in pre.iter().enumerate() {
+                if eval_one(item, cond)?.is_truthy() {
+                    keep.push(ix);
+                }
+            }
+            indexed(&keep)?
+        }
+        SeqRebuildOp::Shape(shape) => {
+            src_flow = matches!(shape, ArrayWriteShape::Reverses);
+            let srcs = shape
+                .sources(pre.len())
+                .filter(|ss| ss.len() == res.len())?;
+            let one = |(sr, rv): (Option<usize>, &OwnedValue)| match sr {
+                Some(ix) if values_align_eq(&pre[ix], rv) => Some(src_node.at_index(ix).clone()),
+                None if rv.is_null() => Some(CommentTree::empty()),
+                _ => None,
+            };
+            srcs.into_iter().zip(res).map(one).collect::<Option<_>>()?
+        }
+        SeqRebuildOp::MapWrite(body) => {
+            (pre.len() == res.len()).then_some(())?;
+            let mut built = Vec::with_capacity(pre.len());
+            for (ix, (pv, rv)) in pre.iter().zip(res).enumerate() {
+                values_align_eq(&eval_one(pv, body)?, rv).then_some(())?;
+                let pt = src_node.at_index(ix);
+                let mut el =
+                    reconcile_presentation(pv, pt, rv, &collect_write_targets(body, Some(pv))?);
+                propagate_assign_copied_presentation(body, rv, pv, pt, &mut el);
+                drop_replaced_tagged_text(body, body, Some(pv), &mut el);
+                propagate_assign_spellings(body, body, rv, pv, pt, &mut el);
+                built.push(el);
+            }
+            built
+        }
+    };
+    let own_meta = if dst == src {
+        grown_container_meta(src_node.meta(), pre.is_empty() && !res.is_empty())
+    } else {
+        let dst_flow = comment_tree_at_path(cur_tree, &dst).is_some_and(|nd| nd.style() == "flow")
+            && matches!(owned_value_at(cur_val, &dst_meta), Some(OwnedValue::Array(ar)) if !ar.is_empty());
+        let flow = dst_flow || (src_flow && src_node.style() == "flow");
+        NodeMeta::empty().with_style(if flow { "flow" } else { "" })
+    };
+    *comment_tree_at_path_or_create_mut(cur_tree, &dst)? = CommentTree::array(own_meta, items);
+    rederive_key_entry(cur_tree, &dst, false);
+    Some(())
+}
+
 /// Reconcile a pipe that modifies or deletes elements inside an array before rewriting that array
 /// whole, or after moving its items (#5431), evaluating and reconciling one stage at a time so
 /// modified elements keep their own metadata and deleted elements' metadata is dropped before the
@@ -2405,6 +2685,7 @@ pub(super) fn reconcile_array_rewrites_by_stage(
     keep_flow: &[KeepFlowWindow],
     int_keys: &[Vec<OwnedValue>],
 ) -> Option<CommentTree> {
+    let exact_seq_rebuilds = tree_has_any_mistagged_spelling(pristine_tree);
     let mut cur_val = pristine_value.clone();
     let mut cur_tree = pristine_tree.clone();
     let mut live_int_keys: Vec<Vec<OwnedValue>> = int_keys.to_vec();
@@ -2435,8 +2716,7 @@ pub(super) fn reconcile_array_rewrites_by_stage(
         }
         let mapped =
             reconcile_map_elem_meta_at(stage, &cur_val, &next_val, &mut cur_tree).is_some();
-        saw_array_rewrite |= mapped;
-        if !mapped
+        let prepended = !mapped
             && reconcile_array_prepend_at(
                 stage,
                 &cur_val,
@@ -2444,8 +2724,14 @@ pub(super) fn reconcile_array_rewrites_by_stage(
                 &mut cur_tree,
                 &mut live_int_keys,
             )
-            .is_none()
-        {
+            .is_some();
+        let rebuilt = !mapped
+            && !prepended
+            && exact_seq_rebuilds
+            && reconcile_seq_at(stage, &cur_val, &next_val, &mut cur_tree, &live_int_keys)
+                .is_some();
+        saw_array_rewrite |= mapped || prepended || rebuilt;
+        if !mapped && !prepended && !rebuilt {
             let stage_targets = collect_write_targets_with_aliases_and_int_keys(
                 stage,
                 Some(&cur_val),
