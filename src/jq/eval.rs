@@ -61492,16 +61492,20 @@ fn yq_owned_earlier_key(value: &OwnedValue) -> Option<YqEarlierKey> {
     })
 }
 
-/// Record one key stepped before a later wildcard pattern in a bracket's list (#7193).
+/// Record one key stepped before a later wildcard pattern in a bracket's list (#7193),
+/// returning the earlier key's expression when an earlier entry already had the same text.
 #[cold]
 #[inline(never)]
-pub(crate) fn push_yq_earlier_value(key: &OwnedValue, earlier: &mut Vec<YqEarlierKey>) {
-    let Some(entry) = yq_owned_earlier_key(key) else {
-        return;
-    };
-    if !earlier.iter().any(|seen| seen.text == entry.text) {
-        earlier.push(entry);
+pub(crate) fn push_yq_earlier_value(
+    key: &OwnedValue,
+    earlier: &mut Vec<YqEarlierKey>,
+) -> Option<Expr> {
+    let entry = yq_owned_earlier_key(key)?;
+    if let Some(seen) = earlier.iter().find(|seen| seen.text == entry.text) {
+        return Some(seen.expr.clone());
     }
+    earlier.push(entry);
+    None
 }
 
 #[cold]

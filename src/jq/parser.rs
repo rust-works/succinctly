@@ -16845,14 +16845,18 @@ impl<'a> Parser<'a> {
         let mut earlier = Vec::new();
         let mut keys = Vec::new();
         for lit in parts {
+            let owned = super::eval::literal_to_owned(lit);
+            // A repeated text in the same list reads what its first step created (#7193).
             keys.push(match lit {
                 Literal::String(name) if Expr::is_yq_key_pattern(name) => {
-                    Expr::yq_wildcard_keys_after(&earlier, name, self.keep_bracket_keys)
+                    let wildcard =
+                        Expr::yq_wildcard_keys_after(&earlier, name, self.keep_bracket_keys);
+                    super::eval::push_yq_earlier_value(&owned, &mut earlier);
+                    wildcard
                 }
-                _ => Expr::Literal(lit.clone()),
+                _ => super::eval::push_yq_earlier_value(&owned, &mut earlier)
+                    .unwrap_or_else(|| Expr::Literal(lit.clone())),
             });
-            // Its second reading finds what its first one created.
-            super::eval::push_yq_earlier_value(&super::eval::literal_to_owned(lit), &mut earlier);
         }
         Some(Expr::Comma(keys))
     }
