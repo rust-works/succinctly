@@ -89443,8 +89443,8 @@ fn eval_yq_alias_arith<V: DocumentValue>(
     opt: bool,
     tail: &mut OwnedIdentityTail<'_, V>,
 ) -> Option<Flow> {
-    use {ArithOp as A, OwnedValue as O};
-    if matches!(op, A::Mul(f) if f != Default::default()) || !yq_ok(left) || !yq_ok(right) {
+    use {super::expr::MergeFlags as M, ArithOp as A, OwnedValue as O};
+    if matches!(op, A::Mul(f) if f != M::default()) || !yq_ok(left) || !yq_ok(right) {
         return None;
     }
     let (ls, rs) = {
