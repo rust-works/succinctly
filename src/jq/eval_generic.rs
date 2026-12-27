@@ -45993,8 +45993,7 @@ fn bind_items_together<S: EvalSemantics, V: DocumentValue>(
             let tail = &body_flat[1..];
             let tail_reads_var = tail.iter().any(|stage| mentions_var(stage, var));
             let items = if tail_reads_var {
-                let bound_val = generic_item_into_owned::<_, S>(bound_item.to_generic_item())
-                    .map_err(Flow::Escaped)?;
+                let bound_val = yq_item_into_owned::<S, V>(&bound_item).map_err(Flow::Escaped)?;
                 let tail_expr = Expr::pipe(tail.to_vec());
                 let yq_bind_slot =
                     if S::TAG == EvalTag::Yq && !from_empty_reemit && may_need_var_slot(&tail_expr)
@@ -46030,8 +46029,7 @@ fn bind_items_together<S: EvalSemantics, V: DocumentValue>(
             out.extend(items);
             continue;
         }
-        let bound_val =
-            generic_item_into_owned::<_, S>(bound_item.to_generic_item()).map_err(Flow::Escaped)?;
+        let bound_val = yq_item_into_owned::<S, V>(&bound_item).map_err(Flow::Escaped)?;
         let yq_bind_slot = if S::TAG == EvalTag::Yq && !from_empty_reemit && may_need_var_slot(body)
         {
             let base_cursor = bound_item.cursor();
@@ -47881,18 +47879,7 @@ fn fold_together<S: EvalSemantics, V: DocumentValue>(
     let to_owned_list = |items: &[YqContextItem<V>]| -> Result<Vec<OwnedValue>, Flow> {
         items
             .iter()
-            .map(|item| {
-                if S::TAG == EvalTag::Yq && super::presentation_src::is_open_for_documents() {
-                    if let Some(r) = item
-                        .cursor()
-                        .filter(DocumentCursor::document_may_hold_bad_int)
-                        .and_then(|c| stamped_add_array_cursor::<V>(c, true, true))
-                    {
-                        return r;
-                    }
-                }
-                generic_item_into_owned::<_, S>(item.to_generic_item())
-            })
+            .map(yq_item_into_owned::<S, V>)
             .collect::<Result<Vec<_>, _>>()
             .map_err(Flow::Escaped)
     };
@@ -49085,6 +49072,21 @@ fn step_stamped_owned<V: DocumentValue>(
         None if yq_read_only_context::active() => Vec::new(),
         None => alloc::vec![YqContextNode::Owned(OwnedValue::Null)],
     })
+}
+
+fn yq_item_into_owned<S: EvalSemantics, V: DocumentValue>(
+    item: &YqContextItem<V>,
+) -> Result<OwnedValue, Control> {
+    if S::TAG == EvalTag::Yq && super::presentation_src::is_open_for_documents() {
+        let hit = item
+            .cursor()
+            .filter(DocumentCursor::document_may_hold_bad_int)
+            .and_then(|c| stamped_add_array_cursor::<V>(c, true, true));
+        if let Some(r) = hit {
+            return r;
+        }
+    }
+    generic_item_into_owned::<_, S>(item.to_generic_item())
 }
 
 #[cold]
