@@ -3135,7 +3135,15 @@ fn written_scalar_meta(
 ) -> NodeMeta {
     if !changed {
         return if rewritten_by_literal {
-            let cleared = meta.with_spelling(None);
+            let cleared = if meta.style.is_empty()
+                && meta
+                    .spelling()
+                    .is_some_and(succinctly::jq::yq_bad_int_spelling)
+            {
+                meta.with_spelling(None).with_style(VALUE_STYLE_STRING)
+            } else {
+                meta.with_spelling(None)
+            };
             match cleared.tag() {
                 Some(tag) if !is_custom_tag(tag) && tag != core_tag_of(now) => {
                     cleared.with_tag(None)
