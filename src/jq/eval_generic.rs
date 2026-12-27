@@ -41101,7 +41101,12 @@ fn yq_fold_keeps_places(stages: &[Expr]) -> bool {
 pub(crate) fn yq_flatten_pipe_stages(stages: &[Expr], out: &mut Vec<Expr>) {
     for stage in stages {
         match unwrap_paren(stage) {
-            Expr::Pipe(inner) => yq_flatten_pipe_stages(inner, out),
+            Expr::Pipe(inner)
+                if !(inner.len() == 2
+                    && super::parser::is_yq_map_over_the_list(&inner[0], &inner[1])) =>
+            {
+                yq_flatten_pipe_stages(inner, out)
+            }
             other => out.push(other.clone()),
         }
     }
