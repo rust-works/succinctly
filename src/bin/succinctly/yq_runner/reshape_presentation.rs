@@ -638,6 +638,7 @@ fn arithmetic_scalar_meta(
     let string = match (op, lv, rv) {
         (ArithOp::Mul(_), OwnedValue::String(_), _) => lt,
         (ArithOp::Mul(_), _, OwnedValue::String(_)) => rt,
+        _ if !lv.is_null() => return lt.meta().with_spelling(None),
         _ => return lt.meta().clone(),
     };
     let mut meta = if lt.meta().tag().is_some() {
@@ -1148,7 +1149,10 @@ pub(super) fn navigation_construction(expr: &Expr) -> bool {
                         Some(Expr::Arithmetic { .. })
                     ) && entry(&parts[0])
                         && parts[1..].iter().all(literal_arithmetic_stage);
-                    arithmetic_tail || static_path(expr) || navigation_construction(expr)
+                    arithmetic_tail
+                        || static_path(expr)
+                        || static_or_slice_path(expr, false).is_some()
+                        || navigation_construction(expr)
                 }
             }
             // `[keys]`: the keys of the node the construction reads (#5469), `[to_entries]` its
@@ -1162,6 +1166,7 @@ pub(super) fn navigation_construction(expr: &Expr) -> bool {
         // replays pure stages over the constructed result (#5469).
         Expr::Pipe(parts) => {
             staged_navigation_construction_split(parts).is_some()
+                || static_or_slice_path(expr, false) == Some(true)
                 || match parts.split_last() {
                     Some((last, path)) => {
                         !path.is_empty()
@@ -1191,6 +1196,183 @@ pub(super) fn navigation_construction(expr: &Expr) -> bool {
         }
         _ => false,
     }
+}
+
+/// Classify a static read or literal-slice path (#9171): `Some(true)` ends in a slice,
+/// `Some(false)` lands on one node, `None` otherwise.
+fn static_or_slice_path(expr: &Expr, in_slice: bool) -> Option<bool> {
+    match expr {
+        Expr::Identity => Some(in_slice),
+        Expr::Paren(inner) => static_or_slice_path(inner, in_slice),
+        Expr::Field(_) if !in_slice => Some(false),
+        Expr::Index { .. } => Some(false),
+        Expr::Slice { .. } => Some(true),
+        Expr::Pipe(parts) => parts
+            .iter()
+            .try_fold(in_slice, |s, p| static_or_slice_path(p, s)),
+        _ => None,
+    }
+}
+
+/// Unbind leading read-only `as` bindings (`E as $v | ... | BODY`) when each bound RHS is a
+/// static read, slice, literal, or scalar arithmetic and every use sits at the same `.` (#9171).
+pub(super) fn unbind_read_vars(expr: &Expr, top_object: bool) -> Option<Expr> {
+    matches!(unwrap_paren_expr(expr), Expr::As { .. })
+        .then(|| unbind_read_vars_cold(expr, top_object))
+        .flatten()
+}
+
+#[cold]
+#[inline(never)]
+fn unbind_read_vars_cold(expr: &Expr, top_object: bool) -> Option<Expr> {
+    let mut bindings: Vec<(&str, Expr)> = Vec::new();
+    let mut cur = unwrap_paren_expr(expr);
+    while let Expr::As {
+        expr: rhs,
+        var,
+        body,
+    } = cur
+    {
+        let resolved = sub_read_vars(rhs, &bindings)?;
+        if !bind_read_rhs_ok(&resolved) {
+            return None;
+        }
+        bindings.push((var.as_str(), resolved));
+        cur = unwrap_paren_expr(body);
+    }
+    let unbound = sub_read_vars(cur, &bindings)?;
+    // Top-level mapping `+` / `*` stays on `#6933`'s `source_presentation` route.
+    let top_obj_merge = top_object
+        && matches!(
+            unwrap_paren_expr(&unbound),
+            Expr::Arithmetic {
+                op: ArithOp::Add | ArithOp::Mul(_),
+                ..
+            }
+        );
+    (!top_obj_merge && (navigation_construction(&unbound) || needed(&unbound))).then_some(unbound)
+}
+
+fn contains_var(expr: &Expr) -> bool {
+    succinctly::jq::walk::any_subexpr(expr, &mut |e| matches!(e, Expr::Var(_)))
+}
+
+fn bind_read_rhs_ok(expr: &Expr) -> bool {
+    match unwrap_paren_expr(expr) {
+        Expr::Arithmetic {
+            op, left, right, ..
+        } => plain_op(op) && bind_read_rhs_ok(left) && bind_read_rhs_ok(right),
+        other => {
+            is_closed_literal(other)
+                || static_path(other)
+                || static_or_slice_path(other, false).is_some()
+        }
+    }
+}
+
+fn sub_read_vars(expr: &Expr, bindings: &[(&str, Expr)]) -> Option<Expr> {
+    match expr {
+        Expr::Var(name) => bindings
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == name.as_str())
+            .map(|(_, val)| Expr::paren(val.clone())),
+        Expr::Paren(inner) => sub_read_vars(inner, bindings).map(Expr::paren),
+        Expr::Array(inner) => sub_read_vars(inner, bindings).map(|e| Expr::Array(Box::new(e))),
+        Expr::Comma(items) => items
+            .iter()
+            .map(|e| sub_read_vars(e, bindings))
+            .collect::<Option<Vec<_>>>()
+            .map(Expr::Comma),
+        Expr::Object(entries) => entries
+            .iter()
+            .map(|e| {
+                matches!(e.key, ObjectKey::Literal(_))
+                    .then(|| sub_read_vars(&e.value, bindings))
+                    .flatten()
+                    .map(|value| ObjectEntry {
+                        key: e.key.clone(),
+                        value,
+                    })
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(Expr::Object),
+        Expr::Arithmetic {
+            op, left, right, ..
+        } => Some(Expr::arithmetic(
+            *op,
+            sub_read_vars(left, bindings)?,
+            sub_read_vars(right, bindings)?,
+        )),
+        Expr::Pipe(parts) => {
+            let (first, rest) = parts.split_first()?;
+            if rest.iter().any(contains_var) {
+                return None;
+            }
+            let mut out = Vec::with_capacity(parts.len());
+            out.push(sub_read_vars(first, bindings)?);
+            out.extend(rest.iter().cloned());
+            Some(Expr::pipe(out))
+        }
+        other if !contains_var(other) => Some(other.clone()),
+        _ => None,
+    }
+}
+
+type SlicedLand<C> = (Landed<C>, Option<(usize, usize)>);
+
+/// Follow a path containing literal slices (`.a[1:]`, `.a[1:] | .[0]`, `.a[1:] | .[1:] | .[0]`).
+fn land_sliced<C: DocumentCursor>(expr: &Expr, root: &C) -> Option<SlicedLand<C>> {
+    let (mut node, mut element, mut slice) = (Some(*root), false, None);
+    let mut stages = Vec::new();
+    flatten_pipe(expr, &mut stages);
+    for stage in stages {
+        match unwrap_paren_expr(stage) {
+            Expr::Slice { start, end, .. } => {
+                let elems = node?.value().as_array()?;
+                let (base, len) = slice.map_or_else(|| (0, elems.len()), |(lo, hi)| (lo, hi - lo));
+                let r = succinctly::jq::literal_slice_range(*start, *end, len);
+                slice = Some((base + r.start, base + r.end));
+            }
+            Expr::Index { idx, .. } if slice.is_some() => {
+                let (lo, hi) = slice.take()?;
+                let elems = node?.value().as_array()?;
+                let len = i64::try_from(hi - lo).ok()?;
+                let at = if *idx < 0 { len + *idx } else { *idx };
+                node = usize::try_from(at)
+                    .ok()
+                    .filter(|&i| i < hi - lo)
+                    .and_then(|i| elems.get_cursor(lo + i));
+                element = true;
+            }
+            step => {
+                let at = land(step, Landed { node, element })?;
+                (node, element) = (at.node, at.element);
+            }
+        }
+    }
+    Some((Landed { node, element }, slice))
+}
+
+fn land_sliced_pair<C: DocumentCursor>(
+    expr: &Expr,
+    root: &C,
+) -> Option<(ResultWithComments, bool)> {
+    let (at, slice) = land_sliced(expr, root)?;
+    let Some((lo, hi)) = slice else {
+        let absent = at.node.is_none() && !at.element;
+        return Some((landed_pair(&at)?, absent));
+    };
+    let cursors = at.node?.value().as_array()?.collect_cursors();
+    let mut values = Vec::with_capacity(hi - lo);
+    let mut trees = Vec::with_capacity(hi - lo);
+    for node in cursors.get(lo..hi)? {
+        let (v, t) = node_pair_as(node, true).ok()?;
+        values.push(v);
+        trees.push(t);
+    }
+    let arr = OwnedValue::Array(values.into_iter().collect());
+    Some(((arr, CommentTree::array(NodeMeta::empty(), trees)), false))
 }
 
 /// What a static read lands on: the node, or `None` for a position the document does not hold.
@@ -2161,6 +2343,9 @@ fn trace_navigation_construction_at_depth<C: DocumentCursor>(
     match expr {
         Expr::Paren(inner) => trace_navigation_construction_at_depth(inner, root, depth + 1),
         Expr::Pipe(parts) => {
+            if static_or_slice_path(expr, false) == Some(true) {
+                return land_sliced_pair(expr, root).map(|(pair, _)| pair);
+            }
             let (last, path) = parts.split_last()?;
             let at = land(
                 &Expr::Pipe(path.to_vec().into()),
@@ -2284,6 +2469,8 @@ fn entry_pair_opt<C: DocumentCursor>(
                 let at = land(e, start())?;
                 let absent = at.node.is_none() && !at.element;
                 Some((landed_pair(&at)?, absent))
+            } else if static_or_slice_path(e, false).is_some() {
+                land_sliced_pair(e, root)
             } else if navigation_construction(e) {
                 Some((
                     trace_navigation_construction_at_depth(e, root, depth + 1)?,

@@ -63,6 +63,11 @@ pub(super) fn replay_presentation<W: AsRef<[u64]> + Clone>(
     let mut replay_origin: Option<ReplayOrigin> = None;
     let mut replay_needs_soundness = false;
     let mut document_tree: Option<CommentTree> = None;
+    let top_object = docs.len() == 1 && matches!(docs[0].0, OwnedValue::Object(_));
+    let unbound = (need_comments || keep_merge_tree)
+        .then(|| reshape_presentation::unbind_read_vars(expr, top_object))
+        .flatten();
+    let expr = unbound.as_ref().unwrap_or(expr);
     if (need_comments || keep_merge_tree) && reshape_presentation::navigation_construction(expr) {
         // #865: a construction of plain reads is replayed from the nodes it names.
         if docs.len() == 1

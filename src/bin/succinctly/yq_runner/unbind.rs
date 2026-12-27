@@ -1517,7 +1517,55 @@ impl<'e> UnbindState<'_, 'e> {
         }
     }
 
-    fn resolve_assign_rhs(&self, value_expr: &Expr, is_compound: bool) -> Option<ResolvedRhs> {
+    /// Substitute variables bound to unmutated document nodes with static paths inside a `+` / `*`
+    /// assignment RHS (`.a as $x | .c = $x + "z"`, #9171).
+    fn substitute_visible_nav(&self, expr: &Expr) -> Option<Expr> {
+        let stripped = strip_parens(expr);
+        if let Some(var_nav) = self.resolve_var_nav(stripped) {
+            let VarNav::Node(src_path, bound_at, _) = var_nav else {
+                return None;
+            };
+            let ok = !self.was_mutated_since(bound_at, &src_path)
+                && self.pristine_source_for(&src_path).is_none();
+            return ok.then(|| nav_expr_of(&src_path)).flatten();
+        }
+        match stripped {
+            Expr::Arithmetic {
+                op: op @ (ArithOp::Add | ArithOp::Mul(_)),
+                left,
+                right,
+                ..
+            } => Some(Expr::arithmetic(
+                *op,
+                self.substitute_visible_nav(left)?,
+                self.substitute_visible_nav(right)?,
+            )),
+            Expr::Object(entries) => entries
+                .iter()
+                .map(|e| {
+                    matches!(e.key, ObjectKey::Literal(_))
+                        .then(|| self.substitute_visible_nav(&e.value))
+                        .flatten()
+                        .map(|value| jq::ObjectEntry {
+                            key: e.key.clone(),
+                            value,
+                        })
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(Expr::Object),
+            other if !jq::walk::any_subexpr(other, &mut |e| matches!(e, Expr::Var(_))) => {
+                Some(other.clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_assign_rhs(
+        &self,
+        value_expr: &Expr,
+        is_compound: bool,
+        one: bool,
+    ) -> Option<ResolvedRhs> {
         let stripped = strip_parens(value_expr);
         if let Some(var_nav) = self.resolve_var_nav(stripped) {
             return Some(match var_nav {
@@ -1582,6 +1630,13 @@ impl<'e> UnbindState<'_, 'e> {
         }
         if self.has_unbound_var(stripped) {
             return None;
+        }
+        if let Some(nav_sub) = (!is_compound && one)
+            .then(|| self.substitute_visible_nav(stripped))
+            .flatten()
+            .filter(is_assign_merge_rhs)
+        {
+            return Some(ResolvedRhs::Expr(nav_sub));
         }
         let sub = self.substitute_visible(stripped);
         if may_name_a_node(&sub) {
@@ -1665,7 +1720,7 @@ impl<'e> UnbindState<'_, 'e> {
             && (static_nav_steps(strip_parens(value_expr)).is_some()
                 || matches!(strip_parens(value_expr), Expr::Var(_)))
         {
-            let ResolvedRhs::Expr(rhs) = self.resolve_assign_rhs(value_expr, false)? else {
+            let ResolvedRhs::Expr(rhs) = self.resolve_assign_rhs(value_expr, false, false)? else {
                 return None;
             };
             let source = self
@@ -1728,7 +1783,8 @@ impl<'e> UnbindState<'_, 'e> {
         if target_meta_paths.is_empty() {
             return Some(());
         }
-        let resolved_rhs = self.resolve_assign_rhs(value_expr, compound_op.is_some())?;
+        let one = target_meta_paths.len() == 1;
+        let resolved_rhs = self.resolve_assign_rhs(value_expr, compound_op.is_some(), one)?;
         match resolved_rhs {
             ResolvedRhs::Absent => {
                 self.forget_links()?;

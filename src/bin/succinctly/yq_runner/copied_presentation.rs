@@ -1363,6 +1363,14 @@ fn propagate_appended_copy_presentation_inner(
                 }
                 (reads, sources, false)
             }
+            Expr::Literal(Literal::String(_)) if lone && !from_start => {
+                let src = match owned_value_at(value, &meta_path_of(&steps)) {
+                    Some(OwnedValue::Array(items)) => items.last(),
+                    _ => None,
+                }
+                .map(|v| (v, CommentTree::empty()));
+                (Vec::new(), vec![src], true)
+            }
             _ => {
                 // Of a comma, yq appends what its last result leaves.
                 let Some(mut reads) = static_nav_targets(right, false) else {
