@@ -265,16 +265,19 @@ pub(super) fn enter(
     });
     if direct_yaml {
         wanted = vec![false; sources.iter().map(|s| s.4 + 1).max().unwrap_or(0)];
-        for (s, idx) in sources.iter().zip(&indexes) {
-            wanted[s.4] = idx.is_some();
-        }
+        sources
+            .iter()
+            .zip(&indexes)
+            .for_each(|(s, idx)| wanted[s.4] = idx.is_some());
     }
     let gate = presentation_src::enter_documents(wanted)?;
     if direct_yaml {
-        for (s, idx) in sources.iter().zip(&indexes) {
-            if let Some((idx, _)) = idx {
-                presentation_src::register_document(s.4, idx.root(&s.0).document_token());
-            }
+        for (s, idx) in sources
+            .iter()
+            .zip(&indexes)
+            .filter_map(|(s, i)| Some((s, &i.as_ref()?.0)))
+        {
+            presentation_src::register_document(s.4, idx.root(&s.0).document_token());
         }
     }
     Some(EaPresentation {

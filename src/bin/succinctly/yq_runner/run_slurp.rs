@@ -141,7 +141,10 @@ pub(super) fn run(
         });
     }
 
-    if can_slurp_fast_path {
+    let bad_int_slurp =
+        args.front_matter.is_none() && ea_presentation::any_bad_int_bytes(&input_sources);
+    if can_slurp_fast_path && !(output_config.output_format == OutputFormat::Json && bad_int_slurp)
+    {
         // M2 streaming fast path (#478): stream each source's document
         // cursor(s) directly into one combined YAML sequence, skipping
         // the OwnedValue DOM. `evaluate_input`'s JSON round-trip below
@@ -271,7 +274,7 @@ pub(super) fn run(
             _ => InputFormat::Yaml,
         };
         let output_config = output_config.for_source(args, uniform_format);
-        if args.front_matter.is_none() && ea_presentation::any_bad_int_bytes(&input_sources) {
+        if bad_int_slurp {
             let kept = ea_presentation::presented_sources(false, true, &input_sources);
             let (docs, idxs, aliases) =
                 eval_all_documents_keeping(&input_sources, args.document, &kept, true)?;
@@ -298,8 +301,9 @@ pub(super) fn run(
                     several_documents: false,
                     strip_style: args.pretty_print,
                 };
+                let any_truthy = render_eval_all_results(writer, &results, &render)?.any_truthy;
                 return Ok(ArmEnd {
-                    any_truthy: render_eval_all_results(writer, &results, &render)?.any_truthy,
+                    any_truthy,
                     exit: ArmExit::Finish,
                 });
             }
