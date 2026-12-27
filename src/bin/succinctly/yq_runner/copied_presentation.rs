@@ -345,7 +345,7 @@ pub(super) fn propagate_assign_copied_presentation(
             Some((paths, _)) => Some(
                 paths
                     .iter()
-                    .filter_map(|p| path_steps_to_tree_steps(p))
+                    .filter_map(|p| alias_marks::path_steps_to_tree_steps(p))
                     .collect(),
             ),
             None => (matches!(strip_parens(path_expr), Expr::Identity)

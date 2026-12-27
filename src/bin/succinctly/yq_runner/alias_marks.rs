@@ -366,7 +366,7 @@ fn resolve_lhs_targets_at_stage(
     }
 }
 
-fn path_steps_to_tree_steps(steps: &[PathStep]) -> Option<Vec<TreeStep<'_>>> {
+pub(super) fn path_steps_to_tree_steps(steps: &[PathStep]) -> Option<Vec<TreeStep<'_>>> {
     steps
         .iter()
         .map(|step| match step {
