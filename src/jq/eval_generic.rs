@@ -48446,7 +48446,7 @@ fn eval_each_yq_pipe<S: EvalSemantics, V: DocumentValue>(
         && super::parser::is_yq_map_over_the_list(&exprs[0], &exprs[1])
     {
         map_sink = |item: GenericItem<V>| {
-            sink(match item {
+            sink.push(match item {
                 GenericItem::Owned(owned) => {
                     GenericItem::Owned(attach_yq_map_list_meta(owned, cursor.as_ref()))
                 }
