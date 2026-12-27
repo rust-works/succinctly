@@ -144433,7 +144433,7 @@ fn source_raw_keys_nested(
                 }
             }
             MergedSlot::Merge(_) if seen.insert(String::from("<<")) => {
-                keys.push(String::from("<<"))
+                keys.push(String::from("<<"));
             }
             _ => {}
         }
