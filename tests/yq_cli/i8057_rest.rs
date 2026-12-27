@@ -28,7 +28,7 @@ fn fold_targets_json_eval_all_and_missing_update_8057() -> Result<()> {
         (J, "(.. as $x ireduce (.; .m)) = 9", r#"{"a":1}"#, "{\"a\":1,\"m\":{\"m\":null}}\n"),
         (EAJ, "del(.[] as $x ireduce (0; $x))", "[]\n---\n[]\n", "[]\n[]\n"),
         (EAJ, "(. as $x ireduce (0; $x.a)) = .b", "a: 1\nb: 2\n---\na: 10\nb: 20\n", "{\"a\":1,\"b\":2}\n{\"a\":20,\"b\":20}\n"),
-        (EAJ, "(. as $x ireduce (0; (select(true) | $x.a))) = 9", "a: 1\nb: 2\n---\na: 10\nb: 20\n", "{\"a\":1,\"b\":2}\n{\"a\":9,\"b\":20}\n"),
+        (EAJ, "(. as $x ireduce (0; $x.a | select(di == 1))) = 9", "a: 1\nb: 2\n---\na: 10\nb: 20\n", "{\"a\":1,\"b\":2}\n{\"a\":9,\"b\":20}\n"),
         (EAJ, "(.[] as $x ireduce (.; .m)) = 9", "m: null\n---\nm: null\n", "{\"m\":{\"m\":9}}\n{\"m\":{\"m\":9}}\n"),
         (EAJ, "del(. as $x ireduce ((select(di == 0), select(di == 1)); .))", "a: 1\n---\nb: 2\n---\nc: 3\n", "{\"a\":1}\n{\"c\":3}\n"),
         (EAJ, "(.[] as $x ireduce (.; .m)) = 9", "a: 1\n---\nb: 2\n", "{\"a\":1,\"m\":{\"m\":null}}\n{\"b\":2,\"m\":{\"m\":null}}\n"),
