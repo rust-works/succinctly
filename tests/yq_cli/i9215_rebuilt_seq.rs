@@ -46,10 +46,10 @@ fn rebuilt_and_reordered_sequences_keep_tagged_text_9215() -> Result<()> {
     #[rustfmt::skip]
     let gone_rows: &[(&str, &str, &[&str])] = &[
         (DOC, ".d |= map(null)", &["d0", "d1"]), (DOC, ".x = (.d | map(.) | sort)", &[]),
-        ("d: [!!null b, !!null a]\n", ".d |= sort", &["a", "b"]), ("d: [{k: 1, v: !!null b}, {k: 2, v: !!null a}]\n", ".d |= sort_by(.v)", &["a", "b"]),
-        ("d: [{k: ~, v: !!bool a}, {k: null, v: !!bool b}]\n", ".d |= sort_by(.k)", &["a", "b"]), ("n: 0\nd: [{k: ~, v: !!bool a}, {k: null, v: !!bool b}]\n", ".n = 1 | .d |= sort_by(.k)", &["a", "b"]),
-        ("n: 0\nd: [~, null, !!bool a]\n", ".n = 1 | .d |= sort", &["a", "[~, null"]), ("d: [[~, !!bool a], [null, !!bool b]]\n", ".d |= sort_by(.[0])", &["a", "b"]),
-        ("d: [!!bool a, !!bool b]\n", ".d |= sort_by(key == 0)", &["a", "b"]), ("d: [!!bool a, !!bool b]\n", ".d |= sort_by((path | .[-1]) == 0)", &["a", "b"]),
+        ("d: [!!null v2, !!null v1]\n", ".d |= sort", &["v1", "v2"]), ("d: [{k: 1, v: !!null v2}, {k: 2, v: !!null v1}]\n", ".d |= sort_by(.v)", &["v1", "v2"]),
+        ("d: [{k: ~, v: !!bool v1}, {k: null, v: !!bool v2}]\n", ".d |= sort_by(.k)", &["v1", "v2"]), ("n: 0\nd: [{k: ~, v: !!bool v1}, {k: null, v: !!bool v2}]\n", ".n = 1 | .d |= sort_by(.k)", &["v1", "v2"]),
+        ("n: 0\nd: [~, null, !!bool v1]\n", ".n = 1 | .d |= sort", &["v1", "[~, null"]), ("d: [[~, !!bool v1], [null, !!bool v2]]\n", ".d |= sort_by(.[0])", &["v1", "v2"]),
+        ("d: [!!bool v1, !!bool v2]\n", ".d |= sort_by(key == 0)", &["v1", "v2"]), ("d: [!!bool v1, !!bool v2]\n", ".d |= sort_by((path | .[-1]) == 0)", &["v1", "v2"]),
         ("d: [{1: a, v: !!null d0}, 5]\n", "del(.q) | .d -= [5]", &["d0"]), ("a: [[{1: a, v: !!null d0}, 5]]\n", "del(.q) | .a[0] -= [5]", &["d0"]),
         ("d: [!!bool d1, False]\n", ".d -= [false]", &["d1"]), ("d: [false, !!bool maybe, null, !!null d0]\n", ".d |= unique", &["maybe", "d0"]),
         ("a: &a [!!null d0, 5, !!bool d1]\nb: *a\n", ".a -= [5]", &["d0", "d1"]),
