@@ -215,7 +215,7 @@ fn split_write_then_collect(expr: &Expr, encodes_yaml: bool) -> Option<(Expr, Ex
             )
         });
         if !(rest.iter().any(|stage| is_array_collect_stage(stage))
-            || (encodes_yaml && tail_encodes_yaml(&tail))
+            || (encodes_yaml && (tail_encodes_yaml(&tail) || expr_has_descent(&tail)))
             || lifted_meta)
         {
             return None;
@@ -261,6 +261,15 @@ fn move_nav_writes_for_yaml<W: AsRef<[u64]> + Clone>(
         return writes_moved_before_navigation(inner, true, &reaches)
             .map(|moved| Expr::Array(Box::new(moved)));
     }
+    if let Expr::Pipe(stages) = strip_parens(expr) {
+        if let Some(Expr::Array(inner)) = stages.first().map(strip_parens) {
+            let m = Expr::Array(Box::new(writes_moved_before_navigation(
+                inner, true, &reaches,
+            )?));
+            let rest = stages[1..].iter().cloned();
+            return Some(Expr::Pipe(core::iter::once(m).chain(rest).collect()));
+        }
+    }
     writes_moved_before_navigation(expr, true, &reaches)
 }
 
@@ -274,9 +283,10 @@ pub(super) fn evaluate_write_then_collect<W: AsRef<[u64]> + Clone>(
     sink: &mut ErrorSink,
     flags: AliasEvalFlags,
 ) -> Result<Option<Vec<ResultWithComments>>> {
-    let encodes_yaml = !cursor.index().is_json_sourced()
+    let encodes_yaml = (!cursor.index().is_json_sourced()
         && split_yaml_encoder(expr).is_none()
-        && tail_encodes_yaml(expr);
+        && tail_encodes_yaml(expr))
+        || (cursor.index().has_aliases() && expr_has_descent(expr));
     let Some((prefix, tail)) = split_write_then_collect(expr, encodes_yaml).or_else(|| {
         encodes_yaml
             .then(|| {
