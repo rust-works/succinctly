@@ -4,8 +4,10 @@
 //!
 //! Every answer is yq v4.53.3's, except in [`what_is_not_read_as_yq_yet_8519`].
 
-use crate::{run_yq_stdin, run_yq_stdin_with_stderr};
+use crate::{run_yq_file, run_yq_stdin, run_yq_stdin_with_stderr};
 use anyhow::Result;
+use std::io::Write;
+use tempfile::NamedTempFile;
 
 const DOC: &str = "a: &x [1, 2, 3]\nb: *x\ns: &s hello\nt: *s\nn: &n\nu: *n\no: &o {p: 1}\nq: *o\nm: {k: *x, l: [*x, 3]}\nc: z\ni: 5\n";
 
@@ -459,7 +461,7 @@ fn update_body_reads_alias_node_8519() -> Result<()> {
 #[test]
 fn nested_updates_iterate_computed_has_and_multi_target_8519() -> Result<()> {
     let run = |doc: &str, rows: &str| -> Result<()> {
-        for line in rows.trim().lines() {
+        for line in rows.trim().lines().flat_map(|l| l.split(" ;; ")) {
             let (f, want) = line.split_once(" => ").expect("row");
             let (out, err, code) = run_yq_stdin_with_stderr(f, doc, JSON)?;
             let is_err = want.starts_with("Error:");
@@ -508,5 +510,22 @@ explode(.) | .m |= (.k | kind) | .m => "seq"
 (.z1, .c) |= length | .z1 |= kind | [.z1, .c] => ["scalar",1]
 (.e, .c) = (.e | length | . + 1 | . + 1) | [.e, .c] => [2,3]
 "#,
-    )
+    )?;
+    run(
+        DOC,
+        r#"
+.c = (.b | keys) => Error: cannot get keys of , keys only works for maps and arrays ;; .c = (.q | keys) => Error: cannot get keys of , keys only works for maps and arrays ;; .c = (.t | keys) => Error: cannot get keys of , keys only works for maps and arrays ;; .c = (.u | keys) => Error: cannot get keys of , keys only works for maps and arrays ;; .b |= keys => Error: cannot get keys of , keys only works for maps and arrays ;; with(.b; keys) => Error: cannot get keys of , keys only works for maps and arrays ;; .i += (.b | keys) => Error: cannot get keys of , keys only works for maps and arrays ;; .c = (select(false) | .b | keys) | .c => "z" ;; .c = (.b | sort) => Error: node at path [] is not an array or map (it's a ) ;; .c = (.b | sort_by(error("boom"))) => Error: node at path [] is not an array or map (it's a ) ;; .b |= sort => Error: node at path [] is not an array or map (it's a ) ;; .c = (.b | reverse) => Error: node at path [] is not an array (it's a ) ;; .b |= reverse => Error: node at path [] is not an array (it's a ) ;; .c = (.a | sort) | .c => [1,2,3]
+.c = (.b | unique) => Error: only arrays are supported for unique ;; .c = (.b | unique_by(error("boom"))) => Error: only arrays are supported for unique ;; .m |= (.k | unique) => Error: only arrays are supported for unique ;; .c = (.b | join(",")) => Error: cannot join with , can only join arrays of scalars ;; .c = (.b | join(select(false))) => Error: cannot join with , can only join arrays of scalars ;; .c = (.b | join(error("boom"))) => Error: boom ;; .c = (.b | any) => Error: any only supports arrays, was ;; .c = (.b | any_c(error("boom"))) => Error: any only supports arrays, was ;; .c = (.b | all) => Error: all only supports arrays, was ;; .c = (.b | all_c(error("boom"))) => Error: all only supports arrays, was ;; .c = (.b | flatten) => Error: only arrays are supported for flatten ;; .c = (.b | flatten(1)) => Error: only arrays are supported for flatten ;; with(.m; .z = (.k | flatten)) => Error: only arrays are supported for flatten ;; .c = (.b | group_by(error("boom"))) => Error: only arrays are supported for group by ;; .c = (.b | contains([1])) => Error: !!seq cannot check contained in ;; .c = (.b | contains(length)) => Error: !!int cannot check contained in ;; .c = (.b | contains(error("boom"))) => Error: boom ;; .c = (.b | contains(([1], error("boom")))) => Error: boom ;; .c = (.b | contains(select(false))) | .c => "z" ;; .b |= contains([1]) => Error: !!seq cannot check contained in ;; .b |= contains(select(false)) | .b => [1,2,3] ;; .c = (.q | to_entries) => Error:  has no keys ;; .c = (.q | with_entries(error("boom"))) => Error:  has no keys ;; .c = (.b | from_entries) => Error: from entries only runs against arrays ;; .c = (.o | to_entries) | .c => [{"key":"p","value":1}]
+.b | has(0) => false ;; .q | has("p") => false ;; .b | has(0 + 0) => false ;; .b | has(select(false)) => false ;; .b | has(error("boom")) => Error: boom ;; .b as $v | $v | [length, tag, type, kind, has(0), .[1:]] => [0,"","","alias",false,[]] ;; .b as $v | .c = ($v | [length, tag, type, kind, has(0), .[1:]]) | .c => [0,"","","alias",false,[]] ;; .b as $v | .c = $v[1:] | .c => [] ;; .b as $v | .c = (($v) | length) | .c => 0 ;; .b as $v | .c = ($v | keys) => Error: cannot get keys of , keys only works for maps and arrays ;; .b as $v | .b = 9 | .c = ($v | kind) | .c => "alias" ;; .b as $v | .a[0] = 7 | .c = [$v[0], ($v | length), ($v | kind)] | .c => [7,0,"alias"] ;; .b as $v | .a = [1, 2, 3, 4] | .c = [$v[] | . + ($v | length)] | .c => [1,2,3,4] ;; .b as $v | .c |= ($v | kind) | .c => "alias" ;; .b as $v | .m |= ($v | length) | .m => 0 ;; .b as $v | .m | .l[1] = ($v | length) | .l[1] => 0 ;; .b as $v | .a[0] = 7 | $v | [length, tag, type, kind, has(0), .[1:]] => [0,"","","alias",false,[]] ;; .b as $v | .a[0] = 7 | $v[1:] => [] ;; .b as $v | .a[0] = 7 | $v | keys => Error: cannot get keys of , keys only works for maps and arrays ;; .b as $v | .b = 9 | [$v | kind, .b | kind] => ["alias","scalar"] ;; .i = 1 | .b | [length, tag, type, kind, has(0), .[1:]] => [0,"","","alias",false,[]] ;; .i = 1 | .b | keys => Error: cannot get keys of , keys only works for maps and arrays ;; . |= (.i = 1 | .b | kind) => "alias" ;; . |= (.i = 1 | .b | keys) => Error: cannot get keys of , keys only works for maps and arrays ;; . |= (.i = 1 | .a | length) => 3
+.m as $v | .c = ($v.k | kind) | .c => "alias" ;; .m as $v | .c = ($v.l[0] | length) | .c => 0 ;; .m as $v | .c = ($v.l[1] | length) | .c => 1 ;; .m as $v | .c = ($v.l[99] | kind) | .c => "scalar" ;; .m as $v | .c = [$v[] | kind] | .c => ["alias","seq"] ;; .m as $v | .c = [$v.l[] | kind] | .c => ["alias","scalar"] ;; .m as $v | .c = [.i | $v.l[] | kind] | .c => ["alias","scalar"] ;; .m as $v | .a[0] = 7 | $v.k | kind => "alias" ;; [.b] as $v | .c = ($v[0] | kind) | .c => "alias" ;; {"k": .b} as $v | .c = ($v.k | kind) | .c => "alias" ;; .m.l[0:2] as $s | .c = ($s[0] | kind) | .c => "alias" ;; .b as $v | ($v | length) as $n | .c = ($n | kind) | .c => "scalar" ;; .a as $v | .c = ($v | length) | .c => 3 ;; .a as $v | .c = ($v[0] | length) | .c => 1 ;; 1 as $v | .c = ($v | length) | .c => 1 ;; .b as $v | .c = ($v[0] | length) | .c => 1 ;; .b as $v | .c = [$v[] | length] | .c => [1,1,1] ;; .b as $v | .c = (.a | join($v | kind)) | .c => "1alias2alias3" ;; .b as $v | .c = (.a | contains([$v | length])) | .c => false ;; .b = (.a | keys) | .b | keys => [0,1,2] ;; .b = (.a | join(",")) | "x" + .b => "x1,2,3" ;; .m.l |= reverse | .m.l[0] | kind => "scalar" ;; .m.l |= reverse | .c = (.m.l[0] | kind) | .c => "scalar" ;; .m.l |= reverse | .c += .m.l[0] | .c => "z3" ;; .m.l |= reverse | .m |= (.c = (.l[0] | kind)) | .m.c => "scalar"
+"#,
+    )?;
+    let mut file = NamedTempFile::new()?;
+    file.write_all(DOC.as_bytes())?;
+    let (out, code) = run_yq_file(".c = (.b | keys)", file.path().to_str().unwrap(), &["-i"])?;
+    assert_eq!(
+        (out.as_str(), code, std::fs::read_to_string(file.path())?),
+        ("", 1, DOC.into())
+    );
+    Ok(())
 }

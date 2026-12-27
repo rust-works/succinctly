@@ -611,9 +611,13 @@ mod changed_ancestor;
 mod rhs_reread;
 
 mod alias_operand;
-pub(crate) use alias_operand::alias_operand_error;
+pub use alias_operand::stage_may_read_after_write as alias_stage_may_read_after_write;
 #[cfg(feature = "std")]
 pub use alias_operand::stage_may_refuse_after_write as alias_stage_may_refuse_after_write;
+pub(crate) use alias_operand::{
+    alias_operand_error, is_alias_read_expr, is_reordering_alias_builtin,
+    read_as_yq_after_write as alias_read_after_write,
+};
 
 /// Which binary operator an operand that produced *zero outputs* is being
 /// combined under, for [`yq_empty_operand_output`].
@@ -10911,10 +10915,8 @@ pub mod alias_identity {
             | Expr::Compare { .. }
             | Expr::And(..)
             | Expr::Or(..)
-            | Expr::Not
-            | Expr::Builtin(
-                Builtin::Length | Builtin::Tag | Builtin::Type | Builtin::Kind | Builtin::Has(_),
-            ) => ValueSource::Built,
+            | Expr::Not => ValueSource::Built,
+            _ if super::alias_operand::is_built_alias_read(expr) => ValueSource::Built,
             _ => ValueSource::Read(concrete_steps(expr, doc)),
         }
     }
@@ -27711,6 +27713,8 @@ fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     #[cfg(feature = "std")]
     let yq_write_first =
         S::TAG == EvalTag::Yq && alias_operand::stage_may_refuse_after_write(first, rest);
+    let yq_write_first_reads =
+        S::TAG == EvalTag::Yq && alias_operand::stage_may_read_after_write(first, rest);
     let upstream = {
         let mut item_idx = 0usize;
         let mut driver = |item: Item<'a, W>| -> Demand {
@@ -27756,6 +27760,18 @@ fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 // (#5417): not walked again at each stage.
                 Item::Borrowed(v) => {
                     eval_each_pipe::<W, S>(tail.rest(), Some(false), v, optional, &mut forward_sink)
+                }
+                Item::Owned(v) if yq_write_first_reads => {
+                    let mut sink = |o| forward_sink(Item::Owned(o));
+                    match alias_operand::read_as_yq_after_write(rest_pipe.stages(), &v) {
+                        Some(rw) => RestPipe::new(core::slice::from_ref(&rw)).run_owned::<S>(
+                            &v,
+                            optional,
+                            Reentry::REBUILT,
+                            &mut sink,
+                        ),
+                        None => rest_pipe.run_owned::<S>(&v, optional, Reentry::REBUILT, &mut sink),
+                    }
                 }
                 // Re-enters `eval_each`'s own `Expr::Pipe` arm on the
                 // reindexed owned value (same serialize-and-reindex bridge as
@@ -69788,7 +69804,7 @@ fn prepare_update_node_merge_into<'e, S: EvalSemantics>(
         }
     }
     let filter = (S::TAG == EvalTag::Yq && alias_identity::active())
-        .then(|| alias_operand::read_as_yq_at_target(path, doc, filter_expr))
+        .then(|| alias_operand::read_as_yq_at_target(first_write, path, doc, filter_expr))
         .flatten()
         .map_or(Cow::Borrowed(filter_expr), |as_yq| Cow::Owned(*as_yq));
     #[cfg(feature = "std")]
@@ -70805,7 +70821,12 @@ fn eval_update_body_for_one<S: EvalSemantics>(
     }
     let table = alias_identity::checkpoint();
     let mut doc = result.clone();
-    let as_yq = alias_operand::read_as_yq_at_target(alias.unwrap_or(target), &doc, filter_expr);
+    let as_yq = alias_operand::read_as_yq_at_target(
+        first_write.0,
+        alias.unwrap_or(target),
+        &doc,
+        filter_expr,
+    );
     let filter_expr = as_yq.as_deref().unwrap_or(filter_expr);
     match run_body_on_document::<S>(&mut doc, target, alias, filter_expr) {
         Ok(_) => {

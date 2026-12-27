@@ -5561,9 +5561,16 @@ impl Expr {
             Self::If {
                 cond: Box::new(Self::Builtin(Builtin::IsObject)),
                 then_branch: Box::new(Self::If {
-                    cond: Box::new(Self::Builtin(Builtin::Has(Box::new(Self::Literal(
-                        Literal::String("<<".into()),
-                    ))))),
+                    cond: Box::new(Self::Or(
+                        Box::new(Self::Builtin(Builtin::Has(Box::new(Self::Literal(
+                            Literal::String("<<".into()),
+                        ))))),
+                        Box::new(Self::Compare {
+                            op: CompareOp::Eq,
+                            left: Box::new(Self::Builtin(Builtin::Kind)),
+                            right: Box::new(Self::Literal(Literal::String("alias".into()))),
+                        }),
+                    )),
                     then_branch: Box::new(by_spelling(
                         Self::pipe(vec![Self::Iterate, Self::Builtin(Builtin::Key)]),
                         // Only a boolean is read off the path: a path gives `0x10` as 16.

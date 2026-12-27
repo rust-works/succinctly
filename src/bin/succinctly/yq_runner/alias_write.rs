@@ -1362,9 +1362,10 @@ pub(super) fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
         if docs.is_empty() {
             return Ok(None);
         }
-        let _tail_alias =
-            jq::alias_stage_may_refuse_after_write(&prefix, core::slice::from_ref(&tail))
-                .then(|| jq::enter_alias_refusal_scope(Some(&tail)));
+        let tail_slice = core::slice::from_ref(&tail);
+        let _tail_alias = (jq::alias_stage_may_refuse_after_write(&prefix, tail_slice)
+            || jq::alias_stage_may_read_after_write(&prefix, tail_slice))
+        .then(|| jq::enter_alias_refusal_scope(Some(&tail)));
         return eval_tail_over_docs(docs, &tail, sink, flags, reports_start).map(Some);
     }
     Ok(None)

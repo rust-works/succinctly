@@ -337,13 +337,6 @@ fn test_keys_write_self_anchor_alias_and_target_metadata_5469() -> Result<()> {
             ".c.x = 1 | .c |= keys",
             "c:\n  - a\n  - q\n  - x\n",
         ),
-        // Alias target is declined by `resolve_keys_writes`: keeps documented rule-4(b) rebinding
-        // (`limitations.md`) without duplicating `&k`.
-        (
-            "a: &a\n  &k x: 1\nb: *a\n",
-            ".b |= keys",
-            "a: &a\n  &k x: 1\nb:\n  - x\n",
-        ),
     ] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
         assert_eq!((stdout.as_str(), code), (want, 0), "{filter}: {stderr:?}");
@@ -376,6 +369,7 @@ fn test_keys_write_self_anchor_alias_and_target_metadata_5469() -> Result<()> {
         ("a: 1\n", ".c |= keys"),
         ("c: null\n", ".c |= keys"),
         ("c: 1\n", ".c |= keys"),
+        ("a: &a\n  &k x: 1\nb: *a\n", ".b |= keys"),
         ("a: &a\n  &k x: 1\nb: *a\n", "[.b | keys] | .[0]"),
     ] {
         let (stdout, _, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;

@@ -16625,8 +16625,10 @@ fn alias_operands(program: &Expr) -> AliasOperands {
             | Builtin::Kind
             | Builtin::Has(_),
         ) => false,
-        // A write asks its alias table, which has no slice in it (#8519).
-        Expr::Slice { .. } => {
+        // A write asks its alias table, which has no slice or raising builtins in it (#8519).
+        e if matches!(e, Expr::Slice { .. } | Expr::Error(_))
+            || crate::jq::eval::is_alias_read_expr(e) =>
+        {
             slices = true;
             false
         }
@@ -16661,15 +16663,21 @@ fn direct_pipe_writes(stages: &[Expr]) -> bool {
             )
         })
     }
+    fn reorders(e: &Expr) -> bool {
+        any_subexpr(e, &mut crate::jq::eval::is_reordering_alias_builtin)
+    }
     fn check(stages: &[Expr], seen: &mut bool) -> bool {
         for stage in stages {
             let ok = match unwrap_paren(stage) {
                 Expr::Pipe(inner) => check(inner, seen),
                 Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. } => {
-                    !*seen && !has_write(path) && !has_write(value)
+                    !*seen && !has_write(path) && !has_write(value) && !reorders(value)
                 }
                 Expr::Update { path, filter } => {
-                    !*seen && !has_write(path) && direct_pipe_writes(ps(filter))
+                    !*seen
+                        && !has_write(path)
+                        && !reorders(filter)
+                        && direct_pipe_writes(ps(filter))
                 }
                 Expr::As { expr, body, .. } => !*seen && !has_write(expr) && check(ps(body), seen),
                 s if has_write(s) => false,
@@ -16693,6 +16701,7 @@ fn expr_may_be_alias(expr: &Expr, o: bool, cur: bool) -> bool {
         Expr::Literal(_)
         | Expr::Array(_)
         | Expr::Object(_)
+        | Expr::Slice { .. }
         | Expr::Compare { .. }
         | Expr::And(..)
         | Expr::Or(..)
@@ -29495,13 +29504,26 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         // sequence, and `.c | keys` an error, while `.c[0]` is 5 and `.c | .[]` yields 5 and 6.
         // `explode(.)` has no alias left to read, and the anchor's own position is not an alias.
         Expr::Slice { .. }
-        | Expr::Builtin(Builtin::Length | Builtin::Keys | Builtin::KeysUnsorted)
-            if S::TAG == EvalTag::Yq && cursor.as_ref().is_some_and(yq_unexploded_alias) =>
-        {
+        | Expr::Builtin(
+            Builtin::Length | Builtin::Keys | Builtin::KeysUnsorted | Builtin::Has(_),
+        ) if S::TAG == EvalTag::Yq && cursor.as_ref().is_some_and(yq_unexploded_alias) => {
             match expr {
                 Expr::Builtin(Builtin::Length) => GenericResult::Owned(OwnedValue::Int(0)),
                 Expr::Slice { .. } => GenericResult::Owned(OwnedValue::array()),
-                _ => GenericResult::Error(EvalError::has_no_keys(&OwnedValue::Null)),
+                Expr::Builtin(Builtin::Has(arg))
+                    if !matches!(unwrap_paren(arg), Expr::Literal(_)) =>
+                {
+                    match eval_single::<S, V>(&Expr::Array(arg.clone()), value, optional, cursor) {
+                        e @ (GenericResult::Error(_)
+                        | GenericResult::Break(_)
+                        | GenericResult::Halt(_)) => e,
+                        _ => GenericResult::Owned(OwnedValue::Bool(false)),
+                    }
+                }
+                Expr::Builtin(Builtin::Has(_)) => GenericResult::Owned(OwnedValue::Bool(false)),
+                _ => GenericResult::Error(EvalError::new(
+                    "cannot get keys of , keys only works for maps and arrays",
+                )),
             }
         }
 
@@ -39806,6 +39828,8 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
     #[cfg(feature = "std")]
     let yq_write_first = S::TAG == EvalTag::Yq
         && crate::jq::eval::alias_stage_may_refuse_after_write(first, rest.stages());
+    let yq_write_first_reads = S::TAG == EvalTag::Yq
+        && crate::jq::eval::alias_stage_may_read_after_write(first, rest.stages());
     #[cfg(feature = "std")]
     let entry_alias_table = if need_alias_step && crate::jq::eval::edits_no_node(first) {
         cursor.zip(crate::jq::eval::alias_identity::snapshot())
@@ -39858,6 +39882,15 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
             }
             let mut run = |item: GenericItem<V>, snk: &mut dyn Sink<V>| -> Flow {
                 let _alias = yq_leaves_alias.then(|| crate::jq::eval::enter_yq_alias_target(false));
+                let alias_rest = match &item {
+                    GenericItem::Owned(o) if yq_write_first_reads => {
+                        crate::jq::eval::alias_read_after_write(
+                            owned_rest.as_ref().unwrap_or(&rest).stages(),
+                            o,
+                        )
+                    }
+                    _ => None,
+                };
                 match first_leave {
                     FirstLeave::JqAbsentNav(root)
                         if S::TAG == EvalTag::Jq && matches!(item, GenericItem::Owned(_)) =>
@@ -39881,15 +39914,18 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                     }
                     FirstLeave::Identity(c) => match owned_identity_materialize::<V, S>(item) {
                         Ok(o) => {
+                            let id_stages = alias_rest
+                                .as_ref()
+                                .map_or_else(|| rest.stages(), core::slice::from_ref);
                             let want = S::TAG == EvalTag::Yq
-                                && (reads_node_metadata(rest.stages()) & META_POS != 0
+                                && (reads_node_metadata(id_stages) & META_POS != 0
                                     || (super::eval::alias_identity::active()
-                                        && reads_node_metadata(rest.stages()) != 0));
+                                        && reads_node_metadata(id_stages) != 0));
                             match owned_identity_leaving_cursor::<S, V>(
                                 first, c, &o, optional, want,
                             ) {
                                 Ok(id) => eval_owned_identity_pipe::<S, V>(
-                                    rest.stages(),
+                                    id_stages,
                                     Cow::Owned(o),
                                     {
                                         let id = id.unwrap_or_else(OwnedIdentity::detached);
@@ -39908,6 +39944,17 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                         Err(control) => Flow::Escaped(control),
                     },
                     FirstLeave::None | FirstLeave::JqAbsentNav(_) => {
+                        let _vc = (rest_vc != node_origin::var_copy())
+                            .then(|| node_origin::enter_var_copy::<S>(rest_vc));
+                        if let Some(rewritten) = alias_rest.as_ref() {
+                            return continue_pipe_element_generic::<S, V>(
+                                item,
+                                &mut RestPipe::new(core::slice::from_ref(rewritten)),
+                                rest_needs_path,
+                                optional,
+                                &mut *snk,
+                            );
+                        }
                         let target_rest = if matches!(
                             item,
                             GenericItem::OneCursor(_)
@@ -39919,8 +39966,6 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                         } else {
                             owned_rest.as_mut().unwrap_or(&mut rest)
                         };
-                        let _vc = (rest_vc != node_origin::var_copy())
-                            .then(|| node_origin::enter_var_copy::<S>(rest_vc));
                         if let Some(res) = match &item {
                             GenericItem::Owned(o) => yq_try_stamped_owned_pipe::<S, V>(
                                 o,
