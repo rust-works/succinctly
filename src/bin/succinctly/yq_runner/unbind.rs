@@ -1560,6 +1560,18 @@ impl<'e> UnbindState<'_, 'e> {
         }
     }
 
+    fn is_pristine_root_var(&self, expr: &Expr) -> bool {
+        matches!(
+            strip_parens(expr),
+            Expr::Var(name)
+                if self.lookup(name).is_some_and(|b| {
+                    !b.absent_read
+                        && b.bound_at == 0
+                        && b.node_path.as_ref().is_some_and(Vec::is_empty)
+                })
+        )
+    }
+
     fn resolve_assign_rhs(
         &self,
         value_expr: &Expr,
@@ -1595,6 +1607,12 @@ impl<'e> UnbindState<'_, 'e> {
             let binding = self.lookup(name)?;
             if binding.absent_read {
                 return Some(ResolvedRhs::Absent);
+            }
+            if binding.bound_at == 0 && binding.node_path.as_ref().is_some_and(Vec::is_empty) {
+                return Some(ResolvedRhs::PristineCopy {
+                    literal: owned_value_to_expr(&binding.value),
+                    source: Vec::new(),
+                });
             }
             return Some(ResolvedRhs::Expr(owned_value_to_expr(&binding.value)));
         }
@@ -1954,12 +1972,13 @@ impl<'e> UnbindState<'_, 'e> {
             // lose its comments and style, so that chain is still given up.
             Expr::Update { path, filter }
                 if matches!(strip_parens(filter), Expr::Var(_))
-                    && matches!(
-                        self.resolve_var_nav(strip_parens(filter)),
-                        Some(VarNav::Node(src, bound_at, _))
-                            if !(self.was_mutated_since(bound_at, &src)
-                                && self.was_mutated_before(bound_at, &src))
-                    ) =>
+                    && (self.is_pristine_root_var(filter)
+                        || matches!(
+                            self.resolve_var_nav(strip_parens(filter)),
+                            Some(VarNav::Node(src, bound_at, _))
+                                if !(self.was_mutated_since(bound_at, &src)
+                                    && self.was_mutated_before(bound_at, &src))
+                        )) =>
             {
                 self.walk_assign(None, path, filter)
             }

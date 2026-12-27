@@ -527,9 +527,62 @@ fn select_prefix(f: &Expr) -> Option<(&Expr, Option<Expr>)> {
 /// as it is, so its comments, spelling and style come with it; the condition only decides which.
 fn select_condition(f: &Expr) -> Option<&Expr> {
     match f {
-        Expr::Builtin(Builtin::Select(cond)) if pure_condition(cond) => Some(cond),
+        Expr::Builtin(Builtin::Select(cond)) if pure_select_condition(cond) => Some(cond),
         Expr::Paren(inner) => select_condition(inner),
         _ => None,
+    }
+}
+
+/// Pure item predicates replayed by `map(select(c))` and `with_entries(select(c))` (#6674):
+/// extends [`pure_condition`] with value-only read-only operators and string/case builtins that
+/// never depend on cursor metadata, merge keys, key tags, or formatting (no variables, I/O, clock,
+/// `tostring`/`length`/`keys`/`has`/`contains`/`inside`/`tonumber`, or writes).
+fn pure_select_condition(expr: &Expr) -> bool {
+    match expr {
+        Expr::And(l, r) | Expr::Or(l, r) | Expr::Alternative(l, r) => {
+            pure_select_condition(l) && pure_select_condition(r)
+        }
+        Expr::Not => true,
+        Expr::Compare { left, right, .. } => {
+            pure_select_condition(left) && pure_select_condition(right)
+        }
+        Expr::Arithmetic {
+            op: ArithOp::Add | ArithOp::Sub | ArithOp::Div | ArithOp::Mod,
+            left,
+            right,
+            ..
+        } => pure_select_condition(left) && pure_select_condition(right),
+        Expr::Arithmetic {
+            op: ArithOp::Mul(flags),
+            left,
+            right,
+            ..
+        } if *flags == MergeFlags::default() => {
+            pure_select_condition(left) && pure_select_condition(right)
+        }
+        Expr::Negate(inner) | Expr::Paren(inner) | Expr::Optional(inner) | Expr::Array(inner) => {
+            pure_select_condition(inner)
+        }
+        Expr::Pipe(parts) => parts.iter().all(pure_select_condition),
+        Expr::Comma(parts) => parts.iter().all(pure_select_condition),
+        Expr::Builtin(
+            Builtin::AsciiDowncase
+            | Builtin::AsciiUpcase
+            | Builtin::Downcase
+            | Builtin::Upcase
+            | Builtin::Empty,
+        ) => true,
+        Expr::Builtin(Builtin::Startswith(arg) | Builtin::Endswith(arg) | Builtin::Test(arg)) => {
+            pure_select_condition(arg)
+        }
+        Expr::Builtin(Builtin::TestFlags(re, flags)) => {
+            pure_select_condition(re) && pure_select_condition(flags)
+        }
+        Expr::Identity | Expr::Field(_) | Expr::Index { .. } => true,
+        Expr::IndexExpr { .. } => expr
+            .spelled_int_bracket()
+            .is_some_and(|(target, ..)| pure_select_condition(target)),
+        _ => is_closed_literal(expr),
     }
 }
 
@@ -3847,6 +3900,24 @@ pub(super) fn carry_document_leading(rebuilt: &mut CommentTree, root: &CommentTr
         .with_preamble(root.meta().preamble().map(str::to_string));
 }
 
+/// Whether `select_expr` (`Expr::Builtin(Builtin::Select(cond))`) keeps `item` under yq's own
+/// `select` semantics (#6674, #6130): `Some(true)` if it emits once, `Some(false)` if it emits
+/// nothing (including a field read on a scalar, which is empty in yq), and `None` on error or
+/// multiple outputs so the caller falls back to the authoritative evaluator.
+#[cold]
+#[inline(never)]
+fn select_keeps(select_expr: &Expr, item: &OwnedValue) -> Option<bool> {
+    use succinctly::jq::{self, JqSemantics, QueryResult, YqSemantics};
+    let doc = std::rc::Rc::new(item.reindexed_without_provenance::<JqSemantics>().ok()?);
+    match jq::eval_reindexed_document::<YqSemantics>(select_expr, &doc) {
+        QueryResult::None => Some(false),
+        QueryResult::Owned(_) | QueryResult::One(_) | QueryResult::OneCursor(_) => Some(true),
+        QueryResult::Many(vs) if vs.len() == 1 => Some(true),
+        QueryResult::ManyOwned(vs) if vs.len() == 1 => Some(true),
+        _ => None,
+    }
+}
+
 /// Replays `map(f)` (and sequence `map_values(f)`, keeping its own tag/comment/anchor) (#7018).
 fn trace_map_seq(
     f: &Expr,
@@ -3857,7 +3928,8 @@ fn trace_map_seq(
     let (value, tree) = input;
     let next = |e: &Expr, pair: &ResultWithComments| trace_at_depth(e, pair, &[], depth + 1);
     let (mut values, mut trees, mut first_dropped) = (Vec::new(), Vec::new(), false);
-    let select = select_prefix(f);
+    let select = select_prefix(f)
+        .map(|(cond, tail)| (Expr::Builtin(Builtin::Select(Box::new(cond.clone()))), tail));
     let bool_body = select.is_none() && pure_condition(f) && super::builds_bool(f);
     let eval_item = |item: &OwnedValue, t: CommentTree| {
         if bool_body {
@@ -3869,8 +3941,8 @@ fn trace_map_seq(
     let input_empty = match value {
         OwnedValue::Array(items) => {
             for (i, item) in items.iter().enumerate() {
-                if let Some((cond, tail)) = &select {
-                    if !evaluated(cond, item)?.is_truthy() {
+                if let Some((sel, tail)) = &select {
+                    if !select_keeps(sel, item)? {
                         first_dropped |= i == 0;
                         continue;
                     }
@@ -3891,7 +3963,7 @@ fn trace_map_seq(
         OwnedValue::Object(fields) if is_map && !fields.is_empty() => {
             for (i, (key, item)) in fields.iter().enumerate() {
                 let (v, t) = match &select {
-                    Some((cond, _)) if !evaluated(cond, item)?.is_truthy() => {
+                    Some((sel, _)) if !select_keeps(sel, item)? => {
                         first_dropped |= i == 0;
                         continue;
                     }
