@@ -521,11 +521,12 @@ fn maps_a_decorated_null_document(expr: &Expr, index: &YamlIndex, bytes: &[u8]) 
         return false;
     }
     any_document(index, bytes, |doc| {
-        (matches!(doc.value(), YamlValue::Null)
+        let value = doc.value();
+        (DocumentValue::is_null(&value)
             || (matches!(
                 DocumentCursor::explicit_tag(&doc),
                 Some("!!null" | "!<tag:yaml.org,2002:null>")
-            ) && !matches!(doc.value(), YamlValue::Mapping(_) | YamlValue::Sequence(_))))
+            ) && !matches!(value, YamlValue::Mapping(_) | YamlValue::Sequence(_))))
             && !doc.is_alias()
             && !doc.index().synthesized_empty()
             && (DocumentCursor::anchor(&doc).is_some()

@@ -182,6 +182,17 @@ pub(super) fn carry_leading_presentation<W: AsRef<[u64]> + Clone>(
         carry_null_map_presentation(&mut docs[0].1, cursor, document_tree);
         return;
     }
+    if FRONT_MATTER_AFTER_BOM.load(std::sync::atomic::Ordering::Relaxed)
+        && scalar_root
+        && scalar_map_op
+    {
+        *docs[0].1.meta_mut() = docs[0]
+            .1
+            .meta()
+            .with_preamble(None)
+            .with_head_foot(Vec::new(), Vec::new());
+        return;
+    }
     let scalar_document_leading =
         (scalar_map_op || reshape_presentation::carries_scalar_root_roundtrip(expr)) && scalar_root;
     if !cursor.index().after_bom()
