@@ -4083,10 +4083,12 @@ fn select_input_safe(cond: &Expr, has_tail: bool, value: &OwnedValue, tree: &Com
         OwnedValue::Object(fields) => fields.iter().map(|(k, v)| (v, tree.field(k))).collect(),
         _ => return true,
     };
-    let key_text = |v: &OwnedValue| match v {
-        OwnedValue::Object(m) if m.len() == 2 => m.get("key").and_then(listed_key_text),
-        _ => None,
-    };
+    fn key_text(v: &OwnedValue) -> Option<Cow<'_, str>> {
+        match v {
+            OwnedValue::Object(m) if m.len() == 2 => m.get("key").and_then(listed_key_text),
+            _ => None,
+        }
+    }
     !pairs.iter().any(|(v, t)| hazard(v, t, mask, 0))
         || (!has_tail
             && pairs.len() <= 64
