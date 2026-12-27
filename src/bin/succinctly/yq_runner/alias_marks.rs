@@ -1982,6 +1982,11 @@ pub(super) fn expand_iterated_targets(
                                 } else {
                                     resolve_index(*i, items.len())? as i64
                                 }),
+                                (node, iv)
+                                    if node.is_none_or(OwnedValue::is_null) && iv.is_null() =>
+                                {
+                                    continue;
+                                }
                                 _ => return None,
                             };
                             let mut p = b.clone();
@@ -2168,7 +2173,7 @@ fn propagate_assign_alias_marks_with_compound(
                     targets_len
                 };
                 let writes_shared = writes_through_pristine_alias(&work, &targets);
-                if safe_count < targets_len || opaque_rhs {
+                if safe_count < targets_len || (targets_len > 0 && opaque_rhs) {
                     work_desynced = true;
                 }
                 if !work_desynced {

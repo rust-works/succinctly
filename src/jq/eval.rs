@@ -10560,28 +10560,29 @@ pub mod alias_identity {
             for path in paths {
                 if let Some(steps) = concrete_steps(path, step.target_doc) {
                     concrete_targets.push(steps);
-                } else if let Some(mut expanded) = expand_iterated_steps(path, step.target_doc) {
-                    if expanded.len() > 1 {
-                        let mut reads = Vec::new();
-                        if let Some(ValueSource::Read(Some(src))) = &source {
-                            reads.push(src.clone());
-                        }
-                        if let Some(rhs) = copy_rhs {
-                            collect_rhs_read_paths(rhs, step.source_doc, &mut reads);
-                        }
-                        if let Some(hit) = expanded.iter().position(|t| {
-                            reads.iter().any(|s| {
-                                t != s && (path_starts_with(s, t) || path_starts_with(t, s))
-                            })
-                        }) {
-                            expanded.truncate(hit + 1);
-                        }
-                    }
+                } else if let Some(expanded) = expand_iterated_steps(path, step.target_doc) {
                     // Skip `<<` merged members on iterated targets (like `apply_prov`), so a later
                     // sever on `write_home` cannot leave a stale member enrolled.
                     concrete_targets.extend(expanded.into_iter().filter(|s| {
                         !position_key(s).is_some_and(|k| table.merged_by_member.contains_key(&k))
                     }));
+                }
+            }
+            // Stop after the first target that replaces a strict ancestor of an RHS read (e.g.
+            // `.m[] = .m.a.k?`, `.c[] = [.c.p.k?, 1]`), including after `yq_rhs_reread` expansion.
+            if concrete_targets.len() > 1 {
+                let mut reads = Vec::new();
+                if let Some(ValueSource::Read(Some(src))) = &source {
+                    reads.push(src.clone());
+                }
+                if let Some(rhs) = copy_rhs {
+                    collect_rhs_read_paths(rhs, step.source_doc, &mut reads);
+                }
+                if let Some(hit) = concrete_targets
+                    .iter()
+                    .position(|t| reads.iter().any(|s| t != s && path_starts_with(s, t)))
+                {
+                    concrete_targets.truncate(hit + 1);
                 }
             }
             for steps in concrete_targets {

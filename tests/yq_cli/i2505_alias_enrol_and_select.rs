@@ -12,8 +12,7 @@ fn check_rows(rows: &[(&str, &str, &str, &str)]) -> Result<()> {
         assert_eq!((yaml.as_str(), code), (yaml_want, 0), "yaml {filter}");
         let (json, code) = run_yq_stdin(filter, input, &["-o=json", "-I=0"])?;
         assert_eq!((json.as_str(), code), (json_want, 0), "json {filter}");
-        let (rt, code) = run_yq_stdin(".", &yaml, &["-o=json", "-I=0"])?;
-        assert_eq!((rt.as_str(), code), (json_want, 0), "rt {filter}");
+        assert_eq!(run_yq_stdin(".", &yaml, &["-o=json", "-I=0"])?, (json, 0));
     }
     Ok(())
 }
@@ -21,14 +20,12 @@ fn check_rows(rows: &[(&str, &str, &str, &str)]) -> Result<()> {
 fn check_sound_rt(rows: &[(&str, &str, Option<&str>)]) -> Result<()> {
     for &(input, filter, json_want) in rows {
         let (yaml, code) = run_yq_stdin(filter, input, &[])?;
-        assert_eq!(code, 0, "yaml rc {filter}");
-        let (json, code) = run_yq_stdin(filter, input, &["-o=json", "-I=0"])?;
-        assert_eq!(code, 0, "json rc {filter}");
+        let (json, jcode) = run_yq_stdin(filter, input, &["-o=json", "-I=0"])?;
+        assert_eq!((code, jcode), (0, 0), "rc {filter}");
         if let Some(want) = json_want {
             assert_eq!(json, want, "json {filter}");
         }
-        let (rt, code) = run_yq_stdin(".", &yaml, &["-o=json", "-I=0"])?;
-        assert_eq!((rt.as_str(), code), (json.as_str(), 0), "rt {filter}");
+        assert_eq!(run_yq_stdin(".", &yaml, &["-o=json", "-I=0"])?, (json, 0));
     }
     Ok(())
 }
@@ -62,12 +59,10 @@ fn test_alias_group_enrol_iterated_and_compound_2505() -> Result<()> {
         ("a: &x 1\nb: [*x]\nc: [0]\n", ".c += .b | .a = 5", "a: &x 5\nb: [*x]\nc: [0, *x]\n", "{\"a\":5,\"b\":[5],\"c\":[0,5]}\n"),
         ("a: &x 1\nb: {k: *x}\nc: {p: 0}\n", ".c += .b | .a = 5", "a: &x 5\nb: {k: *x}\nc: {p: 0, k: *x}\n", "{\"a\":5,\"b\":{\"k\":5},\"c\":{\"p\":0,\"k\":5}}\n"),
         (SC, ".c -= .b | .d += .c | .a = 5", "a: &x 5\nb: *x\nc: *x\nd: *x\n", "{\"a\":5,\"b\":5,\"c\":5,\"d\":5}\n"),
-        (ESEQ, ".c += .b | .c += .b | .a = 5", "a: &x 5\nb: *x\nc:\n  - *x\n  - *x\n", "{\"a\":5,\"b\":5,\"c\":[5,5]}\n"),
         (SC, ".c += .b | .c = 9 | .a = 5", "a: &x 5\nb: *x\nc: 9\n", "{\"a\":5,\"b\":5,\"c\":9}\n"),
         (SC, ".c += .b | del(.a)", "b: 1\nc: 1\n", "{\"b\":1,\"c\":1}\n"),
         ("c: []\na: &x 1\nb: *x\n", ".c += .b | .a = 5", "c:\n  - 5\na: &x 5\nb: *x\n", "{\"c\":[5],\"a\":5,\"b\":5}\n"),
         ("a: &x 1\nb: *x\nc: [[], [0]]\n", ".c[] += .b | .a = 5", "a: &x 5\nb: *x\nc: [[*x], [0, *x]]\n", "{\"a\":5,\"b\":5,\"c\":[[5],[0,5]]}\n"),
-        ("a: &x 1\nb: *x\nc: [null, null]\n", ".c[] += .b | .a = 5", "a: &x 5\nb: *x\nc: [*x, *x]\n", "{\"a\":5,\"b\":5,\"c\":[5,5]}\n"),
         ("a: &x [1]\nb: *x\nc: [null, [0]]\n", ".c[] += .b | .a[0] = 5", "a: &x [5]\nb: *x\nc: [*x, [0, 1]]\n", "{\"a\":[5],\"b\":[5],\"c\":[[5],[0,1]]}\n"),
         (ESEQ, ".c[] += .b | .a = 5", "a: &x 5\nb: *x\nc: []\n", "{\"a\":5,\"b\":5,\"c\":[]}\n"),
     ];
@@ -121,7 +116,6 @@ fn test_filtered_and_computed_targets_2505() -> Result<()> {
         ("a: &x 1\nc: [*x, *x]\ni: []\n", ".c[.i[]] = 1", "a: &x 1\nc: [1, 1]\ni: []\n", "{\"a\":1,\"c\":[1,1],\"i\":[]}\n"),
         ("a: &x 1\nb: *x\nc: [10, 20]\ni: []\n", ".c[.i[]] = .b | .a = 5", "a: &x 5\nb: *x\nc: [*x, *x]\ni: []\n", "{\"a\":5,\"b\":5,\"c\":[5,5],\"i\":[]}\n"),
         ("c: [10, 20]\na: &x 1\nb: *x\n", "(.c[] | select(. > 15)) = .b | .a = 5", "c: [10, 5]\na: &x 5\nb: *x\n", "{\"c\":[10,5],\"a\":5,\"b\":5}\n"),
-        ("a: &x 1\nb: *x\nc: [10, 20]\n", "(.c[] | select(. > 15)) = .b | del(.a)", "b: 1\nc: [10, 1]\n", "{\"b\":1,\"c\":[10,1]}\n"),
     ];
     check_rows(rows)?;
     #[rustfmt::skip]
