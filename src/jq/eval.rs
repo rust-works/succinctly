@@ -52915,41 +52915,61 @@ fn decode_yaml_text<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// Rewrites `text` containing U+FEFF for `from_yaml`/`env()` in yq mode (#9153..#9192, #9237).
 #[cold]
 #[inline(never)]
-fn prepare_yq_bom_text(text: String, header_preprocess: bool) -> (String, bool, bool) {
+fn prepare_yq_bom_text(
+    text: String,
+    header_preprocess: bool,
+) -> Result<(String, bool, bool), &'static str> {
     const MARK: char = '\u{feff}';
     if !header_preprocess {
-        return match text.strip_prefix(MARK) {
-            Some(after) if after.starts_with(MARK) => (apply_bom_chunk(after).0, true, false),
+        return Ok(match text.strip_prefix(MARK) {
+            Some(after) if after.starts_with(MARK) => (apply_bom_chunk(after, 0)?.0, true, false),
             Some(after) => (after.to_owned(), true, false),
             None => (text, false, false),
-        };
+        });
     }
     let (had_header, first_chunk, rest) = process_yq_header_for_bom(&text);
     if first_chunk.is_empty() {
-        return (String::from("\n"), false, had_header);
+        return Ok((String::from("\n"), false, had_header));
     }
     let stripped_mark = first_chunk.starts_with(MARK);
     let first_body = first_chunk.strip_prefix(MARK).unwrap_or(&first_chunk);
     let leading_mark = !had_header && stripped_mark;
     if !had_header && !stripped_mark {
-        return (text, false, false);
+        return Ok(
+            match rest
+                .starts_with(MARK)
+                .then(|| crlf_empties_chunk(first_body))
+                .flatten()
+            {
+                Some(flow_depth) => (
+                    format!("{first_body}{}", apply_bom_chunk(rest, flow_depth)?.0),
+                    false,
+                    true,
+                ),
+                None => (text, false, false),
+            },
+        );
     }
     let mut out = if first_body.starts_with(MARK) {
-        let (first_out, emptied) = apply_bom_chunk(first_body);
-        if emptied && rest.starts_with(MARK) {
-            format!("{first_out}{}", apply_bom_chunk(rest).0)
+        let (first_out, emptied_flow) = apply_bom_chunk(first_body, 0)?;
+        if let Some(flow_depth) = emptied_flow.filter(|_| rest.starts_with(MARK)) {
+            format!("{first_out}{}", apply_bom_chunk(rest, flow_depth)?.0)
         } else {
             format!("{first_out}{rest}")
         }
-    } else if rest.starts_with(MARK) && crlf_empties_chunk(first_body) {
-        format!("{first_body}{}", apply_bom_chunk(rest).0)
+    } else if let Some(flow_depth) = rest
+        .starts_with(MARK)
+        .then(|| crlf_empties_chunk(first_body))
+        .flatten()
+    {
+        format!("{first_body}{}", apply_bom_chunk(rest, flow_depth)?.0)
     } else {
         format!("{first_body}{rest}")
     };
     if had_header && out.is_empty() {
         out.push('\n');
     }
-    (out, leading_mark, had_header)
+    Ok((out, leading_mark, had_header))
 }
 
 /// Simulates yq's `processReadStream` (`decoder_yaml.go`) on `text` containing U+FEFF (#9237).
@@ -52992,23 +53012,28 @@ fn process_yq_header_for_bom(text: &str) -> (bool, String, &str) {
     }
 }
 
+fn has_n_chars(s: &str, n: usize) -> bool {
+    s.chars().take(n).count() >= n
+}
+
 #[cold]
 #[inline(never)]
-fn crlf_empties_chunk(first_chunk: &str) -> bool {
+fn crlf_empties_chunk(first_chunk: &str) -> Option<usize> {
     let bytes = first_chunk.as_bytes();
     if !bytes.ends_with(b"\r\n") {
-        return false;
+        return None;
     }
     let (mut at, mut at_col0, mut after_dir) = (0, true, false);
+    let (mut open_quote, mut flow_depth, mut in_block) = (None, 0usize, false);
     loop {
         let ws = bytes[at..]
             .iter()
-            .take_while(|&&b| b == b' ' || (after_dir && b == b'\t'))
+            .take_while(|&&b| b == b' ' || ((after_dir || flow_depth > 0) && b == b'\t'))
             .count();
         at += ws;
         at_col0 &= ws == 0;
         if at + 2 == bytes.len() {
-            return true;
+            return open_quote.is_none().then_some(flow_depth);
         }
         let blen = yaml_break_len(&bytes[at..]);
         if blen > 0 {
@@ -53016,54 +53041,86 @@ fn crlf_empties_chunk(first_chunk: &str) -> bool {
             continue;
         }
         let (line, _) = split_yaml_line(&bytes[at..]);
-        match bytes[at] {
-            b'-' if at_col0 && line.starts_with(b"---") && is_marker_line(line) => {
-                let ws = line[3..]
+        if open_quote.is_none() && flow_depth == 0 {
+            match bytes[at] {
+                b'-' if at_col0 && line.starts_with(b"---") && is_marker_line(line) => {
+                    let ws = line[3..]
+                        .iter()
+                        .take_while(|&&b| matches!(b, b' ' | b'\t'))
+                        .count();
+                    (at, at_col0, after_dir) = (at + 3 + ws, false, false);
+                    continue;
+                }
+                b'%' if at_col0 && is_directive(line) => {
+                    let b2 = yaml_break_len(&bytes[at + line.len()..]);
+                    if at + line.len() + b2 == bytes.len() {
+                        return Some(0);
+                    }
+                    (at, at_col0, after_dir) = (at + line.len() + b2, true, true);
+                    continue;
+                }
+                b'#' => {
+                    let end = scan_bom_comment_end(bytes, at)?;
+                    (at, at_col0, after_dir) = (end, true, false);
+                    continue;
+                }
+                b'\t' => return None,
+                _ => {}
+            }
+        }
+        if !in_block && open_quote.is_none() && flow_depth == 0 {
+            let mut tail = line;
+            while let Some(end) = tail
+                .first()
+                .filter(|&&b| matches!(b, b'!' | b'&'))
+                .and_then(|_| bom_prop_len(tail, false))
+            {
+                let sp = tail[end..]
                     .iter()
                     .take_while(|&&b| matches!(b, b' ' | b'\t'))
                     .count();
-                (at, at_col0, after_dir) = (at + 3 + ws, false, false);
+                tail = &tail[end + sp..];
             }
-            b'%' if at_col0 && is_directive(line) => {
-                let b2 = yaml_break_len(&bytes[at + line.len()..]);
-                if b2 == 0 || at + line.len() + b2 == bytes.len() {
-                    return false;
-                }
-                (at, at_col0, after_dir) = (at + line.len() + b2, true, true);
-            }
-            b'!' | b'&'
-                if bytes.len() - at >= 4
-                    && strip_bom_prop_prefix(line, true)
-                        .is_some_and(|rest| matches!(rest.first(), None | Some(b'#'))) =>
-            {
-                (at, at_col0, after_dir) = (at + line.len(), false, false);
-            }
-            b'#' => {
-                let Some(end) = scan_bom_comment_end(bytes, at) else {
-                    return false;
-                };
-                (at, at_col0, after_dir) = (end, true, false);
-            }
-            _ => return false,
+            in_block = opens_block_collection(tail);
         }
+        let (end_kind, tok, last_quoted) =
+            scan_bom_line_state(line, None, &mut open_quote, &mut flow_depth, None);
+        let after_line = at + line.len();
+        let b2 = yaml_break_len(&bytes[after_line..]);
+        if open_quote.is_some() {
+            if after_line + b2 == bytes.len() {
+                return None;
+            }
+            (at, at_col0, after_dir) = (after_line + b2, true, false);
+            continue;
+        }
+        if matches!(end_kind, BomLineEnd::BlockScalar(_, _)) {
+            return None;
+        }
+        if end_kind == BomLineEnd::CommentBlock {
+            let end = scan_bom_comment_end(bytes, after_line)?;
+            (at, at_col0, after_dir) = (end, true, false);
+            continue;
+        }
+        if after_line + b2 == bytes.len() {
+            let min_rem = if last_quoted { 5 } else { 4 };
+            let ok_open_plain = end_kind != BomLineEnd::OpenPlain || (in_block && flow_depth == 0);
+            return (ok_open_plain
+                && tok.is_some_and(|rel| has_n_chars(&first_chunk[at + rel..], min_rem)))
+            .then_some(flow_depth);
+        }
+        (at, at_col0, after_dir) = (after_line + b2, true, false);
     }
 }
 
-fn strip_bom_prop_prefix(line: &[u8], allow_anchor: bool) -> Option<&[u8]> {
-    if line.first() != Some(&b'!') && !(allow_anchor && line.first() == Some(&b'&')) {
-        return None;
-    }
-    let end = line
+fn bom_prop_len(rest: &[u8], in_flow: bool) -> Option<usize> {
+    let end = rest
         .iter()
-        .position(|&b| matches!(b, b' ' | b'\t'))
-        .unwrap_or(line.len());
-    first_token_scans(&line[..end]).then(|| {
-        let ws = line[end..]
-            .iter()
-            .take_while(|&&b| matches!(b, b' ' | b'\t'))
-            .count();
-        &line[end + ws..]
-    })
+        .position(|&b| {
+            matches!(b, b' ' | b'\t') || (in_flow && matches!(b, b',' | b'[' | b']' | b'{' | b'}'))
+        })
+        .unwrap_or(rest.len());
+    first_token_scans(&rest[..end]).then_some(end)
 }
 
 /// Scans a `#` comment block (or its continuation from a break) in a BOM chunk; returns `None` on
@@ -53097,7 +53154,8 @@ enum BomLineEnd {
     OpenPlain,
     Closed,
     CommentBlock,
-    BlockScalar(usize, Option<usize>),
+    BlockScalar(Option<usize>, Option<usize>),
+    AnchorBomError,
 }
 
 fn is_bare_dash_prefix(mut rest: &[u8]) -> bool {
@@ -53116,11 +53174,13 @@ fn is_bare_dash_prefix(mut rest: &[u8]) -> bool {
 #[inline(never)]
 fn scan_bom_line_state(
     line: &[u8],
-    line_indent: usize,
+    line_indent: Option<usize>,
     open_quote: &mut Option<u8>,
     flow_depth: &mut usize,
-) -> (BomLineEnd, Option<usize>) {
-    let (mut i, mut end, mut last_tok, mut in_plain) = (0, BomLineEnd::Blank, None, false);
+    bom_tail: Option<&str>,
+) -> (BomLineEnd, Option<usize>, bool) {
+    let (mut i, mut end, mut last_tok) = (0, BomLineEnd::Blank, open_quote.map(|_| 0));
+    let (mut in_plain, mut last_quoted) = (false, false);
     while i < line.len() {
         if let Some(q) = *open_quote {
             if q == b'"' && line[i] == b'\\' {
@@ -53148,14 +53208,15 @@ fn scan_bom_line_state(
                 } else {
                     BomLineEnd::Closed
                 };
-                return (kind, last_tok);
+                return (kind, last_tok, last_quoted);
             }
             b'"' | b'\''
                 if !in_plain
                     && (i == 0
                         || matches!(line[i - 1], b' ' | b'\t' | b'[' | b'{' | b',' | b':')) =>
             {
-                (*open_quote, last_tok, end) = (Some(b), Some(i), BomLineEnd::Closed);
+                (*open_quote, last_tok, end, last_quoted) =
+                    (Some(b), Some(i), BomLineEnd::Closed, true);
             }
             b'[' | b'{' | b']' | b'}' | b',' | b':' | b'-' | b'?'
                 if matches!(b, b'[' | b'{' | b']' | b'}')
@@ -53168,42 +53229,60 @@ fn scan_bom_line_state(
                 } else if matches!(b, b']' | b'}') {
                     *flow_depth = flow_depth.saturating_sub(1);
                 }
-                (last_tok, end, in_plain) = (Some(i), BomLineEnd::Closed, false);
+                (last_tok, end, in_plain, last_quoted) =
+                    (Some(i), BomLineEnd::Closed, false, false);
             }
             b'|' | b'>' if *flow_depth == 0 && at_tok && first_token_scans(&line[i..]) => {
                 let explicit = line[i + 1..]
                     .iter()
                     .take_while(|&&n| n.is_ascii_digit() || matches!(n, b'+' | b'-'))
                     .find(|n| n.is_ascii_digit())
-                    .map(|&d| line_indent + usize::from(d - b'0'));
-                return (BomLineEnd::BlockScalar(line_indent, explicit), Some(i));
+                    .map(|&d| line_indent.unwrap_or(0) + usize::from(d - b'0'));
+                return (
+                    BomLineEnd::BlockScalar(line_indent, explicit),
+                    Some(i),
+                    false,
+                );
             }
-            b'!' if at_tok && strip_bom_prop_prefix(&line[i..], false).is_some() => {
-                (last_tok, end, in_plain) = (Some(i), BomLineEnd::Closed, false);
-                i += line[i..]
-                    .iter()
-                    .position(|&n| matches!(n, b' ' | b'\t'))
-                    .unwrap_or(line.len() - i);
-                continue;
+            b'!' | b'&' | b'*' if at_tok => {
+                if let Some(end_rel) = bom_prop_len(&line[i..], *flow_depth > 0) {
+                    if matches!(b, b'&' | b'*')
+                        && bom_tail.is_some_and(|tail| has_n_chars(&tail[i..], 4))
+                    {
+                        return (BomLineEnd::AnchorBomError, Some(i), false);
+                    }
+                    (last_tok, end, in_plain, last_quoted) =
+                        (Some(i), BomLineEnd::Closed, false, false);
+                    i += end_rel;
+                    continue;
+                }
+                (last_tok, in_plain, end, last_quoted) =
+                    (Some(i), true, BomLineEnd::OpenPlain, false);
             }
             _ => {
                 if !in_plain {
                     (last_tok, in_plain) = (Some(i), true);
                 }
-                end = BomLineEnd::OpenPlain;
+                (end, last_quoted) = (BomLineEnd::OpenPlain, false);
             }
         }
         i += 1;
     }
-    (end, last_tok)
+    (end, last_tok, last_quoted)
 }
 
 #[cold]
 #[inline(never)]
-fn apply_bom_block_collection(chunk: &str, mut at: usize, first_col: usize, out: &mut String) {
+fn apply_bom_body(
+    chunk: &str,
+    mut at: usize,
+    first_col: usize,
+    in_block: bool,
+    mut flow_depth: usize,
+    out: &mut String,
+) -> Result<Option<usize>, &'static str> {
     let bytes = chunk.as_bytes();
-    let (mut open_quote, mut flow_depth, mut block_scalar) =
-        (None, 0usize, None::<(usize, Option<usize>)>);
+    let (mut open_quote, mut block_scalar) = (None, None::<(Option<usize>, Option<usize>)>);
     let (mut open_plain, mut comment_block, mut bom_active, mut first) = (false, false, true, true);
     while at < bytes.len() {
         let (mut line_indent, mut shifted) = (first_col, !first);
@@ -53212,13 +53291,14 @@ fn apply_bom_block_collection(chunk: &str, mut at: usize, first_col: usize, out:
         } else {
             if !bom_active {
                 out.push_str(&chunk[at..]);
-                return;
+                return Ok(None);
             }
+            let mut ended_crlf = false;
             if comment_block {
                 comment_block = false;
                 let Some(end) = scan_bom_comment_end(bytes, at) else {
                     out.push_str(&chunk[at..]);
-                    return;
+                    return Ok(None);
                 };
                 out.push_str(&chunk[at..end]);
                 at = end;
@@ -53234,32 +53314,58 @@ fn apply_bom_block_collection(chunk: &str, mut at: usize, first_col: usize, out:
                 }
                 if peek == bytes.len() || (flow_depth == 0 && bytes[peek] == b'\t') {
                     out.push_str(&chunk[at..]);
-                    return;
+                    return Ok((peek == bytes.len()
+                        && in_block
+                        && flow_depth == 0
+                        && bytes[at..].ends_with(b"\r\n"))
+                    .then_some(0));
                 }
-                if flow_depth == 0 && bytes[peek] != b' ' {
+                let next_line = split_yaml_line(&bytes[peek..]).0;
+                let sp = next_line.iter().take_while(|&&b| b == b' ').count();
+                let root_plain_ends = !in_block
+                    && flow_depth == 0
+                    && (next_line.get(sp) == Some(&b'#') || (sp == 0 && is_marker_line(next_line)));
+                let flow_plain_ends = flow_depth > 0
+                    && (matches!(bytes[peek], b',' | b']' | b'}' | b'[' | b'{' | b'#')
+                        || (bytes[peek] == b':'
+                            && bytes.get(peek + 1).is_none_or(|&n| {
+                                matches!(n, b' ' | b'\t') || yaml_break_len(&bytes[peek + 1..]) > 0
+                            })));
+                if flow_depth > 0 && !has_n_chars(&chunk[peek..], 4) {
+                    bom_active = false;
+                }
+                if bom_active
+                    && ((flow_depth == 0 && bytes[peek] != b' ' && (in_block || root_plain_ends))
+                        || flow_plain_ends)
+                {
                     out.push_str(" #");
                 }
                 out.push_str(&chunk[at..peek]);
                 (at, open_plain) = (peek, false);
-                if flow_depth > 0
-                    && !matches!(bytes[at], b',' | b']' | b'}' | b'[' | b'{' | b'#' | b':')
+                if !bom_active
+                    || (!in_block && flow_depth == 0 && !root_plain_ends)
+                    || (flow_depth > 0 && !flow_plain_ends)
                 {
                     (shifted, line_indent) = (false, 0);
                 }
             } else {
                 let blen = yaml_break_len(&bytes[at..]);
+                ended_crlf = blen == 2
+                    && bytes[at] == b'\r'
+                    && open_quote.is_none()
+                    && block_scalar.is_none();
                 out.push_str(&chunk[at..at + blen]);
                 at += blen;
             }
             if at == bytes.len() {
-                return;
+                return Ok(ended_crlf.then_some(flow_depth));
             }
             if open_quote.is_some() {
                 (shifted, line_indent) = (false, 0);
             } else if let Some((owner, ci)) = block_scalar {
                 let (line, _) = split_yaml_line(&bytes[at..]);
                 let sp = line.iter().take_while(|&&b| b == b' ').count();
-                if sp == line.len() || sp >= ci.unwrap_or(owner + 1) {
+                if sp == line.len() || sp >= ci.unwrap_or_else(|| owner.map_or(1, |o| o + 1)) {
                     if sp < line.len() {
                         block_scalar = Some((owner, Some(ci.unwrap_or(sp))));
                     }
@@ -53269,7 +53375,7 @@ fn apply_bom_block_collection(chunk: &str, mut at: usize, first_col: usize, out:
                 }
                 if line.get(sp) == Some(&b'\t') {
                     out.push_str(&chunk[at..]);
-                    return;
+                    return Ok(None);
                 }
                 block_scalar = None;
             }
@@ -53277,7 +53383,7 @@ fn apply_bom_block_collection(chunk: &str, mut at: usize, first_col: usize, out:
                 out.push(' ');
                 at += chunk[at..].chars().next().map_or(0, char::len_utf8);
                 if at == bytes.len() {
-                    return;
+                    return Ok(None);
                 }
                 if yaml_break_len(&bytes[at..]) > 0 {
                     continue;
@@ -53288,8 +53394,16 @@ fn apply_bom_block_collection(chunk: &str, mut at: usize, first_col: usize, out:
         let (line, _) = split_yaml_line(&bytes[at..]);
         out.push_str(&chunk[at..at + line.len()]);
         let line_start = at;
-        let (end_kind, tok) =
-            scan_bom_line_state(line, line_indent, &mut open_quote, &mut flow_depth);
+        let (end_kind, tok, last_quoted) = scan_bom_line_state(
+            line,
+            in_block.then_some(line_indent),
+            &mut open_quote,
+            &mut flow_depth,
+            bom_active.then_some(&chunk[line_start..]),
+        );
+        if end_kind == BomLineEnd::AnchorBomError {
+            return Err("yaml: did not find expected alphabetic or numeric character");
+        }
         at += line.len();
         if open_quote.is_none() {
             (open_plain, comment_block) = (
@@ -53298,11 +53412,23 @@ fn apply_bom_block_collection(chunk: &str, mut at: usize, first_col: usize, out:
             );
             if let BomLineEnd::BlockScalar(owner, explicit) = end_kind {
                 block_scalar = Some((owner, explicit));
-            } else if tok.is_some_and(|rel| bytes.len() - (line_start + rel) < 4) {
-                bom_active = false;
+            } else {
+                let min_rem = if last_quoted { 5 } else { 4 };
+                if tok.is_some_and(|rel| !has_n_chars(&chunk[line_start + rel..], min_rem)) {
+                    bom_active = false;
+                } else if at + 2 == bytes.len()
+                    && bytes[at..].starts_with(b"\r\n")
+                    && end_kind != BomLineEnd::CommentBlock
+                    && (end_kind != BomLineEnd::OpenPlain || (in_block && flow_depth == 0))
+                    && tok.is_some()
+                {
+                    out.push_str("\r\n");
+                    return Ok(Some(flow_depth));
+                }
             }
         }
     }
+    Ok(None)
 }
 
 fn yaml_break_len(bytes: &[u8]) -> usize {
@@ -53343,12 +53469,15 @@ fn skip_ascii_comment_block(mut after_line: &[u8]) -> &[u8] {
     &after_line[yaml_break_len(after_line)..]
 }
 
-/// Simulates go-yaml v3's `is_bom(buffer, 0)` across lines of `chunk` before the first token,
-/// returning `(rewritten, emptied_on_crlf)` where `emptied_on_crlf` is true when the chunk ended
-/// by consuming `\r\n` as a line break (resetting go-yaml's buffer before the next chunk, #9237).
+/// Simulates go-yaml v3's `is_bom(buffer, 0)` across lines of `chunk`, returning `(rewritten,
+/// emptied_flow)` where `emptied_flow` is `Some(flow_depth)` when the chunk ended by consuming
+/// `\r\n` as a line break (resetting go-yaml's buffer before the next chunk, #9237).
 #[cold]
 #[inline(never)]
-fn apply_bom_chunk(chunk: &str) -> (String, bool) {
+fn apply_bom_chunk(
+    chunk: &str,
+    init_flow_depth: usize,
+) -> Result<(String, Option<usize>), &'static str> {
     let bytes = chunk.as_bytes();
     let (mut out, mut at) = (string_with_capacity(chunk.len()), 0);
     while at < bytes.len() {
@@ -53360,7 +53489,7 @@ fn apply_bom_chunk(chunk: &str) -> (String, bool) {
         if bytes.get(at) == Some(&b'#') {
             let Some(end) = scan_bom_comment_end(bytes, at) else {
                 out.push_str(&chunk[at..]);
-                return (out, false);
+                return Ok((out, None));
             };
             out.push_str(&chunk[at..end]);
             at = end;
@@ -53372,34 +53501,41 @@ fn apply_bom_chunk(chunk: &str) -> (String, bool) {
             out.push_str(&rest_slice[..blen]);
             at += blen;
             if at == bytes.len() {
-                return (out, is_crlf);
+                return Ok((out, is_crlf.then_some(init_flow_depth)));
             }
             continue;
         }
         let (first_line, _) = split_yaml_line(rest_slice.as_bytes());
-        let tag_rest = strip_bom_prop_prefix(first_line, false);
+        let tag_rest = first_line
+            .first()
+            .filter(|&&b| b == b'!')
+            .and_then(|_| bom_prop_len(first_line, false))
+            .map(|end| {
+                let ws = first_line[end..]
+                    .iter()
+                    .take_while(|&&b| matches!(b, b' ' | b'\t'))
+                    .count();
+                &first_line[end + ws..]
+            });
         if tag_rest.is_some_and(|rest| matches!(rest.first(), None | Some(b'#'))) {
             let b2 = yaml_break_len(&bytes[at + first_line.len()..]);
-            if b2 > 0 && bytes.len() - at >= 4 {
+            if b2 > 0 && has_n_chars(&chunk[at..], 4) {
                 let is_crlf = b2 == 2 && bytes[at + first_line.len()] == b'\r';
                 out.push_str(&chunk[at..at + first_line.len() + b2]);
                 at += first_line.len() + b2;
                 if at == bytes.len() {
-                    return (out, is_crlf);
+                    return Ok((out, is_crlf.then_some(init_flow_depth)));
                 }
                 continue;
             }
         }
-        if opens_block_collection(first_line)
-            || tag_rest.is_some_and(|rest| !rest.is_empty() && opens_block_collection(rest))
-        {
-            apply_bom_block_collection(chunk, at, 1 + spaces, &mut out);
-            return (out, false);
-        }
-        out.push_str(rest_slice);
-        return (out, false);
+        let in_block = init_flow_depth == 0
+            && (opens_block_collection(first_line)
+                || tag_rest.is_some_and(|rest| !rest.is_empty() && opens_block_collection(rest)));
+        let emptied = apply_bom_body(chunk, at, 1 + spaces, in_block, init_flow_depth, &mut out)?;
+        return Ok((out, emptied));
     }
-    (out, false)
+    Ok((out, None))
 }
 
 /// Offset where an unseparated second document root node starts after the first doc ended (#9237).
@@ -53571,7 +53707,10 @@ fn decode_yaml_text_with_controls<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
     let raw_header_preprocess = YQ_HEADER_PREPROCESS.load(core::sync::atomic::Ordering::Relaxed);
     let (text, marked, header_stripped) =
         if !allow_controls && S::TAG == EvalTag::Yq && text.contains('\u{feff}') {
-            prepare_yq_bom_text(text, raw_header_preprocess)
+            match prepare_yq_bom_text(text, raw_header_preprocess) {
+                Ok(prepared) => prepared,
+                Err(msg) => return suppress_or_raise(EvalError::new(msg), optional),
+            }
         } else {
             (text, false, false)
         };
