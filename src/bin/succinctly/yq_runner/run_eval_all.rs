@@ -493,7 +493,11 @@ pub(super) fn finish(
         presented: run
             .presented
             .as_ref()
-            .filter(|_| output_config.output_format == OutputFormat::Yaml || split_expr.is_some())
+            .filter(|p| {
+                output_config.output_format == OutputFormat::Yaml
+                    || split_expr.is_some()
+                    || p.direct_yaml
+            })
             .map(|presented| (presented, &input_sources[..])),
         output_config: &output_config,
         has_split_doc,

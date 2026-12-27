@@ -42060,10 +42060,11 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
                 .iter()
                 .any(|item| matches!(item.node, YqContextNode::OwnedWithId(_)))
                 && owned_identity_pipe_supported(stages)
-                && !cur
-                    .anchors
-                    .iter()
-                    .any(|(a, _)| a.document_may_hold_bad_int())
+                && !(crate::jq::presentation_src::is_open_for_documents()
+                    && cur
+                        .anchors
+                        .iter()
+                        .any(|(a, _)| a.document_may_hold_bad_int()))
             {
                 return collect_yq_context_owned_with_id::<S, V>(
                     stages,

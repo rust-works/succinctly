@@ -3147,6 +3147,12 @@ fn eval_all_result_tree<'a>(
             std::borrow::Cow::Borrowed(tree),
         );
     }
+    if render.output_config.output_format == OutputFormat::Json {
+        return (
+            std::borrow::Cow::Borrowed(result),
+            std::borrow::Cow::Owned(CommentTree::empty()),
+        );
+    }
     let from_node = render
         .presented
         .and_then(|(presented, sources)| presented.result_tree(i, result, total, sources));
