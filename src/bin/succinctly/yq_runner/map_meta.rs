@@ -112,7 +112,7 @@ pub(super) fn evaluate_map_meta_assign<W: AsRef<[u64]> + Clone>(
         return Ok(None);
     };
     let (target, body) = match strip_parens(stages[idx]) {
-        Expr::Builtin(Builtin::Map(body)) => (MapMetaTarget::Direct(body), body),
+        Expr::Builtin(Builtin::Map(body)) => (MapMetaTarget::Direct(body), body.as_ref()),
         Expr::Update { path, filter } => {
             let bad = !is_pure_navigation(path)
                 || jq::walk::any_subexpr(path, &mut |e| {
@@ -129,22 +129,19 @@ pub(super) fn evaluate_map_meta_assign<W: AsRef<[u64]> + Clone>(
                 return Ok(None);
             }
             match strip_parens(filter) {
-                Expr::Builtin(Builtin::Map(body)) => (MapMetaTarget::Update { path, body }, body),
-                other => {
-                    if let Some(body) = discarded_map_body(other) {
-                        if !with_map_body_supported(body) {
-                            return Ok(None);
-                        }
-                        (MapMetaTarget::WithMap { path, body }, body)
-                    } else if is_update_meta_stage(stages[idx]) {
-                        (
-                            MapMetaTarget::UpdateBody { path, body: filter },
-                            filter.as_ref(),
-                        )
-                    } else {
-                        return Ok(None);
-                    }
+                Expr::Builtin(Builtin::Map(b)) => {
+                    (MapMetaTarget::Update { path, body: b }, b.as_ref())
                 }
+                other => match discarded_map_body(other) {
+                    Some(b) if with_map_body_supported(b) => {
+                        (MapMetaTarget::WithMap { path, body: b }, b)
+                    }
+                    None if is_update_meta_stage(stages[idx]) => (
+                        MapMetaTarget::UpdateBody { path, body: filter },
+                        filter.as_ref(),
+                    ),
+                    _ => return Ok(None),
+                },
             }
         }
         _ => return Ok(None),
