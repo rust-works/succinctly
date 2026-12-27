@@ -7,6 +7,8 @@ use super::*;
 pub(super) struct MetaWriteForm<'t> {
     /// The document's presentation tree (#9313).
     pub(super) aliases: Option<&'t CommentTree>,
+    /// Live cursor evaluator for `(... | select(f)) style = "x"` (#7069).
+    pub(super) cursor_eval: Option<CursorEval<'t>>,
     pub(super) positions: &'t SharedNodes,
     /// `|=` rather than `=`.
     pub(super) update: bool,
@@ -33,6 +35,156 @@ pub(super) fn values_under_dots(target: &Expr) -> Option<Expr> {
         }
         _ => None,
     }
+}
+
+/// Whether `target` ends in `...` followed by one or more `select(...)`/`.` stages (#7069).
+pub(super) fn dots_select_branch(target: &Expr) -> bool {
+    let mut stages = Vec::new();
+    flatten_plain_pipe(target, &mut stages);
+    stages
+        .iter()
+        .rposition(|s| matches!(strip_parens(s), Expr::RecursiveDescentWithKeys))
+        .is_some_and(|pos| {
+            let tail = &stages[pos + 1..];
+            tail.iter().all(|s| {
+                matches!(
+                    strip_parens(s),
+                    Expr::Identity | Expr::Builtin(Builtin::Select(_))
+                )
+            }) && tail
+                .iter()
+                .any(|s| matches!(strip_parens(s), Expr::Builtin(Builtin::Select(_))))
+        })
+}
+
+type KeyStyles = BTreeMap<Vec<MetaPathStep>, (Option<Vec<String>>, bool)>;
+
+/// Resolve cursor `path` steps against `current`, keeping non-decimal integer key spellings
+/// (`0x10`, `0o10`, `1_000`, `+5`) and refusing ambiguous collisions (#7069).
+#[cold]
+#[inline(never)]
+fn resolve_dots_path(
+    steps: &[OwnedValue],
+    current: &OwnedValue,
+) -> Result<Option<Vec<MetaPathStep>>, EvalError> {
+    let mut out = Vec::with_capacity(steps.len());
+    for step in steps {
+        if let (OwnedValue::Int(n), Some(OwnedValue::Object(map))) =
+            (step, owned_value_at(current, &out))
+        {
+            let mut matched = map.keys().filter(|k| {
+                !matches!(map.key_note(k), Some(KeyNote::Str))
+                    && matches!(resolve_plain_yq(k), ResolvedScalar::Int(v) if v == *n)
+            });
+            if let Some(first) = matched.next() {
+                if matched.next().is_some() {
+                    return Err(keys_style_unsupported("an ambiguous integer key spelling"));
+                }
+                out.push(MetaPathStep::Key(first.to_owned()));
+                continue;
+            }
+        }
+        let step_val = OwnedValue::array_from(vec![step.clone()]);
+        let cur = owned_value_at(current, &out).unwrap_or(&OwnedValue::Null);
+        let Some(mut one) = meta_path_from_value(&step_val, cur) else {
+            return Ok(None); // patchcov: coverage tolerate-line reason="defensive: cursor path steps are valid"
+        };
+        out.append(&mut one);
+    }
+    Ok(Some(out))
+}
+
+/// Resolve one `(... | select(f))` branch against the live `YamlCursor`, separating selected
+/// value paths from selected mapping keys (#7069).
+#[cold]
+#[inline(never)]
+fn resolve_dots_select_branch(
+    branch: &Expr,
+    form: MetaWriteForm<'_>,
+    current: &OwnedValue,
+    sink: &mut ErrorSink,
+    paths: &mut Vec<(Vec<MetaPathStep>, bool)>,
+    key_styles: &mut KeyStyles,
+) -> bool {
+    let Some(cursor_eval) = form.cursor_eval else {
+        sink.report(
+            DiagStyle::Yq,
+            &keys_style_unsupported("a target whose cursor is not available here"),
+            &no_location(),
+        );
+        return false;
+    };
+    let query = Expr::pipe(vec![
+        branch.clone(),
+        Expr::Array(Box::new(Expr::Comma(vec![
+            Expr::Builtin(Builtin::IsKey),
+            Expr::Builtin(Builtin::PathNoArg),
+            Expr::If {
+                cond: Box::new(Expr::Builtin(Builtin::IsKey)),
+                then_branch: Box::new(Expr::Identity),
+                else_branch: Box::new(Expr::Literal(Literal::Null)),
+            },
+        ]))),
+    ]);
+    let Some(found) = cursor_eval(&query, sink) else {
+        return false;
+    };
+    let found_from = paths.len();
+    for item in &found {
+        let OwnedValue::Array(pair) = item else {
+            continue; // patchcov: coverage tolerate-line reason="defensive: query emits [is_key, path, val]"
+        };
+        let [OwnedValue::Bool(is_key), OwnedValue::Array(steps), raw_val] = pair.as_slice() else {
+            continue; // patchcov: coverage tolerate-line reason="defensive: query emits [Bool, Array, Value]"
+        };
+        let n = steps.len().saturating_sub(usize::from(*is_key));
+        let mut resolved = match resolve_dots_path(&steps[..n], current) {
+            Ok(Some(p)) => p,
+            Ok(None) => continue, // patchcov: coverage tolerate-line reason="defensive: cursor path is valid"
+            Err(e) => {
+                sink.report(DiagStyle::Yq, &e, &no_location());
+                return false;
+            }
+        };
+        if *is_key {
+            let key = match (raw_val, steps.last()) {
+                (OwnedValue::NumberLiteral(NumberRepr::Int(_), lit), _) => Some(lit.to_string()),
+                (_, Some(OwnedValue::String(s))) => Some(s.to_string()),
+                (_, Some(OwnedValue::Int(n))) => Some(n.to_string()),
+                _ => None,
+            };
+            if let Some(key) = key {
+                let parent = form.positions.node_at(resolved, current);
+                if let Some(keys) = key_styles
+                    .entry(parent)
+                    .or_insert_with(|| (Some(Vec::new()), false))
+                    .0
+                    .as_mut()
+                    .filter(|keys| !keys.contains(&key))
+                {
+                    keys.push(key);
+                }
+            }
+        } else if matches!(resolved.last(), Some(MetaPathStep::Key(k)) if k == "<<")
+            && owned_value_at(current, &resolved).is_none()
+        {
+            resolved.pop();
+            let p = form.positions.node_at(resolved, current);
+            key_styles
+                .entry(p)
+                .or_insert_with(|| (Some(Vec::new()), false))
+                .1 = true;
+        } else {
+            paths.push((resolved, false));
+        }
+    }
+    if !form.positions.is_empty() {
+        let own = form
+            .positions
+            .own_nodes(paths.split_off(found_from), current);
+        paths.extend(own);
+    }
+    true
 }
 
 /// Resolve one `Expr::MetaAssign` stage against `current`, the document it
@@ -68,10 +220,12 @@ pub(super) fn resolve_one_meta_assign(
     // (`(.m | (., {"a": 1}.a))`, `((.n, {"a": 1}.a) | .)`, `(.n, ({"a": 1}, {"a": 2}).a)`),
     // takes each branch on its own (#6792, #9314).
     let branches = jq::yq_meta_target_branches(target);
-    // `... style = "x"`, `(.a | ...) style = "x"` and `(.b, ...) style = "x"` restyle the keys of
-    // each mapping `...` visits (#7069).
+    // `... style = "x"`, `(.a | ...) style = "x"`, `(.b, ...) style = "x"` and
+    // `(... | select(f)) style = "x"` restyle the keys of each mapping `...` visits (#7069).
     let restyles_keys = matches!(slot, WritableSlot::Style)
-        && branches.iter().any(|b| values_under_dots(b).is_some());
+        && branches
+            .iter()
+            .any(|b| values_under_dots(b).is_some() || dots_select_branch(b));
     let with_keys = bare_dots || restyles_keys;
     let mixed_keys = key_prefix.is_none()
         && branches.len() > 1
@@ -111,9 +265,17 @@ pub(super) fn resolve_one_meta_assign(
     // A key target keeps the members only: the key of a sequence item is its index, not a node.
     let key_target = key_prefix.is_some() || mixed_keys;
     let mut paths: Vec<(Vec<MetaPathStep>, bool)> = Vec::new();
+    let mut key_styles: KeyStyles = BTreeMap::new();
     let mut built_targets: Vec<OwnedValue> = Vec::new();
     let mut saw_built_branch = false;
     for branch in &branches {
+        if restyles_keys && dots_select_branch(branch) {
+            if !resolve_dots_select_branch(branch, form, current, sink, &mut paths, &mut key_styles)
+            {
+                return false;
+            }
+            continue;
+        }
         let branch_prefix = (!with_keys).then(|| branch.key_node_prefix()).flatten();
         let under_dots = with_keys.then(|| values_under_dots(branch)).flatten();
         let path_target = if let Some(values) = &under_dots {
@@ -168,23 +330,21 @@ pub(super) fn resolve_one_meta_assign(
                     .own_nodes(paths.split_off(found_from), current);
                 paths.extend(own);
             }
-            let mappings: Vec<_> = paths[found_from..]
-                .iter()
-                .filter(|(path, _)| {
-                    matches!(owned_value_at(current, path), Some(OwnedValue::Object(_)))
-                })
-                .map(|(path, _)| (path.clone(), true))
-                .collect();
-            paths.extend(mappings);
+            for (path, _) in &paths[found_from..] {
+                if matches!(owned_value_at(current, path), Some(OwnedValue::Object(_))) {
+                    key_styles.insert(form.positions.node_at(path.clone(), current), (None, true));
+                }
+            }
         }
     }
+    paths.extend(key_styles.keys().map(|path| (path.clone(), true)));
     if paths.is_empty() {
         if saw_built_branch && !with_keys {
             return validate_built_meta_targets(slot, value, form, &built_targets, current, sink);
         }
         return is_update
             || key_target
-            || with_keys
+            || (with_keys && !restyles_keys)
             || !raise_meta_assign_without_target(slot, value, current, sink);
     }
     if bare_dots && !restyles_keys {
@@ -503,11 +663,19 @@ pub(super) fn resolve_one_meta_assign(
                     return false;
                 }
                 Some(style) if on_key => {
-                    let mut keys = Vec::new();
-                    if let Some(OwnedValue::Object(members)) = owned_value_at(current, &path) {
-                        keys.extend(members.keys().map(str::to_owned));
-                    }
-                    MetaEffect::KeyStyle { style, keys }
+                    let (keys, merge) = match key_styles.get(&path) {
+                        Some((Some(sel), mb)) => (sel.clone(), u8::from(*mb)),
+                        _ => (
+                            match owned_value_at(current, &path) {
+                                Some(OwnedValue::Object(m)) => {
+                                    m.keys().map(str::to_owned).collect()
+                                }
+                                _ => Vec::new(),
+                            },
+                            3,
+                        ),
+                    };
+                    MetaEffect::KeyStyle { style, keys, merge }
                 }
                 Some(style) => MetaEffect::Style(style),
                 None => {
@@ -844,7 +1012,9 @@ pub(super) fn apply_meta_assign_writes(
                     node.meta_mut().style = final_style;
                 }
             }
-            MetaEffect::KeyStyle { style, keys } => restyle_keys(node_value, node, style, keys)?,
+            MetaEffect::KeyStyle { style, keys, merge } => {
+                restyle_keys(node_value, node, style, keys, *merge)?
+            }
             MetaEffect::Anchor(name) => match name {
                 Some(name) => {
                     node.meta_mut().clear_alias_mark();
@@ -908,6 +1078,7 @@ pub(super) fn restyle_keys(
     node: &mut CommentTree,
     style: &'static str,
     keys: &[String],
+    merge: u8,
 ) -> Result<(), EvalError> {
     let OwnedValue::Object(members) = value else {
         return Ok(());
@@ -929,13 +1100,17 @@ pub(super) fn restyle_keys(
             })
             .collect()
     });
-    if !quote.is_empty() && (local.is_some() || node.key_style("<<") == KEY_STYLE_PLAIN_MERGE) {
+    let selects_merge = merge & 2 != 0 || keys.iter().any(|k| k == "<<");
+    if !quote.is_empty()
+        && selects_merge
+        && (local.is_some() || node.key_style("<<") == KEY_STYLE_PLAIN_MERGE)
+    {
         return Err(keys_style_unsupported(
             "a quoted style and a `<<` merge key",
         ));
     }
-    if local.is_some() && style != "flow" {
-        // `...` visits the `[*a, *b]` of a merge key too.
+    if merge & 1 != 0 && local.is_some() && style != "flow" {
+        // `...` (or a `select` hitting `<<`'s value) visits the `[*a, *b]` of a merge key too.
         let meta = node.meta().clone().with_merge_block_style();
         *node.meta_mut() = meta;
     }

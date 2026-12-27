@@ -26,10 +26,12 @@ pub(super) enum MetaEffect {
     LineComment(Option<String>),
     Style(&'static str),
     /// `... style = "x"` on the keys of the mapping at the write's path (#7069), those it had when
-    /// the write ran: see [`restyle_keys`].
+    /// the write ran: see [`restyle_keys`]. `merge` bit 0 sets block style on `<<` lists; bit 1 is
+    /// set for bare `...` (all keys).
     KeyStyle {
         style: &'static str,
         keys: Vec<String>,
+        merge: u8,
     },
     /// `tag = "!!str"` (#2796): the text the right-hand side gave, applied as go-yaml's encoder
     /// does ([`apply_tag`]): written unless it is the tag the scalar resolves to anyway, and
@@ -742,9 +744,12 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
                 return Some(resolved);
             }
             let deleting = is_del(write);
-            let is_meta_assign = matches!(strip_parens(write), Expr::MetaAssign { .. });
+            let meta_slot = match strip_parens(write) {
+                Expr::MetaAssign { slot, .. } => Some(*slot),
+                _ => None,
+            };
             retarget_write(write, &mut |target| {
-                cursor_metadata_target(cursor, target, defs, deleting, is_meta_assign, None)
+                cursor_metadata_target(cursor, target, defs, deleting, meta_slot, None)
             })
         }
     }
@@ -1712,9 +1717,10 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     target: &Expr,
     defs: &[&Expr],
     deleting: bool,
-    is_meta_assign: bool,
+    meta_slot: Option<MetaSlot>,
     comma: Option<&Expr>,
 ) -> Option<Expr> {
+    let is_meta_assign = meta_slot.is_some();
     fn flatten<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
         match strip_parens(expr) {
             Expr::Pipe(stages) => stages.iter().for_each(|stage| flatten(stage, out)),
@@ -1734,7 +1740,7 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
                     member,
                     defs,
                     deleting,
-                    is_meta_assign,
+                    meta_slot,
                     comma.or(Some(target)),
                 );
                 changed |= resolved.is_some();
@@ -1742,6 +1748,11 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
             })
             .collect();
         return changed.then(|| Expr::Paren(Box::new(Expr::Comma(members))));
+    }
+    // `(... | select(f)) style = "x"` resolves selected keys and values together against the
+    // cursor inside `resolve_one_meta_assign` (#7069).
+    if meta_slot == Some(MetaSlot::Style) && dots_select_branch(target) {
+        return None;
     }
     let mut stages = Vec::new();
     flatten(target, &mut stages);
@@ -2257,6 +2268,17 @@ pub(super) fn stage_needs_cursor_metadata(stage: &Expr) -> bool {
     };
     match strip_parens(stage) {
         Expr::As { expr, body, .. } if !holds_write(expr) => stage_needs_cursor_metadata(body),
+        Expr::MetaAssign {
+            target,
+            slot: MetaSlot::Style,
+            ..
+        } if !tail_reads_stream_context(target)
+            && jq::yq_meta_target_branches(target)
+                .iter()
+                .any(dots_select_branch) =>
+        {
+            true
+        }
         other => {
             written_target(other).is_some_and(|t| needs(&t))
                 || flatten_update_write(other).is_some_and(|f| needs(&f.target))

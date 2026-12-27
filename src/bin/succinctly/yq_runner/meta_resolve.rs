@@ -369,7 +369,20 @@ pub(super) fn writes_head_foot_or_comments(expr: &Expr) -> bool {
 /// A metadata write anywhere *else* (inside a `reduce`/`foreach` body, a destructuring `as`
 /// pattern, a `def`, ...) is refused explicitly: this pass can't see the document such a write
 /// would run against, and a silent no-op is the one outcome #798's own triage ruled out.
+/// Non-generic callback for running a cursor query from [`resolve_one_meta_assign`] (#7069).
+pub(super) type CursorEval<'t> = &'t dyn Fn(&Expr, &mut ErrorSink) -> Option<Vec<OwnedValue>>;
+
 pub(super) fn resolve_meta_assign_writes(
+    expr: &Expr,
+    root_value: &OwnedValue,
+    shares_nodes: impl FnOnce() -> bool,
+    aliases: Option<&CommentTree>,
+    sink: &mut ErrorSink,
+) -> Option<Vec<ResolvedMetaWrite>> {
+    resolve_meta_assign_writes_with_cursor(expr, root_value, shares_nodes, aliases, None, sink)
+}
+
+pub(super) fn resolve_meta_assign_writes_with_cursor(
     expr: &Expr,
     root_value: &OwnedValue,
     // Whether the document holds an alias, an explicit tag or a merge key, which `root_value` does
@@ -378,6 +391,8 @@ pub(super) fn resolve_meta_assign_writes(
     // The document's presentation tree beside `root_value`, which says where its aliases are
     // (#9313).
     aliases: Option<&CommentTree>,
+    // Live cursor evaluator for stage-0 `(... | select(f)) style = "x"` key/value resolution.
+    cursor_eval: Option<CursorEval<'_>>,
     sink: &mut ErrorSink,
 ) -> Option<Vec<ResolvedMetaWrite>> {
     let total = count_meta_assigns(expr);
@@ -439,6 +454,7 @@ pub(super) fn resolve_meta_assign_writes(
     let nodes = DocNodes {
         shared,
         aliases,
+        cursor_eval,
         positions: aliases
             .filter(|_| shared)
             .map_or_else(SharedNodes::default, SharedNodes::of)
@@ -489,7 +505,9 @@ fn keeps_restyled_keys(stages: &[&Expr], reached: &mut u8) -> bool {
             Expr::MetaAssign { target, slot, .. } => {
                 let branches = jq::yq_meta_target_branches(target);
                 if matches!(slot, MetaSlot::Style)
-                    && branches.iter().any(|b| values_under_dots(b).is_some())
+                    && branches
+                        .iter()
+                        .any(|b| values_under_dots(b).is_some() || dots_select_branch(b))
                 {
                     *reached = (*reached).max(1);
                 }
@@ -663,6 +681,7 @@ fn resolve_pipeline_writes(
                     update: *is_update,
                     own_nodes: !nodes.shared,
                     aliases: nodes.aliases,
+                    cursor_eval: nodes.cursor_eval,
                     positions: &nodes.positions,
                 };
                 if !resolve_one_meta_assign(target, *slot, value, form, &current, sink, out) {
@@ -741,6 +760,7 @@ fn resolve_pipeline_writes(
                     // input on, the document's tree no longer says.
                     if !matches!(stage, Expr::Builtin(Builtin::Select(_))) {
                         nodes.aliases = None;
+                        nodes.cursor_eval = None;
                     }
                 }
                 None => break,
@@ -1811,6 +1831,8 @@ struct DocNodes<'t> {
     shared: bool,
     /// Its presentation tree, while it still is the value being resolved over (#9313).
     aliases: Option<&'t CommentTree>,
+    /// Live cursor evaluator while the document is still the original cursor (#7069).
+    cursor_eval: Option<CursorEval<'t>>,
     /// Its aliases that still stand where they stood (#9414).
     positions: std::rc::Rc<SharedNodes>,
 }

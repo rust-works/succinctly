@@ -138,7 +138,22 @@ pub(super) fn meta_writes<W: AsRef<[u64]> + Clone>(
         Some((pristine, pristine_tree))
             if need_comments || writes_tag(expr) || writes_explode(expr) =>
         {
-            resolve_meta_assign_writes(
+            let cursor_eval = |query: &Expr, sink: &mut ErrorSink| -> Option<Vec<OwnedValue>> {
+                let before = sink.report_count();
+                let results = evaluate_yaml_cursor_core(
+                    cursor,
+                    query,
+                    sink,
+                    false,
+                    false,
+                    false,
+                    CoreRoute::inner(None),
+                )
+                .ok()?;
+                (sink.report_count() == before && sink.halted().is_none())
+                    .then(|| results.into_iter().map(|(v, _)| v).collect())
+            };
+            resolve_meta_assign_writes_with_cursor(
                 expr,
                 pristine,
                 || {
@@ -147,6 +162,7 @@ pub(super) fn meta_writes<W: AsRef<[u64]> + Clone>(
                         || succinctly::yaml::may_hold_merge_keys(cursor)
                 },
                 Some(pristine_tree),
+                Some(&cursor_eval as CursorEval<'_>),
                 sink,
             )
         }
