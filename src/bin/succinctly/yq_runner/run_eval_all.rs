@@ -123,7 +123,7 @@ pub(super) fn gather_and_evaluate(
             false,
         )?;
         if gathered.1.is_none() {
-            strip_null_containers_from_sources(expr, &mut gathered.0);
+            strip_null_containers_from_sources(expr, &mut gathered.0, true);
             // ADR-0030 P2 (#5429): the sources whose presentation the results may name keep the
             // index they are read through.
             let split_keep_all = split_expr.is_some_and(split_reads_context);
@@ -395,7 +395,7 @@ pub(super) fn finish(
         )?,
     };
     if !pregathered && validate_exit_code.is_none() {
-        strip_null_containers_from_sources(expr, &mut input_sources);
+        strip_null_containers_from_sources(expr, &mut input_sources, true);
     }
     if let Some(code) = validate_exit_code {
         // #1564: --eval-all combines every source into one evaluation

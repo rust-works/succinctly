@@ -121,7 +121,7 @@ pub(super) fn run(
     // mode is rejected by `refuse_conflicting_flags` since a slurped array can't reattach a body
     // per input file) is applied before validation, since the raw
     // file bytes (e.g. Markdown) aren't valid standalone YAML.
-    let (input_sources, validate_exit_code) = gather_input_sources(
+    let (mut input_sources, validate_exit_code) = gather_input_sources(
         input_files,
         args.input_format,
         args.front_matter,
@@ -140,6 +140,7 @@ pub(super) fn run(
             exit: ArmExit::ReturnNow(code),
         });
     }
+    strip_null_containers_from_sources(expr, &mut input_sources, false);
 
     let bad_int_slurp =
         args.front_matter.is_none() && ea_presentation::any_bad_int_bytes(&input_sources);

@@ -1890,6 +1890,31 @@ fn yaml_scalar_in_one_resolve<S: EvalSemantics, W: AsRef<[u64]> + Clone>(
                 resolved => resolved_scalar_to_owned::<S>(resolved, text),
             })
         }
+        // #3563: yq drops every non-root `!!null` container (here reached only from `walk_child` at
+        // depth >= 1, so root keeps its members), covering `from_yaml`, `load()`, and `env()`.
+        YamlValue::Mapping(_) | YamlValue::Sequence(_)
+            if S::TAG == EvalTag::Yq
+                && cursor.index().has_explicit_tags()
+                && matches!(
+                    cursor.explicit_tag_at(None),
+                    Some("!!null" | "!<tag:yaml.org,2002:null>")
+                ) =>
+        {
+            Some(OwnedValue::Null)
+        }
+        YamlValue::Alias { .. }
+            if S::TAG == EvalTag::Yq
+                && cursor.index().has_explicit_tags()
+                && cursor.resolve_alias_target_cursor().is_some_and(|t| {
+                    matches!(t.value(), YamlValue::Mapping(_) | YamlValue::Sequence(_))
+                        && matches!(
+                            t.explicit_tag_at(None),
+                            Some("!!null" | "!<tag:yaml.org,2002:null>")
+                        )
+                }) =>
+        {
+            Some(OwnedValue::Null)
+        }
         _ => None,
     }
 }

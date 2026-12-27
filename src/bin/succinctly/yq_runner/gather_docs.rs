@@ -161,6 +161,15 @@ fn document_pair_with_aliases(
         return None;
     }
     let mut index = build_yq_source(bytes, true).ok()?;
+    let cut_text = if index.has_explicit_null_tag() {
+        cut_null_containers(&index, bytes, (true, false), false).map(|(nulled, text)| {
+            index = nulled;
+            text
+        })
+    } else {
+        None
+    };
+    let bytes = cut_text.as_deref().unwrap_or(bytes);
     index.render_merges_through_aliases_only();
     note_synthesized_empty(&mut index);
     let root = index.root(bytes);

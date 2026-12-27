@@ -1,8 +1,9 @@
-//! Writes over documents with containers tagged `!!null`, which yq reads as a null (#3563).
+//! Documents with containers tagged `!!null`, which yq reads as a null (#3563).
 //!
-//! yq v4.53.3 drops the content of every non-root `!!null` container (`a: !!null {b: 1}`), so
-//! `.a.c = 2` gives `a: {c: 2}` and `.z = 1` leaves `a: !!null`. Here the source text of every
-//! non-root `!!null` container is cut down to its tag before a write runs.
+//! yq v4.53.3 drops the content of every non-root `!!null` container (`a: !!null {b: 1}`) when
+//! decoding, so `.a == null` is `true`, `.` gives `a: !!null`, `.a.c = 2` gives `a: {c: 2}`, and
+//! `.z = 1` leaves `a: !!null`. Here the source text of every non-root `!!null` container is cut
+//! down to its tag before evaluation or streaming runs.
 
 use super::*;
 use std::ops::Range;
@@ -12,49 +13,59 @@ type NullCandidate<'a> = (usize, usize, YamlCursor<'a, Vec<u64>>);
 type Cut = (Range<usize>, bool);
 
 /// The input `bytes` with each non-root `!!null` container cut down to a null, and its index, or
-/// `None` when there is none or the program does not write. Zero-cost on untagged YAML and JSON.
-pub(super) fn without_written_null_containers(
+/// `None` when there is none (or `expr` calls `at_offset`). Zero-cost on untagged YAML and JSON.
+pub(super) fn without_null_containers(
     expr: &Expr,
     index: &YamlIndex,
     bytes: &[u8],
     header: (bool, bool),
 ) -> Option<(YamlIndex, Vec<u8>)> {
     if !index.has_explicit_null_tag()
-        || !holds_write(expr)
         || jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::AtOffset(_)))
     {
         return None;
     }
-    let preserve_pos = jq::walk::contains_builtin(expr, |b| {
-        matches!(b, Builtin::Line | Builtin::Column | Builtin::AtPosition(..))
-    });
-    cut_written_null_containers(index, bytes, header, preserve_pos)
+    let preserve_pos = node_info::enabled()
+        || jq::walk::contains_builtin(expr, |b| {
+            matches!(b, Builtin::Line | Builtin::Column | Builtin::AtPosition(..))
+        });
+    cut_null_containers(index, bytes, header, preserve_pos)
 }
 
-/// Strips non-root `!!null` containers from YAML `--eval-all` sources before list evaluation.
-pub(super) fn strip_null_containers_from_sources(expr: &Expr, sources: &mut [GatheredSource]) {
-    if holds_write(expr)
-        && sources
-            .iter()
-            .any(|s| matches!(s.1, InputFormat::Yaml | InputFormat::Auto) && s.0.contains(&b'!'))
+/// Fast byte pre-filter for YAML sources that may carry a `!!null` tag (short, verbatim, or `%TAG`).
+fn may_have_null_tag(bytes: &[u8]) -> bool {
+    bytes.contains(&b'!') && (bytes.windows(4).any(|w| w == b"null") || bytes.contains(&b'%'))
+}
+
+/// Strips non-root `!!null` containers from YAML `--eval-all` / `--slurp` sources before evaluation.
+pub(super) fn strip_null_containers_from_sources(
+    expr: &Expr,
+    sources: &mut [GatheredSource],
+    eval_all: bool,
+) {
+    if sources
+        .iter()
+        .any(|s| matches!(s.1, InputFormat::Yaml | InputFormat::Auto) && may_have_null_tag(&s.0))
     {
-        strip_null_containers_from_sources_cold(expr, sources);
+        strip_null_containers_from_sources_cold(expr, sources, eval_all);
     }
 }
 
 #[cold]
 #[inline(never)]
-fn strip_null_containers_from_sources_cold(expr: &Expr, sources: &mut [GatheredSource]) {
+fn strip_null_containers_from_sources_cold(
+    expr: &Expr,
+    sources: &mut [GatheredSource],
+    eval_all: bool,
+) {
     for (bytes, format, _, after_bom, file_idx) in sources {
-        if !matches!(*format, InputFormat::Yaml | InputFormat::Auto) || !bytes.contains(&b'!') {
+        if !matches!(*format, InputFormat::Yaml | InputFormat::Auto) || !may_have_null_tag(bytes) {
             continue;
         }
-        let no_head = !glue_leading_marker_for(true, *file_idx);
+        let no_head = !glue_leading_marker_for(eval_all, *file_idx);
         if let Some((_, text)) = build_yq_source_with_controls(bytes, *after_bom, no_head)
             .ok()
-            .and_then(|idx| {
-                without_written_null_containers(expr, &idx, bytes, (*after_bom, no_head))
-            })
+            .and_then(|idx| without_null_containers(expr, &idx, bytes, (*after_bom, no_head)))
         {
             *bytes = text;
         }
@@ -65,7 +76,7 @@ fn strip_null_containers_from_sources_cold(expr: &Expr, sources: &mut [GatheredS
 /// the cut text does not read back as the same documents with those nulls.
 #[cold]
 #[inline(never)]
-fn cut_written_null_containers(
+pub(super) fn cut_null_containers(
     index: &YamlIndex,
     bytes: &[u8],
     (after_bom, controls_no_head): (bool, bool),
@@ -356,16 +367,6 @@ fn apply_cuts(
     has_comments: bool,
     preserve_pos: bool,
 ) -> Option<Vec<u8>> {
-    // Spell out `null` only when a comment survives outside the cuts (bare tag shifts comments).
-    let has_outside_comment = has_comments && {
-        let mut kept = 0;
-        let mut found = false;
-        for (range, _) in cuts {
-            found |= bytes.get(kept..range.start)?.contains(&b'#');
-            kept = range.end;
-        }
-        found || bytes.get(kept..)?.contains(&b'#')
-    };
     let blank = |out: &mut Vec<u8>, slice: &[u8]| {
         out.extend(
             slice
@@ -378,34 +379,32 @@ fn apply_cuts(
     for (range, is_gap) in cuts {
         text.extend_from_slice(bytes.get(kept..range.start)?);
         let slice = bytes.get(range.clone())?;
+        // Spell out `null` only when a same-line `#` comment follows this cut directly (a bare
+        // tag before a same-line `#` defers the comment onto the next node).
+        let trailing_comment = has_comments
+            && !*is_gap
+            && bytes[range.end..]
+                .iter()
+                .find(|&&b| !matches!(b, b' ' | b'\t'))
+                == Some(&b'#');
         if preserve_pos {
-            if has_outside_comment && !*is_gap {
+            if trailing_comment {
                 let first_nl = slice
                     .iter()
                     .position(|&b| matches!(b, b'\n' | b'\r'))
                     .unwrap_or(slice.len());
-                let tail_clear = matches!(
-                    bytes[range.end..]
-                        .iter()
-                        .find(|&&b| !matches!(b, b' ' | b'\t')),
-                    None | Some(b'\n' | b'\r' | b'#')
-                );
-                if first_nl >= 5 || first_nl < slice.len() || tail_clear {
-                    text.extend_from_slice(b" null");
-                    if first_nl > 5 {
-                        text.resize(text.len() + first_nl - 5, b' ');
-                    }
-                    blank(&mut text, &slice[first_nl..]);
-                } else {
-                    blank(&mut text, slice);
+                text.extend_from_slice(b" null");
+                if first_nl > 5 {
+                    text.resize(text.len() + first_nl - 5, b' ');
                 }
+                blank(&mut text, &slice[first_nl..]);
             } else {
                 blank(&mut text, slice);
             }
         } else if *is_gap {
             text.push(b' ');
         } else {
-            text.extend_from_slice(if has_outside_comment { b" null" } else { b" " });
+            text.extend_from_slice(if trailing_comment { b" null" } else { b" " });
         }
         kept = range.end;
     }

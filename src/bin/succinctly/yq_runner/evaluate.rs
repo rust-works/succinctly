@@ -130,7 +130,7 @@ pub(super) fn evaluate_yaml_direct_keeping(
         build_yq_source_with_controls(source, after_bom, controls_no_head)
             .map_err(|e| anyhow::anyhow!("YAML parse error: {e}"))?
     };
-    if let Some((nulled, text)) = without_written_null_containers(
+    if let Some((nulled, text)) = without_null_containers(
         expr,
         &index,
         streamed.as_deref().unwrap_or(&source[..len]),

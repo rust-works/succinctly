@@ -2052,9 +2052,15 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                 }
                 index
             } else {
-                let (index, len) = build_yq_documents(&yaml_bytes, had_bom, false, None)
+                let (mut index, len) = build_yq_documents(&yaml_bytes, had_bom, false, None)
                     .map_err(|e| anyhow::anyhow!("YAML parse error: {e}"))?;
                 yaml_bytes.truncate(len);
+                if let Some((nulled, text)) =
+                    without_null_containers(&program.expr, &index, &yaml_bytes, (had_bom, false))
+                {
+                    index = nulled;
+                    yaml_bytes = text;
+                }
                 index
             };
             // #4987: yq's rendering of a mapping expands only an alias `<<` source.
@@ -2220,8 +2226,17 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                 } else {
                     let controls_no_head = !glue_leading_marker_for(args.eval_all, file_index);
                     build_yq_documents(&yaml_bytes, had_bom, controls_no_head, Some(file_path)).map(
-                        |(index, len)| {
+                        |(mut index, len)| {
                             yaml_bytes.truncate(len);
+                            if let Some((nulled, text)) = without_null_containers(
+                                &program.expr,
+                                &index,
+                                &yaml_bytes,
+                                (had_bom, controls_no_head),
+                            ) {
+                                index = nulled;
+                                yaml_bytes = text;
+                            }
                             index
                         },
                     )
@@ -2526,12 +2541,21 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                 // `can_inplace_fast_path` now requires `!any_input_is_json`
                 // (see its own doc comment), so `format` is never `Json`
                 // for any file reaching this branch.
-                let mut index = build_yq_source_with_controls(
+                let controls_no_head = !glue_leading_marker_for(args.eval_all, file_index);
+                let mut index =
+                    build_yq_source_with_controls(&input_bytes, had_bom, controls_no_head)
+                        .map_err(|e| anyhow::anyhow!("YAML parse error in {file_path}: {e}"))?;
+                let cut_text = without_null_containers(
+                    &program.expr,
+                    &index,
                     &input_bytes,
-                    had_bom,
-                    !glue_leading_marker_for(args.eval_all, file_index),
+                    (had_bom, controls_no_head),
                 )
-                .map_err(|e| anyhow::anyhow!("YAML parse error in {file_path}: {e}"))?;
+                .map(|(nulled, text)| {
+                    index = nulled;
+                    text
+                });
+                let inplace_bytes = cut_text.as_deref().unwrap_or(&input_bytes);
                 index.render_merges_through_aliases_only(); // #4987, see the stdin site
                 note_synthesized_empty(&mut index); // #5008
 
@@ -2541,7 +2565,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                     // stdout path where they persist across all input files.
                     let mut yaml_doc_streamed = false;
 
-                    let mut docs = source_documents(&index, &input_bytes);
+                    let mut docs = source_documents(&index, inplace_bytes);
                     while let Some((cursor, rest)) = docs.uncons_cursor() {
                         let should_process = args
                             .document
