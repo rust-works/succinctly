@@ -5757,7 +5757,7 @@ fn omit_pair(keys: &Expr, input: &ResultWithComments) -> Option<ResultWithCommen
 /// yq's `UpdateAttributesFrom` on the comments of a node a `*` assigns onto (#4380): the head, foot
 /// and line comment of `right` replace those of `left` when it has them. A mapping entry's head and
 /// foot comments are its key's, so this is the key's attribute assignment too.
-fn assigned_comments(left: &NodeMeta, right: &NodeMeta) -> NodeMeta {
+pub(super) fn assigned_comments(left: &NodeMeta, right: &NodeMeta) -> NodeMeta {
     let head_from = if right.head_comment().is_empty() {
         left
     } else {

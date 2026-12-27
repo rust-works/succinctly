@@ -599,6 +599,18 @@ mod imp {
         JsonIntError(usize),
     }
 
+    const MERGED_SLOT: u32 = u32::MAX;
+    const MERGED_IDX_MASK: usize = (1 << 20) - 1;
+    const MERGED_TAG_MASK: u32 = 0x7FF;
+
+    /// A merged scalar pair carried behind a synthetic [`SrcRef`] (#6933).
+    #[derive(Clone, Copy)]
+    struct MergedRef {
+        left: SrcRef,
+        right: Option<SrcRef>,
+        right_tag: u8,
+    }
+
     type YamlFormatterCall =
         unsafe fn(*const (), &super::OwnedValue, SourceFormat) -> Option<String>;
     type YamlFormatterSlot = (*const (), YamlFormatterCall);
@@ -606,6 +618,7 @@ mod imp {
     thread_local! {
         static OPEN: Cell<Option<Open>> = const { Cell::new(None) };
         static DOCUMENTS: RefCell<Documents> = RefCell::new(Documents::default());
+        static MERGED: RefCell<Vec<MergedRef>> = const { RefCell::new(Vec::new()) };
         static NEXT_SLOT: Cell<u32> = const { Cell::new(0) };
         static STAMPED: Cell<bool> = const { Cell::new(false) };
         static FLOW: Cell<bool> = const { Cell::new(false) };
@@ -695,6 +708,7 @@ mod imp {
         previous_scalar_presentation_checks: usize,
         /// The documents of the `--eval-all` gate replaced, when this guard closes one.
         previous_documents: Option<Documents>,
+        previous_merged: Vec<MergedRef>,
     }
 
     impl Drop for Guard {
@@ -707,6 +721,8 @@ mod imp {
             if let Some(documents) = self.previous_documents.take() {
                 DOCUMENTS.with(|current| *current.borrow_mut() = documents);
             }
+            let prev = core::mem::take(&mut self.previous_merged);
+            MERGED.with(|m| *m.borrow_mut() = prev);
         }
     }
 
@@ -716,7 +732,8 @@ mod imp {
     pub fn enter(token: usize) -> Guard {
         let slot = NEXT_SLOT.with(|next| {
             let slot = next.get();
-            next.set(slot.wrapping_add(1));
+            let after = slot.wrapping_add(1);
+            next.set(after.wrapping_add(u32::from(after == MERGED_SLOT)));
             slot
         });
         let previous = OPEN.with(|open| {
@@ -732,12 +749,14 @@ mod imp {
         let previous_construction_stamps = CONSTRUCTION_STAMPS.with(|count| count.replace(0));
         let previous_scalar_presentation_checks =
             SCALAR_PRESENTATION_CHECKS.with(|count| count.replace(0));
+        let previous_merged = MERGED.with(|m| m.replace(Vec::new()));
         Guard {
             previous,
             previous_stamped,
             previous_construction_stamps,
             previous_scalar_presentation_checks,
             previous_documents: None,
+            previous_merged,
         }
     }
 
@@ -752,7 +771,8 @@ mod imp {
         }
         let count = u32::try_from(wanted.len()).ok()?;
         let slot = NEXT_SLOT.with(|next| {
-            let slot = next.get();
+            let cur = next.get();
+            let slot = cur * u32::from(cur.checked_add(count).is_some_and(|e| e < MERGED_SLOT));
             next.set(slot.wrapping_add(count));
             slot
         });
@@ -776,12 +796,14 @@ mod imp {
                 tokens: std::collections::HashMap::new(),
             })
         });
+        let previous_merged = MERGED.with(|m| m.replace(Vec::new()));
         Some(Guard {
             previous,
             previous_stamped,
             previous_construction_stamps,
             previous_scalar_presentation_checks,
             previous_documents: Some(previous_documents),
+            previous_merged,
         })
     }
 
@@ -950,6 +972,42 @@ mod imp {
         let open = OPEN.with(Cell::get)?;
         (open.slot == src.doc && open.token == token).then(|| src.bp_position())
     }
+
+    /// Records a merged scalar handle pair under the open single-document gate (#6933).
+    #[cold]
+    #[inline(never)]
+    pub fn stamp_merged(left: SrcRef, right: Option<SrcRef>, right_tag: u8) -> Option<SrcRef> {
+        let open = OPEN.with(Cell::get).filter(|o| o.documents == 0)?;
+        let idx = MERGED.with(|m| {
+            let mut list = m.borrow_mut();
+            let idx = (list.len() <= MERGED_IDX_MASK).then_some(list.len())?;
+            list.push(MergedRef {
+                left,
+                right,
+                right_tag,
+            });
+            Some(idx)
+        })?;
+        let packed = (((open.slot & MERGED_TAG_MASK) as usize) << 20) | idx;
+        let src = SrcRef::at(MERGED_SLOT, packed)?;
+        STAMPED.with(|stamped| stamped.set(true));
+        Some(src)
+    }
+
+    /// Resolves a merged handle stamped by [`stamp_merged`] for the document with `token` (#6933).
+    pub fn resolve_merged(src: SrcRef, token: usize) -> Option<(SrcRef, Option<SrcRef>, u8)> {
+        let open = OPEN
+            .with(Cell::get)
+            .filter(|o| src.doc == MERGED_SLOT && o.documents == 0 && o.token == token)?;
+        let pos = src.bp_position();
+        if ((pos >> 20) as u32) != (open.slot & MERGED_TAG_MASK) {
+            return None;
+        }
+        MERGED.with(|m| {
+            let e = *m.borrow().get(pos & MERGED_IDX_MASK)?;
+            Some((e.left, e.right, e.right_tag))
+        })
+    }
 }
 
 #[cfg(not(feature = "std"))]
@@ -1016,6 +1074,14 @@ mod imp {
     pub fn set_document_plain_state(_token: usize, _plain: bool) {}
 
     pub fn resolve(_src: SrcRef, _token: usize) -> Option<usize> {
+        None
+    }
+
+    pub fn stamp_merged(_left: SrcRef, _right: Option<SrcRef>, _right_tag: u8) -> Option<SrcRef> {
+        None
+    }
+
+    pub fn resolve_merged(_src: SrcRef, _token: usize) -> Option<(SrcRef, Option<SrcRef>, u8)> {
         None
     }
 
@@ -1087,8 +1153,8 @@ pub use imp::{with_yaml_formatter, SourceFormat};
 pub use imp::{
     count_construction_stamp, count_scalar_presentation_check, enter, enter_documents, has_flow,
     is_open, is_open_for_constructions, is_open_for_documents, mark_constructions_plain, mark_flow,
-    mark_stamped, register_document, resolve, resolve_document, scalar_plain_state,
-    set_document_plain_state, stamp, stamped, Guard,
+    mark_stamped, register_document, resolve, resolve_document, resolve_merged, scalar_plain_state,
+    set_document_plain_state, stamp, stamp_merged, stamped, Guard,
 };
 
 #[cfg(all(test, feature = "std"))]
@@ -1409,5 +1475,35 @@ mod tests {
         assert_eq!(count_scalar_presentation_check(), 2);
         drop(outer);
         assert_eq!(scalar_plain_state(7), 3);
+    }
+
+    #[test]
+    fn merged_stamps_isolate_gates_6933() {
+        let dummy = SrcRef::at(0, 1).unwrap();
+        assert_eq!(stamp_merged(dummy, None, 3), None);
+        assert_eq!(resolve_merged(dummy, 7), None);
+        let outer = enter(7);
+        let left = stamp(7, 3).unwrap();
+        let m_outer = stamp_merged(left, None, 3).unwrap();
+        assert_eq!(resolve(m_outer, 7), None);
+        assert_eq!(resolve_merged(m_outer, 7), Some((left, None, 3)));
+        assert_eq!(resolve_merged(m_outer, 8), None);
+        let m_inner = {
+            let _inner = enter(7);
+            assert_eq!(resolve_merged(m_outer, 7), None);
+            let inner_l = stamp(7, 5).unwrap();
+            let m = stamp_merged(inner_l, None, 5).unwrap();
+            assert_eq!(resolve_merged(m, 7), Some((inner_l, None, 5)));
+            m
+        };
+        assert_eq!(resolve_merged(m_inner, 7), None);
+        assert_eq!(resolve_merged(m_outer, 7), Some((left, None, 3)));
+        {
+            let _ea = enter_documents(vec![true]).unwrap();
+            assert_eq!(stamp_merged(left, None, 3), None);
+            assert_eq!(resolve_merged(m_outer, 7), None);
+        }
+        drop(outer);
+        assert_eq!(resolve_merged(m_outer, 7), None);
     }
 }

@@ -4434,7 +4434,13 @@ fn yq_src_ref_json_int_error<C: DocumentCursor>(
     root: &C,
     depth: usize,
 ) -> Option<SrcIntCheck> {
-    let id = crate::jq::presentation_src::resolve(src, root.document_token())?;
+    let mut cur = src;
+    while let Some((_, right, _)) =
+        crate::jq::presentation_src::resolve_merged(cur, root.document_token())
+    {
+        cur = right?;
+    }
+    let id = crate::jq::presentation_src::resolve(cur, root.document_token())?;
     let node = root.at_node_id(id)?;
     let target = node.alias_target_cursor().unwrap_or(node);
     match (val, target.is_container()) {
@@ -9702,6 +9708,33 @@ pub(crate) fn concat_with_elem_sources(
 /// `None`, and the sum prints as it did, where the entries would not line up (a repeated key), for a
 /// copied merge key, and for a small mapping added to a large one: a fold that adds an entry at a
 /// time would copy the table at every step.
+fn scalar_tag_code(v: &OwnedValue) -> u8 {
+    match v {
+        OwnedValue::Null | OwnedValue::SpelledScalar(super::value::ScalarKind::Null, _) => 1,
+        OwnedValue::Bool(_)
+        | OwnedValue::SpelledScalar(
+            super::value::ScalarKind::False | super::value::ScalarKind::True,
+            _,
+        ) => 2,
+        OwnedValue::Int(_) | OwnedValue::NumberLiteral(NumberRepr::Int(_), _) => 3,
+        OwnedValue::Float(_) | OwnedValue::NumberLiteral(NumberRepr::Float(_), _) => 4,
+        _ => 5,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn merge_scalar_src(
+    left: Option<SrcRef>,
+    right: Option<SrcRef>,
+    right_val: &OwnedValue,
+) -> Option<SrcRef> {
+    let Some(lsrc) = left else {
+        return right;
+    };
+    crate::jq::presentation_src::stamp_merged(lsrc, right, scalar_tag_code(right_val)).or(right)
+}
+
 #[cold]
 #[inline(never)]
 pub(crate) fn added_entry_sources(
@@ -9740,7 +9773,16 @@ pub(crate) fn added_entry_sources(
         };
         match at {
             Some(at) => {
-                refs[at] = src;
+                let both_scalar = multiplied
+                    && !matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
+                    && a.get_index(at).is_some_and(|(_, lv)| {
+                        !matches!(lv, OwnedValue::Array(_) | OwnedValue::Object(_))
+                    });
+                refs[at] = if both_scalar {
+                    merge_scalar_src(refs[at], src, value)
+                } else {
+                    src
+                };
                 meta[at].unflow = unflow;
                 if multiplied {
                     if meta[at].mul_overwritten || b_entry.mul_overwritten {
@@ -9867,7 +9909,7 @@ impl<const ON: bool> EntryStamps<ON> {
         };
         let mut val = generic_item_into_owned::<_, S>(item)?;
         if let Some(c) = cursor {
-            maybe_attach_bad_int_mapping_sources::<V>(&mut val, &c);
+            attach_wrapped_mapping_sources::<V>(&mut val, &c);
         }
         Ok((val, src))
     }
@@ -9884,7 +9926,7 @@ impl<const ON: bool> EntryStamps<ON> {
             let src = on
                 .then(|| {
                     if let Some(c) = cursor {
-                        maybe_attach_bad_int_mapping_sources::<V>(&mut v, c);
+                        attach_wrapped_mapping_sources::<V>(&mut v, c);
                     }
                     cursor.and_then(stamp_entry_cursor)
                 })
@@ -10103,7 +10145,14 @@ impl<V: DocumentValue> LazyObject<V> {
                 keys.push(key);
                 elems.push(elem);
             }
-            let values = to_owned_all_elems_shared::<S, V>(&elems)?;
+            let mut values = to_owned_all_elems_shared::<S, V>(&elems)?;
+            if stamps.is_some() {
+                for (val, elem) in values.iter_mut().zip(&elems) {
+                    if let LazyElem::Cursor(c) = elem {
+                        attach_wrapped_mapping_sources::<V>(val, c);
+                    }
+                }
+            }
             let pairs: Vec<(SharableString, OwnedValue)> = keys.into_iter().zip(values).collect();
             return finish_lazy_object::<S>(pairs, stamps);
         }
@@ -10111,7 +10160,13 @@ impl<V: DocumentValue> LazyObject<V> {
         for (key, elem) in self.entries {
             let value = match elem {
                 LazyElem::Owned(o) => o,
-                LazyElem::Cursor(c) => to_owned_cursor::<S, _>(&c)?,
+                LazyElem::Cursor(c) => {
+                    let mut v = to_owned_cursor::<S, _>(&c)?;
+                    if stamps.is_some() {
+                        attach_wrapped_mapping_sources::<V>(&mut v, &c);
+                    }
+                    v
+                }
             };
             members.push((key, value));
         }
@@ -49443,17 +49498,28 @@ fn stamped_add_array_cursor<V: DocumentValue>(
 
 #[cold]
 #[inline(never)]
-fn maybe_attach_bad_int_mapping_sources<V: DocumentValue>(
-    val: &mut OwnedValue,
-    cursor: &V::Cursor,
-) {
-    let OwnedValue::Object(map) = val else { return };
-    if !cursor.document_may_hold_bad_int() || map.source().is_some() {
+fn attach_wrapped_mapping_sources<V: DocumentValue>(val: &mut OwnedValue, cursor: &V::Cursor) {
+    let OwnedValue::Object(map) = val else {
+        return;
+    };
+    if map.source().is_some() || cursor.kind().is_none() {
         return;
     }
-    let target = cursor.alias_target_cursor().unwrap_or(*cursor);
-    if let Some(fields) = target.value().as_object() {
-        attach_mapping_cursor_sources::<V>(map, &target, fields, true, 0);
+    if cursor.document_may_hold_bad_int() {
+        let target = cursor.alias_target_cursor().unwrap_or(*cursor);
+        if let Some(fields) = target.value().as_object() {
+            attach_mapping_cursor_sources::<V>(map, &target, fields, true, 0);
+        }
+        return;
+    }
+    if cursor.is_alias() {
+        return;
+    }
+    let v = cursor.value();
+    if !yq_null_tagged_container::<YqSemantics, V>(&v, Some(cursor)) {
+        if let Some(fields) = v.as_object() {
+            attach_mapping_cursor_sources::<V>(map, cursor, fields, true, 0);
+        }
     }
 }
 
@@ -66898,7 +66964,7 @@ fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue, const ON: bo
                 let mut val = to_owned_cursor::<S, _>(&c)
                     .map_err(|e| ObjectEscapeGeneric::Control(Control::Error(e)))?;
                 if ON {
-                    maybe_attach_bad_int_mapping_sources::<V>(&mut val, &c);
+                    attach_wrapped_mapping_sources::<V>(&mut val, &c);
                 }
                 acc.push((LitKey::from(name.as_str()), val));
                 stamps.push(Some(&c));
