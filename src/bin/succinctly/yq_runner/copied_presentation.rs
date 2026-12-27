@@ -882,19 +882,19 @@ fn overlay_clobbered_tags(
                 }
             }
         }
-        (_, CommentTree::Leaf(m_meta)) => {
-            if target.meta().tag().is_some_and(is_custom_tag) || m_meta.tag().is_some() {
-                let mut next = target
-                    .meta()
-                    .with_tag(m_meta.tag().map(str::to_string))
-                    .with_style(m_meta.style);
-                if m_meta.comment.is_some() {
-                    next.comment.clone_from(&m_meta.comment);
-                }
-                target.set_meta(next);
+        (_, CommentTree::Leaf(m_meta))
+            if target.meta().tag().is_some_and(is_custom_tag) || m_meta.tag().is_some() =>
+        {
+            let mut next = target
+                .meta()
+                .with_tag(m_meta.tag().map(str::to_string))
+                .with_style(m_meta.style);
+            if m_meta.comment.is_some() {
+                next.comment.clone_from(&m_meta.comment);
             }
+            target.set_meta(next);
         }
-        _ => {} // patchcov: coverage tolerate-line reason="unreachable: merge_tree builds Object/Array/Leaf matching value's kind (#6674)"
+        _ => {}
     }
 }
 
