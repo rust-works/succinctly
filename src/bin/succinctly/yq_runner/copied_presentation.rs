@@ -1809,6 +1809,17 @@ pub(super) fn copied_scalar_presentation(
             scalar_type(source, read),
         ),
     };
+    let bad = |m: &NodeMeta| {
+        m.spelling()
+            .filter(|s| succinctly::jq::yq_bad_int_spelling(s).is_some())
+    };
+    let src_bad = bad(source.meta());
+    let mut meta = meta;
+    if let (false, Some(_), Some((t, _))) = (takes_style, src_bad, old_scalar) {
+        meta = meta
+            .with_style(t.meta().style)
+            .with_tag(t.meta().tag().map(str::to_string));
+    }
     let tag = copied_tag(
         old_custom_tag(old),
         source.meta().tag(),
@@ -1817,20 +1828,12 @@ pub(super) fn copied_scalar_presentation(
     )
     .map(str::to_string);
     let meta = if takes_style {
-        let mut meta = meta.with_style(source.meta().style);
-        if let Some(sp) = source
-            .meta()
-            .spelling()
-            .filter(|s| succinctly::jq::yq_bad_int_spelling(s).is_some())
-        {
-            meta = meta.with_spelling(Some(sp.to_string()));
-        } else if meta
-            .spelling()
-            .is_some_and(|s| succinctly::jq::yq_bad_int_spelling(s).is_some())
-        {
-            meta = meta.with_spelling(None);
+        let m = meta.with_style(source.meta().style);
+        if src_bad.is_some() || bad(&m).is_some() {
+            m.with_spelling(src_bad.map(str::to_string))
+        } else {
+            m
         }
-        meta
     } else {
         meta
     };
