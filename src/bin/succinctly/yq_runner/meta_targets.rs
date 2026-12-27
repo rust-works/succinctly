@@ -1029,35 +1029,34 @@ fn resolve_fold_target(
     Some((expr, assign_nulls > 0))
 }
 
-fn probe_fold_targets(
-    src: &FoldSource<'_>,
-    fold: &Expr,
-) -> Option<Vec<(Option<(usize, usize)>, OwnedValue)>> {
+type ProbedTarget = (Option<(usize, usize)>, OwnedValue);
+
+fn probe_fold_targets(src: &FoldSource<'_>, fold: &Expr) -> Option<Vec<ProbedTarget>> {
     use Builtin::{DocumentIndex, FileIndex, PathNoArg, Select};
-    let p = Expr::Builtin(PathNoArg);
+    let path = Expr::Builtin(PathNoArg);
     if !matches!(src, FoldSource::EvalAll(_)) {
-        let ps = src.eval(&Expr::pipe(vec![fold.clone(), p]))?;
+        let ps = src.eval(&Expr::pipe(vec![fold.clone(), path]))?;
         return Some(ps.into_iter().map(|v| (None, v)).collect());
     }
-    let cond = Expr::pipe(vec![p.clone(), Expr::Literal(Literal::Bool(true))]);
+    let cond = Expr::pipe(vec![path.clone(), Expr::Literal(Literal::Bool(true))]);
     let di = Expr::pipe(vec![
         Expr::Builtin(Select(Box::new(cond))),
         Expr::Builtin(DocumentIndex),
     ]);
-    let q = Expr::pipe(vec![
+    let query = Expr::pipe(vec![
         fold.clone(),
-        Expr::Comma(vec![Expr::Builtin(FileIndex), di, p]),
+        Expr::Comma(vec![Expr::Builtin(FileIndex), di, path]),
     ]);
-    let probed = src.eval(&q)?;
+    let probed = src.eval(&query)?;
     if !probed.len().is_multiple_of(3) {
         return None; // patchcov: coverage tolerate-line reason="unreachable: three union branches"
     }
-    let n = probed.len() / 3;
-    (0..n)
-        .map(|i| match (&probed[i], &probed[n + i]) {
-            (OwnedValue::Int(f), OwnedValue::Int(d)) => Some((
-                Some((usize::try_from(*f).ok()?, usize::try_from(*d).ok()?)),
-                probed[2 * n + i].clone(),
+    let count = probed.len() / 3;
+    (0..count)
+        .map(|i| match (&probed[i], &probed[count + i]) {
+            (OwnedValue::Int(fi), OwnedValue::Int(di)) => Some((
+                Some((usize::try_from(*fi).ok()?, usize::try_from(*di).ok()?)),
+                probed[2 * count + i].clone(),
             )),
             _ => None, // patchcov: coverage tolerate-line reason="unreachable: fi/di emit ints"
         })
