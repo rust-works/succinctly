@@ -3248,14 +3248,13 @@ fn render_eval_all_results<W: Write>(
                 own_marker,
             })
         };
-        if render.output_config.output_format == OutputFormat::Json {
-            if let Some(msg) = render
-                .presented
-                .and_then(|(p, s)| p.json_int_error(i, &value, results.len(), s))
-            {
-                writer.flush()?;
-                anyhow::bail!("{msg}");
-            }
+        if let Some(msg) = render
+            .presented
+            .filter(|_| render.output_config.output_format == OutputFormat::Json)
+            .and_then(|(p, s)| p.json_int_error(i, &value, results.len(), s))
+        {
+            writer.flush()?;
+            anyhow::bail!("{msg}");
         }
         any_truthy |= !jq::yq_owned_no_match(result);
         emitted_string |= matches!(result, OwnedValue::String(_));

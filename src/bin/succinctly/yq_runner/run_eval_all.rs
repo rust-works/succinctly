@@ -220,6 +220,9 @@ pub(super) fn gather_and_evaluate(
                 let results = query_result_to_owned_values(query_result, sink);
                 run.result_origins = origins;
                 if per_document_by_list
+                    && !(args.output_format == OutputFormat::Json
+                        && run.presented.as_ref().is_some_and(|p| p.direct_yaml)
+                        && !holds_write(filter_expr))
                     && sink.report_count() == reported
                     && sink.halted().is_none()
                 {

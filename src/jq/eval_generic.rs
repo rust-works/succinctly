@@ -4532,11 +4532,12 @@ pub fn yq_owned_json_int_error_msg<C: DocumentCursor>(
     r: &C,
     d: usize,
 ) -> Option<String> {
-    if r.canonicalize_numbers() {
-        return None;
-    }
-    let f = |s| r.at_node_id(resolve_src_node_id(s, r.document_token())?);
-    yq_owned_json_int_error_msg_with(v, &f, d)
+    (!r.canonicalize_numbers())
+        .then(|| {
+            let f = |s| r.at_node_id(resolve_src_node_id(s, r.document_token())?);
+            yq_owned_json_int_error_msg_with(v, &f, d)
+        })
+        .flatten()
 }
 
 /// Core tag (`"!!int"` or `"!!float"`) of a `#7141` bad int/float spelling.
