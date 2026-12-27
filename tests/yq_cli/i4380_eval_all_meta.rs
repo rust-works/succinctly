@@ -11,8 +11,15 @@ const ONE_D: &str = "a:\n  - c: 1 # one\n  - c: 2\n    d: y\n";
 const S_REF: &str = "a: 1 # k\nb: double\nc: hi\n";
 const J: &[&str] = &["-o=json", "-I=0"];
 
+type Row = (
+    &'static str,
+    &'static [&'static str],
+    &'static str,
+    std::result::Result<&'static str, &'static str>,
+);
+
 #[rustfmt::skip]
-const ROWS: &[(&str, &[&str], &str, std::result::Result<&str, &str>)] = &[
+const ROWS: &[Row] = &[
     (DOC2, &[], ".b style = \"double\"", Ok("b: \"2\" # c1\n---\nb: \"3\" # c2\n")),
     (DOC2, &[], ".b line_comment = \"hi\"", Ok("b: 2 # hi\n---\nb: 3 # hi\n")),
     (DOC2, &[], ".b head_comment = \"h\"", Ok("b: 2 # c1\n# h\n---\nb: 3 # c2\n# h\n")),
@@ -71,7 +78,7 @@ const INPLACE_ROWS: &[(&str, &str, Option<&str>)] = &[
 #[rustfmt::skip]
 fn eval_all_meta_writes_validation_and_errors_4380() -> Result<()> {
     for &(inp, extra, f, want) in ROWS {
-        let flags: Vec<&str> = ["ea"].into_iter().chain(extra.iter().copied()).collect();
+        let flags: Vec<&str> = std::iter::once("ea").chain(extra.iter().copied()).collect();
         let (out, err, code) = run_yq_stdin_with_stderr(f, inp, &flags)?;
         match want {
             Ok(w) => assert_eq!((out.as_str(), code), (w, 0), "`ea {f}`: {err}"),
