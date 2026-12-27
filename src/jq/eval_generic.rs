@@ -4734,6 +4734,15 @@ fn yq_has_cursor_int_failure<V: DocumentValue>(v: &V, c: &V::Cursor) -> bool {
     yq_cursor_int_failure(v, Some(c)).is_some()
 }
 
+#[cold]
+#[inline(never)]
+fn yq_cursor_is_bad_alias<V: DocumentValue>(c: V::Cursor) -> bool {
+    c.is_alias()
+        && c.document_may_hold_bad_int()
+        && c.alias_target_cursor()
+            .is_some_and(|t| yq_has_cursor_int_failure(&t.value(), &t))
+}
+
 /// Keeps the cursor of a YAML `!!int` scalar `ParseInt` refuses in `S::KeptNode` (0 bytes in jq),
 /// and any cursor of a document with aliases where the program may refuse one (#9511).
 /// Out of line like [`fanout_left_node`] so `binary_fanout_each_generic_with`'s closures hold no
@@ -4744,6 +4753,7 @@ fn fanout_int_node<V: DocumentValue, S: EvalSemantics>(
 ) -> S::KeptNode<V::Cursor> {
     let keeps = |c: &V::Cursor| {
         (yq_alias_operands() >= AliasOperands::AfterNode && c.document_has_aliases())
+            || (c.is_alias() && c.document_may_hold_bad_int())
             || yq_has_cursor_int_failure(&c.value(), c)
     };
     let node = match item {
@@ -4775,6 +4785,8 @@ fn fanout_int_op<V: DocumentValue, S: EvalSemantics>(
         S::TAG == EvalTag::Yq
             && (left.is_some_and(fails)
                 || right.is_some_and(fails)
+                || left.is_some_and(yq_cursor_is_bad_alias::<V>)
+                || right.is_some_and(yq_cursor_is_bad_alias::<V>)
                 || alias_operand_op(*op, left, right, rules.alias_after_any).is_some()
                 || (matches!(op, EmptyOperandOp::Arith(ArithOp::Mul(_)))
                     && (left.is_some_and(|c| c.is_alias()) || right.is_some_and(|c| c.is_alias()))))
@@ -4830,24 +4842,57 @@ fn yq_int_fanout_push<V: DocumentValue, S: EvalSemantics>(
     debug_assert!(rules.left_major);
     let lc = super::eval::KeptNode::node(outer_int);
     let rc = super::eval::KeptNode::node(inner_int);
-    let alias_op = alias_operand_op(op, lc, rc, rules.alias_after_any);
-    if let Some(op) = alias_op {
-        let tag_val = lc
-            .and_then(|c| yq_cursor_int_failure(&c.value(), Some(&c)))
-            .map(|f| {
-                if f.is_float {
-                    OwnedValue::Float(0.5)
-                } else {
-                    OwnedValue::Int(0)
-                }
-            });
-        if let Some(e) = alias_operand_error(op, tag_val.as_ref().unwrap_or(outer_val)) {
+    let li = lc.and_then(|c| yq_cursor_int_failure(&c.value(), Some(&c)));
+    let ri = rc.and_then(|c| yq_cursor_int_failure(&c.value(), Some(&c)));
+    let (l_alias, r_alias) = (
+        lc.filter(DocumentCursor::is_alias),
+        rc.filter(DocumentCursor::is_alias),
+    );
+    if (l_alias.is_some() || r_alias.is_some())
+        && (li.is_some()
+            || ri.is_some()
+            || l_alias.is_some_and(yq_cursor_is_bad_alias::<V>)
+            || r_alias.is_some_and(yq_cursor_is_bad_alias::<V>))
+    {
+        #[cfg(feature = "std")]
+        crate::jq::eval::alias_identity::clear_pending_loaded();
+        let res = yq_alias_int_op(
+            op,
+            l_alias.as_ref().and_then(DocumentCursor::alias),
+            r_alias.as_ref().and_then(DocumentCursor::alias),
+            li.as_ref(),
+            ri.as_ref(),
+            outer_val,
+            inner_val,
+        );
+        let item = match res {
+            Ok(AliasIntOut::Left) => GenericItem::OneCursor(l_alias.expect("alias")),
+            Ok(AliasIntOut::Right) => GenericItem::OneCursor(r_alias.expect("alias")),
+            Ok(AliasIntOut::AppendRight) => {
+                let OwnedValue::Array(orig) = outer_val else {
+                    // patchcov: coverage tolerate-line reason="unreachable: AppendRight only returned for OwnedValue::Array"
+                    unreachable!("AppendRight only returned for OwnedValue::Array")
+                };
+                let mut arr = orig.clone();
+                let mut refs = elem_sources(orig);
+                arr.push(inner_val.clone());
+                refs.push(r_alias.as_ref().and_then(stamp_cursor));
+                GenericItem::Owned(with_elem_sources(OwnedValue::Array(arr), refs))
+            }
+            Ok(AliasIntOut::Owned(v)) => GenericItem::Owned(v),
+            Err(e) => return abort.stop_with_downstream(fanout_combine_err(optional, e)),
+        };
+        let _left = left_snap.enter_with(result_detached, result_at_root);
+        return sink.push(item);
+    }
+    if let Some(op) = alias_operand_op(op, lc, rc, rules.alias_after_any) {
+        if let Some(e) = alias_operand_error(op, outer_val) {
             return abort.stop_with_downstream(fanout_combine_err(optional, e));
         }
     }
     let mul_alias_right = matches!(op, EmptyOperandOp::Arith(ArithOp::Mul(_)))
-        && rc.is_some_and(|c| c.is_alias())
-        && !lc.is_some_and(|c| c.is_alias());
+        && r_alias.is_some()
+        && l_alias.is_none();
     let passthrough = match op {
         EmptyOperandOp::Arith(ArithOp::Add | ArithOp::Sub) if outer_val.is_null() => rc,
         EmptyOperandOp::Arith(ArithOp::Mul(_)) if inner_val.is_null() => lc,
@@ -4871,8 +4916,6 @@ fn yq_int_fanout_push<V: DocumentValue, S: EvalSemantics>(
         let _left = left_snap.enter_with(result_detached, result_at_root);
         return sink.push(GenericItem::OneCursor(node));
     }
-    let li = lc.and_then(|c| yq_cursor_int_failure(&c.value(), Some(&c)));
-    let ri = rc.and_then(|c| yq_cursor_int_failure(&c.value(), Some(&c)));
     let res = match (li.as_ref(), ri.as_ref(), op) {
         (None, None, EmptyOperandOp::Arith(arith)) => {
             arith_combine::<YqSemantics>(arith, outer_val.clone(), inner_val.clone())
@@ -4891,6 +4934,113 @@ fn yq_int_fanout_push<V: DocumentValue, S: EvalSemantics>(
             })
         }
         Err(e) => abort.stop_with_downstream(fanout_combine_err(optional, e)),
+    }
+}
+
+enum AliasIntOut {
+    Left,
+    Right,
+    AppendRight,
+    Owned(OwnedValue),
+}
+
+/// Evaluates yq binary ops where an alias meets or targets a `#7141` scalar, matching yq v4.53.3.
+#[cold]
+#[inline(never)]
+fn yq_alias_int_op(
+    op: EmptyOperandOp,
+    l_alias: Option<&str>,
+    r_alias: Option<&str>,
+    li: Option<&YqIntFailure>,
+    ri: Option<&YqIntFailure>,
+    outer: &OwnedValue,
+    inner: &OwnedValue,
+) -> Result<AliasIntOut, EvalError> {
+    let tag_of = |v: &OwnedValue, f: Option<&YqIntFailure>, al: Option<&str>| {
+        if al.is_some() {
+            ""
+        } else {
+            f.map_or_else(|| super::eval::yq_operand_tag(v), YqIntFailure::tag)
+        }
+    };
+    let (lt, rt) = (tag_of(outer, li, l_alias), tag_of(inner, ri, r_alias));
+    let sub_err = |t: &str| Err(EvalError::new(format!(" () cannot be subtracted from {t}")));
+    match op {
+        EmptyOperandOp::Compare(CompareOp::Eq) => Ok(AliasIntOut::Owned(OwnedValue::Bool(false))),
+        EmptyOperandOp::Compare(CompareOp::Ne) => Ok(AliasIntOut::Owned(OwnedValue::Bool(true))),
+        EmptyOperandOp::Compare(_)
+            if l_alias.is_none() && matches!(outer, OwnedValue::Array(_)) =>
+        {
+            Err(EvalError::new("arrays not yet supported for comparison"))
+        }
+        EmptyOperandOp::Compare(_)
+            if l_alias.is_none() && matches!(outer, OwnedValue::Object(_)) =>
+        {
+            Err(EvalError::new("maps not yet supported for comparison"))
+        }
+        EmptyOperandOp::Compare(_) if r_alias.is_some() => sub_err(lt),
+        EmptyOperandOp::Compare(_) if inner.is_null() => {
+            Ok(AliasIntOut::Owned(OwnedValue::Bool(false)))
+        }
+        EmptyOperandOp::Compare(cmp) => match (l_alias, ri, inner) {
+            (Some(name), None, OwnedValue::String(_)) => {
+                try_compare_op::<YqSemantics>(cmp, &OwnedValue::String(name.into()), inner)
+                    .map(|b| AliasIntOut::Owned(OwnedValue::Bool(b)))
+            }
+            (Some(_), _, OwnedValue::Array(_) | OwnedValue::Object(_)) => Err(EvalError::new(
+                format!("{rt} () cannot be subtracted from "),
+            )),
+            _ => Err(EvalError::new(" not yet supported for comparison")),
+        },
+        EmptyOperandOp::Arith(ArithOp::Add | ArithOp::Sub) if l_alias.is_some() => {
+            Ok(AliasIntOut::Left)
+        }
+        EmptyOperandOp::Arith(ArithOp::Add | ArithOp::Sub) if outer.is_null() => {
+            Ok(AliasIntOut::Right)
+        }
+        EmptyOperandOp::Arith(ArithOp::Add) => match outer {
+            OwnedValue::Array(_) => Ok(AliasIntOut::AppendRight),
+            _ => Err(EvalError::new(format!(" () cannot be added to a {lt} ()"))),
+        },
+        EmptyOperandOp::Arith(ArithOp::Sub) if matches!(outer, OwnedValue::Object(_)) => {
+            Err(EvalError::new("maps not yet supported for subtraction"))
+        }
+        EmptyOperandOp::Arith(ArithOp::Sub) => sub_err(lt),
+        EmptyOperandOp::Arith(ArithOp::Mul(_)) if r_alias.is_none() && inner.is_null() => {
+            Ok(AliasIntOut::Left)
+        }
+        EmptyOperandOp::Arith(ArithOp::Mul(_)) => match (l_alias, r_alias) {
+            (Some(name), None) if rt == "!!int" => {
+                let ln = super::eval::yq_parse_int64(name)
+                    .ok_or_else(|| EvalError::new(crate::yaml::tagged_int_failure(name)))?;
+                if let Some(f) = ri {
+                    return Err(EvalError::new(f.parse_int.clone()));
+                }
+                Ok(AliasIntOut::Owned(OwnedValue::Int(
+                    ln.wrapping_mul(inner.as_i64().unwrap_or(0)),
+                )))
+            }
+            (Some(_), None) => Err(EvalError::new(format!("cannot multiply  with {rt}"))),
+            (None, Some(name)) if lt == "!!int" => {
+                if let Some(f) = li {
+                    return Err(EvalError::new(f.parse_int.clone()));
+                }
+                if let (Some(ln), Some(rn)) = (outer.as_i64(), super::eval::yq_parse_int64(name)) {
+                    return Ok(AliasIntOut::Owned(OwnedValue::Int(ln.wrapping_mul(rn))));
+                }
+                Ok(AliasIntOut::Right)
+            }
+            (None, Some(_)) => Err(EvalError::new(format!("cannot multiply {lt} with "))),
+            _ => Err(EvalError::new("cannot multiply  with ")),
+        },
+        EmptyOperandOp::Arith(ArithOp::Div) => Err(EvalError::new(format!(
+            "{lt} () cannot be divided by {rt} ()"
+        ))),
+        EmptyOperandOp::Arith(ArithOp::Mod) => {
+            Err(EvalError::new(format!("{lt} () cannot modulo by {rt} ()")))
+        }
+        // patchcov: coverage tolerate-line reason="unreachable: Boolean never enters binary_fanout_each_generic_with"
+        EmptyOperandOp::Boolean => unreachable!("Boolean never reaches binary fanout"),
     }
 }
 
@@ -9693,6 +9843,35 @@ impl<const ON: bool> EntryStamps<ON> {
         }
     }
 
+    #[inline]
+    fn item_to_owned<V: DocumentValue, S: EvalSemantics>(
+        item: GenericItem<V>,
+    ) -> Result<(OwnedValue, Option<SrcRef>), Control> {
+        if !ON {
+            return generic_item_into_owned::<_, S>(item).map(|v| (v, None));
+        }
+        Self::item_to_owned_stamped::<V, S>(item)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn item_to_owned_stamped<V: DocumentValue, S: EvalSemantics>(
+        item: GenericItem<V>,
+    ) -> Result<(OwnedValue, Option<SrcRef>), Control> {
+        let src = Self::stamp_of(&item);
+        let cursor = match &item {
+            GenericItem::OneCursor(c)
+            | GenericItem::OneCursorValue(c, _)
+            | GenericItem::OneCursorOwned(c, _) => Some(*c),
+            _ => None,
+        };
+        let mut val = generic_item_into_owned::<_, S>(item)?;
+        if let Some(c) = cursor {
+            maybe_attach_bad_int_mapping_sources::<V>(&mut val, &c);
+        }
+        Ok((val, src))
+    }
+
     /// Every value `result` holds, in order, each with the stamp of the node it was copied from
     /// ([`fold_generic_owned_values`]): an entry with several values (`{"k": (.a, .b)}`).
     #[inline]
@@ -9701,15 +9880,16 @@ impl<const ON: bool> EntryStamps<ON> {
         out: &mut Vec<(OwnedValue, Option<SrcRef>)>,
     ) -> Option<Control> {
         let on = ON;
-        fold_generic_owned_values::<_, S>(result, &mut |v, cursor| {
-            out.push((
-                v,
-                if on {
+        fold_generic_owned_values::<_, S>(result, &mut |mut v, cursor| {
+            let src = on
+                .then(|| {
+                    if let Some(c) = cursor {
+                        maybe_attach_bad_int_mapping_sources::<V>(&mut v, c);
+                    }
                     cursor.and_then(stamp_entry_cursor)
-                } else {
-                    None
-                },
-            ));
+                })
+                .flatten();
+            out.push((v, src));
         })
     }
 
@@ -9805,10 +9985,9 @@ fn fold_object_value_stamped<V: DocumentValue>(
     let escape = StashedEscape::new();
     let flow = eval_each_generic::<YqSemantics, V>(expr, value, optional, cursor, &mut |item| {
         escape.begin();
-        let src = EntryStamps::<true>::stamp_of(&item);
-        match generic_item_into_owned::<_, YqSemantics>(item) {
-            Ok(v) => {
-                out.push((v, src));
+        match EntryStamps::<true>::item_to_owned::<V, YqSemantics>(item) {
+            Ok(pair) => {
+                out.push(pair);
                 Demand::Continue
             }
             Err(control) => escape.stop(control),
@@ -38941,9 +39120,8 @@ fn each_object_value_generic<S: EvalSemantics, V: DocumentValue, const ON: bool>
             // `value_expr`; it supersedes whatever the retried-past call
             // decided.
             escape.begin();
-            let src = EntryStamps::<ON>::stamp_of(&item);
-            let val_owned = match generic_item_into_owned::<_, S>(item) {
-                Ok(v) => v,
+            let (val_owned, src) = match EntryStamps::<ON>::item_to_owned::<V, S>(item) {
+                Ok(pair) => pair,
                 Err(control) => return escape.stop(control),
             };
             let key_str = match &key {
@@ -49265,6 +49443,22 @@ fn stamped_add_array_cursor<V: DocumentValue>(
 
 #[cold]
 #[inline(never)]
+fn maybe_attach_bad_int_mapping_sources<V: DocumentValue>(
+    val: &mut OwnedValue,
+    cursor: &V::Cursor,
+) {
+    let OwnedValue::Object(map) = val else { return };
+    if !cursor.document_may_hold_bad_int() || map.source().is_some() {
+        return;
+    }
+    let target = cursor.alias_target_cursor().unwrap_or(*cursor);
+    if let Some(fields) = target.value().as_object() {
+        attach_mapping_cursor_sources::<V>(map, &target, fields, true, 0);
+    }
+}
+
+#[cold]
+#[inline(never)]
 fn attach_mapping_cursor_sources<V: DocumentValue>(
     map: &mut ObjectMapOf<OwnedValue>,
     cursor: &V::Cursor,
@@ -49277,7 +49471,7 @@ fn attach_mapping_cursor_sources<V: DocumentValue>(
         || map.has_shadows()
         || map.has_copied_merge()
         || plain_document(map.len(), Some(cursor))
-        || !cursor.may_hold_presentation()
+        || (!cursor.may_hold_presentation() && !cursor.document_may_hold_bad_int())
     {
         return;
     }
@@ -65970,9 +66164,8 @@ fn each_object_value_yq_generic<V: DocumentValue, const ON: bool>(
         cursor,
         &mut |item| {
             escape.begin();
-            let src = EntryStamps::<ON>::stamp_of(&item);
-            let val_owned = match generic_item_into_owned::<_, YqSemantics>(item) {
-                Ok(v) => v,
+            let (val_owned, src) = match EntryStamps::<ON>::item_to_owned::<V, YqSemantics>(item) {
+                Ok(pair) => pair,
                 Err(control) => return escape.stop(control),
             };
             let key_str = match &key {
@@ -66278,7 +66471,13 @@ fn yq_lazy_object_generic<V: DocumentValue>(
     let keep = |c: &V::Cursor| {
         (check_bad_int && bad_node(c)) || (check_aliases && (c.is_alias() || c.is_container()))
     };
-    let is_cont = |e: &LazyElem<V>| matches!(e, LazyElem::Cursor(c) if c.alias_target_cursor().unwrap_or(*c).is_container());
+    let is_map = |e: &LazyElem<V>| {
+        matches!(e, LazyElem::Cursor(c) if {
+            let t = c.alias_target_cursor().unwrap_or(*c);
+            let tv = t.value();
+            tv.as_object().is_some() && !is_null_tagged_container::<V>(&tv, Some(&t))
+        })
+    };
     let mut members: Vec<(SharableString, LazyElem<V>)> = vec_with_capacity(entries.len());
     let (mut keep_lazy, mut has_dup, mut has_expr_misleading) = (false, false, false);
     for entry in entries {
@@ -66312,7 +66511,7 @@ fn yq_lazy_object_generic<V: DocumentValue>(
             .iter_mut()
             .find(|(k, _)| k.as_str() == name.as_str())
         {
-            if is_cont(&slot.1) && is_cont(&elem) {
+            if is_map(&slot.1) && is_map(&elem) {
                 return None;
             }
             slot.1 = elem;
@@ -66696,8 +66895,11 @@ fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue, const ON: bo
             GenericResult::OneCursor(c) => {
                 // STYLE-0012: materializing a value cursor raises only unsuppressible
                 // decode errors regardless of `optional`, matching `push_generic_owned_values`.
-                let val = to_owned_cursor::<S, _>(&c)
+                let mut val = to_owned_cursor::<S, _>(&c)
                     .map_err(|e| ObjectEscapeGeneric::Control(Control::Error(e)))?;
+                if ON {
+                    maybe_attach_bad_int_mapping_sources::<V>(&mut val, &c);
+                }
                 acc.push((LitKey::from(name.as_str()), val));
                 stamps.push(Some(&c));
                 let result = build_object_entries_generic::<S, V, ON>(
