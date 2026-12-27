@@ -4428,19 +4428,20 @@ enum SrcIntCheck {
 
 #[cold]
 #[inline(never)]
+fn resolve_src_node_id(mut src: SrcRef, token: usize) -> Option<usize> {
+    while let Some((_, right, _)) = crate::jq::presentation_src::resolve_merged(src, token) {
+        src = right?;
+    }
+    crate::jq::presentation_src::resolve(src, token)
+}
+
 fn yq_src_ref_json_int_error<C: DocumentCursor>(
     src: SrcRef,
     val: &OwnedValue,
     root: &C,
     depth: usize,
 ) -> Option<SrcIntCheck> {
-    let mut cur = src;
-    while let Some((_, right, _)) =
-        crate::jq::presentation_src::resolve_merged(cur, root.document_token())
-    {
-        cur = right?;
-    }
-    let id = crate::jq::presentation_src::resolve(cur, root.document_token())?;
+    let id = resolve_src_node_id(src, root.document_token())?;
     let node = root.at_node_id(id)?;
     let target = node.alias_target_cursor().unwrap_or(node);
     match (val, target.is_container()) {
@@ -29788,7 +29789,7 @@ fn yq_step_stamped_owned_pipe<V: DocumentValue>(
             _ => None,
         });
         let node = src.and_then(|s| {
-            let id = crate::jq::presentation_src::resolve(s, root.document_token())?;
+            let id = resolve_src_node_id(s, root.document_token())?;
             if scalar_root
                 && !in_non_first_obj
                 && id == root.node_id()
@@ -49505,20 +49506,24 @@ fn attach_wrapped_mapping_sources<V: DocumentValue>(val: &mut OwnedValue, cursor
     if map.source().is_some() || cursor.kind().is_none() {
         return;
     }
-    if cursor.document_may_hold_bad_int() {
-        let target = cursor.alias_target_cursor().unwrap_or(*cursor);
-        if let Some(fields) = target.value().as_object() {
-            attach_mapping_cursor_sources::<V>(map, &target, fields, true, 0);
+    let target = if cursor.is_alias() {
+        if !cursor.document_may_hold_bad_int() {
+            return;
         }
-        return;
-    }
-    if cursor.is_alias() {
-        return;
-    }
-    let v = cursor.value();
-    if !yq_null_tagged_container::<YqSemantics, V>(&v, Some(cursor)) {
+        let Some(t) = cursor
+            .alias_target_cursor()
+            .filter(|t| yq_cursor_json_int_error_msg_at_depth::<V>(t, 1).is_some())
+        else {
+            return;
+        };
+        t
+    } else {
+        *cursor
+    };
+    let v = target.value();
+    if !yq_null_tagged_container::<YqSemantics, V>(&v, Some(&target)) {
         if let Some(fields) = v.as_object() {
-            attach_mapping_cursor_sources::<V>(map, cursor, fields, true, 0);
+            attach_mapping_cursor_sources::<V>(map, &target, fields, true, 0);
         }
     }
 }
