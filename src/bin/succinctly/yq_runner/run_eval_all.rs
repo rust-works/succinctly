@@ -46,6 +46,8 @@ pub(super) struct EvalAllRun {
     result_origins: Option<Vec<jq::ResultOrigin>>,
     /// The reports before any evaluation: `-i` keeps the file when one is added (#8748).
     reports_before: usize,
+    /// Rewritten filter when a document-node fold write target resolved up front (#8057).
+    pub(super) rewritten_expr: Option<Expr>,
 }
 
 /// Reads and evaluates the documents of an `--eval-all` run, and decides which route prints it.
@@ -94,15 +96,18 @@ pub(super) fn gather_and_evaluate(
     let by_per_doc = per_document_by_shape || key_rename || single_doc_write || nav_meta_write;
     // #8054: or a `del()` of its own that selects by node metadata, which the owned value
     // answers with defaults and the per-document route resolves on each document's cursor.
-    let by_shape = resolve_run_input_format(args.input_format, input_files) == InputFormat::Yaml
-        && (by_per_doc || is_lone_write(filter_expr));
+    let is_yaml = resolve_run_input_format(args.input_format, input_files) == InputFormat::Yaml;
+    let by_shape = is_yaml && (by_per_doc || is_lone_write(filter_expr));
     // `-i` writes the one evaluation's results to the first file (#7042). With one file that is the
     // file the per-document route writes back, so a filter of a per-document shape takes the
     // rewrite too (#8748, #8132, #4380); with several files, or another filter, it never does.
     // Every run without `-i` is read here, whatever its filter, because a list that holds one null
     // document takes the plain route too (#5721, below); a run that does not hands its sources and
     // its results on to [`finish`], which evaluates them the same way.
-    let one_file_rewrite = input_files.len() == 1 && by_shape && by_per_doc;
+    let one_file_rewrite = input_files.len() == 1
+        && is_yaml
+        && (by_per_doc
+            || jq::walk::any_subexpr(filter_expr, &mut |e| matches!(e, Expr::Reduce { .. })));
     let mut run = EvalAllRun {
         reports_before: sink.report_count(),
         ..EvalAllRun::default()
@@ -131,6 +136,22 @@ pub(super) fn gather_and_evaluate(
             let (all_docs, presented_indexes, alias_tables) =
                 eval_all_documents_keeping(&gathered.0, args.document, &presented_sources, true)?;
             run.document_count = Some(all_docs.len());
+            let resolved_expr = resolve_eval_all_fold_write_targets(&all_docs, expr);
+            let expr = resolved_expr.as_ref().unwrap_or(expr);
+            let filter_expr = match resolved_expr.as_ref() {
+                Some(Expr::Pipe(s)) if !std::ptr::eq(input.expr, filter_expr) => &s[0],
+                Some(e) => e,
+                None => filter_expr,
+            };
+            let (per_document_by_shape, single_doc_write, by_shape) = if resolved_expr.is_some() {
+                let d = eval_all_matches_per_document(filter_expr)
+                    || eval_all_metadata_write_per_document(filter_expr)
+                    || eval_all_resolved_fold_per_document(filter_expr);
+                let s = eval_all_single_doc_write_per_document(filter_expr);
+                (d, s, is_yaml && (d || s || is_lone_write(filter_expr)))
+            } else {
+                (per_document_by_shape, single_doc_write, by_shape)
+            };
             // #8234: every document skips the right side, so none reads the list. A source with an
             // anchor or an alias keeps the list route: the write there follows the alias table,
             // which this check does not install (a byte scan, as `eval_all_documents_with_trees`).
@@ -227,10 +248,29 @@ pub(super) fn gather_and_evaluate(
                     run.results = Some(results);
                 }
             }
+            run.rewritten_expr = resolved_expr;
         }
         run.pregathered = Some(gathered);
     }
     Ok(run)
+}
+
+fn eval_all_resolved_fold_per_document(expr: &Expr) -> bool {
+    match strip_parens(expr) {
+        Expr::Builtin(Builtin::Del(p)) => !matches!(strip_parens(p), Expr::Comma(_)),
+        Expr::Assign { value: v, .. }
+        | Expr::CompoundAssign { value: v, .. }
+        | Expr::Update { filter: v, .. } => matches!(strip_parens(v), Expr::Literal(_)),
+        Expr::MetaAssign {
+            slot,
+            value: v,
+            is_update,
+            ..
+        } if *slot != MetaSlot::KeyName => {
+            !*is_update && matches!(strip_parens(v), Expr::Literal(_))
+        }
+        _ => false,
+    }
 }
 
 #[cold]
@@ -411,6 +451,8 @@ pub(super) fn finish(
                 true,
             )?;
             run.document_count = Some(all_docs.len());
+            let resolved_expr = resolve_eval_all_fold_write_targets(&all_docs, expr);
+            let expr = resolved_expr.as_ref().unwrap_or(expr);
             let _positions = source_positions::enter(expr, &input_sources);
             let _names = eval_all_names_scope();
             let _shared_nodes = eval_all_shared_nodes_scope(expr, &input_sources);

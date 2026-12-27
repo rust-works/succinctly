@@ -769,6 +769,8 @@ pub(super) fn evaluate_input(
     expr: &jq::Expr,
     sink: &mut ErrorSink,
 ) -> Result<Vec<OwnedValue>> {
+    let resolved = resolve_fold_write_targets_owned(input, expr);
+    let expr = resolved.as_ref().unwrap_or(expr);
     // #3479: a scalar input, which is what `-R` hands this function once per
     // line, and a filter of one of the shapes the owned evaluator answers
     // against the value itself (`.`, `. + "x"`, `.a`, `tostring`, ...): answer

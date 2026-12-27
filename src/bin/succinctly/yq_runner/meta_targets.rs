@@ -769,15 +769,74 @@ pub(super) fn resolve_fold_write_targets<W: AsRef<[u64]> + Clone>(
     if !jq::walk::any_subexpr(expr, &mut |e| matches!(e, Expr::Reduce { .. })) {
         return None;
     }
-    resolve_fold_write_targets_in(cursor, expr)
+    let eval = |q: &Expr| {
+        let mut s = ErrorSink::silent();
+        let r = CoreRoute::inner(None);
+        let res = evaluate_yaml_cursor_core(cursor, q, &mut s, false, false, false, r).ok()?;
+        (!s.hit()).then(|| res.into_iter().map(|(v, _)| v).collect())
+    };
+    let exists = |s: &[OwnedValue]| {
+        navigation_for(&OwnedValue::Array(s.to_vec())).is_some_and(|n| {
+            matches!(
+                eval_with_cursor_using::<YqSemantics, _>(&n, cursor),
+                GenericResult::OneCursor(_)
+            )
+        })
+    };
+    let src = FoldSource::Cursor(cursor.is_container(), &eval, &exists);
+    resolve_fold_write_targets_in(&src, expr)
+}
+
+/// [`resolve_fold_write_targets`] for owned-value evaluation (`-p=json -i` and `--slurp`, #8057).
+pub(super) fn resolve_fold_write_targets_owned(input: &OwnedValue, expr: &Expr) -> Option<Expr> {
+    jq::walk::any_subexpr(expr, &mut |e| matches!(e, Expr::Reduce { .. }))
+        .then(|| resolve_fold_write_targets_in(&FoldSource::Owned(input), expr))
+        .flatten()
+}
+
+/// [`resolve_fold_write_targets`] across an `--eval-all` document list (#8057).
+#[cold]
+#[inline(never)]
+pub(super) fn resolve_eval_all_fold_write_targets(
+    docs: &[(OwnedValue, usize, usize, bool)],
+    expr: &Expr,
+) -> Option<Expr> {
+    (!docs.is_empty() && jq::walk::any_subexpr(expr, &mut |e| matches!(e, Expr::Reduce { .. })))
+        .then(|| resolve_fold_write_targets_in(&FoldSource::EvalAll(docs), expr))
+        .flatten()
+}
+
+enum FoldSource<'a> {
+    Owned(&'a OwnedValue),
+    EvalAll(&'a [(OwnedValue, usize, usize, bool)]),
+    Cursor(
+        bool,
+        &'a dyn Fn(&Expr) -> Option<Vec<OwnedValue>>,
+        &'a dyn Fn(&[OwnedValue]) -> bool,
+    ),
+}
+
+impl FoldSource<'_> {
+    fn eval(&self, q: &Expr) -> Option<Vec<OwnedValue>> {
+        match self {
+            Self::Owned(v) => evaluate_input_quiet(v, q),
+            Self::Cursor(_, eval, _) => eval(q),
+            Self::EvalAll(docs) => {
+                let mut s = ErrorSink::silent();
+                let out = jq::with_stderr_muted(|| {
+                    let (r, _) =
+                        jq::eval_documents_together_with_origins::<Vec<u64>, YqSemantics>(q, docs);
+                    query_result_to_owned_values(r, &mut s)
+                });
+                (!s.hit() && s.halted().is_none()).then_some(out)
+            }
+        }
+    }
 }
 
 #[cold]
 #[inline(never)]
-fn resolve_fold_write_targets_in<W: AsRef<[u64]> + Clone>(
-    cursor: YamlCursor<'_, W>,
-    expr: &Expr,
-) -> Option<Expr> {
+fn resolve_fold_write_targets_in(cursor: &FoldSource<'_>, expr: &Expr) -> Option<Expr> {
     match strip_parens(expr) {
         Expr::Array(body) => {
             resolve_fold_write_targets_in(cursor, body).map(|body| Expr::Array(Box::new(body)))
@@ -806,34 +865,50 @@ fn resolve_fold_write_targets_in<W: AsRef<[u64]> + Clone>(
             }
         },
         write => {
-            let is_assign = matches!(strip_parens(write), Expr::Assign { .. });
-            retarget_write(write, &mut |target| {
-                resolve_fold_target(cursor, target, is_assign)
-            })
+            let role = match strip_parens(write) {
+                Expr::Assign { .. } => 1u8,
+                Expr::Builtin(Builtin::Del(_)) => 2u8,
+                _ => 0u8,
+            };
+            let mut null_rhs = false;
+            let out = retarget_write(write, &mut |target| {
+                let (e, n) = resolve_fold_target(cursor, target, role, false)?;
+                null_rhs = n;
+                Some(e)
+            })?;
+            match (null_rhs, out) {
+                (true, Expr::Assign { path, .. }) => Some(Expr::Assign {
+                    path,
+                    value: Box::new(Expr::Literal(Literal::Null)),
+                }),
+                (_, other) => Some(other),
+            }
         }
     }
 }
 
-/// Resolve a single write/`del()` target (or comma members) containing a document-node `ireduce`
-/// fold to plain path navigation(s), or `empty` when the fold yields no document node (#8057).
+/// Resolve a write/`del()` target (or comma members) containing a document-node `ireduce` fold to
+/// plain (or `--eval-all` origin-scoped) path navigation(s), or `empty` when no node matches
+/// (#8057). `role`: 1 = `=`, 2 = `del`, 0 = other. Returned bool marks yq's missing-key `= null`.
 #[cold]
 #[inline(never)]
-fn resolve_fold_target<W: AsRef<[u64]> + Clone>(
-    cursor: YamlCursor<'_, W>,
+fn resolve_fold_target(
+    cursor: &FoldSource<'_>,
     target: &Expr,
-    is_assign: bool,
-) -> Option<Expr> {
+    role: u8,
+    in_comma: bool,
+) -> Option<(Expr, bool)> {
     if let Expr::Comma(members) = strip_parens(target) {
         let mut changed = false;
         let members = members
             .iter()
             .map(|member| {
-                let resolved = resolve_fold_target(cursor, member, is_assign);
+                let resolved = resolve_fold_target(cursor, member, role, true);
                 changed |= resolved.is_some();
-                resolved.unwrap_or_else(|| member.clone())
+                resolved.map_or_else(|| member.clone(), |(e, _)| e)
             })
             .collect();
-        return changed.then(|| Expr::Paren(Box::new(Expr::Comma(members))));
+        return changed.then(|| (Expr::Paren(Box::new(Expr::Comma(members))), false));
     }
     let fold = strip_parens(target);
     let Expr::Reduce {
@@ -845,7 +920,12 @@ fn resolve_fold_target<W: AsRef<[u64]> + Clone>(
     else {
         return None;
     };
-    if (is_assign && !cursor.is_container())
+    let ok_container = match cursor {
+        FoldSource::Cursor(c, ..) => *c,
+        FoldSource::Owned(v) => matches!(v, OwnedValue::Object(_) | OwnedValue::Array(_)),
+        FoldSource::EvalAll(_) => true,
+    };
+    if (role == 1 && !ok_container)
         || condition_has_effect(target)
         || calls_a_def(target)
         || holds_write(target)
@@ -856,7 +936,7 @@ fn resolve_fold_target<W: AsRef<[u64]> + Clone>(
         return None;
     }
     let resolved_init = if matches!(strip_parens(init), Expr::Reduce { .. }) {
-        Some(resolve_fold_target(cursor, init, is_assign)?)
+        Some(resolve_fold_target(cursor, init, role, true)?.0)
     } else {
         None
     };
@@ -864,64 +944,195 @@ fn resolve_fold_target<W: AsRef<[u64]> + Clone>(
     if !fold_returns_doc_node(input, patterns, effective_init, update, true, None, &[]) {
         return None;
     }
+    let (source, var, _) = fold_target_parts(input, patterns)?;
+    if matches!(strip_parens(effective_init), Expr::Literal(_)) && cursor.eval(source)?.is_empty() {
+        return Some((Expr::Builtin(Builtin::Empty), false));
+    }
     let rewritten_fold = resolved_init.map(|init| Expr::Reduce {
         input: input.clone(),
         patterns: patterns.clone(),
         init: Box::new(init),
         update: update.clone(),
     });
-    let probe_fold = rewritten_fold.as_ref().unwrap_or(fold);
-    let probe = |ask: Builtin| -> Option<Vec<OwnedValue>> {
-        let query = Expr::Pipe(vec![probe_fold.clone(), Expr::Builtin(ask)].into());
-        let mut scratch = ErrorSink::silent();
-        let results = evaluate_yaml_cursor_core(
-            cursor,
-            &query,
-            &mut scratch,
-            false,
-            false,
-            false,
-            CoreRoute::inner(None),
-        )
-        .ok()?;
-        (!scratch.hit()).then(|| results.into_iter().map(|(v, _)| v).collect())
-    };
-    let paths = probe(Builtin::PathNoArg)?;
-    if paths.is_empty() {
-        return Some(Expr::Builtin(Builtin::Empty));
+    let probed = probe_fold_targets(cursor, rewritten_fold.as_ref().unwrap_or(fold))?;
+    if probed.is_empty() {
+        return Some((Expr::Builtin(Builtin::Empty), false));
     }
-    let lines = probe(Builtin::Line)?;
-    if paths.len() != lines.len() {
-        return None; // patchcov: coverage tolerate-line reason="unreachable: a fold emits one line per path"
-    }
-    let mut matched = Vec::with_capacity(paths.len());
-    for (path, line_val) in paths.iter().zip(lines.iter()) {
-        let OwnedValue::Int(line) = *line_val else {
-            return None; // patchcov: coverage tolerate-line reason="unreachable: Builtin::Line always emits an integer"
+    let passthrough = matches!(strip_parens(update), Expr::Identity | Expr::Var(_));
+    let uses_var = !passthrough
+        && jq::walk::any_subexpr(update, &mut |e| matches!(e, Expr::Var(v) if v == var));
+    let mut targets = Vec::with_capacity(probed.len());
+    let mut assign_nulls = 0usize;
+    for (origin, path) in probed {
+        let nav = navigation_for(&path)?;
+        let OwnedValue::Array(steps) = path else {
+            return None; // patchcov: coverage tolerate-line reason="unreachable: navigation_for matched Array"
         };
-        let nav = navigation_for(path)?;
-        let at_root = matches!(nav, Expr::Identity);
-        // A non-document node (e.g. `0` left behind over an empty source) reports path `[]` and
-        // line `0`; only a real root node has line >= 1.
-        if at_root && line == 0 {
-            continue;
+        let missing = match cursor {
+            FoldSource::Cursor(_, _, exists) => first_missing(&steps, *exists),
+            FoldSource::Owned(d) => first_missing(&steps, &|s| steps_exist_on_owned(d, s)),
+            FoldSource::EvalAll(docs) => {
+                let (fi, di) = origin?;
+                let doc = &docs.iter().find(|(_, f, d, _)| *f == fi && *d == di)?.0;
+                if role == 1 && !matches!(doc, OwnedValue::Object(_) | OwnedValue::Array(_)) {
+                    return None;
+                }
+                first_missing(&steps, &|s| steps_exist_on_owned(doc, s))
+            }
+        };
+        if let Some(first_missing) = missing {
+            if role != 2 && uses_var {
+                return None;
+            }
+            if role == 1
+                && !passthrough
+                && classify_missing_assign(&steps, first_missing, source, in_comma)?
+            {
+                assign_nulls += 1;
+            }
         }
-        // In yq v4.53.3, `=` on a missing node created inside UPDATE leaves it `null` instead of
-        // writing the RHS; conservatively decline rather than overwrite with the wrong value.
-        if is_assign
-            && line == 0
-            && !at_root
-            && !matches!(strip_parens(update), Expr::Identity | Expr::Var(_))
-        {
-            return None;
-        }
-        matched.push(nav);
+        targets.push((origin, steps, nav));
     }
-    Some(match matched.len() {
-        0 => Expr::Builtin(Builtin::Empty),
-        1 => matched.remove(0),
-        _ => Expr::Paren(Box::new(Expr::Comma(matched))),
-    })
+    if assign_nulls > 0 && assign_nulls != targets.len() {
+        return None;
+    }
+    if role == 2 {
+        if let Some(last) = targets.iter().rposition(|(_, s, _)| s.is_empty()) {
+            targets.drain(..last);
+            let root = targets[0].0;
+            targets.retain(|(o, s, _)| s.is_empty() || *o != root);
+        }
+    }
+    let mut matched: Vec<Expr> = match cursor {
+        FoldSource::EvalAll(docs) if docs.len() > 1 => {
+            if targets.len() == docs.len()
+                && targets
+                    .iter()
+                    .zip(*docs)
+                    .all(|((o, s, _), (_, f, d, _))| *o == Some((*f, *d)) && *s == targets[0].1)
+            {
+                vec![targets.remove(0).2]
+            } else {
+                targets
+                    .into_iter()
+                    .map(|(o, _, nav)| origin_scoped_nav(o.unwrap_or((0, 0)), nav))
+                    .collect()
+            }
+        }
+        _ => targets.into_iter().map(|(_, _, nav)| nav).collect(),
+    };
+    let expr = if matched.len() == 1 {
+        matched.remove(0)
+    } else {
+        Expr::Paren(Box::new(Expr::Comma(matched)))
+    };
+    Some((expr, assign_nulls > 0))
+}
+
+fn probe_fold_targets(
+    src: &FoldSource<'_>,
+    fold: &Expr,
+) -> Option<Vec<(Option<(usize, usize)>, OwnedValue)>> {
+    use Builtin::{DocumentIndex, FileIndex, PathNoArg, Select};
+    let p = Expr::Builtin(PathNoArg);
+    if !matches!(src, FoldSource::EvalAll(_)) {
+        let ps = src.eval(&Expr::pipe(vec![fold.clone(), p]))?;
+        return Some(ps.into_iter().map(|v| (None, v)).collect());
+    }
+    let cond = Expr::pipe(vec![p.clone(), Expr::Literal(Literal::Bool(true))]);
+    let di = Expr::pipe(vec![
+        Expr::Builtin(Select(Box::new(cond))),
+        Expr::Builtin(DocumentIndex),
+    ]);
+    let q = Expr::pipe(vec![
+        fold.clone(),
+        Expr::Comma(vec![Expr::Builtin(FileIndex), di, p]),
+    ]);
+    let probed = src.eval(&q)?;
+    if !probed.len().is_multiple_of(3) {
+        return None; // patchcov: coverage tolerate-line reason="unreachable: three union branches"
+    }
+    let n = probed.len() / 3;
+    (0..n)
+        .map(|i| match (&probed[i], &probed[n + i]) {
+            (OwnedValue::Int(f), OwnedValue::Int(d)) => Some((
+                Some((usize::try_from(*f).ok()?, usize::try_from(*d).ok()?)),
+                probed[2 * n + i].clone(),
+            )),
+            _ => None, // patchcov: coverage tolerate-line reason="unreachable: fi/di emit ints"
+        })
+        .collect()
+}
+
+fn origin_scoped_nav((fi, di): (usize, usize), nav: Expr) -> Expr {
+    use jq::CompareOp::Eq;
+    let eq = |b, n| Expr::compare(Eq, Expr::Builtin(b), Expr::Literal(Literal::Int(n as i64)));
+    let cond = Expr::And(
+        Box::new(eq(Builtin::FileIndex, fi)),
+        Box::new(eq(Builtin::DocumentIndex, di)),
+    );
+    let sel = Expr::Builtin(Builtin::Select(Box::new(cond)));
+    if matches!(nav, Expr::Identity) {
+        sel
+    } else {
+        Expr::Pipe(vec![sel, nav].into())
+    }
+}
+
+fn steps_exist_on_owned(val: &OwnedValue, steps: &[OwnedValue]) -> bool {
+    steps
+        .iter()
+        .try_fold(val, |cur, step| match (cur, step) {
+            (OwnedValue::Object(m), OwnedValue::String(k)) => m.get(k.as_str()),
+            (OwnedValue::Object(m), OwnedValue::Int(i)) => m.get(&i.to_string()),
+            (OwnedValue::Array(a), OwnedValue::Int(i)) => a.get(usize::try_from(*i).ok()?),
+            _ => None,
+        })
+        .is_some()
+}
+
+fn first_missing(steps: &[OwnedValue], exists: &dyn Fn(&[OwnedValue]) -> bool) -> Option<usize> {
+    (1..=steps.len())
+        .find(|&n| !exists(&steps[..n]))
+        .map(|n| n - 1)
+}
+
+fn classify_missing_assign(
+    steps: &[OwnedValue],
+    idx: usize,
+    source: &Expr,
+    in_comma: bool,
+) -> Option<bool> {
+    if !jq::walk::any_subexpr(source, &mut |e| {
+        matches!(e, Expr::Iterate | Expr::RecursiveDescent)
+    }) {
+        return Some(false);
+    }
+    let null_ok = !in_comma && matches!(steps[idx], OwnedValue::String(_));
+    if matches!(strip_parens(source), Expr::RecursiveDescent) {
+        return null_ok.then_some(true);
+    }
+    fn flat<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match strip_optional(e) {
+            Expr::Pipe(s) => s.iter().for_each(|x| flat(x, out)),
+            x => out.push(x),
+        }
+    }
+    let mut stages = Vec::new();
+    flat(source, &mut stages);
+    let mut prefix =
+        matches!(stages.pop(), Some(Expr::Iterate)).then(|| Vec::with_capacity(stages.len()))?;
+    for s in stages {
+        match s {
+            Expr::Identity => {}
+            Expr::Field(k) => prefix.push(OwnedValue::String(k.as_str().into())),
+            Expr::Index { idx, .. } if *idx >= 0 => prefix.push(OwnedValue::Int(*idx)),
+            _ => return None,
+        }
+    }
+    (prefix != steps[..idx])
+        .then_some(false)
+        .or_else(|| null_ok.then_some(true))
 }
 
 type FoldTargetParts<'a> = (&'a Expr, &'a str, Vec<(&'a str, &'a Expr)>);
