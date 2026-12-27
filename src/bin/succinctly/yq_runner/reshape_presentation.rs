@@ -2910,7 +2910,7 @@ pub(super) fn trace_computed_key_construction<C: DocumentCursor>(
         if key == "<<" || values.contains_key(key.as_str()) {
             return None;
         }
-        notes.push(&key, string_key_note(&key));
+        notes.push(&key, computed_key_note_of(&key, key_meta.as_ref()));
         if let Some(meta) = key_meta {
             keys.insert(key.clone(), meta);
         }
@@ -5100,6 +5100,17 @@ fn computed_key_entry(
     Some((text.to_owned(), key_meta))
 }
 
+/// Note for a key traced by [`computed_key_entry`]: only a quoted or `!!str`-tagged node is a
+/// string; a plain YAML scalar (like `2020-01-01` or `0b11`) stays unnoted so it stays plain
+/// (#4136).
+fn computed_key_note_of(key: &str, meta: Option<&KeyMeta>) -> Option<KeyNote> {
+    if meta.is_some_and(|m| m.is_quoted() || m.is_str_tagged()) {
+        string_key_note(key)
+    } else {
+        None
+    }
+}
+
 /// Replay an object construction (`{"a": .b}`, `{"1": .a.k}`, `{1: .a.k}`, `{(.s): .n}`)
 /// (#9299, #9171).
 #[cold]
@@ -5121,25 +5132,26 @@ fn trace_object(
                 KeyMeta::new(None, false, KEY_STYLE_STRING),
             ),
             ObjectKey::Expr(k_expr) if is_closed_literal(k_expr) => {
-                let kv = evaluated(k_expr, &OwnedValue::Null)?;
-                let is_str = matches!(kv, OwnedValue::String(_));
                 let alone = Expr::Object(vec![ObjectEntry {
-                    key: ObjectKey::Expr(Box::new(Expr::tracked_value(kv))),
+                    key: ObjectKey::Expr(k_expr.clone()),
                     value: Expr::Literal(Literal::Null),
                 }]);
                 let OwnedValue::Object(map) = evaluated(&alone, &OwnedValue::Null)? else {
                     return None; // patchcov: coverage tolerate-line reason="unreachable: Expr::Object evaluates to an Object (#9299)"
                 };
                 let (k, _) = map.iter().next()?;
-                let meta = is_str
-                    .then(|| KeyMeta::new(None, false, KEY_STYLE_STRING))
-                    .flatten();
-                (k.to_owned(), map.key_note(k).cloned(), meta)
+                let note = map.key_note(k).cloned();
+                let meta = if matches!(note, Some(KeyNote::Str)) {
+                    KeyMeta::new(None, false, KEY_STYLE_STRING)
+                } else {
+                    None
+                };
+                (k.to_owned(), note, meta)
             }
             ObjectKey::Expr(k_expr) => {
                 let (kv, kt) = trace_at_depth(k_expr, input, &[], depth + 1)?;
                 let (key, meta) = computed_key_entry(&kv, &kt)?;
-                let note = string_key_note(&key);
+                let note = computed_key_note_of(&key, meta.as_ref());
                 (key, note, meta)
             }
             ObjectKey::Bare => return None, // patchcov: coverage tolerate-line reason="unreachable: supported() rejects ObjectKey::Bare (#9299)"

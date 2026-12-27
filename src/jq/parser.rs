@@ -10244,7 +10244,12 @@ impl<'a> Parser<'a> {
             Expr::Literal(lit @ Literal::Null) => {
                 *lit = Literal::String(spelled.next().unwrap_or_default().into());
             }
-            Expr::Paren(inner) => Self::spell_null_literals_as_tilde(inner, spelled),
+            Expr::Paren(inner) => {
+                Self::spell_null_literals_as_tilde(inner, spelled);
+                if matches!(inner.as_ref(), Expr::Literal(Literal::String(_))) {
+                    *key = core::mem::replace(inner.as_mut(), Expr::Identity);
+                }
+            }
             Expr::Comma(branches) => {
                 for branch in branches {
                     Self::spell_null_literals_as_tilde(branch, spelled);

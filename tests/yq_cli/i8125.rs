@@ -131,6 +131,12 @@ const TILDE_ROWS: &[(&[&str], &str, &str, &str)] = &[
     (&["-P"], "{(~): 1}", "a: 1\n", "~: 1\n"),
     (&["ea"], ".a.x | {(~): 1}", "a: 1\n---\nb: 2\n", "~: 1\n"),
     (&[], "{(~): 1}", "a: 1\n---\nb: 2\n", "~: 1\n---\n~: 1\n"),
+    (
+        &[],
+        "{(~): 1, \"~\": 2}",
+        "m: {a: 1}\ne: {}\ns: [1, 2]\n",
+        "\"~\": 2\n",
+    ),
 ];
 
 /// `(args, filter, input, yq's output)`: a container key printed as JSON.
@@ -766,13 +772,6 @@ const UNCHANGED_ROWS: &[(&[&str], &str, &str, &str)] = &[
 const RECORDED_ROWS: &[(&[&str], &str, &str, &str)] = &[
     // yq: "~: 1\n"
     (&["-p=json", "-o=yaml"], "{(~): 1}", "{}\n", "\"~\": 1\n"),
-    // yq: "\"~\": 2\n"
-    (
-        &[],
-        "{(~): 1, \"~\": 2}",
-        "m: {a: 1}\ne: {}\ns: [1, 2]\n",
-        "~: 2\n",
-    ),
 ];
 
 fn assert_prints(rows: &[(&[&str], &str, &str, &str)]) -> Result<()> {
