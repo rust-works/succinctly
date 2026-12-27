@@ -634,6 +634,7 @@ fn is_pure_no_op_meta_rhs(
             op: ArithOp::Add,
             left,
             right,
+            ..
         } if slot != MetaSlot::Style => {
             matches!(unwrap_paren(left), Expr::Literal(Literal::String(_)))
                 && matches!(unwrap_paren(right), Expr::Literal(Literal::String(_)))
