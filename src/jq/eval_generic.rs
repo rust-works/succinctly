@@ -83726,23 +83726,24 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
                         .as_ref()
                         .map_or(id.exact, |tree| tree.settled == id.root);
                     let settled = from_settled.then_some(out_id.root);
-                    let src_owned = (fresh_tree
+                    let src_owned = (id.pos_tree.is_none()
                         && S::TAG == EvalTag::Yq
                         && matches!(
                             strip_parens(stage),
                             Expr::Arithmetic { op: ArithOp::Add, right, .. }
                                 if !update_pos::is_fresh_expr(right) || !placed_exact
                         )
-                        && id
-                            .base
-                            .is_some_and(|b| out_id.base.is_none_or(|ob| !b.same_node(&ob))))
+                        && id.base.is_some_and(|b| {
+                            out_id.ancestors.len() != id.ancestors.len()
+                                || out_id.base.is_none_or(|ob| !b.same_node(&ob))
+                        }))
                     .then(|| id.base.as_ref().and_then(update_pos::build_if_sourced))
                     .flatten();
                     let src = id
                         .pos_tree
                         .as_deref()
-                        .map(|pt| (pt, id.ancestors.as_slice()))
-                        .or_else(|| src_owned.as_ref().map(|s| (s, &[][..])));
+                        .or(src_owned.as_ref())
+                        .map(|pt| (pt, id.ancestors.as_slice()));
                     let fl = u8::from(r) | (u8::from(fresh_tree) * 4);
                     out_id.pos_tree = Some(update_pos::transform_at(
                         t,
