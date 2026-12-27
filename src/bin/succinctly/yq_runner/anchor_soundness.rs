@@ -428,29 +428,37 @@ pub(super) struct DeclaredAnchorInfo {
 
 pub(super) type DeclaredAnchorMeta = IndexMap<String, DeclaredAnchorInfo>;
 
-pub(super) fn collect_declared_anchors(tree: &CommentTree, out: &mut DeclaredAnchorMeta) {
+pub(super) fn collect_declared_anchors(
+    value: Option<&OwnedValue>,
+    tree: &CommentTree,
+    out: &mut DeclaredAnchorMeta,
+) {
     if let Some(name) = tree.declared_anchor() {
         out.entry(name.to_string())
             .or_insert_with(|| DeclaredAnchorInfo {
                 style: tree.style(),
                 tag: tree.meta().tag().map(str::to_string),
-                has_merge: tree.meta().merge_record().is_some() || is_tree_merge_key(tree),
+                has_merge: tree.meta().merge_record().is_some()
+                    || is_tree_merge_key(tree)
+                    || matches!(value, Some(OwnedValue::Object(m)) if m.json_merge_view().is_some()),
             });
     }
     match tree {
         CommentTree::Leaf(_) | CommentTree::Silent(_) => {}
         CommentTree::Array(_, items) => {
-            for item in items {
-                collect_declared_anchors(item, out);
+            for (i, item) in items.iter().enumerate() {
+                let v = value.and_then(|v| v.as_array().and_then(|a| a.get(i)));
+                collect_declared_anchors(v, item, out);
             }
         }
         CommentTree::Object(_, fields, keys) => {
-            for child in fields.values() {
-                collect_declared_anchors(child, out);
+            for (k, child) in fields {
+                let v = value.and_then(|v| v.as_object().and_then(|m| m.get(k.as_str())));
+                collect_declared_anchors(v, child, out);
             }
             for km in keys.values() {
                 for shadow in km.shadows() {
-                    collect_declared_anchors(shadow, out);
+                    collect_declared_anchors(None, shadow, out);
                 }
             }
         }

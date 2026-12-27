@@ -15971,6 +15971,7 @@ fn to_owned_lossy_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
             if S::TAG == EvalTag::Yq && fields.has_resolvable_merge_key() {
                 map.set_copied_merge();
             }
+            map.note_json_merge::<S, _>(fields);
             for field in *fields {
                 // Get the key as a string
                 if let StandardJson::String(key_str_val) = field.key() {
@@ -16561,6 +16562,7 @@ fn to_owned_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
             if S::TAG == EvalTag::Yq && fields.has_resolvable_merge_key() {
                 map.set_copied_merge();
             }
+            map.note_json_merge::<S, _>(fields);
             let mut guard = DisplayKeyGuard::default();
             // `uncons`/`rest`, not `for field in *fields`: a `for` loop
             // consumes the `Iterator` impl, whose `next()` reports `None`
@@ -38902,6 +38904,9 @@ pub(crate) fn arith_add<S: EvalSemantics>(
         // `jv_object_merge` iterates the right operand, so `. + {}` hands
         // the left object back unchanged.
         (OwnedValue::Object(mut a), OwnedValue::Object(b)) => {
+            let merged_jm = (S::TAG == EvalTag::Yq
+                && (a.json_merge_view().is_some() || b.json_merge_view().is_some()))
+            .then(|| merge_object_json_views(&mut a, &b, MergeFlags::default()));
             if S::TAG == EvalTag::Yq && (a.has_shadows() || keys_differ_by_type(&a, &b)) {
                 // A key of another type is another key: `{1: x} + {"1": y}` keeps both (#6547).
                 a.add_entries(b, same_added_key);
@@ -38918,6 +38923,9 @@ pub(crate) fn arith_add<S: EvalSemantics>(
                 if let Some(src) = src {
                     a.set_source(src);
                 }
+            }
+            if let Some(jm) = merged_jm {
+                a.set_json_merge(jm);
             }
             Ok(OwnedValue::Object(a))
         }
@@ -39741,7 +39749,12 @@ fn merge_sourced_fields(left: ObjectMap, right: ObjectMap, depth: usize) -> Obje
     if right.is_empty() {
         return left;
     }
-    let src = super::eval_generic::added_entry_sources(&left, &right, true);
+    let reorders = left
+        .json_merge_view()
+        .is_some_and(|j| right.keys().any(|k| j.get(k) == Some(None)));
+    let src = (!reorders)
+        .then(|| super::eval_generic::added_entry_sources(&left, &right, true))
+        .flatten();
     let mut merged = merge_plain_fields(left, right, MergeFlags::default(), depth);
     if let Some(src) = src {
         merged.set_source(src);
@@ -39795,6 +39808,8 @@ fn merge_plain_fields(
     } else {
         false
     };
+    let merged_jm = (left.json_merge_view().is_some() || right.json_merge_view().is_some())
+        .then(|| merge_object_json_views(&mut left, &right, flags));
     if !flags.only_existing && !right.is_empty() {
         left.reserve(right.len());
     }
@@ -39821,10 +39836,63 @@ fn merge_plain_fields(
     } else if left.has_copied_merge() && !copied_merge {
         left.clear_copied_merge();
     }
+    if let Some(jm) = merged_jm {
+        left.set_json_merge(jm);
+    }
     for (key, note) in merged_notes {
         left.set_key_note(&key, note);
     }
     left
+}
+
+#[cold]
+#[inline(never)]
+fn merge_object_json_views(
+    left: &mut ObjectMap,
+    right: &ObjectMap,
+    flags: MergeFlags,
+) -> super::value::JsonMergeView {
+    let mut out = Vec::new();
+    let (ljm, rjm) = (left.json_merge_view(), right.json_merge_view());
+    let get = |jm: Option<&super::value::JsonMergeView>, k: &str| {
+        jm.and_then(|j| j.get(k)).map(|o| o.map(Into::into))
+    };
+    for (k, lv) in left.iter() {
+        let pick = if !right.contains_key(k)
+            || (flags.only_existing && ljm.and_then(|j| j.get(k)) == Some(None))
+            || (flags.only_new && !lv.is_null() && ljm.and_then(|j| j.get(k)) != Some(None))
+        {
+            get(ljm, k)
+        } else if rjm.and_then(|j| j.get(k)) == Some(None) {
+            get(ljm, k).or_else(|| {
+                let r = lv.resolved_for_yq_json();
+                r.as_ref()
+                    .unwrap_or(lv)
+                    .to_json_for_reindex::<YqSemantics>()
+                    .ok()
+                    .map(|t| Some(t.into_boxed_str()))
+            })
+        } else {
+            get(rjm, k)
+        };
+        if let Some(ov) = pick {
+            out.push((k.into(), ov));
+        }
+    }
+    if !flags.only_existing {
+        for k in right.keys() {
+            if !left.contains_key(k) {
+                if let Some(ov) = get(rjm, k) {
+                    out.push((k.into(), ov));
+                }
+            } else if left.json_merge_view().and_then(|j| j.get(k)) == Some(None)
+                && rjm.and_then(|j| j.get(k)) != Some(None)
+            {
+                left.shift_remove(k);
+            }
+        }
+    }
+    super::value::JsonMergeView(out)
 }
 
 /// The notes [`merge_object_fields`] gives the keys of `right` it writes (#6547), yq mode only.
@@ -42641,6 +42709,7 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             match owned {
                 OwnedValue::Object(obj) => {
                     let copied_merge = obj.has_copied_merge();
+                    let json_merge = obj.json_merge_view().cloned();
                     // Found by key and by its entries' order, which a stable sort keeps (#6547).
                     let key_notes = obj.key_notes().cloned();
                     // #5426 (ADR-0027 P4): every entry of a repeated key is kept, stable-sorted
@@ -42653,6 +42722,9 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     }
                     if copied_merge && sorted_map.contains_key("<<") && !sorted_map.has_shadows() {
                         sorted_map.set_copied_merge(true);
+                    }
+                    if let Some(json_merge) = json_merge {
+                        sorted_map.set_json_merge(json_merge);
                     }
                     if let Some(key_notes) = key_notes {
                         sorted_map.set_key_notes(key_notes);
@@ -43953,6 +44025,7 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             if copied_merge && f.is_pure_identity() && result_map.map().contains_key("<<") {
                 result_map.set_copied_merge();
             }
+            result_map.note_json_merge::<S, _>(&fields);
             let map = result_map.finish();
             let map = if keep_bridged_srcs {
                 attach_map_elem_sources(map, entry_srcs)
@@ -48240,6 +48313,8 @@ fn yq_json_refusal<S: EvalSemantics>(value: &OwnedValue) -> Option<EvalError> {
     if S::TAG != EvalTag::Yq {
         return None;
     }
+    let resolved = value.resolved_for_yq_json();
+    let value = resolved.as_ref().unwrap_or(value);
     if let Some(msg) = super::presentation_src::json_int_error(value, 1) {
         return Some(EvalError::decode_failure(msg));
     }
@@ -163609,6 +163684,7 @@ fn yq_owned_object_pick<'a, W: Clone + AsRef<[u64]>>(
     if copied_merge && result.map().contains_key("<<") {
         result.set_copied_merge();
     }
+    result.note_json_merge::<YqSemantics, _>(fields);
     let object = result.finish();
     let object = if srcs.is_empty() {
         object
@@ -163666,6 +163742,7 @@ fn yq_owned_object_omit<'a, W: Clone + AsRef<[u64]>>(
     if copied_merge && result.map().contains_key("<<") {
         result.set_copied_merge();
     }
+    result.note_json_merge::<YqSemantics, _>(fields);
     let object = result.finish();
     let object = if srcs.is_empty() {
         object

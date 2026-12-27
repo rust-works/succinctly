@@ -1456,3 +1456,23 @@ fn copied_merge_flag_lifecycle_and_invariants_8766() {
     assert!(overwritten.extra.is_none());
     overwritten.assert_invariants();
 }
+
+#[test]
+fn json_merge_view_invariants_5521() {
+    let mut map = Map::new();
+    map.insert("q".into(), 1);
+    map.insert("k".into(), 2);
+    map.set_json_merge(JsonMergeView(vec![
+        ("q".into(), None),
+        ("k".into(), Some("2".into())),
+    ]));
+    assert!(map.json_merge_view().is_some());
+    map.assert_invariants();
+    map.shift_remove("q");
+    assert_eq!(map.json_merge_view().unwrap().get("q"), None);
+    assert_eq!(map.json_merge_view().unwrap().get("k"), Some(Some("2")));
+    map.assert_invariants();
+    map.retain(|k, _| k != "k");
+    assert!(map.json_merge_view().is_none() && map.extra.is_none());
+    map.assert_invariants();
+}

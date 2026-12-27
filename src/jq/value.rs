@@ -38,8 +38,8 @@ mod object_map;
 
 pub use field_map::FieldMap;
 pub use object_map::{
-    CollectionKey, FlaggedOccurrences, KeyNote, KeyNotes, ObjectMapEntry, ObjectMapIntoIter,
-    ObjectMapOf, OccupiedMapEntry, Occurrences, VacantMapEntry,
+    CollectionKey, FlaggedOccurrences, JsonMergeView, KeyNote, KeyNotes, ObjectMapEntry,
+    ObjectMapIntoIter, ObjectMapOf, OccupiedMapEntry, Occurrences, VacantMapEntry,
 };
 
 /// The keys of a [`OwnedValue::entry`]: inline SSO strings with zero heap allocation or refcount
@@ -7409,8 +7409,13 @@ impl OwnedValue {
                 if out.len() > budget.limit {
                     budget.passed(out.len())?;
                 }
-                if (S::TAG == EvalTag::Yq || FORCE_TRACK) && obj.has_copied_merge() {
-                    facts.copied_merges.push(out.len());
+                if S::TAG == EvalTag::Yq || FORCE_TRACK {
+                    if obj.has_copied_merge() {
+                        facts.copied_merges.push(out.len());
+                    }
+                    if let Some(jm) = obj.json_merge_view() {
+                        facts.json_merges.push((out.len(), jm.clone()));
+                    }
                 }
                 out.push('{');
                 let notes = (S::TAG == EvalTag::Yq || FORCE_TRACK)
@@ -7969,6 +7974,67 @@ impl OwnedValue {
         self.splice_copied_merges_at_depth(0);
     }
 
+    #[doc(hidden)]
+    #[inline]
+    pub fn has_json_merge_view(&self) -> bool {
+        fn walk(v: &OwnedValue, d: usize) -> bool {
+            assert_value_tree_depth(d);
+            match v {
+                OwnedValue::Object(m) => {
+                    m.json_merge_view().is_some() || m.values().any(|c| walk(c, d + 1))
+                }
+                OwnedValue::Array(a) => a.iter().any(|c| walk(c, d + 1)),
+                _ => false,
+            }
+        }
+        walk(self, 0)
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn resolved_for_yq_json(&self) -> Option<Self> {
+        (!crate::yaml::merge_anchor_to_spec() && self.has_json_merge_view()).then(|| {
+            let mut cloned = self.clone();
+            cloned.apply_json_merge_views();
+            cloned
+        })
+    }
+
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn apply_json_merge_views(&mut self) {
+        fn walk(v: &mut OwnedValue, d: usize) {
+            assert_value_tree_depth(d);
+            match v {
+                OwnedValue::Array(items) => items.iter_mut().for_each(|i| walk(i, d + 1)),
+                OwnedValue::Object(map) => {
+                    if let Some(view) = map.json_merge_view().cloned() {
+                        for (k, ov) in &view.0 {
+                            if let Some(t) = ov {
+                                let idx = crate::json::JsonIndex::build_reindex(t.as_bytes());
+                                if let (Some(slot), Ok(dec)) = (
+                                    map.get_mut(k.as_ref()),
+                                    super::eval_generic::to_owned_cursor::<YqSemantics, _>(
+                                        &idx.root(t.as_bytes()),
+                                    ),
+                                ) {
+                                    *slot = dec;
+                                }
+                            } else {
+                                map.shift_remove(k.as_ref());
+                            }
+                        }
+                        map.set_json_merge(JsonMergeView::default());
+                    }
+                    map.iter_mut().for_each(|(_, c)| walk(c, d + 1));
+                }
+                _ => {}
+            }
+        }
+        walk(self, 0);
+    }
+
     fn splice_copied_merges_at_depth(&mut self, depth: usize) {
         if depth >= MAX_VALUE_TREE_DEPTH {
             return;
@@ -8273,6 +8339,8 @@ impl From<EvalError> for WriteHalt {
 struct BridgeFacts {
     /// The `{` of every mapping with a copied `<<` (#8766).
     copied_merges: Vec<usize>,
+    /// The `{` and default-mode JSON merge view of mappings with inline `<<` merges (#5521).
+    json_merges: Vec<(usize, JsonMergeView)>,
     /// The notes of the keys, by their opening quotes (ADR-0034, #6547).
     key_notes: crate::json::light::BridgedKeyNotes,
 }
@@ -8306,6 +8374,7 @@ impl ReindexedDoc {
                 .ok_or_else(|| EvalError::resource_limit(index_ceiling_message(text.len())))?
         };
         index.set_copied_merges(facts.copied_merges);
+        index.set_json_merges(facts.json_merges);
         index.set_key_notes(facts.key_notes);
         // Only a container has storage to share. The key is the text's heap
         // buffer, which -- unlike the index's own address, the

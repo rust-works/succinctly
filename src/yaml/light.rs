@@ -7655,6 +7655,55 @@ fn merge_key_field<'a, W: AsRef<[u64]>>(
     true
 }
 
+#[cold]
+#[inline(never)]
+fn yaml_json_merge_view_cold<'a, W: AsRef<[u64]> + Clone>(
+    first_key: Option<YamlCursor<'a, W>>,
+    entries: &[(YamlCursor<'a, W>, YamlCursor<'a, W>)],
+) -> Option<crate::jq::JsonMergeView> {
+    let key = first_key?;
+    if merge_anchor_to_spec()
+        || !key.index.merge_rendering_aliases_only()
+        || key.index.owned_merges_aliases_only
+        || YamlFields::raw(Some(key)).any(|r| {
+            is_merge_key_value(&r.key()) && !merge_value_aliases_name_mappings(r.value_cursor)
+        })
+    {
+        return None;
+    }
+    let (json_entries, _) = resolve_merge_keys_in(Some(key), MergeView::JsonRendering, None)?;
+    let has_quoted_merge = YamlFields::raw(Some(key))
+        .any(|r| !is_merge_key_value(&r.key()) && r.key().key_string_kind().0 == "<<");
+    let live =
+        |list: &[(YamlCursor<'a, W>, YamlCursor<'a, W>)]| -> BTreeMap<String, YamlCursor<'a, W>> {
+            list.iter()
+                .filter_map(|(k, v)| {
+                    let (n, fb) = k.value().key_string_kind();
+                    (!fb).then(|| (n.into_owned(), *v))
+                })
+                .collect()
+        };
+    let (render_live, json_map) = (live(entries), live(&json_entries));
+    let mut diff = Vec::new();
+    for (name, rv) in render_live {
+        if name == "<<" && has_quoted_merge {
+            continue;
+        }
+        match json_map.get(&name) {
+            None => diff.push((name.into_boxed_str(), None)),
+            Some(jv) if rv.bp_pos != jv.bp_pos => {
+                use crate::jq::{eval_generic::to_owned_yaml_cursor, YqSemantics};
+                let mut v = to_owned_yaml_cursor::<YqSemantics, _>(jv).ok()?;
+                v.apply_json_merge_views();
+                let t = v.to_json_for_reindex::<YqSemantics>().ok()?;
+                diff.push((name.into_boxed_str(), Some(t.into_boxed_str())));
+            }
+            Some(_) => {}
+        }
+    }
+    (!diff.is_empty()).then_some(crate::jq::JsonMergeView(diff))
+}
+
 /// Whether `field` is a `<<` that [`resolve_source_merges`] can replace by its members: it names
 /// a source by alias, and every alias in it names a mapping.
 fn is_resolvable_merge<W: AsRef<[u64]>>(
@@ -13423,6 +13472,19 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentFields for YamlFields<'a, W> {
             }
         }
         last_is_merge
+    }
+
+    #[inline]
+    fn json_merge_view(&self) -> Option<crate::jq::JsonMergeView> {
+        match &self.inner {
+            FieldsInner::Merged {
+                entries,
+                views_differ: true,
+                first_key,
+                index,
+            } => yaml_json_merge_view_cold(**first_key, &entries[*index..]),
+            _ => None,
+        }
     }
 
     fn uncons(&self) -> Option<(DocumentField<Self::Value, Self::Cursor>, Self)> {

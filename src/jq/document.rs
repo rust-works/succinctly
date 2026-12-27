@@ -2095,6 +2095,12 @@ pub trait DocumentFields: Sized + Clone {
         false
     }
 
+    /// Default-mode JSON overrides for YAML inline / non-contributing `<<` merges (#5521).
+    #[inline]
+    fn json_merge_view(&self) -> Option<crate::jq::JsonMergeView> {
+        None
+    }
+
     /// Get the first field and remaining fields.
     #[allow(clippy::type_complexity)] // STYLE-0004: uncons returns the cons-list contract (field, rest); the nested tuple is intentional
     fn uncons(&self) -> Option<(DocumentField<Self::Value, Self::Cursor>, Self)>;
