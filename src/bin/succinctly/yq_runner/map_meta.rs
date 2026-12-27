@@ -11,7 +11,8 @@ enum MapMetaTarget<'a> {
 }
 
 /// Extract `BODY` from `with(PATH; map(BODY))` (`PATH |= reduce map(BODY) as $_ (.; .)`, #7069).
-fn discarded_map_body(expr: &Expr) -> Option<&Expr> {
+fn discarded_map_body(expr: &Expr) -> Option<std::borrow::Cow<'_, Expr>> {
+    use std::borrow::Cow;
     let Expr::Reduce {
         input,
         init,
@@ -23,10 +24,23 @@ fn discarded_map_body(expr: &Expr) -> Option<&Expr> {
     };
     let ok = matches!(strip_parens(init), Expr::Identity)
         && matches!(strip_parens(update), Expr::Identity);
-    match strip_parens(input) {
-        Expr::Builtin(Builtin::Map(b)) if ok && count_meta_assigns(b) > 0 => Some(b),
-        _ => None,
-    }
+    let body = match strip_parens(input) {
+        Expr::Builtin(Builtin::Map(b)) if ok => Cow::Borrowed(b.as_ref()),
+        Expr::Pipe(ps) if ok && ps.len() == 2 && jq::is_yq_map_over_the_list(&ps[0], &ps[1]) => {
+            let Expr::If { then_branch, .. } = &ps[0] else {
+                return None; // patchcov: coverage tolerate-line reason="unreachable: is_yq_map_over_the_list requires If"
+            };
+            let Expr::Array(inner) = then_branch.as_ref() else {
+                return None; // patchcov: coverage tolerate-line reason="unreachable: is_yq_map_over_the_list requires Array"
+            };
+            let Expr::Pipe(ss) = inner.as_ref() else {
+                return None; // patchcov: coverage tolerate-line reason="defensive: list-walk wraps Iterate pipe"
+            };
+            Cow::Owned(Expr::pipe(ss.strip_prefix(&[Expr::Iterate])?.to_vec()))
+        }
+        _ => return None,
+    };
+    (count_meta_assigns(&body) > 0).then_some(body)
 }
 
 /// Whether `with(PATH; map(BODY))` can run in place without leaving unhandled writes behind (#7069).
@@ -111,6 +125,7 @@ pub(super) fn evaluate_map_meta_assign<W: AsRef<[u64]> + Clone>(
     else {
         return Ok(None);
     };
+    let owned_body;
     let (target, body) = match strip_parens(stages[idx]) {
         Expr::Builtin(Builtin::Map(body)) => (MapMetaTarget::Direct(body), body.as_ref()),
         Expr::Update { path, filter } => {
@@ -133,8 +148,10 @@ pub(super) fn evaluate_map_meta_assign<W: AsRef<[u64]> + Clone>(
                     (MapMetaTarget::Update { path, body: b }, b.as_ref())
                 }
                 other => match discarded_map_body(other) {
-                    Some(b) if with_map_body_supported(b) => {
-                        (MapMetaTarget::WithMap { path, body: b }, b)
+                    Some(b) if with_map_body_supported(&b) => {
+                        owned_body = b;
+                        let body = owned_body.as_ref();
+                        (MapMetaTarget::WithMap { path, body }, body)
                     }
                     None if is_update_meta_stage(stages[idx]) => (
                         MapMetaTarget::UpdateBody { path, body: filter },

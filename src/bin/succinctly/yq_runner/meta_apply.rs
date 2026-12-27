@@ -41,26 +41,22 @@ pub(super) fn values_under_dots(target: &Expr) -> Option<Expr> {
 pub(super) fn dots_select_branch(target: &Expr) -> bool {
     let mut stages = Vec::new();
     flatten_plain_pipe(target, &mut stages);
+    let sel = |s: &&Expr| matches!(strip_parens(s), Expr::Builtin(Builtin::Select(_)));
     stages
         .iter()
         .rposition(|s| matches!(strip_parens(s), Expr::RecursiveDescentWithKeys))
         .is_some_and(|pos| {
             let tail = &stages[pos + 1..];
-            tail.iter().all(|s| {
-                matches!(
-                    strip_parens(s),
-                    Expr::Identity | Expr::Builtin(Builtin::Select(_))
-                )
-            }) && tail
-                .iter()
-                .any(|s| matches!(strip_parens(s), Expr::Builtin(Builtin::Select(_))))
+            tail.iter().any(sel)
+                && tail
+                    .iter()
+                    .all(|s| sel(s) || matches!(strip_parens(s), Expr::Identity))
         })
 }
 
 type KeyStyles = BTreeMap<Vec<MetaPathStep>, (Option<Vec<String>>, bool)>;
 
-/// Resolve cursor `path` steps against `current`, keeping non-decimal integer key spellings
-/// (`0x10`, `0o10`, `1_000`, `+5`) and refusing ambiguous collisions (#7069).
+/// Resolve cursor `path` steps, keeping non-decimal integer keys and refusing ambiguity (#7069).
 #[cold]
 #[inline(never)]
 fn resolve_dots_path(
@@ -84,9 +80,9 @@ fn resolve_dots_path(
                 continue;
             }
         }
-        let step_val = OwnedValue::array_from(vec![step.clone()]);
         let cur = owned_value_at(current, &out).unwrap_or(&OwnedValue::Null);
-        let Some(mut one) = meta_path_from_value(&step_val, cur) else {
+        let Some(mut one) = meta_path_from_value(&OwnedValue::array_from(vec![step.clone()]), cur)
+        else {
             return Ok(None); // patchcov: coverage tolerate-line reason="defensive: cursor path steps are valid"
         };
         out.append(&mut one);
@@ -94,8 +90,7 @@ fn resolve_dots_path(
     Ok(Some(out))
 }
 
-/// Resolve one `(... | select(f))` branch against the live `YamlCursor`, separating selected
-/// value paths from selected mapping keys (#7069).
+/// Resolve one `(... | select(f))` branch against the live cursor (#7069).
 #[cold]
 #[inline(never)]
 fn resolve_dots_select_branch(
@@ -107,11 +102,8 @@ fn resolve_dots_select_branch(
     key_styles: &mut KeyStyles,
 ) -> bool {
     let Some(cursor_eval) = form.cursor_eval else {
-        sink.report(
-            DiagStyle::Yq,
-            &keys_style_unsupported("a target whose cursor is not available here"),
-            &no_location(),
-        );
+        let e = keys_style_unsupported("a target whose cursor is not available here");
+        sink.report(DiagStyle::Yq, &e, &no_location());
         return false;
     };
     let query = Expr::pipe(vec![
@@ -152,9 +144,8 @@ fn resolve_dots_select_branch(
                 (_, Some(OwnedValue::String(s))) => s.to_string(),
                 _ => continue, // patchcov: coverage tolerate-line reason="defensive: key path ends in key string"
             };
-            let parent = form.positions.node_at(resolved, current);
             let entry = key_styles
-                .entry(parent)
+                .entry(form.positions.node_at(resolved, current))
                 .or_insert_with(|| (Some(Vec::new()), false));
             if let Some(keys) = entry.0.as_mut().filter(|keys| !keys.contains(&key)) {
                 keys.push(key);
@@ -163,11 +154,10 @@ fn resolve_dots_select_branch(
             && owned_value_at(current, &resolved).is_none()
         {
             resolved.pop();
-            let p = form.positions.node_at(resolved, current);
-            let entry = key_styles
-                .entry(p)
-                .or_insert_with(|| (Some(Vec::new()), false));
-            entry.1 = true;
+            key_styles
+                .entry(form.positions.node_at(resolved, current))
+                .or_insert_with(|| (Some(Vec::new()), false))
+                .1 = true;
         } else {
             paths.push((resolved, false));
         }
