@@ -279,26 +279,6 @@ pub(super) fn may_repeat_a_root_key(text: &[u8]) -> bool {
     false
 }
 
-/// Whether the first line of `text` that is not blank, a comment or a directive is a `---` marker
-/// with a node after it (#8178): `--- |`, `--- !!str x`, `--- 5`.
-pub(super) fn starts_with_content_on_a_marker(text: &[u8]) -> bool {
-    text.split(|&b| b == b'\n')
-        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
-        .find(|line| {
-            let rest = line
-                .iter()
-                .position(|&b| b != b' ')
-                .map_or(&[][..], |at| &line[at..]);
-            !(rest.is_empty() || rest.starts_with(b"#") || line.starts_with(b"%"))
-        })
-        .and_then(|line| line.strip_prefix(b"---"))
-        .filter(|after| after.first().is_some_and(|b| matches!(b, b' ' | b'\t')))
-        .is_some_and(|after| {
-            let node = after.iter().position(|&b| !matches!(b, b' ' | b'\t'));
-            node.is_some_and(|at| after[at] != b'#')
-        })
-}
-
 /// A character yq's YAML reader fails on: a control character other than a tab or a line break, and
 /// the two non-characters U+FFFE and U+FFFF.
 fn yaml_reader_refuses(c: char) -> bool {
@@ -590,16 +570,27 @@ pub(super) fn empty_input_reads_as(
     }
     // #7089: after a byte-order mark yq sets no header aside, so a YAML text holding only
     // comments and blank lines (no `---` or `...` line) decodes to no document at all -- the same
-    // synthesized empty document as an empty file (unlike `--header-preprocess=false`, which prints
-    // comments back).
+    // synthesized empty document as an empty file. Under `--header-preprocess=false`, yq instead
+    // keeps the raw input bytes (BOM included) as the empty document's head comment, prefixing
+    // `# ` onto line 1 (`# \u{feff}# lead`).
     if !front_matter
         && had_bom
-        && !header_off
         && transcoded_input().is_none()
         && matches!(format, InputFormat::Yaml | InputFormat::Kyaml)
         && yaml_reads_no_document(&bytes)
     {
-        bytes.clear();
+        if header_off {
+            let mut commented = Vec::with_capacity(bytes.len() + 6);
+            commented.extend_from_slice(b"# \xef\xbb\xbf");
+            commented.extend_from_slice(&bytes);
+            if !commented.ends_with(b"\n") {
+                commented.push(b'\n');
+            }
+            bytes = commented;
+            had_bom = false;
+        } else {
+            bytes.clear();
+        }
     }
     if !holds_no_document(&bytes, format) || front_matter {
         // Under `--front-matter` the extraction reads the input first, and a BOM there was not
@@ -619,10 +610,7 @@ pub(super) fn empty_input_reads_as(
                     // document's head comment, so a file with content that may hold one keeps its
                     // route, as does one that may repeat a root key.
                     && !bytes.windows(2).any(|pair| pair == b"<<")
-                    && !may_repeat_a_root_key(&bytes)
-                    // Under `--unwrapScalar=false` the head comment of a scalar on its `---` line
-                    // is printed from the header (`without_scalar_root_head_after_bom`).
-                    && (!wrap_scalars || !starts_with_content_on_a_marker(&bytes))))
+                    && !may_repeat_a_root_key(&bytes)))
             && !(wrap_scalars && bytes.contains(&b'#') && holds_one_bare_marker_document(&bytes));
         let no_header = had_bom
             || later_document
@@ -729,17 +717,16 @@ fn input_file_holds_no_document_bytes(file: &str, format: InputFormat) -> bool {
     }
     metadata.len() == 0
         || (metadata.len() >= crate::cli::front_matter::UTF8_BOM.len() as u64
+            && HEADER_PREPROCESS.load(std::sync::atomic::Ordering::Relaxed)
             && std::fs::File::open(file).is_ok_and(|mut f| {
                 let mut prefix = [0u8; 3];
                 f.read_exact(&mut prefix).is_ok()
                     && prefix == crate::cli::front_matter::UTF8_BOM
                     && (metadata.len() == prefix.len() as u64
-                        || (HEADER_PREPROCESS.load(std::sync::atomic::Ordering::Relaxed)
-                            && matches!(format, InputFormat::Yaml | InputFormat::Kyaml)
-                            && {
-                                let mut rest = Vec::new();
-                                f.read_to_end(&mut rest).is_ok() && yaml_reads_no_document(&rest)
-                            }))
+                        || (matches!(format, InputFormat::Yaml | InputFormat::Kyaml) && {
+                            let mut rest = Vec::new();
+                            f.read_to_end(&mut rest).is_ok() && yaml_reads_no_document(&rest)
+                        }))
             }))
 }
 

@@ -383,6 +383,18 @@ struct PlainScalarSpan {
     at_root: bool,
 }
 
+/// How a following body foot comment settles when `Parser::first_marker_foot_bp` is a mapping key
+/// that already received the detached block under the first `---` marker (#7089).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FirstMarkerFootTarget {
+    /// Not a mapping key with a value (or a bare empty value): drain onto the node itself.
+    None,
+    /// Mapping key with a value at this BP position: attach the body foot to the value.
+    Value(usize),
+    /// Mapping key with a property-only empty value (`a: &x`, `a: !!str`): replace the key's foot.
+    ReplaceKey,
+}
+
 /// Parser state for the YAML-lite oracle.
 ///
 /// `HAS_CR` says whether the input contains a carriage return anywhere.
@@ -876,9 +888,10 @@ struct Parser<'a, const HAS_CR: bool> {
     deferred_foot_from_first_marker: bool,
     /// BP position of the node that claimed the detached foot under the first `---` marker (#7089).
     first_marker_foot_bp: Option<usize>,
-    /// When [`Self::first_marker_foot_bp`] is a mapping key with a value, that value node's BP
-    /// position (#7089): a following foot attaches to the value rather than appending to the key.
-    first_marker_foot_value_bp: Option<usize>,
+    /// How a following body foot comment settles when [`Self::first_marker_foot_bp`] is a mapping
+    /// key (#7089): onto its value, replacing the key's foot for a property-only empty value, or
+    /// onto the node itself.
+    first_marker_foot_target: FirstMarkerFootTarget,
     /// Whether the first document's root is a scalar node (not a mapping, sequence, or flow
     /// collection), for splitting `doc.FootComment` and `content.FootComment` (#7089).
     first_doc_is_scalar_root: bool,
@@ -1008,7 +1021,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             first_doc_head_glue: None,
             deferred_foot_from_first_marker: false,
             first_marker_foot_bp: None,
-            first_marker_foot_value_bp: None,
+            first_marker_foot_target: FirstMarkerFootTarget::None,
             first_doc_is_scalar_root: false,
             first_doc_content_foot_len: 0,
             first_doc_foot_glue: None,
@@ -1348,7 +1361,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let item_with_a_comment =
             matches!(lead, Some((_, Some(line))) if Self::is_item_with_a_comment(line));
         let counts = if self.documents_started == 1 {
-            self.yq_no_head && matches!(lead, Some((_, Some(_))))
+            self.yq_no_head && lead.is_some()
         } else {
             self.yq_mode && matches!(lead, Some((false, Some(_)) | (_, None)))
         };
@@ -1707,7 +1720,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     && !self.first_node_takes_no_foot_quirk(prev, prev_indent, next.is_some())
                 {
                     let valueless_at_eof = self.first_marker_foot_bp == Some(prev)
-                        && self.first_marker_foot_value_bp.is_none()
+                        && self.first_marker_foot_target == FirstMarkerFootTarget::None
                         && next.is_none()
                         && self.follows_valueless_key(prev, prev_indent);
                     if !valueless_at_eof {
@@ -2275,12 +2288,21 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         self.comments.entry(bp).or_default().foot.append(pending);
     }
 
-    /// Drain `pending_head_lines` onto `prev` (or onto its value node when `prev` is a mapping key
-    /// that already received the detached foot under the first `---` marker, #7089), tracking the
-    /// content-node foot length of a first-document scalar root.
+    /// Drain `pending_head_lines` onto `prev` (or onto its value node / replacing `prev`'s foot
+    /// when `prev` is a mapping key that received the detached foot under the first `---` marker,
+    /// #7089), tracking the content-node foot length of a first-document scalar root.
     fn drain_prev_foot(&mut self, prev: usize) {
         let target = if self.first_marker_foot_bp == Some(prev) {
-            self.first_marker_foot_value_bp.unwrap_or(prev)
+            match self.first_marker_foot_target {
+                FirstMarkerFootTarget::Value(value_bp) => value_bp,
+                FirstMarkerFootTarget::ReplaceKey => {
+                    self.first_marker_foot_bp = None;
+                    self.first_marker_foot_target = FirstMarkerFootTarget::None;
+                    self.replace_pending_into_foot(prev);
+                    return;
+                }
+                FirstMarkerFootTarget::None => prev,
+            }
         } else {
             prev
         };
@@ -2295,12 +2317,37 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         }
     }
 
+    /// Record that the mapping value opening at `self.bp_pos` is empty: a bare empty value clears
+    /// the first-marker value target, while a property-only empty value (`a: &x`, `a: !!str`)
+    /// moves any foot already settled onto that value during lookahead to replace the key's foot,
+    /// or marks the key so a following foot replaces it (#7089).
+    #[cold]
+    #[inline(never)]
+    fn note_empty_mapping_value(&mut self, had_property: bool) {
+        if !had_property {
+            self.first_marker_foot_target = FirstMarkerFootTarget::None;
+            return;
+        }
+        let settled = self
+            .comments
+            .get_mut(&self.bp_pos)
+            .map_or_else(Vec::new, |c| core::mem::take(&mut c.foot));
+        if !settled.is_empty() {
+            if let Some(key_bp) = self.first_marker_foot_bp.take() {
+                self.comments.entry(key_bp).or_default().foot = settled;
+            }
+            self.first_marker_foot_target = FirstMarkerFootTarget::None;
+        } else {
+            self.first_marker_foot_target = FirstMarkerFootTarget::ReplaceKey;
+        }
+    }
+
     /// Settle a dedented foot block onto `target`, replacing a detached first-marker foot instead
     /// of appending to it (`# c1` / `---` / `# c2` / blank / `a:\n  b: 1\n# f1`, #7089).
     fn drain_dedented_foot_target(&mut self, target: usize) {
         if self.first_marker_foot_bp == Some(target) {
             self.first_marker_foot_bp = None;
-            self.first_marker_foot_value_bp = None;
+            self.first_marker_foot_target = FirstMarkerFootTarget::None;
             self.replace_pending_into_foot(target);
         } else {
             self.drain_pending_into_foot(target);
@@ -2659,7 +2706,12 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         if indent > prev_indent {
             return false;
         }
-        is_valueless_key_line(line, self.first_head_foot_bp == Some(prev))
+        let first_key = self.first_head_foot_bp == Some(prev)
+            && !(self.yq_no_head
+                && self.input[..self.first_node_pos]
+                    .iter()
+                    .any(|&b| matches!(b, b'\n' | b'\r')));
+        is_valueless_key_line(line, first_key)
     }
 
     /// Settle a pending block whose forward attachment is already disproven
@@ -3388,8 +3440,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// the start of the *next* line, where the lookahead leaves the cursor, read a quoted or flow key
     /// there as the value (`a:` / `"b": 1` was `{"a": "b"}`).
     fn write_null_value_at(&mut self, at: usize) {
-        if self.first_marker_foot_value_bp == Some(self.bp_pos) {
-            self.first_marker_foot_value_bp = None;
+        if self.first_marker_foot_target == FirstMarkerFootTarget::Value(self.bp_pos) {
+            self.note_empty_mapping_value(false);
         }
         self.set_ib_at(at);
         self.write_bp_open_at(at);
@@ -5042,6 +5094,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 return Err(
                     self.err_unexpected_char(self.pos, "block scalar indicator in JSON input")
                 );
+            }
+            if !self.on_indented_first_marker_line(self.pos) {
+                self.attach_document_root_node(0);
             }
             self.parse_block_scalar(0)?;
             // Column-0 text after the scalar's text ends it too, and no `---` starts what follows
@@ -6934,7 +6989,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // Close key node
         self.write_bp_close();
         if self.first_marker_foot_bp == Some(key_bp) {
-            self.first_marker_foot_value_bp = Some(self.bp_pos);
+            self.first_marker_foot_target = FirstMarkerFootTarget::Value(self.bp_pos);
         }
 
         // Skip optional whitespace between key and colon, as the block mapping's site does: a
@@ -7029,6 +7084,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             self.reject_tab_only_line_at_cursor()?;
             if self.peek().is_none() {
                 // EOF - null value: emit empty value node
+                if self.first_marker_foot_target == FirstMarkerFootTarget::Value(self.bp_pos) {
+                    self.note_empty_mapping_value(had_property);
+                }
                 self.write_null_value_at(null_at);
             } else {
                 let next_indent = self.count_indent().unwrap_or(0);
@@ -7048,6 +7106,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 {
                     // Next line is at lower indent, or same indent but not a sequence
                     // - null value: emit empty value node
+                    if self.first_marker_foot_target == FirstMarkerFootTarget::Value(self.bp_pos) {
+                        self.note_empty_mapping_value(had_property);
+                    }
                     self.write_null_value_at(null_at);
                 }
                 // Otherwise, value is a nested structure - main loop will handle it
@@ -7226,7 +7287,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // Close key node
         self.write_bp_close();
         if self.first_marker_foot_bp == Some(key_bp) {
-            self.first_marker_foot_value_bp = Some(self.bp_pos);
+            self.first_marker_foot_target = FirstMarkerFootTarget::Value(self.bp_pos);
         }
 
         // Skip optional whitespace between key and colon (e.g., 'key' : value)
@@ -7450,6 +7511,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 if self.peek().is_none() {
                     // EOF - value is null, create explicit null node for anchor
                     self.pos = saved_pos;
+                    if self.first_marker_foot_target == FirstMarkerFootTarget::Value(self.bp_pos) {
+                        self.note_empty_mapping_value(true);
+                    }
                     self.set_ib();
                     self.write_bp_open();
                     self.write_bp_close();
@@ -7487,6 +7551,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     // Next line is at same or lower indent and not a sequence - value is null
                     // Create explicit null node for anchor to point to
                     self.pos = saved_pos;
+                    if self.first_marker_foot_target == FirstMarkerFootTarget::Value(self.bp_pos) {
+                        self.note_empty_mapping_value(true);
+                    }
                     self.set_ib();
                     self.write_bp_open();
                     self.write_bp_close();
@@ -8240,7 +8307,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         if self.first_marker_foot_bp.is_some()
             && self.first_marker_foot_bp == self.last_head_foot_bp
         {
-            self.first_marker_foot_value_bp = Some(self.bp_pos);
+            self.first_marker_foot_target = FirstMarkerFootTarget::Value(self.bp_pos);
         }
         let colon = self.pos;
         self.advance();
@@ -8287,8 +8354,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             // or the key is paired with whatever the next sibling is (`? a` / `:` / `? b` / `: 1`
             // was `{a: b}`) or has no value at all and the entry is dropped (`? a` / `:` was `{}`).
             if self.following_value_is_null_unless_sequence_at(indent) {
-                if self.first_marker_foot_value_bp == Some(self.bp_pos) {
-                    self.first_marker_foot_value_bp = None;
+                if self.first_marker_foot_target == FirstMarkerFootTarget::Value(self.bp_pos) {
+                    self.note_empty_mapping_value(had_property);
                 }
                 self.set_ib();
                 self.mark_empty_node(colon + 1);
@@ -12993,6 +13060,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                                 && self.line_opens_with_properties_only(properties_start)
                                 && self.own_line_properties_have_no_value(indent)
                             {
+                                if self.first_marker_foot_target
+                                    == FirstMarkerFootTarget::Value(self.bp_pos)
+                                {
+                                    self.note_empty_mapping_value(true);
+                                }
                                 self.set_ib();
                                 self.write_bp_open();
                                 self.write_bp_close();

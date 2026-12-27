@@ -171,10 +171,9 @@ fn an_empty_first_documents_marker_comment_stays_its_foot_8201() -> Result<()> {
         &["--- # c\n"],
         "\n",
     )?;
-    // A known difference, as on main: yq answers `c`.
-    check(&[], "foot_comment", &["\u{feff}--- # c\n"], "\n")?;
-    // A known difference, as on main: yq writes `# c` under `b: 3`.
-    check(&[], ".b = 3", &["\u{feff}--- # c\n"], "b: 3\n")?;
+    // Matches yq v4.53.3 (#7089): the marker comment stays on the empty document's foot.
+    check(&[], "foot_comment", &["\u{feff}--- # c\n"], "c\n")?;
+    check(&[], ".b = 3", &["\u{feff}--- # c\n"], "b: 3\n# c\n")?;
     check(&["ea"], "head_comment", &[A, "--- # c\n"], "\n\n")
 }
 
