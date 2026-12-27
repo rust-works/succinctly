@@ -11819,7 +11819,7 @@ fn yq_del_on_node<S: EvalSemantics, V: DocumentValue>(
             return GenericResult::Error(error);
         }
     }
-    eval_builtin_in::<S, _>(Some(expr), builtin, value, optional, cursor)
+    eval_builtin_in::<S, _>(Some(expr), builtin, value, optional, cursor, false)
 }
 
 /// Tell a lone yq `del` stage about to cross to the owned evaluator that its input node has a
@@ -25423,6 +25423,14 @@ fn fold_pipe_stages<S: EvalSemantics, V: DocumentValue>(
         } else {
             crate::jq::eval::alias_identity::LoadStageCapture::INACTIVE
         };
+        if S::TAG == EvalTag::Yq && !V::Cursor::HAS_DELIMITER_CHECKS {
+            match try_take_lazy_descent::<V>(current, expr, &stages[j + 1..]) {
+                Ok((lc, d, tail)) => {
+                    return collect_lazy_descent::<V>(lc, d, &tail, optional, false)
+                }
+                Err(res) => current = res,
+            }
+        }
         current = match current {
             // The previous stage produced `vs` before terminating in
             // `outer_control` (#400, #494): pipe that prefix through
@@ -25470,7 +25478,11 @@ fn fold_pipe_stages<S: EvalSemantics, V: DocumentValue>(
                 }
             }
             GenericResult::One(v) => eval_single::<S, _>(expr, v, optional, None),
-            GenericResult::OneCursor(c) => eval_single::<S, _>(expr, c.value(), optional, Some(c)),
+            GenericResult::OneCursor(c) => {
+                let v = c.value();
+                eval_yq_stage_for_descent::<S, V>(expr, stages.get(j + 1), &v, optional, Some(c))
+                    .unwrap_or_else(|| eval_single::<S, _>(expr, v, optional, Some(c)))
+            }
             GenericResult::Many(vs) => {
                 let mut results = Vec::new();
                 for v in vs {
@@ -26312,6 +26324,7 @@ fn lazy_object_reads_natively_in<S: EvalSemantics>(stage: &Expr) -> bool {
         Expr::Pipe(stages) => stages
             .first()
             .is_some_and(lazy_object_reads_natively_in::<S>),
+        other if S::TAG == EvalTag::Yq && stage_is_lazy_descent(other) => true,
         _ => false,
     }
 }
@@ -26384,6 +26397,13 @@ fn fold_lazy_object_stage<'e, S: EvalSemantics, V: DocumentValue>(
         }
         // Any other stage reads the object as the owned value it stands for.
         _ => {
+            if let Some((d, r)) = (S::TAG == EvalTag::Yq && !V::Cursor::HAS_DELIMITER_CHECKS)
+                .then(|| lazy_array_descent_split(expr))
+                .flatten()
+            {
+                let lc = LazyContainer::Object(*obj);
+                return collect_lazy_descent::<V>(lc, d, r, optional, true);
+            }
             if S::TAG == EvalTag::Yq
                 && matches!(
                     unwrap_paren(expr),
@@ -26943,12 +26963,20 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
         // handling, same as any other computed value.
         // #2642: the atomic-materialized lazy-seq accumulator is never
         // document-backed.
-        _ => match seq.materialize_atomic::<S>() {
-            Ok(owned) => hand_off_owned::<S, V>(expr, owned, optional, handoff),
-            Err(Control::Error(e)) => GenericResult::Error(e),
-            Err(Control::Break(label)) => GenericResult::Break(label),
-            Err(Control::Halt(code)) => GenericResult::Halt(code),
-        },
+        _ => {
+            if let Some((d, r)) = (S::TAG == EvalTag::Yq && !V::Cursor::HAS_DELIMITER_CHECKS)
+                .then(|| lazy_array_descent_split(expr))
+                .flatten()
+            {
+                return collect_lazy_descent::<V>(LazyContainer::Seq(*seq), d, r, optional, true);
+            }
+            match seq.materialize_atomic::<S>() {
+                Ok(owned) => hand_off_owned::<S, V>(expr, owned, optional, handoff),
+                Err(Control::Error(e)) => GenericResult::Error(e),
+                Err(Control::Break(label)) => GenericResult::Break(label),
+                Err(Control::Halt(code)) => GenericResult::Halt(code),
+            }
+        }
     }
 }
 
@@ -27757,6 +27785,242 @@ pub(crate) fn owned_identity_bind_door_collect<S: EvalSemantics>(
     Some((collected, control))
 }
 
+type LazyDescent<'e> = (bool, Option<&'e Expr>);
+
+enum LazyContainer<V: DocumentValue> {
+    Seq(LazySeq<V>),
+    Object(LazyObject<V>),
+}
+
+fn lazy_descent_spec(expr: &Expr) -> Option<LazyDescent<'_>> {
+    Some(match unwrap_paren(expr) {
+        Expr::RecursiveDescent | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown) => {
+            (false, None)
+        }
+        Expr::RecursiveDescentWithKeys => (true, None),
+        Expr::Builtin(Builtin::RecurseF(f)) if crate::jq::eval::is_structural_descent(f, None) => {
+            (false, None)
+        }
+        Expr::Builtin(Builtin::RecurseCond(f, c))
+            if crate::jq::eval::is_gated_structural_descent(f, Some(c)) =>
+        {
+            (false, Some(c.as_ref()))
+        }
+        _ => return None,
+    })
+}
+
+fn lazy_descent_head(expr: &Expr) -> Option<(LazyDescent<'_>, &[Expr])> {
+    match unwrap_paren(expr) {
+        Expr::Pipe(s) if !pipe_needs_path_context(s) => {
+            let (h, r) = s.split_first()?;
+            Some((lazy_descent_spec(h)?, r))
+        }
+        other => Some((lazy_descent_spec(other)?, &[])),
+    }
+}
+
+fn lazy_array_descent_split(expr: &Expr) -> Option<(LazyDescent<'_>, &[Expr])> {
+    let Expr::Array(inner) = unwrap_paren(expr) else {
+        return None;
+    };
+    (!needs_path_context(inner))
+        .then(|| lazy_descent_head(inner))
+        .flatten()
+}
+
+fn stage_is_lazy_descent(stage: &Expr) -> bool {
+    lazy_descent_head(stage).is_some() || lazy_array_descent_split(stage).is_some()
+}
+
+fn eval_yq_stage_for_descent<S: EvalSemantics, V: DocumentValue>(
+    stage: &Expr,
+    next: Option<&Expr>,
+    value: &V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+) -> Option<GenericResult<V>> {
+    use super::eval::ObjectRoute as R;
+    if S::TAG != EvalTag::Yq || V::Cursor::HAS_DELIMITER_CHECKS {
+        return None;
+    }
+    let c =
+        cursor.filter(|c| c.document_has_aliases() && next.is_some_and(stage_is_lazy_descent))?;
+    match unwrap_paren(stage) {
+        Expr::Builtin(
+            b @ (Builtin::Reverse
+            | Builtin::Sort
+            | Builtin::SortBy(_)
+            | Builtin::Unique
+            | Builtin::UniqueBy(_)),
+        ) => {
+            let (s, v) = (Some(stage), value.clone());
+            Some(eval_builtin_in::<S, _>(s, b, v, optional, Some(c), true))
+        }
+        Expr::Object(entries)
+            if matches!(
+                super::eval::yq_object_route::<S>(entries, optional),
+                R::Fanout | R::FanoutThenUnion
+            ) =>
+        {
+            #[cfg(feature = "std")]
+            let _suppress = crate::jq::eval::alias_identity::SuppressLoaded::<S>::enter();
+            let _scopes = ScopesDeclined::lift::<S>();
+            yq_lazy_object_generic::<V>(entries, value, optional, Some(c), true)
+        }
+        _ => None,
+    }
+}
+
+type LazyDescentPlan<'e, V> = (LazyContainer<V>, LazyDescent<'e>, Cow<'e, [Expr]>);
+
+fn try_take_lazy_descent<'e, V: DocumentValue>(
+    res: GenericResult<V>,
+    expr: &'e Expr,
+    outer: &'e [Expr],
+) -> Result<LazyDescentPlan<'e, V>, GenericResult<V>> {
+    let is_lazy = matches!(
+        res,
+        GenericResult::LazySeq(_) | GenericResult::LazyObject(_)
+    );
+    let (lc, d, inner) = match (res, is_lazy.then(|| lazy_descent_head(expr)).flatten()) {
+        (GenericResult::LazySeq(seq), Some((d, inner))) => (LazyContainer::Seq(*seq), d, inner),
+        (GenericResult::LazyObject(obj), Some((d, inner))) => {
+            (LazyContainer::Object(*obj), d, inner)
+        }
+        (other, _) => return Err(other),
+    };
+    let tail = if inner.is_empty() {
+        Cow::Borrowed(outer)
+    } else if outer.is_empty() {
+        Cow::Borrowed(inner)
+    } else {
+        let mut merged = inner.to_vec();
+        merged.extend_from_slice(outer);
+        Cow::Owned(merged)
+    };
+    Ok((lc, d, tail))
+}
+
+/// Stream a yq [`LazyContainer`] through a structural descent stage and `rest`, preserving member
+/// cursors so alias nodes stop descent (#4223).
+#[cold]
+#[inline(never)]
+fn each_lazy_container_descent_sink<V: DocumentValue>(
+    container: LazyContainer<V>,
+    (with_keys, cond): LazyDescent<'_>,
+    rest: &[Expr],
+    optional: bool,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    type Yq = YqSemantics;
+    let built = match container {
+        LazyContainer::Seq(seq) => seq.drain_atomic().and_then(|e| {
+            let r = LazySeq::from_mixed(e.clone()).materialize_atomic::<Yq>()?;
+            Ok((r, e.into_iter().map(|x| (None, x)).collect::<Vec<_>>()))
+        }),
+        LazyContainer::Object(o) => {
+            let r = o.clone().materialize_atomic::<Yq>().map_err(Control::Error);
+            r.map(|r| {
+                (
+                    r,
+                    o.into_entries()
+                        .into_iter()
+                        .map(|(k, x)| (Some(k), x))
+                        .collect(),
+                )
+            })
+        }
+    };
+    let (root_owned, entries) = match built {
+        Ok(pair) => pair,
+        Err(control) => return escape_via_sink(control, sink),
+    };
+    let mut pipe = RestPipe::new(rest);
+    let np = Some(pipe.tail().needs_path_context());
+    let mut send =
+        |item| continue_pipe_element_generic::<Yq, V>(item, &mut pipe, np, optional, sink);
+    let root_flow = send(GenericItem::Owned(root_owned));
+    if !matches!(root_flow, Flow::Exhausted) {
+        return root_flow;
+    }
+    let mut downstream: Option<Flow> = None;
+    for (key, elem) in entries {
+        if let Some(k) = key.filter(|_| with_keys) {
+            let kf = send(GenericItem::Owned(OwnedValue::String(k)));
+            if !matches!(kf, Flow::Exhausted) {
+                return kf;
+            }
+        }
+        let mut emit = |item| match send(item) {
+            Flow::Exhausted => Demand::Continue,
+            other => stop_with_downstream(&mut downstream, other),
+        };
+        let flow = match elem {
+            LazyElem::Cursor(c) => match cond {
+                None => each_recurse_cursor_generic_inner::<Yq, V>(c, None, with_keys, &mut emit),
+                Some(cond) => match recurse_cond_keeps_cursor::<Yq, V>(cond, c) {
+                    Ok(true) => each_recurse_cursor_generic::<Yq, V>(c, Some(cond), &mut emit),
+                    Ok(false) => Flow::Exhausted,
+                    Err(control) => Flow::Escaped(control),
+                },
+            },
+            LazyElem::Owned(o) => {
+                let expr = match (with_keys, cond) {
+                    (true, _) => Expr::RecursiveDescentWithKeys,
+                    (false, None) => Expr::RecursiveDescent,
+                    (false, Some(c)) => Expr::pipe(vec![
+                        Expr::Builtin(Builtin::Select(Box::new(c.clone()))),
+                        Expr::Builtin(Builtin::RecurseCond(
+                            Box::new(Expr::Optional(Box::new(Expr::Iterate))),
+                            Box::new(c.clone()),
+                        )),
+                    ]),
+                };
+                eval_each_owned::<Yq>(&expr, &o, false, Reentry::REBUILT, &mut |v| {
+                    emit(GenericItem::Owned(v))
+                })
+            }
+        };
+        if let Some(done) = downstream
+            .take()
+            .or_else(|| (!matches!(flow, Flow::Exhausted)).then_some(flow))
+        {
+            return done;
+        }
+    }
+    Flow::Exhausted
+}
+
+#[cold]
+#[inline(never)]
+fn collect_lazy_descent<V: DocumentValue>(
+    c: LazyContainer<V>,
+    d: LazyDescent<'_>,
+    rest: &[Expr],
+    optional: bool,
+    wrap_array: bool,
+) -> GenericResult<V> {
+    let mut items = Vec::new();
+    let flow = each_lazy_container_descent_sink::<V>(c, d, rest, optional, &mut |i| {
+        items.push(i);
+        Demand::Continue
+    });
+    if !wrap_array {
+        return collected_items_result::<_, YqSemantics>(items, flow);
+    }
+    match flow {
+        Flow::Escaped(e) | Flow::Stopped { pending: Some(e) } => GenericResult::from_control(e),
+        Flow::Exhausted | Flow::Stopped { pending: None } => items
+            .into_iter()
+            .map(generic_item_into_owned::<V, YqSemantics>)
+            .collect::<Result<Vec<_>, _>>()
+            .map_or_else(GenericResult::from_control, |v| {
+                GenericResult::Owned(OwnedValue::array_from(v))
+            }),
+    }
+}
+
 fn fold_pipe_stages_sink<S: EvalSemantics, V: DocumentValue>(
     mut current: GenericResult<V>,
     tail: RestTail<'_>,
@@ -27780,6 +28044,14 @@ fn fold_pipe_stages_sink<S: EvalSemantics, V: DocumentValue>(
         let is_iterate = matches!(unwrap_paren(expr), Expr::Iterate);
         if current.is_lazy() && tail.slice_from(j).holds_retrying_pattern_bind() {
             current = current.materialize_lazy::<S>();
+        }
+        if S::TAG == EvalTag::Yq && !V::Cursor::HAS_DELIMITER_CHECKS {
+            match try_take_lazy_descent::<V>(current, expr, rest) {
+                Ok((lc, d, tail)) => {
+                    return each_lazy_container_descent_sink::<V>(lc, d, &tail, optional, sink);
+                }
+                Err(res) => current = res,
+            }
         }
         // #8305: where a lazy arm below cannot answer the stage natively and the stage may answer
         // more than once, it hands the stage back (`Handoff`) to run streaming after the match.
@@ -28736,7 +29008,9 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
     } else {
         None
     };
-    let current = eval_single::<S, _>(&exprs[0], value, optional, cursor);
+    let current =
+        eval_yq_stage_for_descent::<S, V>(&exprs[0], exprs.get(1), &value, optional, cursor)
+            .unwrap_or_else(|| eval_single::<S, _>(&exprs[0], value, optional, cursor));
     #[cfg(feature = "std")]
     let loaded_alias_guard = if S::TAG == EvalTag::Yq
         && (loaded_capture.is_active() || crate::jq::eval::alias_identity::active())
@@ -29711,7 +29985,7 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         }
 
         Expr::Builtin(builtin) => {
-            eval_builtin_in::<S, _>(Some(expr), builtin, value, optional, cursor)
+            eval_builtin_in::<S, _>(Some(expr), builtin, value, optional, cursor, false)
         }
 
         // Comparison operations: routed through the shared lazy fanout
@@ -39374,7 +39648,10 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                 }
             }
         });
-        eval_each_generic::<S, V>(first, value, optional, cursor, &mut driver)
+        match eval_yq_stage_for_descent::<S, V>(first, exprs.get(1), &value, optional, cursor) {
+            Some(res) => drain_result_generic(res, &mut driver),
+            None => eval_each_generic::<S, V>(first, value, optional, cursor, &mut driver),
+        }
     };
     #[cfg(feature = "std")]
     drop(loaded_capture);
@@ -55432,6 +55709,9 @@ fn yq_unique_key<S: EvalSemantics, V: DocumentValue>(
     cursor: &V::Cursor,
     spelled: bool,
 ) -> String {
+    if spelled && S::TAG == EvalTag::Yq && cursor.is_alias() {
+        return alloc::format!("\u{0}alias\0{}", cursor.alias().unwrap_or_default());
+    }
     let base = key.yq_dedup_key::<S>();
     if !spelled {
         return base;
@@ -64541,7 +64821,8 @@ fn object_construction_generic<S: EvalSemantics, V: DocumentValue>(
             super::eval::ObjectRoute::Fanout | super::eval::ObjectRoute::FanoutThenUnion
         )
     {
-        if let Some(object) = yq_lazy_object_generic::<V>(entries, &value, optional, cursor) {
+        if let Some(object) = yq_lazy_object_generic::<V>(entries, &value, optional, cursor, false)
+        {
             return object;
         }
     }
@@ -64635,7 +64916,8 @@ fn object_construction_sink_generic<S: EvalSemantics, V: DocumentValue>(
             super::eval::ObjectRoute::Fanout | super::eval::ObjectRoute::FanoutThenUnion
         )
     {
-        if let Some(object) = yq_lazy_object_generic::<V>(entries, &value, optional, cursor) {
+        if let Some(object) = yq_lazy_object_generic::<V>(entries, &value, optional, cursor, false)
+        {
             return drain_result_generic::<V>(object, sink);
         }
     }
@@ -65194,6 +65476,7 @@ fn yq_lazy_object_generic<V: DocumentValue>(
     value: &V,
     optional: bool,
     cursor: Option<V::Cursor>,
+    allow_alias_cursors: bool,
 ) -> Option<GenericResult<V>> {
     let key_ok = |k: &ObjectKey| {
         matches!(k, ObjectKey::Literal(_))
@@ -65204,7 +65487,11 @@ fn yq_lazy_object_generic<V: DocumentValue>(
                         || object_value_names_one_node(e)
             )
     };
-    if cursor.is_none_or(|c| !c.document_may_hold_bad_int())
+    let check_bad_int = cursor.is_some_and(|c| c.document_may_hold_bad_int());
+    let check_aliases = allow_alias_cursors
+        && cursor.is_some_and(|c| c.document_has_aliases())
+        && !crate::jq::eval::alias_identity::active();
+    if (!check_bad_int && !check_aliases)
         || entries.is_empty()
         || node_origin::tracking_active()
         || !entries.iter().all(|e| {
@@ -65222,9 +65509,12 @@ fn yq_lazy_object_generic<V: DocumentValue>(
             yq_has_cursor_int_failure(&t.value(), &t)
         }
     };
+    let keep = |c: &V::Cursor| {
+        (check_bad_int && bad_node(c)) || (check_aliases && (c.is_alias() || c.is_container()))
+    };
     let is_cont = |e: &LazyElem<V>| matches!(e, LazyElem::Cursor(c) if c.alias_target_cursor().unwrap_or(*c).is_container());
     let mut members: Vec<(SharableString, LazyElem<V>)> = vec_with_capacity(entries.len());
-    let (mut holds_bad_int, mut has_dup) = (false, false);
+    let (mut keep_lazy, mut has_dup) = (false, false);
     for entry in entries {
         let name: SharableString = if let ObjectKey::Expr(ke) = &entry.key {
             match eval_single::<YqSemantics, V>(ke, value.clone(), optional, cursor) {
@@ -65244,7 +65534,7 @@ fn yq_lazy_object_generic<V: DocumentValue>(
         let elem =
             match eval_single::<YqSemantics, V>(&entry.value, value.clone(), optional, cursor) {
                 GenericResult::OneCursor(c) => {
-                    holds_bad_int = holds_bad_int || bad_node(&c);
+                    keep_lazy = keep_lazy || keep(&c);
                     LazyElem::Cursor(c)
                 }
                 GenericResult::Owned(o) => LazyElem::Owned(o),
@@ -65264,12 +65554,12 @@ fn yq_lazy_object_generic<V: DocumentValue>(
         }
     }
     if has_dup {
-        holds_bad_int = members
+        keep_lazy = members
             .iter()
-            .any(|(_, e)| matches!(e, LazyElem::Cursor(c) if bad_node(c)));
+            .any(|(_, e)| matches!(e, LazyElem::Cursor(c) if keep(c)));
     }
     let obj = LazyObject { entries: members };
-    if holds_bad_int {
+    if keep_lazy {
         return Some(GenericResult::LazyObject(Box::new(obj)));
     }
     if has_dup {
@@ -74186,7 +74476,7 @@ fn eval_builtin<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     cursor: Option<V::Cursor>,
 ) -> GenericResult<V> {
-    eval_builtin_in::<S, V>(None, builtin, value, optional, cursor)
+    eval_builtin_in::<S, V>(None, builtin, value, optional, cursor, false)
 }
 
 /// The `Expr::Builtin` node a bridging arm hands the full evaluator: the one
@@ -74267,6 +74557,7 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
     value: V,
     optional: bool,
     cursor: Option<V::Cursor>,
+    allow_alias_cursors: bool,
 ) -> GenericResult<V> {
     if S::TAG == EvalTag::Jq
         && matches!(
@@ -74304,7 +74595,7 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
     if let Builtin::SetPath(path, new_value) = builtin {
         match yq_setpath_positioned_args::<S, V>(path, new_value, &value, cursor) {
             Some(Ok(positioned)) => {
-                return eval_builtin_in::<S, V>(None, &positioned, value, optional, cursor);
+                return eval_builtin_in::<S, V>(None, &positioned, value, optional, cursor, false);
             }
             Some(Err(escape)) => return escape,
             None => {}
@@ -75755,7 +76046,7 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
         // instead keeps them alive -- real yq preserves them (v4.53.3,
         // `reverse | .[0]` on a duplicate-keyed mapping element).
         Builtin::Reverse => {
-            if !reordering_may_keep_cursors::<V>(cursor.as_ref()) {
+            if !allow_alias_cursors && !reordering_may_keep_cursors::<V>(cursor.as_ref()) {
                 return bridge_to_full_evaluator::<S, _>(
                     &builtin_expr(whole, builtin),
                     value,
@@ -75847,10 +76138,9 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
         // doc comment for why a non-array input bridges instead of growing a
         // second copy of `eval.rs`'s per-builtin error wording.
         Builtin::Sort | Builtin::SortBy(_) | Builtin::Unique | Builtin::UniqueBy(_) => {
-            let Some(elements) = value
-                .as_array()
-                .filter(|_| reordering_may_keep_cursors::<V>(cursor.as_ref()))
-            else {
+            let Some(elements) = value.as_array().filter(|_| {
+                allow_alias_cursors || reordering_may_keep_cursors::<V>(cursor.as_ref())
+            }) else {
                 // #2064: the bridge materializes a mapping, collapsing a repeated key before
                 // `sort`/`sort_by` could see it; yq lists every occurrence, so refuse here.
                 // #7141: `[2^63, 2^64)` integers also lose their `!!int` tag across the bridge.

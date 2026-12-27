@@ -326,7 +326,12 @@ pub(super) fn writes_before_reads(expr: &Expr) -> bool {
                 e,
                 Expr::RecursiveDescent
                     | Expr::RecursiveDescentWithKeys
-                    | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown | Builtin::RecurseF(_))
+                    | Expr::Builtin(
+                        Builtin::Recurse
+                            | Builtin::RecurseDown
+                            | Builtin::RecurseF(_)
+                            | Builtin::RecurseCond(..),
+                    )
             )
         })
     }
