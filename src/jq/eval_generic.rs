@@ -70716,6 +70716,16 @@ fn try_yq_collected_seq_path_sink<S: EvalSemantics, V: DocumentValue>(
         rest,
         tail,
     } = yq_collected_seq_path_split(stages, has_aliases)?;
+    if nav_prefix.is_empty()
+        && root.document_may_hold_bad_int()
+        && !stages.iter().any(needs_path_context)
+        && matches!(
+            array_expr,
+            Expr::Array(x) if matches!(unwrap_paren(x), Expr::Array(_) | Expr::Object(_))
+        )
+    {
+        return None;
+    }
     let root_pos = match path_context_root_for::<S, V>(root) {
         Ok(pos) => pos,
         Err(control) => return Some(Flow::Escaped(control)),
