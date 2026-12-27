@@ -65,6 +65,14 @@ pub(super) fn run(
     // and report the failure once done, instead of losing every
     // earlier file's already-valid output the way this path used to.
     let collected = collect_results(input, &input_sources, sink)?;
+    // #4380: under `--eval-all` yq prints nothing when any document raises (for instance a
+    // per-document metadata validation failure on a later document).
+    if args.eval_all && sink.hit() {
+        return Ok(ArmEnd {
+            any_truthy: false,
+            exit: validate_exit_code.map_or(ArmExit::Finish, ArmExit::FinishThen),
+        });
+    }
     let any_truthy = print_results(input, &input_sources, collected, into_first_file, writer)?;
     Ok(ArmEnd {
         any_truthy,

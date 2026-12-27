@@ -1185,11 +1185,6 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // Check if expression contains split_doc - if so, each result is a separate document
     let has_split_doc = contains_split_doc(&program.expr);
 
-    // `--eval-all` evaluates through the owned-value route, which runs no metadata pass: a
-    // `tag =` there would be dropped without a word (#2796).
-    if args.eval_all && writes_tag(&program.expr) {
-        anyhow::bail!("tag = ... is not supported with --eval-all (#2796)");
-    }
     let _tostring_style_run =
         (args.eval_all || args.slurp || args.raw_input).then(jq::tostring_style::enter);
     // The filter as written: an `-o` encoder piped on above is yq's printer, which takes no part
@@ -1208,6 +1203,17 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     };
     let mut eval_all =
         run_eval_all::gather_and_evaluate(eval_all_input, filter_expr, split_for_enc, &mut sink)?;
+    // `--eval-all` runs no metadata pass on its owned-value list route: a `tag =` that was not
+    // rerouted to the per-document path would be dropped without a word (#2796, #4380).
+    if args.eval_all
+        && !eval_all.per_document
+        && !sink.hit()
+        && sink.halted().is_none()
+        && eval_all.pregathered.as_ref().is_none_or(|g| g.1.is_none())
+        && writes_tag(&program.expr)
+    {
+        anyhow::bail!("tag = ... is not supported with --eval-all (#2796)");
+    }
     let per_document_output = !args.eval_all || eval_all.per_document;
     let results_are_input_documents = per_document_output && files_share_output;
     let per_result_origin = per_document_output && results_need_origins;

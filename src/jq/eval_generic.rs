@@ -42158,6 +42158,8 @@ enum YqListStage<'a> {
     /// length `context.len()` (or length `1` on an empty context), then folds the union once with
     /// `collect_object`.
     CollectObject,
+    /// A metadata `|=` update whose right side may raise or sets `style` (#4380).
+    MetaUpdate(&'a Expr, MetaSlot, &'a Expr),
 }
 
 /// Whether `stage` is a metadata write's `=` ([`YqListStage::MetaEmpty`]; not a key rename, not
@@ -42175,6 +42177,67 @@ fn yq_meta_write_may_raise(stage: &Expr) -> bool {
         }
         _ => false,
     }
+}
+
+fn is_yq_style_assign(stage: &Expr) -> bool {
+    matches!(
+        unwrap_paren(stage),
+        Expr::MetaAssign {
+            slot: MetaSlot::Style,
+            is_update: false,
+            ..
+        }
+    )
+}
+
+fn yq_meta_update_needs_check(stage: &Expr) -> Option<(&Expr, MetaSlot, &Expr)> {
+    match unwrap_paren(stage) {
+        Expr::MetaAssign {
+            target,
+            slot,
+            value,
+            is_update: true,
+        } if *slot != MetaSlot::KeyName
+            && assign_reads_the_list(target, &Expr::Identity)
+            && assign_reads_the_list(value, &Expr::Identity)
+            && (*slot == MetaSlot::Style
+                || any_subexpr(value, &mut |e| matches!(e, Expr::Error(Some(_))))) =>
+        {
+            Some((target, *slot, value))
+        }
+        _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn validate_yq_meta_style_value(val: &OwnedValue, built_empty_obj: bool) -> Result<(), EvalError> {
+    let text: Cow<'_, str> = match val {
+        OwnedValue::String(s) => Cow::Borrowed(s.as_str()),
+        OwnedValue::Array(_) => return Ok(()),
+        OwnedValue::Object(m) if !m.is_empty() || !built_empty_obj => return Ok(()),
+        OwnedValue::Object(_) => Cow::Borrowed("{}"),
+        other => Cow::Owned(super::eval::tostring_text::<YqSemantics>(other, false)),
+    };
+    match text.as_ref() {
+        "" | "flow" | "double" | "single" | "literal" | "folded" | "tagged" => Ok(()),
+        _ => Err(EvalError::new(format!("unknown style {text}"))),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn validate_yq_meta_style_first<S: EvalSemantics, V: DocumentValue>(
+    items: &[YqContextItem<V>],
+) -> Result<(), Control> {
+    if let Some((v, built)) = items.first().and_then(|i| {
+        generic_item_into_owned::<_, S>(i.to_generic_item())
+            .ok()
+            .map(|v| (v, i.tag.origin.is_none()))
+    }) {
+        validate_yq_meta_style_value(&v, built).map_err(Control::Error)?;
+    }
+    Ok(())
 }
 
 /// Whether `stages` over an already-empty list reaches a raising metadata write (`=`) through
@@ -42610,6 +42673,13 @@ fn yq_list_stage_over(
             found = Some((i, YqListStage::Error));
             break;
         }
+        // #4380: metadata `|=` whose right side may raise or sets `style` over `--eval-all` docs.
+        if documents && entries > 0 && !stages.iter().any(needs_path_context) {
+            if let Some((t, s, v)) = yq_meta_update_needs_check(stage) {
+                found = Some((i, YqListStage::MetaUpdate(t, s, v)));
+                break;
+            }
+        }
         // #8164: a metadata write whose right side may raise, past the head of a pipe over
         // `--eval-all`'s documents, where the list lost `EvaluateTogether` (the flag's own rule is
         // #8148's), and only behind stages that hand on the nodes they reach and with no stage
@@ -42618,7 +42688,9 @@ fn yq_list_stage_over(
         if documents
             && !together
             && i > 0
-            && (yq_meta_write_may_raise(stage) || yq_meta_chain_may_raise(&stages[i..]))
+            && (yq_meta_write_may_raise(stage)
+                || is_yq_style_assign(stage)
+                || yq_meta_chain_may_raise(&stages[i..]))
             && stages[..i].iter().all(yq_stage_keeps_position)
             && !stages.iter().any(needs_path_context)
         {
@@ -42661,12 +42733,18 @@ fn yq_list_stage_over(
                 }
                 // #8148: a key rename's and a metadata write's `=` read their right side over the
                 // list too, and raise its error ([`assign_together`]).
-                Expr::MetaAssign {
-                    target,
-                    value,
-                    is_update: false,
-                    ..
-                } if assign_reads_the_list(target, value) => {
+                _ if matches!(
+                    unwrap_paren(stage),
+                    Expr::MetaAssign {
+                        target,
+                        slot,
+                        value,
+                        is_update: false,
+                    } if assign_reads_the_list(target, value)
+                        || (*slot == MetaSlot::Style
+                            && assign_reads_the_list(target, &Expr::Identity))
+                ) =>
+                {
                     found = Some((i, YqListStage::Assign));
                     break;
                 }
@@ -43058,7 +43136,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         // answer writes nothing, so the rule below keeps it. A key rename's (and `=`'s) right side
         // is not: yq resolves the left side first and finds no target (#8148).
         let together_write = matches!(kind, YqListStage::Assign)
-            && matches!(&stages[at], Expr::MetaAssign { slot, .. } if !matches!(slot, MetaSlot::KeyName));
+            && matches!(unwrap_paren(&stages[at]), Expr::MetaAssign { slot, .. } if !matches!(slot, MetaSlot::KeyName));
         // #8164: the same over a list of nodes that lost `EvaluateTogether`, and for the writes
         // right after either, which see the same empty list: each raises an `error(...)`'s error,
         // which yq raises there too, and writes nothing otherwise.
@@ -43079,10 +43157,11 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                     break;
                 };
                 let first = next == at;
+                let style_check = documents && is_yq_style_assign(stage);
                 // A write with no `error` in its right side (or a `|=`, or a rename) writes
                 // nothing over the empty list when it is harmless; stop at one that may raise
                 // on its own (`style = "bogus"`, `1 - "a"`).
-                if !(yq_meta_write_may_raise(stage) || (first && together_write)) {
+                if !(yq_meta_write_may_raise(stage) || style_check || (first && together_write)) {
                     if yq_keeps_empty_after_empty(stage) {
                         next += 1;
                         continue;
@@ -43091,10 +43170,20 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                 }
                 let mut flat: Vec<Expr> = Vec::new();
                 yq_flatten_pipe_stages(core::slice::from_ref(&**rhs), &mut flat);
-                if let Err(control) = collect_yq_context::<S, V>(&flat, &[], optional, cur) {
-                    if (first && together_write) || raised_by_error_builtin(&control) {
-                        return Flow::Escaped(control);
+                match collect_yq_context::<S, V>(&flat, &[], optional, cur) {
+                    Err(c)
+                        if (first && together_write)
+                            || style_check
+                            || raised_by_error_builtin(&c) =>
+                    {
+                        return Flow::Escaped(c);
                     }
+                    Ok(items) if style_check => {
+                        if let Err(c) = validate_yq_meta_style_first::<S, V>(&items) {
+                            return Flow::Escaped(c);
+                        }
+                    }
+                    _ => {}
                 }
                 next += 1;
             }
@@ -43431,9 +43520,39 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         YqListStage::Error => {
             return error_over_list::<S, V>(&stages[at], &context, optional, cur, sink);
         }
-        // #8164: a list with nodes runs the write per node, as it did before the walk saw it.
+        // #8164, #4380: over a non-empty list, evaluate metadata `=` right sides and advance.
         YqListStage::MetaEmpty => {
-            return eval_yq_context_pipe::<S, V>(&stages[at..], &context, optional, cur, sink);
+            let (mut cur_ctx, mut next) = (context, at);
+            while !cur_ctx.is_empty() {
+                let Some(stage) = stages.get(next) else {
+                    break;
+                };
+                let u = unwrap_paren(stage);
+                let res = if matches!(
+                    u,
+                    Expr::MetaAssign { target, slot, is_update: false, .. }
+                        if *slot != MetaSlot::KeyName && assign_reads_the_list(target, &Expr::Identity)
+                ) {
+                    assign_together::<S, V>(u, &cur_ctx, optional, cur, false)
+                } else if yq_keeps_empty_after_empty(u) {
+                    collect_yq_context::<S, V>(&stages[next..=next], &cur_ctx, optional, cur)
+                        .map_err(Flow::Escaped)
+                } else {
+                    break;
+                };
+                match res {
+                    Ok(items) => cur_ctx = items,
+                    Err(flow) => return flow,
+                }
+                next += 1;
+            }
+            return eval_yq_context_pipe::<S, V>(&stages[next..], &cur_ctx, optional, cur, sink);
+        }
+        YqListStage::MetaUpdate(t, s, v) => {
+            match eval_meta_update_over_context::<S, V>(t, s, v, &context, optional, cur) {
+                Ok(items) => items,
+                Err(flow) => return flow,
+            }
         }
         YqListStage::BoundVar => {
             let Expr::TrackedVar(tv) = unwrap_paren(&stages[at]) else {
@@ -45722,6 +45841,7 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
     cur: &YqContextCursor<'_, V::Cursor>,
     reread_done: bool,
 ) -> Result<Vec<YqContextItem<V>>, Flow> {
+    let stage = unwrap_paren(stage);
     let (path, value, write): (Cow<'_, Expr>, &Expr, ListWrite) = match stage {
         Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. } => {
             (Cow::Borrowed(&**path), &**value, ListWrite::Value)
@@ -45807,10 +45927,16 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
     let (outputs, list_error): (Option<Vec<OwnedValue>>, Option<Control>) = {
         // `assignUpdateOperator` evaluates its right side through `ReadOnlyClone` (#2470).
         let _read_only = yq_read_only_context::enter();
-        let _write_rhs = super::eval::yq_write_rhs::enter();
+        // #4380: a metadata `=` always evaluates its right side over the whole list even when no
+        // target exists, so an empty-stage `error(.)` raises `aborted` as in yq.
+        let _write_rhs =
+            (!matches!(write, ListWrite::Meta { .. })).then(super::eval::yq_write_rhs::enter);
         let mut flat: Vec<Expr> = Vec::new();
         yq_flatten_pipe_stages(core::slice::from_ref(value), &mut flat);
         let over_list = collect_yq_context::<S, V>(&flat, &targets_created, optional, cur);
+        if let (Ok(items), true) = (&over_list, is_yq_style_assign(stage)) {
+            validate_yq_meta_style_first::<S, V>(items).map_err(Flow::Escaped)?;
+        }
         let list_error = over_list.as_ref().err().cloned();
         let outputs = over_list
             .ok()
@@ -46509,6 +46635,51 @@ enum ListWrite {
     /// A metadata write's `=`: the list's error only, for every document; `creates_first` is
     /// whether yq creates the left side's targets before it evaluates the right side.
     Meta { creates_first: bool },
+}
+
+/// Validate a metadata `|=` update stage over a non-empty `--eval-all` context list (#4380).
+#[cold]
+#[inline(never)]
+fn eval_meta_update_over_context<S: EvalSemantics, V: DocumentValue>(
+    target: &Expr,
+    slot: MetaSlot,
+    value: &Expr,
+    context: &[YqContextItem<V>],
+    optional: bool,
+    cur: &YqContextCursor<'_, V::Cursor>,
+) -> Result<Vec<YqContextItem<V>>, Flow> {
+    let path = super::eval::meta_write_value_target(target);
+    let creating = [Expr::Update {
+        path: Box::new(path.clone().into_owned()),
+        filter: Box::new(Expr::Identity),
+    }];
+    let (mut t_flat, mut r_flat) = (Vec::new(), Vec::new());
+    yq_flatten_pipe_stages(core::slice::from_ref(&*path), &mut t_flat);
+    yq_flatten_pipe_stages(core::slice::from_ref(value), &mut r_flat);
+    let run = |e: &[Expr], i: &[YqContextItem<V>], opt| {
+        collect_yq_context::<S, V>(e, i, opt, cur).map_err(Flow::Escaped)
+    };
+    let mut out = vec_with_capacity(context.len());
+    for item in context {
+        let one = [YqContextItem::new(
+            item.node.clone(),
+            YqContextTag {
+                together: false,
+                ..item.tag
+            },
+        )];
+        for doc in run(&creating, &one, optional)? {
+            let _ro = yq_read_only_context::enter();
+            for cand in run(&t_flat, core::slice::from_ref(&doc), false).unwrap_or_default() {
+                let ans = run(&r_flat, &[cand], optional)?;
+                if slot == MetaSlot::Style {
+                    validate_yq_meta_style_first::<S, V>(&ans).map_err(Flow::Escaped)?;
+                }
+            }
+            out.push(YqContextItem::new(doc.node, item.tag));
+        }
+    }
+    Ok(out)
 }
 
 /// Whether `path`, an assignment's left side, names at least one path in `item` (#8116, #8149):

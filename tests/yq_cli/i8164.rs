@@ -530,22 +530,6 @@ const OVER_NODES: &[(&str, &str, &str)] = &[
         EVERY_D,
         "c: 1\nd: x\nc: 2\nd: y\n",
     ),
-    // yq raises `x` and keeps the file, here and in the next two rows.
-    (
-        ".a[] | .c line_comment = (.d // error(\"x\"))",
-        ONE_D,
-        "c: 1\nc: 2\nd: y\n",
-    ),
-    (
-        ".a[] | .c line_comment = error(\"x\")",
-        ONE_D,
-        "c: 1\nc: 2\nd: y\n",
-    ),
-    (
-        ".a[] | .c line_comment = (.d // error(\"x\")) | .d line_comment = (.c // error(\"y\"))",
-        ONE_D,
-        "c: 1\nd: null\nc: 2\nd: y\n",
-    ),
     // yq: `c: 2 # y` / `d: y`.
     (
         ".a[] | select(.d) | .c line_comment = (.d // error(\"x\"))",
@@ -570,6 +554,14 @@ const OVER_NODES: &[(&str, &str, &str)] = &[
 fn an_eval_all_metadata_write_over_nodes_still_runs_per_node_8164() -> Result<()> {
     for (filter, input, stdout) in OVER_NODES {
         assert_answer_and_file(filter, input, &["--eval-all"], Ok(stdout))?;
+    }
+    // #4380: raising right sides over non-empty lists now raise `x` and keep `-i` files untouched.
+    for filter in [
+        ".a[] | .c line_comment = (.d // error(\"x\"))",
+        ".a[] | .c line_comment = error(\"x\")",
+        ".a[] | .c line_comment = (.d // error(\"x\")) | .d line_comment = (.c // error(\"y\"))",
+    ] {
+        assert_answer_and_file(filter, ONE_D, &["--eval-all"], Err("x"))?;
     }
     Ok(())
 }

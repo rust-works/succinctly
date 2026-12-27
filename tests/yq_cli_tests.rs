@@ -25954,7 +25954,7 @@ fn test_tag_assignment_on_an_unplaceable_route_is_an_error_2796() -> Result<()> 
         (".a tag = \"!!str\", .b", &[][..]),
         (".a tag = \"!!str\", .b", &["-o=json", "-I0"][..]),
         ("{\"x\": .a} | .x tag = \"!!str\"", &[][..]),
-        (".a tag = \"!!str\"", &["--eval-all"][..]),
+        ("[.] | .[0].a tag = \"!!str\"", &["--eval-all"][..]),
     ] {
         let (out, stderr, code) = run_yq_stdin_with_stderr(filter, "a: 1\nb: 2\n", extra)?;
         assert_eq!(code, 1, "{filter} {extra:?}: {stderr}");

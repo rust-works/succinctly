@@ -453,14 +453,23 @@ fn eval_all_stage_matches_per_document(expr: &Expr, after_origin: bool) -> bool 
         Expr::CompoundAssign { path, value, .. } => {
             navigates_only(path) && matches!(**value, Expr::Literal(_))
         }
-        // #4380: `explode(.)`, `explode(.a)`, ... clear anchors/aliases/merges on each document
-        // independently; kept off after an origin `select` because `meta_resolve` rejects `fi`/`di`
-        // before any metadata assignment.
+        // #4380: metadata writes (literal `=`, `explode`, or pure always-yielding `|=`).
         Expr::MetaAssign {
             target,
-            slot: MetaSlot::Explode,
-            ..
-        } if !after_origin => navigates_only(target),
+            slot,
+            value,
+            is_update,
+        } if !after_origin && *slot != MetaSlot::KeyName => {
+            navigates_only(target)
+                && (matches!(slot, MetaSlot::Explode)
+                    || if *is_update {
+                        !has_index_step(target)
+                            && is_pure_per_doc_subexpr(value)
+                            && meta_update_rhs_always_yields(value)
+                    } else {
+                        matches!(strip(value), Expr::Literal(_))
+                    })
+        }
         read if !after_origin && is_per_document_entries_expr(read) => true,
         read => navigates_only(read),
     }
@@ -474,6 +483,7 @@ pub fn eval_all_single_doc_write_per_document(expr: &Expr) -> bool {
     let mut stages = Vec::new();
     flatten_pipe(expr, &mut stages);
     let mut has_write = false;
+    let mut seen_nav = false;
     for stage in stages {
         match stage {
             Expr::Assign { path, value: rhs }
@@ -494,14 +504,19 @@ pub fn eval_all_single_doc_write_per_document(expr: &Expr) -> bool {
             }
             Expr::MetaAssign {
                 target,
-                slot: MetaSlot::Explode,
+                slot,
+                value,
                 ..
-            } => {
-                if !navigates_only(target) {
+            } if *slot != MetaSlot::KeyName => {
+                if !navigates_only(target)
+                    || (!matches!(slot, MetaSlot::Explode)
+                        && (seen_nav || !is_pure_per_doc_subexpr(value)))
+                {
                     return false;
                 }
+                has_write |= !matches!(slot, MetaSlot::Explode);
             }
-            other if navigates_only(other) => {}
+            other if navigates_only(other) => seen_nav = true,
             _ => return false,
         }
     }
@@ -514,6 +529,27 @@ pub fn eval_all_single_doc_write_per_document(expr: &Expr) -> bool {
 fn has_index_step(path: &Expr) -> bool {
     succinctly::jq::walk::any_subexpr(path, &mut |e| {
         matches!(e, Expr::Index { .. } | Expr::IndexExpr { .. })
+    })
+}
+
+/// Whether a metadata `|=` right side cannot yield zero outputs on a target: in `yq ea`, a
+/// zero-output target carries the previous target's resolved text across documents (#4380).
+fn meta_update_rhs_always_yields(expr: &Expr) -> bool {
+    !succinctly::jq::walk::any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            Expr::Field(_)
+                | Expr::Index { .. }
+                | Expr::IndexExpr { .. }
+                | Expr::Slice { .. }
+                | Expr::SliceExpr { .. }
+                | Expr::Iterate
+                | Expr::RecursiveDescent
+                | Expr::RecursiveDescentWithKeys
+                | Expr::Optional(_)
+                | Expr::Try { .. }
+                | Expr::Builtin(Builtin::Select(_) | Builtin::Empty)
+        )
     })
 }
 

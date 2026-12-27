@@ -882,7 +882,7 @@ fn program_for_document<W: AsRef<[u64]> + Clone>(
 /// [`split_leading_filtering_nav`] takes, on a document with no alias, with every node
 /// [`navigated_nodes`] accepts, and with no right side that reads the node it writes into
 /// ([`writes_only_closed_values`]).
-fn filtering_nav_route<'a, W: AsRef<[u64]> + Clone>(
+pub(super) fn filtering_nav_route<'a, W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'a, W>,
     expr: &Expr,
 ) -> Option<(Expr, Vec<YamlCursor<'a, W>>)> {
@@ -909,7 +909,7 @@ fn filtering_nav_route<'a, W: AsRef<[u64]> + Clone>(
 /// the comments above the old one; an `alias` write; a `head_comment`, `foot_comment` or
 /// `comments` write; and a `tag` write beside a value write (`.x = "1" | .x tag = "!!int"`), which
 /// yq applies to the value written. Those keep their earlier answer or refusal.
-fn writes_only_closed_values(rest: &Expr) -> bool {
+pub(super) fn writes_only_closed_values(rest: &Expr) -> bool {
     let mut value_writes = false;
     let declined = jq::walk::any_subexpr(rest, &mut |e| match e {
         Expr::Assign { path, value }

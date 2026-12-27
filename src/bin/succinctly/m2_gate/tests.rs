@@ -431,6 +431,10 @@ fn eval_all_per_document_gate_admits_only_navigation_and_literal_writes_4380() {
         ".a |= . + 1",
         ".a |= .b",
         ".l |= . + [9]",
+        ".a style = \"flow\"",
+        ".a line_comment = \"hi\"",
+        ".a line_comment |= . + \"-s\"",
+        ".a style |= \"double\"",
     ] {
         assert!(eval_all_matches_per_document(&parse(f)), "{f}");
     }
@@ -439,7 +443,11 @@ fn eval_all_per_document_gate_admits_only_navigation_and_literal_writes_4380() {
         ".a, .b",
         "(.a, .b)",
         ".a = .b",
+        ".a line_comment = .b",
+        ".b tag |= select(. == \"!!str\")",
+        ".b line_comment |= .c",
         ".[0] |= . + 1",
+        ".[0] style |= \"double\"",
         ".a |= debug",
         ".a |= eval(.e)",
         ".a |= (1, 2)",
@@ -450,6 +458,7 @@ fn eval_all_per_document_gate_admits_only_navigation_and_literal_writes_4380() {
         "with_entries(debug)",
         "explode(.a, .b)",
         "select(fi == 0) | explode(.)",
+        "select(fi == 0) | .a style = \"flow\"",
         "select(fi == 0) | to_entries",
         "select(fi == 0) | .a |= . + 1",
         "length",
@@ -467,7 +476,7 @@ fn eval_all_per_document_gate_admits_only_navigation_and_literal_writes_4380() {
         "del(.)",
         "del(..)",
         "select(fi == 1) | del(.)",
-        ".a style = \"flow\"",
+        ".a | .b line_comment = \"hi\"",
         // #4380: a test that reads the document, or a stage that is not per document, after one.
         "select(fi == .a)",
         "select(.a == 1) | .b",
@@ -497,12 +506,14 @@ fn eval_all_single_doc_write_gate_4380() {
         ".a = .l", ".b = .a", ".a = .l[0]", ".b.c = .a", ".c = .a | .d = .l",
         ".a = .l | del(.b)", "explode(.) | .a = .l", ".a = .l | .a",
         ".a += .b", ".a //= .b", ".[0] |= . + 1",
+        ".a line_comment = .b", ".a style = .b", ".a = .l | .a line_comment = \"hi\"",
     ];
     #[rustfmt::skip]
     let no = [
         ".a", "explode(.)", "(.a, .b) = .l", ".a = (7, .a)", ".a = (.l | debug)",
         ".a = $ENV", ".a = eval(.e)", ".a = .l | del(.a, .b)", ".a = .l | del(.)",
         ".a = .l | explode(.a, .b)", ".a = .l | keys", ".a = (.l | .b style = \"flow\")",
+        ".a | .b line_comment = \"hi\"", ".a line_comment = (.b | debug)",
     ];
     for f in ok {
         assert!(eval_all_single_doc_write_per_document(&parse(f)), "{f}");

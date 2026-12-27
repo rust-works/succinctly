@@ -147,7 +147,7 @@ fn empty_list_meta_tails_soundness_guards_8180() -> Result<()> {
     let ne = r#"[select(.b == 3) | .b line_comment = (.b // error("x"))]"#;
     check_ok(ne, TWO, ea, "- b: 3\n  v: n\n")?;
     let bogus = r#"select(false) | .b line_comment = (1 // error("x")) | .b style = "bogus" | .c line_comment = error("x")"#;
-    check_ok(bogus, ONE, ea, "")?;
+    check_err(bogus, ONE, ea, "unknown style bogus")?;
     Ok(())
 }
 
