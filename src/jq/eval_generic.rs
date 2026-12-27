@@ -2409,6 +2409,29 @@ pub(crate) fn held_key_value(map: &super::value::ObjectMap, key: &str) -> Option
     noted_key_value(key, map.key_note(key)).filter(|_| map.contains_key(key))
 }
 
+/// The yq path component for a numeric index matching key `text` in an owned mapping (#2435):
+/// mirrors [`yq_path_component`] over [`super::value::ObjectMap`]'s [`KeyNotes`] — a string key
+/// (`Str`, `Text`, or unnoted) is the string `text`; a plain or non-`!!str`-tagged key is
+/// `Int(n)` when `yq_parse_int64` parses it and `String(text)` otherwise (floats like `1.5`,
+/// `1.0`, `1e3`). Returns `None` when `map` has no entry for `text` (a miss keeps the index).
+#[cold]
+#[inline(never)]
+fn yq_owned_mapping_key_component(map: &super::value::ObjectMap, text: &str) -> Option<OwnedValue> {
+    if !map.contains_key(text) {
+        return None;
+    }
+    let is_str = matches!(
+        map.key_note(text),
+        None | Some(KeyNote::Str | KeyNote::Text)
+    );
+    if !is_str && matches!(text.as_bytes().first(), Some(b'0'..=b'9' | b'-' | b'+')) {
+        if let Some(n) = crate::jq::eval::yq_parse_int64(text) {
+            return Some(OwnedValue::Int(n));
+        }
+    }
+    Some(OwnedValue::String(text.into()))
+}
+
 /// The key `component` of the built mapping `parent`, where its note says that it is no string
 /// (#6547). `None` in jq mode, and for an element of an array.
 fn noted_member_key<S: EvalSemantics>(
@@ -2418,10 +2441,66 @@ fn noted_member_key<S: EvalSemantics>(
     if S::TAG != EvalTag::Yq {
         return None;
     }
-    let (OwnedValue::Object(members), OwnedValue::String(key)) = (parent, component) else {
+    yq_noted_member_key(parent, component)
+}
+
+#[cold]
+#[inline(never)]
+fn yq_noted_member_key(parent: &OwnedValue, component: &OwnedValue) -> Option<OwnedValue> {
+    let OwnedValue::Object(members) = parent else {
         return None;
     };
-    held_key_value(members, key)
+    let key_buf: Cow<'_, str> = match component {
+        OwnedValue::String(key) => {
+            if let Some(val) = held_key_value(members, key) {
+                return Some(val);
+            }
+            Cow::Borrowed(key.as_str())
+        }
+        OwnedValue::Int(i) => Cow::Owned(i.to_string()),
+        _ => return None,
+    };
+    let key: &str = &key_buf;
+    // #2435: a `!!float`-tagged key (`!!float "2.5"`, `!!float "5"`) keeps its path component
+    // while `key` answers the float value (`2.5`, `5.0`, tag `!!float`).
+    if matches!(members.key_note(key), Some(KeyNote::Tagged(tag)) if &**tag == "!!float")
+        && members.contains_key(key)
+    {
+        if let Some(resolved @ crate::yaml::ResolvedScalar::Float(_)) =
+            crate::yaml::resolve_tagged(key, "!!float")
+        {
+            return Some(resolved_scalar_to_owned::<YqSemantics>(
+                resolved,
+                Cow::Borrowed(key),
+            ));
+        }
+    }
+    None
+}
+
+/// Explicit tag recorded on the owned mapping key named by `ancestors.last()` (#2435), e.g.
+/// `!custom` or `!!float` for a detached/mapped mapping key (`[.t] | map(.[8] | key | tag)`,
+/// `({} + .t) | .[8] | key | tag`).
+#[cold]
+#[inline(never)]
+fn yq_noted_key_tag(ancestors: &[(Rc<OwnedValue>, OwnedValue)]) -> Option<OwnedValue> {
+    let (parent, comp) = ancestors.last()?;
+    let OwnedValue::Object(members) = &**parent else {
+        return None;
+    };
+    let key_buf: Cow<'_, str> = match comp {
+        OwnedValue::String(k) => Cow::Borrowed(k.as_str()),
+        OwnedValue::Int(i) => Cow::Owned(i.to_string()),
+        _ => return None,
+    };
+    let key: &str = &key_buf;
+    if !members.contains_key(key) {
+        return None;
+    }
+    match members.key_note(key) {
+        Some(KeyNote::Tagged(tag)) => Some(OwnedValue::String((&**tag).into())),
+        _ => None,
+    }
 }
 
 /// What an element of `keys` is when it is not the key's own cursor: the text the reader put in
@@ -59754,11 +59833,18 @@ fn owned_nav_children<S: EvalSemantics>(
             .collect(),
         Expr::Index { idx, key } => {
             let mut component = index_component_value(*idx, key.as_ref());
-            if *idx < 0 && S::TAG == EvalTag::Yq {
+            if S::TAG == EvalTag::Yq {
                 if let Some(elements) = value.as_array() {
-                    let resolved = elements.len() as i64 + *idx;
-                    if resolved >= 0 {
-                        component = OwnedValue::Int(resolved);
+                    if *idx < 0 {
+                        let resolved = elements.len() as i64 + *idx;
+                        if resolved >= 0 {
+                            component = OwnedValue::Int(resolved);
+                        }
+                    }
+                } else if let OwnedValue::Object(map) = value {
+                    let text = component_text_for_index(*idx, key.as_ref());
+                    if let Some(typed) = yq_owned_mapping_key_component(map, &text) {
+                        component = typed;
                     }
                 }
             }
@@ -69617,6 +69703,9 @@ fn yq_eval_node_meta_at<S: EvalSemantics, V: DocumentValue>(
                 _ => Ok(None), // patchcov: coverage tolerate-line reason="unreachable: eval_builtin for Tag/Kind/Type returns only Owned or Error (#9386)"
             };
         }
+        if matches!(builtin, Builtin::Tag) {
+            return Ok(id.yq_noted_key_node_tag());
+        }
         return Ok(None);
     }
     let bit = node_getter_meta_bit(builtin);
@@ -78009,10 +78098,21 @@ impl<V: DocumentValue> OwnedIdentity<V> {
         }
     }
 
+    /// Explicit tag carried in `ObjectMap`'s `KeyNotes` for a key node whose mapping has no live
+    /// cursor (`[.t] | map(.[8] | key | tag)`, `({} + .t) | .[8] | key | tag`, #2435).
+    fn yq_noted_key_node_tag(&self) -> Option<OwnedValue> {
+        self.key_node
+            .is_placed()
+            .then(|| yq_noted_key_tag(&self.ancestors))
+            .flatten()
+    }
+
     /// Whether this identity carries live unmodified document nodes (either itself or as
     /// slice/collection members) whose yq `tag`/`kind`/`type` getters need the cursor (#9386).
     fn has_yq_exact_node(&self) -> bool {
-        self.slice_members.is_some() || self.yq_exact_cursor().is_some()
+        self.slice_members.is_some()
+            || self.yq_exact_cursor().is_some()
+            || self.yq_noted_key_node_tag().is_some()
     }
 
     /// Whether this identity carries tracked child positions (`pos_tree`) so `map`, `map_values`,
@@ -81511,6 +81611,15 @@ fn owned_index_component<S: EvalSemantics, V: DocumentValue>(
             }
         } else {
             return OwnedValue::String(text.into());
+        }
+    }
+    if S::TAG == EvalTag::Yq && key.is_number() {
+        if let OwnedValue::Object(map) = target {
+            if let Some(text) = yq_scalar_text::<S>(&key) {
+                if let Some(typed) = yq_owned_mapping_key_component(map, &text) {
+                    return typed;
+                }
+            }
         }
     }
     key
@@ -85637,17 +85746,52 @@ fn owned_identity_key_cursor<S: EvalSemantics, V: DocumentValue>(
 }
 
 /// The document node of the member at `id`, where an owned walk reached it.
-fn owned_identity_member_cursor<V: DocumentValue>(id: &OwnedIdentity<V>) -> Option<V::Cursor> {
+#[cold]
+#[inline(never)]
+fn owned_identity_member_cursor<V: DocumentValue>(
+    id: &OwnedIdentity<V>,
+    is_yq: bool,
+) -> Option<V::Cursor> {
     if id.exact_meta_cursor {
         return id.meta_cursor;
     }
-    match (id.ancestors.as_slice(), id.base) {
-        ([(parent, OwnedValue::String(k))], Some(base)) if id.meta & META_POS != 0 => parent
-            .as_object()
-            .filter(|obj| obj.get(k.as_ref() as &str).is_some())
-            .and_then(|_| base.value().as_object()?.find_cursor(k).ok().flatten()),
-        _ => None,
+    let ([(parent, comp)], Some(base)) = (id.ancestors.as_slice(), id.base) else {
+        return None;
+    };
+    if id.meta & META_POS == 0 {
+        return None;
     }
+    let OwnedValue::Object(obj) = &**parent else {
+        return None;
+    };
+    let key_buf: Cow<'_, str> = match comp {
+        OwnedValue::String(k) => Cow::Borrowed(k.as_str()),
+        OwnedValue::Int(i) => Cow::Owned(i.to_string()),
+        _ => return None,
+    };
+    let key: &str = &key_buf;
+    if !obj.contains_key(key) {
+        return None;
+    }
+    let vc = base.value().as_object()?.find_cursor(key).ok().flatten()?;
+    // #2435: a rebuilt mapping (`+`, `*`, `*c`) may replace a key's type (`7:` -> `"7":`,
+    // `"5":` -> `5:`, `!custom 8:` -> `"8":`). Only reuse `base`'s key node when its note still
+    // matches `parent`'s live key note (`Text` still matches a string key `Str`).
+    if is_yq {
+        if let Some(kc) = vc.prev_sibling() {
+            let base_note = key_note_of_cursor(key, key_text_may_mislead(key), &kc, None);
+            let live_note = obj.key_note(key);
+            if live_note != base_note.as_ref()
+                && !matches!(
+                    (live_note, base_note.as_ref()),
+                    (Some(KeyNote::Text), Some(KeyNote::Str))
+                )
+            {
+                return None;
+            }
+        }
+    }
+    Some(vc)
 }
 
 /// The key node of a member an owned walk reached, for arithmetic that copies it (#9408):
@@ -85662,7 +85806,7 @@ fn owned_identity_member_key<S: EvalSemantics, V: DocumentValue>(
         return Ok(None);
     }
     let key = (!id.parent_is_to_entries_entry())
-        .then(|| owned_identity_member_cursor(id))
+        .then(|| owned_identity_member_cursor(id, S::TAG == EvalTag::Yq))
         .flatten()
         .map(owned_identity_key_cursor::<S, V>);
     let mut kid = id.clone().without_meta().with_key_node(true);
@@ -85877,6 +86021,21 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                         }
                     });
                     return downstream.unwrap_or(flow);
+                } else if matches!(builtin, Builtin::Tag) {
+                    if let Some(tag) = id.yq_noted_key_node_tag() {
+                        let mut next = id.rebuilt().without_meta().with_key_node(false);
+                        next.meta &= META_UNPLACED;
+                        next.apply_yq_replace_at_parent();
+                        let _alias = crate::jq::eval::yq_update_target_is_alias_active()
+                            .then(|| crate::jq::eval::enter_yq_alias_target(false));
+                        return eval_owned_identity_stages::<S, V>(
+                            rest,
+                            Cow::Owned(tag),
+                            next,
+                            optional,
+                            tail,
+                        );
+                    }
                 }
             }
         }
@@ -85971,7 +86130,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 && !id.parent_is_to_entries_entry()
                 && matches!(id.ancestors.last(), Some((parent, _)) if parent.as_object().is_some())
             {
-                if let Some(vc) = owned_identity_member_cursor(&id) {
+                if let Some(vc) = owned_identity_member_cursor(&id, true) {
                     match resolve_key_cursor(vc) {
                         Ok(Some(kc)) => {
                             let key = match key_at_node(&kc) {
