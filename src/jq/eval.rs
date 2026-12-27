@@ -44019,8 +44019,10 @@ fn map_over<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // own `QueryResult::Error` arm returns bare too.
         let owned = to_owned::<S, _>(v)?;
         if collect_refs {
-            let (owned, src) = standard_json_node_cursor(v)
-                .map_or((owned, None), |c| presented_at::<S, _>(&c, owned));
+            let (owned, src) = match standard_json_node_cursor(v) {
+                Some(c) => presented_at::<S, _>(&c, owned),
+                None => (owned, None),
+            };
             results.push(owned);
             refs.push(src);
         } else {
