@@ -86150,13 +86150,13 @@ fn yq_key_cursor_matches_parent<V: DocumentValue>(
         .as_str()
         .map(Cow::Borrowed)
         .or_else(|| comp.as_i64().map(|i| Cow::Owned(i.to_string())));
-    parent.as_object().zip(key).is_some_and(|(obj, k)| {
-        obj.contains_key(&*k) && {
-            let base = key_note_of_cursor(&k, key_text_may_mislead(&k), kc, None);
-            let (live, b) = (obj.key_note(&k), base.as_ref());
+    matches!(parent, OwnedValue::Object(obj) if key.as_deref().is_some_and(|k| {
+        obj.contains_key(k) && {
+            let base = key_note_of_cursor(k, key_text_may_mislead(k), kc, None);
+            let (live, b) = (obj.key_note(k), base.as_ref());
             live == b || matches!((live, b), (Some(KeyNote::Text), Some(KeyNote::Str)))
         }
-    })
+    }))
 }
 
 /// The live key-node cursor `id` stands at, if any (#2763) -- re-derived
