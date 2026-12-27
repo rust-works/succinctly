@@ -2278,6 +2278,7 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 .then(jq::yq_self_delete_log::enter);
             let mut all: Vec<ResultWithComments> = Vec::new();
             let mut all_origins: Vec<jq::ResultOrigin> = Vec::new();
+            let mut branch_doc_tree: Option<CommentTree> = None;
             let mut failed = false;
             for (at, branch) in branches.into_iter().enumerate() {
                 let _ = jq::yq_self_delete_log::take();
@@ -2286,13 +2287,20 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     eval_with_cursor_using::<YqSemantics, _>(branch, cursor)
                 });
                 *self_del_batches.borrow_mut() = jq::yq_self_delete_log::take();
-                let converted = run_with_yaml_fmt(use_yaml_fmt, &yaml_from_sources, || {
+                let mut converted = run_with_yaml_fmt(use_yaml_fmt, &yaml_from_sources, || {
                     conv(sink, branch_result)
                 })?;
                 if sink.report_count() != reports {
                     failed = true;
                     break;
                 }
+                carry_leading_presentation(
+                    &mut converted,
+                    cursor,
+                    branch,
+                    need_comments,
+                    &mut branch_doc_tree,
+                );
                 if let Some(origins) = &branch_origins {
                     all_origins.extend(std::iter::repeat_n(origins[at], converted.len()));
                 }

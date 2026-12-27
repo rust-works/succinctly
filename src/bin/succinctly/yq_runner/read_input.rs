@@ -19,6 +19,8 @@ thread_local! {
     /// as [`gather_input_sources`] found them; cleared when a run starts.
     pub(super) static MARKED_FRONT_MATTERS: std::cell::RefCell<Vec<usize>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Whether the first file's front matter held no document and was synthesized (#7099).
+    pub(super) static SYNTHESIZED_FRONT_MATTER: Cell<bool> = const { Cell::new(false) };
     /// Whether a document with no content of the file being printed prints no empty line of its own
     /// under `--unwrapScalar=false` (#8201, #8259), cleared when a run starts: a later file of an
     /// `--eval-all` run ([`glue_leading_marker_for`]), whose such document took the header route
@@ -486,18 +488,22 @@ pub(super) fn settle_bom_source(bytes: Vec<u8>, had_bom: bool) -> (Vec<u8>, bool
     }
 }
 
-/// Tells an index built from the empty document the run made up that it was (#5008).
+/// Tells an index built from the empty document the run made up that it was (#5008, #7099).
 pub(super) fn note_synthesized_empty<W: AsRef<[u64]>>(index: &mut YamlIndex<W>) {
-    if EMPTY_DOCUMENT_RUN.with(Cell::get) {
+    if EMPTY_DOCUMENT_RUN.with(Cell::get)
+        || FRONT_MATTER_SYNTHESIZED_EMPTY.load(std::sync::atomic::Ordering::Relaxed)
+    {
         index.mark_synthesized_empty();
     }
 }
 
 /// The per-file origin scope for input number `file_index` (#2427), except that the synthesized
-/// empty document has no file (#5721): no scope makes `filename` answer `""`, and `file_index`
-/// and `document_index` fall back to the `0` yq gives it.
+/// empty document has no file (#5721, #7099): no scope makes `filename` answer `""`, and
+/// `file_index` and `document_index` fall back to the `0` yq gives it.
 pub(super) fn file_index_scope_for(file_index: usize) -> Option<jq::FileIndexScope> {
-    (!EMPTY_DOCUMENT_RUN.with(Cell::get)).then(|| jq::enter_file_index_scope(file_index))
+    (!EMPTY_DOCUMENT_RUN.with(Cell::get)
+        && !FRONT_MATTER_SYNTHESIZED_EMPTY.load(std::sync::atomic::Ordering::Relaxed))
+    .then(|| jq::enter_file_index_scope(file_index))
 }
 
 /// `--eval-all` takes each document's origin from the list it evaluates, not from a per-file scope,

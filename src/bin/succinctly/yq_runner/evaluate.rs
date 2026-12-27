@@ -327,6 +327,7 @@ pub(super) fn needs_dom_fallback(
             || sorts_a_mapping(expr, index, bytes)
             || reorders_a_flow_sequence(expr, index, bytes)
             || maps_a_commented_flow_collection(expr, index, bytes)
+            || maps_a_decorated_null_document(expr, index, bytes)
             || (is_array_of_nodes(expr) && index.has_aliases()))
 }
 
@@ -502,6 +503,35 @@ fn maps_a_commented_flow_collection(expr: &Expr, index: &YamlIndex, bytes: &[u8]
     };
     any_document(index, bytes, |doc| {
         flow_collection_target(nav.as_ref(), doc).is_some_and(|target| target.has_comment_below())
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn maps_a_decorated_null_document(expr: &Expr, index: &YamlIndex, bytes: &[u8]) -> bool {
+    if (!index.has_comments() && !index.has_anchors())
+        || !top_level_comma_branches(expr).map_or_else(
+            || reshape_presentation::carries_scalar_document_leading(expr),
+            |bs| {
+                bs.iter()
+                    .any(|b| reshape_presentation::carries_scalar_document_leading(b))
+            },
+        )
+    {
+        return false;
+    }
+    any_document(index, bytes, |doc| {
+        let value = doc.value();
+        (DocumentValue::is_null(&value)
+            || (matches!(
+                DocumentCursor::explicit_tag(&doc),
+                Some("!!null" | "!<tag:yaml.org,2002:null>")
+            ) && !matches!(value, YamlValue::Mapping(_) | YamlValue::Sequence(_))))
+            && !doc.is_alias()
+            && !doc.index().synthesized_empty()
+            && (DocumentCursor::anchor(&doc).is_some()
+                || DocumentCursor::joined_line_comments_raw(&doc).is_some()
+                || DocumentCursor::document_has_standalone_comments(&doc))
     })
 }
 

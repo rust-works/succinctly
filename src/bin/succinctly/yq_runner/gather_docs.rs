@@ -303,8 +303,21 @@ pub(super) fn apply_front_matter(
             anyhow::bail!("YAML parse error: {e}");
         }
     }
+    // #7099: after a byte-order mark yq sets no header aside, so a comment-only front matter
+    // decodes to no document at all — the same synthesized empty document as an empty one.
+    let yaml = if had_bom
+        && !header_off
+        && front_matter::leading_bom_len(&raw_bytes) == 0
+        && yaml_reads_no_document(yaml)
+    {
+        &yaml[..0]
+    } else {
+        yaml
+    };
+    let synthesized_empty = yaml.is_empty();
+    FRONT_MATTER_SYNTHESIZED_EMPTY.store(synthesized_empty, std::sync::atomic::Ordering::Relaxed);
     // A front matter with no text is yq's empty document, read as an empty input is (#6910).
-    let yaml = if yaml.is_empty() {
+    let yaml = if synthesized_empty {
         b"\n".to_vec()
     } else {
         yaml.to_vec()
@@ -319,10 +332,17 @@ pub(super) fn apply_front_matter(
     Ok((yaml, InputFormat::Yaml, tail.map(Option::unwrap_or_default)))
 }
 
-/// Notes that the front matter of the input at `at` followed a byte-order mark.
+/// Notes that the front matter of the input at `at` followed a byte-order mark or synthesized an
+/// empty document (#7099).
 fn note_marked_front_matter(front_matter: Option<FrontMatterMode>, raw_bom: bool, at: usize) {
     if front_matter.is_some() && raw_bom {
         MARKED_FRONT_MATTERS.with(|files| files.borrow_mut().push(at));
+    }
+    if at == 0
+        && front_matter.is_some()
+        && FRONT_MATTER_SYNTHESIZED_EMPTY.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        SYNTHESIZED_FRONT_MATTER.with(|cell| cell.set(true));
     }
 }
 
@@ -331,6 +351,8 @@ fn note_marked_front_matter(front_matter: Option<FrontMatterMode>, raw_bom: bool
 pub(super) fn enter_gathered_front_matter(at: usize) {
     let marked = MARKED_FRONT_MATTERS.with(|files| files.borrow().contains(&at));
     FRONT_MATTER_AFTER_BOM.store(marked, std::sync::atomic::Ordering::Relaxed);
+    let synthesized = at == 0 && SYNTHESIZED_FRONT_MATTER.with(Cell::get);
+    FRONT_MATTER_SYNTHESIZED_EMPTY.store(synthesized, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// One gathered input source: its bytes, resolved format, (only under

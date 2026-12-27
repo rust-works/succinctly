@@ -74306,7 +74306,8 @@ fn yq_omit_of_document_sequence<S: EvalSemantics, V: DocumentValue>(
         return None;
     }
     let cursor = cursor?;
-    let alias = yq_unexploded_alias(cursor);
+    let alias = yq_unexploded_alias(cursor)
+        || (!cursor.is_alias() && !value.is_array() && !value.is_object());
     if !alias && !value.is_array() {
         return None;
     }
@@ -74320,9 +74321,15 @@ fn yq_omit_of_document_sequence<S: EvalSemantics, V: DocumentValue>(
     validate_cursor::<S, _>(cursor).ok()?;
     if alias {
         match eval_single::<S, V>(keys_expr, value.clone(), optional, Some(*cursor)) {
-            GenericResult::Error(e) => return Some(GenericResult::Error(e)),
-            GenericResult::Break(b) => return Some(GenericResult::Break(b)),
-            GenericResult::Halt(c) => return Some(GenericResult::Halt(c)),
+            GenericResult::Error(e) | GenericResult::Partial(_, Control::Error(e)) => {
+                return Some(GenericResult::Error(e));
+            }
+            GenericResult::Break(b) | GenericResult::Partial(_, Control::Break(b)) => {
+                return Some(GenericResult::Break(b));
+            }
+            GenericResult::Halt(c) | GenericResult::Partial(_, Control::Halt(c)) => {
+                return Some(GenericResult::Halt(c));
+            }
             GenericResult::OneCursor(c) => {
                 if let Err(e) = validate_cursor::<S, _>(&c) {
                     return Some(if suppresses(&e, optional) {
@@ -74391,7 +74398,6 @@ fn yq_omit_of_document_sequence<S: EvalSemantics, V: DocumentValue>(
             GenericResult::Owned(_)
             | GenericResult::ManyOwned(_)
             | GenericResult::None
-            | GenericResult::Partial(..)
             | GenericResult::LazyKeys { .. }
             | GenericResult::LazyIndexRange(_)
             | GenericResult::LazyObject(_) => {}
@@ -75312,7 +75318,11 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                 // unchanged -- no decode-check needed, nothing ever reads
                 // its content (the "uniform fix regressed content-
                 // independent ops" lesson, #1820's own review).
-                GenericResult::One(value)
+                // #7099: keep the live cursor for non-alias scalars so leading content,
+                // encoders (`to_yaml`, `@yaml`), and `--unwrapScalar=false` match yq.
+                cursor
+                    .filter(|c| !c.is_alias())
+                    .map_or(GenericResult::One(value), GenericResult::OneCursor)
             } else {
                 decode_failure_or(&value, optional, || {
                     GenericResult::Error(EvalError::cannot_iterate_with(
@@ -77400,6 +77410,16 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                             return answer;
                         }
                     }
+                }
+                if matches!(builtin, Builtin::MapValues(_))
+                    && !cursor.as_ref().is_some_and(DocumentCursor::is_alias)
+                    && !value.is_array()
+                    && !value.is_object()
+                {
+                    if cursor_is_null(&value, cursor.as_ref()) {
+                        return GenericResult::Owned(OwnedValue::array());
+                    }
+                    return cursor.map_or(GenericResult::One(value), GenericResult::OneCursor);
                 }
             }
             // #8740: in yq's default mode, `tojson` on a YAML document node encodes through the

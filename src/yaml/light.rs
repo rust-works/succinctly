@@ -12005,7 +12005,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
     fn yaml_scalar_node_text(&self, indent: IndentSpec) -> Option<String> {
         let node = self.resolve_bare_seq_item();
         let mut head = String::new();
-        if node.is_document_content() {
+        if node.is_document_content() && !self.index.synthesized_empty() {
             node.write_document_head(&mut head, true).ok()?;
         }
         let child_indent = indent.unit.to_string().repeat(indent.width);

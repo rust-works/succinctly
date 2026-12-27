@@ -2,9 +2,12 @@
 //! constructions round-tripping the document root and scalar-document operations. Every expected
 //! output, exit status, and stderr rule was captured live from `/Users/jky/.local/bin/yq` v4.53.3.
 
-use anyhow::Result;
+use std::io::Write;
 
-use crate::run_yq_stdin;
+use anyhow::Result;
+use tempfile::NamedTempFile;
+
+use crate::{run_yq_file, run_yq_stdin, run_yq_stdin_with_stderr};
 
 /// `(input, flags, filter, expected stdout)`.
 type Row = (
@@ -18,6 +21,7 @@ const MAP: &str = "# c\n---\na: 1\nb: 2\n";
 const BARE: &str = "# h\na: 1\n";
 const DIR: &str = "%YAML 1.2\n---\na: 1\n";
 const SCALAR: &str = "# c\n---\n5\n";
+const NULL_DEC: &str = "# c\n---\n&a null # lc\n# fc\n";
 
 #[rustfmt::skip]
 const CONSTRUCTION_ROWS: &[Row] = &[
@@ -201,6 +205,205 @@ fn scalar_document_operations_and_encoders_keep_leading_content_7099() -> Result
     for filter in ["to_entries", "with_entries(.)"] {
         let (_, code) = run_yq_stdin(filter, SCALAR, &[])?;
         assert_eq!(code, 1, "{filter} on scalar");
+    }
+    Ok(())
+}
+
+#[rustfmt::skip]
+const SCALAR_ENCODER_AND_COMMA_ROWS: &[Row] = &[
+    // Scalar `map`, `map_values`, and `omit` chained into YAML encoders and `--unwrapScalar=false`.
+    (SCALAR, &[], "map(.) | to_yaml", "# c\n---\n5\n\n"),
+    (SCALAR, &["-o=json"], "map(.) | to_yaml", "\"# c\\n---\\n5\\n\"\n"),
+    (SCALAR, &["-N"], "map(.) | to_yaml", "# c\n5\n\n"),
+    (SCALAR, &[], "map_values(.) | to_yaml", "# c\n---\n5\n\n"),
+    (SCALAR, &["-o=json"], "map_values(.) | to_yaml", "\"# c\\n---\\n5\\n\"\n"),
+    (SCALAR, &["-N"], "map_values(.) | to_yaml", "# c\n5\n\n"),
+    (SCALAR, &[], r#"omit(["a"]) | to_yaml"#, "# c\n---\n5\n\n"),
+    (SCALAR, &["-o=json"], r#"omit(["a"]) | to_yaml"#, "\"# c\\n---\\n5\\n\"\n"),
+    (SCALAR, &[], "map(.) | @yaml", "# c\n---\n5\n\n"),
+    (SCALAR, &[], "map_values(.) | @yaml", "# c\n---\n5\n\n"),
+    (SCALAR, &[], r#"omit(["a"]) | @yaml"#, "# c\n---\n5\n\n"),
+    (SCALAR, &[], "map(.) | tostring", "5\n"),
+    (SCALAR, &[], "map_values(.) | tostring", "5\n"),
+    (SCALAR, &[], r#"omit(["a"]) | tostring"#, "5\n"),
+    (SCALAR, &[], r#"{"s": (map_values(.) | to_yaml)}"#, "s: |\n  # c\n  ---\n  5\n"),
+    (SCALAR, &[], "5 | map_values(.)", "5\n"),
+    (SCALAR, &[], "5 | map(.)", "5\n"),
+    ("# c\n---\n&a 5 # lc\n# fc\n", &["--unwrapScalar=false"], "map(.)", "# c\n---\n&a 5 # lc\n# fc\n"),
+    ("# c\n---\n&a 5 # lc\n# fc\n", &["--unwrapScalar=false"], "map_values(.)", "# c\n---\n&a 5 # lc\n# fc\n"),
+    ("# c\n---\n&a 5 # lc\n# fc\n", &["--unwrapScalar=false"], r#"omit(["a"])"#, "# c\n---\n&a 5 # lc\n# fc\n"),
+    ("# c\n---\n\"hi\"\n", &["--unwrapScalar=false"], "map_values(.)", "# c\n---\n\"hi\"\n"),
+    ("# c\n---\n\"hi\"\n", &["--unwrapScalar=false"], r#"omit(["a"])"#, "# c\n---\n\"hi\"\n"),
+    ("# c1\n---\n5\n---\n# c2\n6\n", &["-o=json"], "map_values(.) | to_yaml", "\"# c1\\n---\\n5\\n\"\n\"# c2\\n6\\n\"\n"),
+    ("# c1\n---\n5\n---\n# c2\n6\n", &["-o=json"], r#"omit(["a"]) | to_yaml"#, "\"# c1\\n---\\n5\\n\"\n\"# c2\\n6\\n\"\n"),
+    ("# c\n---\nnull\n", &[], "map(.) | to_yaml", "# c\n---\n[]\n\n"),
+    ("# c\n---\nnull\n", &["-o=json"], "map_values(.) | to_yaml", "\"# c\\n---\\n[]\\n\"\n"),
+    ("# c\n---\nnull\n", &[], r#"omit(["a"]) | to_yaml"#, "# c\n---\nnull\n\n"),
+    ("# c\n---\nnull\n", &["-o=json"], r#"omit(["a"]) | to_yaml"#, "\"# c\\n---\\nnull\\n\"\n"),
+    // Comma streams keep leading content on each qualifying branch.
+    (SCALAR, &[], "map(.), 1", "# c\n---\n5\n1\n"),
+    (SCALAR, &[], "1, map(.)", "1\n# c\n---\n5\n"),
+    (SCALAR, &[], "map(.), map(.)", "# c\n---\n5\n# c\n---\n5\n"),
+    (SCALAR, &[], "map_values(.), 1", "# c\n---\n5\n1\n"),
+    (SCALAR, &[], "1, map_values(.)", "1\n# c\n---\n5\n"),
+    (SCALAR, &[], r#"omit(["a"]), 1"#, "# c\n---\n5\n1\n"),
+    (SCALAR, &[], r#"1, omit(["a"])"#, "1\n# c\n---\n5\n"),
+    (SCALAR, &[], r#"({"x": .} | .x), 1"#, "# c\n---\n5\n1\n"),
+    (SCALAR, &[], r#"1, ({"x": .} | .x)"#, "1\n# c\n---\n5\n"),
+    (SCALAR, &[], r#"({"x": .} | .x), ({"x": .} | .x)"#, "# c\n---\n5\n# c\n---\n5\n"),
+    ("---\nnull\n", &[], "map(.), 1", "---\n[]\n1\n"),
+    ("---\nnull\n", &[], "1, map(.)", "1\n---\n[]\n"),
+    ("---\nnull\n", &["-N"], "map(.), 1", "[]\n1\n"),
+    ("---\nnull\n", &[], "map(.), map(.)", "---\n[]\n---\n[]\n"),
+    ("# c\n---\nnull\n", &[], "map(.), 1", "# c\n---\n[]\n1\n"),
+    ("# c\n---\nnull\n", &[], "1, map(.)", "1\n# c\n---\n[]\n"),
+    ("# c\n---\nnull\n", &[], "map(.), map(.)", "# c\n---\n[]\n# c\n---\n[]\n"),
+    ("# c\n---\nnull\n", &["-C"], "map(.), 1", "\x1b[90m# c\n\x1b[0m---\n[]\n1\n"),
+    ("# c\n---\nnull\n", &[], "map_values(.), 1", "# c\n---\n[]\n1\n"),
+    ("# c\n---\nnull\n", &[], r#"omit(["a"]), 1"#, "# c\n---\nnull\n1\n"),
+    (MAP, &[], "to_entries, 1", "# c\n---\n- key: a\n  value: 1\n- key: b\n  value: 2\n1\n"),
+    (MAP, &[], "1, to_entries", "1\n# c\n---\n- key: a\n  value: 1\n- key: b\n  value: 2\n"),
+    (MAP, &[], "map_values(.), 1", "# c\n---\na: 1\nb: 2\n1\n"),
+    (MAP, &[], "1, map_values(.)", "1\n# c\n---\na: 1\nb: 2\n"),
+    (MAP, &[], r#"omit(["a"]), 1"#, "# c\n---\nb: 2\n1\n"),
+    (MAP, &[], r#"1, omit(["a"])"#, "1\n# c\n---\nb: 2\n"),
+    ("# c\n---\n- 1\n- 2\n", &[], "map(.), 1", "- 1\n- 2\n1\n"),
+    ("# c\n---\n- 1\n- 2\n", &[], "map_values(.), 1", "# c\n---\n- 1\n- 2\n1\n"),
+    ("# c\n---\n- 1\n- 2\n", &[], "omit([0]), 1", "# c\n---\n- 2\n1\n"),
+    ("# c1\n---\n5\n---\n# c2\n6\n", &[], "map(.), 1", "# c1\n---\n5\n1\n---\n6\n---\n1\n"),
+];
+
+#[rustfmt::skip]
+const NULL_MAP_AND_EMPTY_OMIT_ROWS: &[Row] = &[
+    // Null documents preserve anchor, line comment, foot comment, and head/preamble on `[]`.
+    (NULL_DEC, &[], "map(.)", "# c\n---\n&a [] # lc\n# fc\n"),
+    (NULL_DEC, &[], "map(. + 1)", "# c\n---\n&a [] # lc\n# fc\n"),
+    (NULL_DEC, &[], "map_values(.)", "# c\n---\n&a [] # lc\n# fc\n"),
+    (NULL_DEC, &["-N"], "map(.)", "# c\n&a [] # lc\n# fc\n"),
+    (NULL_DEC, &["-P"], "map(.)", "# c\n---\n&a [] # lc\n# fc\n"),
+    (NULL_DEC, &["-o=json"], "map(.)", "[]\n"),
+    (NULL_DEC, &[], "map(.) | to_yaml", "# c\n---\n&a [] # lc\n# fc\n\n"),
+    (NULL_DEC, &["-o=json"], "map(.) | to_yaml", "\"# c\\n---\\n&a [] # lc\\n# fc\\n\"\n"),
+    (NULL_DEC, &["-N"], "map(.) | to_yaml", "# c\n&a [] # lc\n# fc\n\n"),
+    (NULL_DEC, &[], "map_values(.) | to_yaml", "# c\n---\n&a [] # lc\n# fc\n\n"),
+    (NULL_DEC, &[], "map(.) | tostring", "# c\n---\n&a [] # lc\n# fc\n"),
+    (NULL_DEC, &[], "map(.), 1", "# c\n---\n&a [] # lc\n# fc\n1\n"),
+    (NULL_DEC, &[], "1, map(.)", "1\n# c\n---\n&a [] # lc\n# fc\n"),
+    ("# c\n---\n# inner\n&a null # lc\n# fc\n", &[], "map(.)", "# c\n---\n# inner\n&a [] # lc\n# fc\n"),
+    ("&a null # lc\n", &[], "map(.)", "&a [] # lc\n"),
+    ("&a ~\n", &[], "map(.)", "&a []\n"),
+    ("null # lc\n", &[], "map(.)", "[] # lc\n"),
+    ("null\n# fc\n", &[], "map(.)", "[]\n# fc\n"),
+    ("!!null null # lc\n# fc\n", &[], "map(.)", "[] # lc\n# fc\n"),
+    ("&a !!null 5 # lc\n# fc\n", &[], "map(.)", "&a [] # lc\n# fc\n"),
+    ("# c\n---\n&a !!null 5 # lc\n# fc\n", &[], "map_values(.)", "# c\n---\n&a [] # lc\n# fc\n"),
+    ("&a !<tag:yaml.org,2002:null> 5 # lc\n# fc\n", &[], "map(.)", "&a [] # lc\n# fc\n"),
+    ("!!str null # lc\n# fc\n", &[], "map(.)", "null\n"),
+    ("# c\n---\n!!str null # lc\n# fc\n", &[], "map(.)", "# c\n---\nnull\n"),
+    ("# c1\n---\n1\n---\n# c2\n&a null # lc\n# fc\n", &[], "map(.)", "# c1\n---\n1\n---\n# c2\n&a [] # lc\n# fc\n"),
+    ("# c1\n---\n1\n---\n&a null # lc\n", &[], "map(.)", "# c1\n---\n1\n---\n&a [] # lc\n"),
+    ("\u{feff}# h\n&a null # lc\n# fc\n", &[], "map(.)", "# h\n&a [] # lc\n# fc\n"),
+    (NULL_DEC, &[], r#"omit(["a"])"#, "# c\n---\nnull\n"),
+    (NULL_DEC, &["--unwrapScalar=false"], r#"omit(["a"])"#, NULL_DEC),
+    // Empty input / `-n` `omit` emits an empty line in YAML and `null` in JSON.
+    ("", &[], r#"omit(["a"])"#, "\n"),
+    ("\n", &[], r#"omit(["a"])"#, "\n"),
+    ("", &["-n"], r#"omit(["a"])"#, "\n"),
+    ("", &["-o=json"], r#"omit(["a"])"#, "null\n"),
+    ("", &["-n", "-o=json"], r#"omit(["a"])"#, "null\n"),
+    ("", &[], r#"omit(["a"]) | to_yaml"#, "\n\n"),
+    ("", &["-o=json"], r#"omit(["a"]) | to_yaml"#, "\"\\n\"\n"),
+    ("", &["-n"], r#"omit(["a"]) | to_yaml"#, "\n\n"),
+    ("", &["-n", "-o=json"], r#"omit(["a"]) | to_yaml"#, "\"\\n\"\n"),
+    ("", &[], "omit(1)", "\n"),
+];
+
+#[rustfmt::skip]
+const FRONT_MATTER_ROWS: &[Row] = &[
+    ("5\n", &["--front-matter=process"], "map(.)", "[]\n5\n"),
+    ("5\n", &["--front-matter=process"], "map(. + 1)", "[]\n5\n"),
+    ("5\n", &["--front-matter=process"], "map_values(.)", "[]\n5\n"),
+    ("5\n", &["--front-matter=process"], r#"omit(["a"])"#, "\n5\n"),
+    ("5", &["--front-matter=process"], "map(.)", "[]\n5"),
+    ("5\n", &["--front-matter=extract"], "map(.)", "[]\n"),
+    ("\u{feff}# c\n---\na: 1\n---\nbody\n", &["--front-matter=process"], "map(.)", "[]\n---\na: 1\n---\nbody\n"),
+    ("\u{feff}# c\n---\na: 1\n---\nbody\n", &["--front-matter=process"], "map(. + 1)", "[]\n---\na: 1\n---\nbody\n"),
+    ("\u{feff}# c\n---\na: 1\n---\nbody\n", &["--front-matter=process"], "map_values(.)", "[]\n---\na: 1\n---\nbody\n"),
+    ("\u{feff}# c\n---\na: 1\n---\nbody\n", &["--front-matter=process"], r#"omit(["a"])"#, "\n---\na: 1\n---\nbody\n"),
+    ("\u{feff}# c\n5\n", &["--front-matter=process"], "map(.)", "[]\n5\n"),
+    ("\u{feff}---\n# c\n5\n---\nbody\n", &["--front-matter=process"], "map(.)", "5\n---\nbody\n"),
+    ("\u{feff}# c\nnull\n", &["--front-matter=process"], "map(.)", "# c\n[]\n"),
+];
+
+#[test]
+fn scalar_encoders_and_comma_streams_keep_leading_content_7099() -> Result<()> {
+    check(SCALAR_ENCODER_AND_COMMA_ROWS)
+}
+
+#[test]
+fn null_map_decorations_and_empty_omit_match_yq_7099() -> Result<()> {
+    check(NULL_MAP_AND_EMPTY_OMIT_ROWS)?;
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(r#"omit(1, error("boom"))"#, "", &[])?;
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("", "Error: boom\n", 1)
+    );
+    // `--jq-extensions` control signals inside `omit(...)` keys on a scalar propagate rather than
+    // being swallowed.
+    let (stdout, code) = run_yq_stdin("label $x | omit(1, break $x)", "5\n", &["--jq-extensions"])?;
+    assert_eq!((stdout.as_str(), code), ("", 0));
+    let (stdout, code) = run_yq_stdin("omit(1, halt)", "5\n", &["--jq-extensions"])?;
+    assert_eq!((stdout.as_str(), code), ("", 0));
+    Ok(())
+}
+
+#[test]
+fn front_matter_synthesized_empty_and_bom_match_yq_7099() -> Result<()> {
+    check(FRONT_MATTER_ROWS)?;
+    for (doc, filter, expected) in [
+        ("5\n", "map(.)", "[]\n5\n"),
+        ("5\n", r#"omit(["a"])"#, "\n5\n"),
+        ("5\n", "filename", "\n5\n"),
+        (
+            "\u{feff}# c\n---\na: 1\n---\nbody\n",
+            "map(.)",
+            "[]\n---\na: 1\n---\nbody\n",
+        ),
+        (
+            "\u{feff}# c\n---\na: 1\n---\nbody\n",
+            r#"omit(["a"])"#,
+            "\n---\na: 1\n---\nbody\n",
+        ),
+        (
+            "\u{feff}# c\n---\na: 1\n---\nbody\n",
+            "filename",
+            "\n---\na: 1\n---\nbody\n",
+        ),
+    ] {
+        let mut file = NamedTempFile::new()?;
+        file.write_all(doc.as_bytes())?;
+        let path = file.path().to_str().expect("utf-8 temp path");
+        let (stdout, code) = run_yq_file(filter, path, &["--front-matter=process"])?;
+        assert_eq!(
+            (stdout.as_str(), code),
+            (expected, 0),
+            "{filter} over {doc:?}"
+        );
+    }
+    for (doc, filter, expected) in [
+        ("5\n", "filename", "\n5\n"),
+        (
+            "\u{feff}# c\n---\na: 1\n---\nbody\n",
+            "map(.)",
+            "[]\n---\na: 1\n---\nbody\n",
+        ),
+    ] {
+        let mut file = NamedTempFile::new()?;
+        file.write_all(doc.as_bytes())?;
+        let path = file.path().to_str().expect("utf-8 temp path");
+        let (stdout, code) = run_yq_file(filter, path, &["-i", "--front-matter=process"])?;
+        assert_eq!((stdout.as_str(), code), ("", 0), "-i {filter} over {doc:?}");
+        assert_eq!(std::fs::read_to_string(file.path())?, expected);
     }
     Ok(())
 }
