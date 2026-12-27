@@ -1013,7 +1013,7 @@ pub(super) fn apply_meta_assign_writes(
                 }
             }
             MetaEffect::KeyStyle { style, keys, merge } => {
-                restyle_keys(node_value, node, style, keys, *merge)?
+                restyle_keys(node_value, node, style, keys, *merge)?;
             }
             MetaEffect::Anchor(name) => match name {
                 Some(name) => {
