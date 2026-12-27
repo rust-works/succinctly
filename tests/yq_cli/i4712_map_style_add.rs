@@ -97,7 +97,8 @@ fn untouched_members_of_add_sum_keep_positions_4712() -> Result<()> {
     check_rows(&[
         (DOC_WRITE, JSON, ".a + {\"z\": 1} | [line, column, (.b | line), (.b | column), (.c | line), (.z | line)]", "[4,3,4,6,5,0]\n"),
         (DOC_WRITE, JSON, ".a + {\"b\": 9} | [.b | line, .c | line]", "[0,5]\n"),
-        (DOC_WRITE, JSON, ".a | . + {\"b\": 9} | [map(line), map(key | line)]", "[[0,5],[4,5]]\n"),
+        (DOC_WRITE, JSON, ".a | . + {\"b\": 9} | map(line)", "[0,5]\n"),
+        (DOC_WRITE, JSON, ".a | . + {\"b\": 9} | map(key | line)", "[4,5]\n"),
         (DOC_WRITE, JSON, ".a + {\"z\": 1} + {\"w\": 2} | [.b | line, .c | line, .z | line, .w | line]", "[4,5,0,0]\n"),
         (DOC_WRITE, JSON, ".a | . + {\"z\": 1} + {\"w\": 2} | [.b | line, .z | line, .w | line]", "[4,0,0]\n"),
         (DOC_WRITE, JSON, ".a | del(.b) | . + {\"z\": 1} | [.b | line, .c | line, .z | line]", "[0,5,0]\n"),
