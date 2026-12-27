@@ -48381,6 +48381,26 @@ fn yq_setpath_pipe_check<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
+/// Copies the mapped container's yq flow/tag presentation onto the owned array produced by the
+/// parser's two-stage `map(f)` rewrite ([`super::parser::is_yq_map_over_the_list`], #7018).
+#[cold]
+#[inline(never)]
+fn attach_yq_map_list_meta<C: DocumentCursor>(owned: OwnedValue, cursor: Option<&C>) -> OwnedValue {
+    let meta = cursor
+        .filter(|c| c.value().is_array() || c.value().is_object())
+        .map_or((0, None), |c| yq_map_meta_of(Some(c)));
+    match owned {
+        OwnedValue::Array(arr) if meta != (0, None) => {
+            let refs = arr
+                .source()
+                .and_then(|s| s.elem_refs(arr.len()))
+                .map_or_else(Vec::new, <[Option<SrcRef>]>::to_vec);
+            with_elem_sources_and_flow(OwnedValue::Array(arr), refs, meta)
+        }
+        other => other,
+    }
+}
+
 /// `eval_single`'s yq-mode pipe: [`eval_single_pipe`], raising the error yq would (#8294).
 #[inline(never)]
 fn eval_single_yq_pipe<S: EvalSemantics, V: DocumentValue>(
@@ -48400,6 +48420,11 @@ fn eval_single_yq_pipe<S: EvalSemantics, V: DocumentValue>(
             items,
             Control::Error(yq_pipe_error::<S, V>(exprs, value, optional, cursor, e)),
         ),
+        GenericResult::Owned(owned)
+            if exprs.len() == 2 && super::parser::is_yq_map_over_the_list(&exprs[0], &exprs[1]) =>
+        {
+            GenericResult::Owned(attach_yq_map_list_meta(owned, cursor.as_ref()))
+        }
         other => other,
     }
 }
@@ -48415,6 +48440,23 @@ fn eval_each_yq_pipe<S: EvalSemantics, V: DocumentValue>(
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     let _pipe_texts = pipe_node_text_scope(exprs, cursor);
+    let mut map_sink;
+    let sink: &mut dyn Sink<V> = if exprs.len() == 2
+        && cursor.is_some()
+        && super::parser::is_yq_map_over_the_list(&exprs[0], &exprs[1])
+    {
+        map_sink = |item: GenericItem<V>| {
+            sink(match item {
+                GenericItem::Owned(owned) => {
+                    GenericItem::Owned(attach_yq_map_list_meta(owned, cursor.as_ref()))
+                }
+                other => other,
+            })
+        };
+        &mut map_sink
+    } else {
+        sink
+    };
     let flow = eval_each_pipe_generic::<S, V>(
         RestTail::whole(exprs),
         Some(pipe_needs_path_context(exprs)),
