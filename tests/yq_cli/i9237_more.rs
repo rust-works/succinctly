@@ -169,3 +169,72 @@ fn test_from_yaml_bom_double_crlf_and_comment_continuations_9237() -> Result<()>
     }
     Ok(())
 }
+
+#[test]
+#[rustfmt::skip]
+fn test_from_yaml_bom_chunks_tags_and_blocks_9237() -> Result<()> {
+    for (text, want) in [
+        // CRLF chunk emptying: Unicode-break comments, directives, bare tags, and negative controls.
+        ("\u{feff}# c\u{2028}\r\n\u{feff}a", r#""a""#), ("\u{feff}# c\u{2029}\r\n\u{feff}a", r#""a""#), ("\u{feff}# c\u{85}\r\n\u{feff}a", r#""a""#),
+        ("\u{feff} # c\u{2028}\r\n\u{feff}a", r#""a""#), ("\u{feff}# c\r\u{2028}\r\n\u{feff}a", r#""a""#), ("\u{feff}# c\r \u{2028}\r\n\u{feff}a", r#""a""#),
+        ("\u{feff}# c\r\t# d\u{2028}\r\n\u{feff}a", r#""a""#), ("\u{feff}# c\u{2028}---\r\n\u{feff}a", r#""a""#), ("\u{feff}--- # c\u{2028}\r\n\u{feff}a", r#""a""#),
+        ("\u{feff}---\t# c\u{2028}\r\n\u{feff}a", r#""a""#), ("\u{feff}--- # c\r\t# d\u{2028}\r\n\u{feff}a", r#""a""#), ("\u{feff}---\r# c\u{2028}\r\n\u{feff}a", r#""a""#),
+        ("\u{feff}%YAML 1.1\r---\r\n\u{feff}a", r#""a""#), ("\u{feff}%YAML 1.1\u{2028}---\r\n\u{feff}a", r#""a""#), ("\u{feff}%YAML 1.1\r\t\r---\r\n\u{feff}a", r#""a""#),
+        ("\u{feff}%YAML 1.1\r\t# c\u{2028}---\r\n\u{feff}a", r#""a""#), ("\u{feff}%YAML 1.1 # c\r\t# d\u{2028}---\r\n\u{feff}a", r#""a""#), ("\u{feff}%TAG ! x:\r---\r\n\u{feff}a", r#""a""#),
+        ("\u{feff}%TAG ! x:\r\t# c\u{2028}---\r\n\u{feff}a", r#""a""#), ("\u{feff}!!str\r\n\u{feff}a", r#""a""#), ("\u{feff}!!str # c\r\n\u{feff}a", r#""a""#),
+        ("\u{feff}--- !!str\r\n\u{feff}a", r#""a""#), ("\u{feff}!a\r\n\u{feff}a", r#""a""#), ("\u{feff}! \r\n\u{feff}a", r#""a""#),
+        ("\u{feff}\u{feff}!!str\r\n\u{feff}a", r#""a""#), ("\u{feff}\u{feff}!!str # c\r\n\u{feff}a", r#""a""#), ("\u{feff}# c\r\r\n\u{feff}a", "\"\u{feff}a\""),
+        ("\u{feff}# c\u{2028}# d\r\n\u{feff}a", "\"\u{feff}a\""), ("\u{feff}---\t# c\r\n\u{feff}a", "\"\u{feff}a\""), ("\u{feff}!\r\n\u{feff}a", "\"\u{feff}a\""), ("\u{feff}--- !\r\n\u{feff}a", "\"\u{feff}a\""),
+        ("\u{feff}&a\r\n\u{feff}a", r#""a""#), ("\u{feff}&a # c\r\n\u{feff}a", r#""a""#), ("\u{feff}--- &a\r\n\u{feff}a", r#""a""#), ("\u{feff}&a b\r\n\u{feff}a", "\"b \u{feff}a\""), ("\u{feff}--- &a b\r\n\u{feff}a", "\"b \u{feff}a\""),
+        // Bare tag lines and tagged mappings inside BOM chunks (col-0 BOM shift + CACHE(4)).
+        ("\u{feff}\r\n\u{feff}!!str\nabc", r#""bc""#), ("\u{feff}\r\n\u{feff}!!str\na", r#""""#), ("\u{feff}\r\n\u{feff}!!str\n\tabc", r#""abc""#),
+        ("\u{feff}\r\n\u{feff}!!str\n# c\nabc", r#""c abc""#), ("\u{feff}\r\n\u{feff}!!str\n # c\nabc", r#""bc""#), ("\u{feff}\r\n\u{feff}!!str\n\t# c\nabc", r#""bc""#),
+        ("\u{feff}\r\n\u{feff}!!str # c\n# d\nab", r#""d ab""#), ("\u{feff}\r\n\u{feff}!!str # c\n\t# d\nab", r#""b""#), ("\u{feff}\r\n\u{feff}!!str\n\nabc", r#""abc""#),
+        ("\u{feff}\r\n\u{feff}!!str\n\n\nab", r#""b""#), ("\u{feff}\r\n\u{feff}!foo\nab", r#""b""#), ("\u{feff}\r\n\u{feff}!\na", r#""a""#),
+        ("\u{feff}\r\n\u{feff}!\nab", r#""b""#), ("\u{feff}\r\n\u{feff}!\na ", "null"), ("\u{feff}\r\n\u{feff}!!str a: 1\n b: 2", r#"{"a":1,"b":2}"#),
+        // Block collections inside BOM chunks: quotes, flow colons, tags, tabs, comments, blank lines, block scalars, CACHE(4).
+        ("\u{feff}\r\n\u{feff}\"a\": 1\n b: 2", r#"{"a":1,"b":2}"#), ("\u{feff}\r\n\u{feff}'a': 1\n b: 2", r#"{"a":1,"b":2}"#), ("\u{feff}\r\n\u{feff}a: \"1\"\n\tb: 2", r#"{"a":"1","b":2}"#),
+        ("\u{feff}\r\n\u{feff}a: \"1\"\n\t", r#"{"a":"1"}"#), ("\u{feff}\r\n\u{feff}a: \"1\"\n", r#"{"a":"1"}"#), ("\u{feff}\r\n\u{feff}a: \"1\"\n # c\n# d\n b: 2", r#"{"a":"1","b":2}"#),
+        ("\u{feff}\r\n\u{feff}a: \"1\"\n\t# c\n# d\n b: 2", r#"{"a":"1","b":2}"#), ("\u{feff}\r\n\u{feff}a: \"1\"\n\nb: 2", r#"{"a":"1","b":2}"#), ("\u{feff}\r\n\u{feff}a: \"1\"\n\t\n b: 2", r#"{"a":"1","b":2}"#),
+        ("\u{feff}\r\n\u{feff}a: \"1\n2\"\n b: 3", r#"{"a":"1 2","b":3}"#), ("\u{feff}\r\n\u{feff}a: \"1\n2\"\n\tb: 3", r#"{"a":"1 2","b":3}"#), ("\u{feff}\r\n\u{feff}a: \"hello\\\\\"\n\tb: 2", r#"{"a":"hello\\","b":2}"#),
+        ("\u{feff}\r\n\u{feff}a: 'it''s'\n\tb: 2", r#"{"a":"it's","b":2}"#), ("\u{feff}\r\n\u{feff}a: [1\n 2]\n\tb: 2", r#"{"a":["1 2"],"b":2}"#), ("\u{feff}\r\n\u{feff}a: {\"k\":\"v}\n2\"}\n\tb: 2", r#"{"a":{"k":"v} 2"},"b":2}"#),
+        ("\u{feff}\r\n\u{feff}a: {\"k\":\"1\n,2\"}\n\tb: 2", r#"{"a":{"k":"1 ,2"},"b":2}"#), ("\u{feff}\r\n\u{feff}a: {a:\"1\n2\"}\n\tb: 2", r#"{"a":{"a:\"1 2\"":null},"b":2}"#),
+        ("\u{feff}\r\n\u{feff}a: !!str |\n  \"x\n b: 2", r#"{"a":"\"x\n","b":2}"#), ("\u{feff}\r\n\u{feff}a: !!str\n\tb: 2", r#"{"a":"","b":2}"#), ("\u{feff}\r\n\u{feff}a: 1234\n", r#"{"a":1234}"#),
+        ("\u{feff}\r\n\u{feff}a:\n\tb: 2", r#"{"a":null,"b":2}"#), ("\u{feff}\r\n\u{feff}a:\n# c\n b: 2", r#"{"a":"c","b":2}"#), ("\u{feff}\r\n\u{feff}a:\n\nb: 2", r#"{"a":null,"b":2}"#),
+        ("\u{feff}\r\n\u{feff}a:\n\n b: 2", r#"{"a":{"b":2}}"#), ("\u{feff}\r\n\u{feff}a: [1]\n\tb: 2", r#"{"a":[1],"b":2}"#), ("\u{feff}\r\n\u{feff}a: 1 # c\n\tb: 2", r#"{"a":1,"b":2}"#),
+        ("\u{feff}\r\n\u{feff}a: 1\n # c\n# d\n b: 2", r#"{"a":1,"b":2}"#), ("\u{feff}\r\n\u{feff}- # c\n# d\n - a", r#"[null,"a"]"#), ("\u{feff}\r\n\u{feff}- # c\n\t- a", r#"[null,"a"]"#),
+        ("\u{feff}\r\n\u{feff}- # c\n\t\n - a", r#"[null,"a"]"#), ("\u{feff}\r\n\u{feff}- # c\n\t# d", "[null]"), ("\u{feff}\r\n\u{feff}a: |\n  x\n  y\n b: 2", r#"{"a":"x\ny\n","b":2}"#),
+        ("\u{feff}\r\n\u{feff}a: |\n  x\n\n b: 2", r#"{"a":"x\n","b":2}"#), ("\u{feff}\r\n\u{feff}a: |\n  x\n # c\n b: 2", r#"{"a":"x\n","b":2}"#), ("\u{feff}\r\n\u{feff}a: 1\nb", r#"{"a":1}"#),
+        ("\u{feff}\r\n\u{feff}a: 1\n\nb", r#"{"a":1}"#), ("\u{feff}\r\n\u{feff}a:\nb", r#"{"a":null}"#), ("\u{feff}\r\n\u{feff}-\na", "[null]"), ("\u{feff}\r\n\u{feff}?\na", r#"{"":null}"#),
+    ] {
+        assert_eq!(yq(&["strenv(V) | from_yaml"], text)?, (format!("{want}\n"), Some(0)), "{text:?}");
+    }
+    for text in [
+        "\u{feff}# c\r\t\u{2028}\r\n\u{feff}a", "\u{feff}%YAML 1.1\r\t\r\t\r---\r\n\u{feff}a", "\u{feff}&\r\n\u{feff}a", "\u{feff}\r\n\u{feff}\"a\": 1\nb: 2", "\u{feff}\r\n\u{feff}'a': 1\nb: 2",
+        "\u{feff}\r\n\u{feff}a: \"1\"\nb: 2", "\u{feff}\r\n\u{feff}a: \"1\"\n# c\n b: 2", "\u{feff}\r\n\u{feff}a: \"1\"\n \tb: 2", "\u{feff}\r\n\u{feff}a: \"1\"\n\n b: 2",
+        "\u{feff}\r\n\u{feff}a: \"1\"\n\n\nb: 2", "\u{feff}\r\n\u{feff}a: \"1\"\n\n\tb: 2", "\u{feff}\r\n\u{feff}a: \"1\n2\"\nb: 3", "\u{feff}\r\n\u{feff}a: {\"k\":\"v}\n2\"}\nb: 2",
+        "\u{feff}\r\n\u{feff}a: !!str |\n  \"x\nb: 2", "\u{feff}\r\n\u{feff}a: !!str |\n  x\nb: 2", "\u{feff}\r\n\u{feff}a: !!str x\n\tb: 2", "\u{feff}\r\n\u{feff}!!str a: 1\nb: 2",
+        "\u{feff}\r\n\u{feff}!!str\na: 1\n b: 2", "\u{feff}\r\n\u{feff}a: [1]\nb: 2", "\u{feff}\r\n\u{feff}a:\n\nb", "\u{feff}\r\n\u{feff}a:\n\n\nb: 2",
+        "\u{feff}\r\n\u{feff}a: 1 # c\nb: 2", "\u{feff}\r\n\u{feff}a: 1 # c\n# d\n b: 2", "\u{feff}\r\n\u{feff}- # c\n\t", "\u{feff}\r\n\u{feff}a: 1\n\tb: 2",
+        "\u{feff}\r\n\u{feff}a: 1\n\t", "\u{feff}\r\n\u{feff}a: 1\n\t# c\n b: 2", "\u{feff}\r\n\u{feff}a: 1\n\n\tb: 2", "\u{feff}\r\n\u{feff}a: 1\n\n# c\n b: 2",
+        "\u{feff}\r\n\u{feff}a: 1\n b: 2\n\tc: 3", "\u{feff}\r\n\u{feff}a: x,y\n\tb: 2", "\u{feff}\r\n\u{feff}- a\n\t- b", "\u{feff}\r\n\u{feff}? a\n\t: b",
+        "\u{feff}\r\n\u{feff}a: |\n  x\n  y\nb: 2", "\u{feff}\r\n\u{feff}a: |\n  x\n\tb: 2", "\u{feff}\r\n\u{feff}a: |2\n  x\n b: 2", "\u{feff}\r\n\u{feff}a: >\n  x\nb: 2",
+        "\u{feff}\r\n\u{feff}a: 1\nbb", "\u{feff}\r\n\u{feff}a:\nbb", "\u{feff}\r\n\u{feff}-\nab", "\u{feff}\r\n\u{feff}?\nab",
+    ] {
+        assert_eq!(yq(&["strenv(V) | from_yaml"], text)?, (String::new(), Some(1)), "{text:?}");
+    }
+    let no_hp = &["--header-preprocess=false", "strenv(V) | from_yaml"];
+    for (text, want) in [
+        ("\u{feff}\u{feff}!!str\nab", r#""b""#), ("\u{feff}\u{feff}!!str\n\tab", r#""ab""#), ("\u{feff}\u{feff}a: \"1\"\n\tb: 2", r#"{"a":"1","b":2}"#),
+        ("\u{feff}\u{feff}a:\n# c\n b: 2", r#"{"a":"c","b":2}"#), ("\u{feff}\u{feff}- # c\n# d\n - a", r#"[null,"a"]"#), ("\u{feff}\u{feff}a: |\n  x\n b: 2", r#"{"a":"x\n","b":2}"#),
+    ] {
+        assert_eq!(yq(no_hp, text)?, (format!("{want}\n"), Some(0)), "no-hp {text:?}");
+    }
+    for text in [
+        "\u{feff}\u{feff}\"a\": 1\nb: 2", "\u{feff}\u{feff}a: \"1\"\nb: 2", "\u{feff}\u{feff}a: \"1\n2\"\nb: 3",
+        "\u{feff}\u{feff}a: 1\n\tb: 2", "\u{feff}\u{feff}- a\n\t- b", "\u{feff}\u{feff}a: |\n  x\nb: 2", "\u{feff}\u{feff}a: |\n  x\n\tb: 2",
+    ] {
+        assert_eq!(yq(no_hp, text)?, (String::new(), Some(1)), "no-hp {text:?}");
+    }
+    Ok(())
+}
