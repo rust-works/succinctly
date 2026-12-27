@@ -130,8 +130,8 @@ fn non_root_with_keeps_untouched_text_and_stays_sound_on_growth_9219() -> Result
         (
             "a: [[!!bool a0, !!bool a1], [!!bool b0, !!bool b1]]\n",
             ".a[-1] = (.a[1] | reverse)",
-            &["b0", "b1"][..],
-            &["a0", "a1"][..],
+            &[][..],
+            &["a0", "a1", "[!!bool b1, !!bool b0]"][..],
         ),
         (
             "m: {u: !!null u1, t: !!bool t1} # c\n",

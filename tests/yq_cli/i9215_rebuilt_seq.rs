@@ -1,8 +1,6 @@
 //! #9215 (Group 3): rebuilt/reordered sequences preserve mis-tagged bool/null text (yq v4.53.3).
-
-use anyhow::Result;
-
 use crate::run_yq_stdin_with_stderr;
+use anyhow::Result;
 
 const DOC: &str =
     "n: 0\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\n";
@@ -47,20 +45,13 @@ fn rebuilt_and_reordered_sequences_keep_tagged_text_9215() -> Result<()> {
     assert_eq!(js, ("{\"d\":[null,false]}\n".into(), String::new(), 0));
     #[rustfmt::skip]
     let gone_rows: &[(&str, &str, &[&str])] = &[
-        (DOC, ".d |= map(null)", &["d0", "d1"]),
-        (DOC, ".x = (.d | map(.) | sort)", &[]),
-        ("d: [!!null b, !!null a]\n", ".d |= sort", &["a", "b"]),
-        ("d: [{k: 1, v: !!null b}, {k: 2, v: !!null a}]\n", ".d |= sort_by(.v)", &["a", "b"]),
-        ("d: [{k: ~, v: !!bool a}, {k: null, v: !!bool b}]\n", ".d |= sort_by(.k)", &["a", "b"]),
-        ("n: 0\nd: [{k: ~, v: !!bool a}, {k: null, v: !!bool b}]\n", ".n = 1 | .d |= sort_by(.k)", &["a", "b"]),
-        ("n: 0\nd: [~, null, !!bool a]\n", ".n = 1 | .d |= sort", &["a", "[~, null"]),
-        ("d: [[~, !!bool a], [null, !!bool b]]\n", ".d |= sort_by(.[0])", &["a", "b"]),
-        ("d: [!!bool a, !!bool b]\n", ".d |= sort_by(key == 0)", &["a", "b"]),
-        ("d: [!!bool a, !!bool b]\n", ".d |= sort_by((path | .[-1]) == 0)", &["a", "b"]),
-        ("d: [{1: a, v: !!null d0}, 5]\n", "del(.q) | .d -= [5]", &["d0"]),
-        ("a: [[{1: a, v: !!null d0}, 5]]\n", "del(.q) | .a[0] -= [5]", &["d0"]),
-        ("d: [!!bool d1, False]\n", ".d -= [false]", &["d1"]),
-        ("d: [false, !!bool maybe, null, !!null d0]\n", ".d |= unique", &["maybe", "d0"]),
+        (DOC, ".d |= map(null)", &["d0", "d1"]), (DOC, ".x = (.d | map(.) | sort)", &[]),
+        ("d: [!!null b, !!null a]\n", ".d |= sort", &["a", "b"]), ("d: [{k: 1, v: !!null b}, {k: 2, v: !!null a}]\n", ".d |= sort_by(.v)", &["a", "b"]),
+        ("d: [{k: ~, v: !!bool a}, {k: null, v: !!bool b}]\n", ".d |= sort_by(.k)", &["a", "b"]), ("n: 0\nd: [{k: ~, v: !!bool a}, {k: null, v: !!bool b}]\n", ".n = 1 | .d |= sort_by(.k)", &["a", "b"]),
+        ("n: 0\nd: [~, null, !!bool a]\n", ".n = 1 | .d |= sort", &["a", "[~, null"]), ("d: [[~, !!bool a], [null, !!bool b]]\n", ".d |= sort_by(.[0])", &["a", "b"]),
+        ("d: [!!bool a, !!bool b]\n", ".d |= sort_by(key == 0)", &["a", "b"]), ("d: [!!bool a, !!bool b]\n", ".d |= sort_by((path | .[-1]) == 0)", &["a", "b"]),
+        ("d: [{1: a, v: !!null d0}, 5]\n", "del(.q) | .d -= [5]", &["d0"]), ("a: [[{1: a, v: !!null d0}, 5]]\n", "del(.q) | .a[0] -= [5]", &["d0"]),
+        ("d: [!!bool d1, False]\n", ".d -= [false]", &["d1"]), ("d: [false, !!bool maybe, null, !!null d0]\n", ".d |= unique", &["maybe", "d0"]),
         ("a: &a [!!null d0, 5, !!bool d1]\nb: *a\n", ".a -= [5]", &["d0", "d1"]),
     ];
     for &(doc, flt, gone) in gone_rows {

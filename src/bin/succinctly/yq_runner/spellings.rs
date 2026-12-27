@@ -927,10 +927,14 @@ pub(super) fn has_unfollowed_write(expr: &Expr) -> bool {
         | Expr::AlternativeAssign { path, value } => holds_a_write(path) || holds_a_write(value),
         // A filter that is writes is walked into; any other gives up all of its target.
         Expr::Update { path, filter } => {
+            let body = match strip_parens(filter) {
+                Expr::Builtin(Builtin::Map(inner)) => inner.as_ref(),
+                other => other,
+            };
             holds_a_write(path)
-                || if is_write_chain(filter) {
-                    has_unfollowed_write(filter)
-                        || jq::walk::contains_builtin(filter, |b| {
+                || if is_write_chain(body) {
+                    has_unfollowed_write(body)
+                        || jq::walk::contains_builtin(body, |b| {
                             matches!(b, Builtin::Parent | Builtin::ParentN(_))
                         })
                 } else {
