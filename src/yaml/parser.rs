@@ -5277,7 +5277,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             }
             skipped = true;
             let is_yaml_directive = self.input[self.pos..].starts_with(b"%YAML");
-            if !is_yaml_directive {
+            if !is_yaml_directive || !self.yq_header_slurped {
                 self.saw_non_header_directive = true;
             }
             if self.yq_mode {
