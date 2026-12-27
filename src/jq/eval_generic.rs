@@ -77402,20 +77402,15 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             exact_meta_cursor: false,
             meta,
         };
-        let (mut ancestors, mut metas) = match &plan.moved {
-            Some(live) => {
-                let d = Rc::new(OwnedValue::Null);
-                (
-                    live.iter().map(|s| (Rc::clone(&d), s.clone())).collect(),
-                    vec![mk(None, 0); live.len()],
-                )
-            }
-            None => (Vec::new(), Vec::new()),
-        };
+        let live = plan.moved.as_deref().unwrap_or_default();
+        let mut ancestors: Vec<_> = live
+            .iter()
+            .map(|s| (Rc::new(OwnedValue::Null), s.clone()))
+            .collect();
+        let mut metas = vec![mk(None, 0); live.len()];
         ancestors.push((plan.parent_val, component.clone()));
         metas.push(mk(Some(anchor), META_ALL));
-        child.ancestors = ancestors;
-        child.ancestor_slice_meta = Some(metas);
+        (child.ancestors, child.ancestor_slice_meta) = (ancestors, Some(metas));
         (child.base, child.anchor, child.pos_tree) = (
             plan.moved.is_none().then_some(anchor),
             Some(anchor),
@@ -84704,16 +84699,12 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     mut tail: OwnedIdentityTail<'_, V>,
 ) -> Flow {
-    let _doc_pos = id
-        .pos_tree
-        .as_ref()
-        .filter(|_| {
-            S::TAG == EvalTag::Yq
-                && id.ancestors.is_empty()
-                && id.base.is_none_or(|b| b.document_parent().is_none())
-                && super::eval::alias_identity::has_written()
-        })
-        .map(|t| update_pos::enter_doc_pos(Rc::clone(t)));
+    let _doc_pos = (S::TAG == EvalTag::Yq
+        && id.ancestors.is_empty()
+        && id.base.is_none_or(|b| b.document_parent().is_none())
+        && super::eval::alias_identity::has_written())
+    .then(|| id.pos_tree.clone().map(update_pos::enter_doc_pos))
+    .flatten();
     if S::TAG == EvalTag::Yq
         && owned_identity_union_after_head(stages)
         && !stages.iter().any(update_order_is_seen)

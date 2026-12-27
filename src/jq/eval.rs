@@ -3057,7 +3057,12 @@ pub mod alias_identity {
         }
 
         /// Notes what each followed anchor holds in `doc`, which a write has just made.
-        fn note_followed(&self, doc: &OwnedValue) {
+        fn note_followed(&self, pre: Option<&OwnedValue>, doc: &OwnedValue) {
+            let dirty = |p: &[OwnedValue], v: &OwnedValue| {
+                pre.is_none_or(|b| {
+                    self.is_rebuilt(p) || get_value_at_path(b, p).is_none_or(|x| !x.identical(v))
+                })
+            };
             for (def, live) in self.followed.borrow().iter() {
                 let Some(live) = live.upgrade() else {
                     continue;
@@ -3068,7 +3073,9 @@ pub mod alias_identity {
                     .position(|at| at == def)
                     .map(|i| &self.groups[i].0)
                     .or_else(|| self.solo_anchors.iter().find(|a| a.0 == *def)?.1.first());
-                if let Some(value) = home.and_then(|p| get_value_at_path(doc, p)) {
+                if let Some(value) =
+                    home.and_then(|p| get_value_at_path(doc, p).filter(|v| dirty(p, v)))
+                {
                     *live.borrow_mut() = Some(value);
                 }
             }
@@ -3078,7 +3085,7 @@ pub mod alias_identity {
                 for (orig, slot) in origs.iter_mut() {
                     if let Some(v) = bases
                         .get(orig.as_slice())
-                        .and_then(|b| get_value_at_path(doc, b))
+                        .and_then(|&b| get_value_at_path(doc, b).filter(|v| dirty(b, v)))
                     {
                         *slot = Some(v);
                     }
@@ -9855,7 +9862,7 @@ pub mod alias_identity {
                 }
             });
         }
-        with_table(|table| table.note_followed(post));
+        with_table(|table| table.note_followed(Some(pre), post));
     }
 
     pub(super) fn mm_has_source_merge_key(mm: &MergedMapping) -> bool {
@@ -11112,7 +11119,7 @@ pub mod alias_identity {
             let del_ctx = Some((table.merged_mappings.as_slice(), ops));
             let _ = sync_merge_lists(&mut rebased, pre, post, del_ctx, &following);
         }
-        rebased.note_followed(post);
+        rebased.note_followed(None, post);
         TABLE.with(|t| *t.borrow_mut() = Some(Rc::new(rebased)));
     }
 
