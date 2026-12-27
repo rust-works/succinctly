@@ -395,7 +395,7 @@ impl Scope<'_> {
                     return None;
                 }
                 let more = !top && any_subexpr(&rest, &mut |e| write_target_path(e).is_some());
-                if let Some(now) = more.then(|| cur_doc.as_deref()).flatten() {
+                if let Some(now) = more.then_some(cur_doc.as_deref()).flatten() {
                     let upd = Expr::Update {
                         path: Box::new(self.at.clone()),
                         filter: Box::new(Expr::Pipe(writes.clone().into())),
