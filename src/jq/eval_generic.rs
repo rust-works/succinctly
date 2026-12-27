@@ -67012,14 +67012,14 @@ fn scan_for_slot<C: DocumentCursor>(c: &C, parent: &C) -> Result<Option<CursorSl
             if let Some(slot) = member_slot_resumable(c, parent, &fields)? {
                 return Ok(Some(slot));
             }
-            // #8585, #9417: raw `<<` merge entries (key nodes and `<<: *alias` values reached via
-            // bare `first` / `..` / `...`) are omitted by merge-resolved `as_object()`, so scan
-            // `as_object_listed()` on a miss. Non-alias merge values (inline `<<: {k: v}`) stay
-            // omitted so #6723 keeps the mapping's own path for inline-merged members.
+            // #8585, #9417: raw `<<` merge entries (key nodes, `<<: *alias` and `<<: [...]` values
+            // reached via bare `first` / `..` / `...`) are omitted by merge-resolved `as_object()`,
+            // so scan `as_object_listed()` on a miss. Inline `<<: {k: v}` stays omitted (#6723).
             if let Some(mut listed) = parent_value.as_object_listed() {
+                let is_merge_val = c.is_alias() || c.kind() == Some("seq");
                 while let Some((field, rest)) = listed.uncons() {
                     let is_key = field.key_cursor.same_node(c);
-                    if is_key || (c.is_alias() && field.value_cursor.same_node(c)) {
+                    if is_key || (is_merge_val && field.value_cursor.same_node(c)) {
                         if let Some(key) = key_display_string(&field.key) {
                             let key = OwnedValue::String(key.into());
                             return Ok(Some(if is_key {

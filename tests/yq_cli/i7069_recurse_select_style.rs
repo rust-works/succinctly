@@ -1,10 +1,7 @@
-//! #7069: `(... | select(f)) style = "x"` restyles selected mapping keys and values, and
-//! `with(PATH; map(...))` writes element metadata in place while keeping unselected elements and
-//! mapping shape. Every row is a live yq v4.53.3 capture.
-
-use anyhow::Result;
+//! #7069: `(... | select(f)) style = "x"` and `with(PATH; map(...))` (live yq v4.53.3).
 
 use crate::{run_yq_stdin, run_yq_stdin_with_stderr};
+use anyhow::Result;
 
 #[rustfmt::skip]
 const DOC: &str = "a:\n  b: thing\n  c: 1\n\"d\": \"quoted\"\n1: two\ntrue: false\n";
