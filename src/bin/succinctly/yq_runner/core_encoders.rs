@@ -205,7 +205,7 @@ pub(super) fn split_comment_encoder(expr: &Expr) -> Option<(Expr, &YqOutputEncod
 
 /// The program and YAML encoder stage (`to_yaml`, `to_yaml(N)`, `@yaml`, or `tostring`) `expr`
 /// ends with, with its resolved indent width and whether it keeps a trailing line break (#6933).
-fn split_yaml_encoder(expr: &Expr) -> Option<(Expr, usize, bool)> {
+pub(super) fn split_yaml_encoder(expr: &Expr) -> Option<(Expr, usize, bool)> {
     let Expr::Pipe(stages) = expr else {
         return None;
     };
@@ -251,12 +251,19 @@ fn yaml_encoder_doc_expr<W: AsRef<[u64]> + Clone>(
         return Some(inner.clone());
     }
     if cursor.index().has_aliases() {
-        let (nav, explode) = split_static_nav_explode(inner)?;
-        return matches!(
-            eval_with_cursor_using::<YqSemantics, _>(&nav, cursor),
-            GenericResult::OneCursor(_)
-        )
-        .then(|| Expr::Pipe(vec![explode.clone(), nav].into()));
+        if let Some((nav, explode)) = split_static_nav_explode(inner) {
+            return matches!(
+                eval_with_cursor_using::<YqSemantics, _>(&nav, cursor),
+                GenericResult::OneCursor(_)
+            )
+            .then(|| Expr::Pipe(vec![explode.clone(), nav].into()));
+        }
+        let (nav, _, _) = split_leading_static_nav(inner)?;
+        if !reaches_containers(&nav, cursor) {
+            return None;
+        }
+        return writes_moved_before_navigation(inner, true, &|n| reaches_containers(n, cursor))
+            .filter(|moved| split_trailing_static_nav(moved).is_some());
     }
     let (nav, _, _) = split_leading_static_nav(inner)?;
     matches!(

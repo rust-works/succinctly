@@ -173,9 +173,23 @@ pub(super) fn tail_reads_stream_context(expr: &Expr) -> bool {
     })
 }
 
-/// Split `WRITE_PREFIX | ... | [...] | ...` or `[WRITE_PREFIX | ...] | ...` into its write prefix
-/// and array-collecting tail (#9463).
-fn split_write_then_collect(expr: &Expr) -> Option<(Expr, Expr)> {
+/// Whether `expr` encodes YAML text (`to_yaml`, `@yaml`, `tostring`, or string interpolation)
+/// anywhere inside it (#6933).
+pub(super) fn tail_encodes_yaml(expr: &Expr) -> bool {
+    jq::walk::any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            Expr::Builtin(Builtin::ToString)
+                | Expr::Format(FormatType::Yaml | FormatType::YqYaml(_))
+                | Expr::StringInterpolation(_)
+        )
+    })
+}
+
+/// Split `WRITE_PREFIX | ... | [...] | ...`, `[WRITE_PREFIX | ...] | ...`, or (when
+/// `encodes_yaml` is true) `WRITE_PREFIX | TAIL_ENCODING_YAML` into its write prefix and tail
+/// (#9463, #6933).
+fn split_write_then_collect(expr: &Expr, encodes_yaml: bool) -> Option<(Expr, Expr)> {
     if is_alias_sensitive_assign(expr) {
         return None;
     }
@@ -183,10 +197,13 @@ fn split_write_then_collect(expr: &Expr) -> Option<(Expr, Expr)> {
     flatten_plain_pipe(expr, &mut stages);
     let (prefix, tail) = if let Some(split) = leading_write_prefix_end(&stages) {
         let rest = &stages[split + 1..];
-        if !rest.iter().any(|stage| is_array_collect_stage(stage)) {
+        let tail = pipe_of(rest);
+        if !rest.iter().any(|stage| is_array_collect_stage(stage))
+            && !(encodes_yaml && tail_encodes_yaml(&tail))
+        {
             return None;
         }
-        (pipe_of(&stages[..=split]), pipe_of(rest))
+        (pipe_of(&stages[..=split]), tail)
     } else {
         let Expr::Array(inner) = strip_parens(*stages.first()?) else {
             return None;
@@ -227,7 +244,17 @@ pub(super) fn evaluate_write_then_collect<W: AsRef<[u64]> + Clone>(
     sink: &mut ErrorSink,
     flags: AliasEvalFlags,
 ) -> Result<Option<Vec<ResultWithComments>>> {
-    let Some((prefix, tail)) = split_write_then_collect(expr) else {
+    let encodes_yaml = !cursor.index().is_json_sourced()
+        && split_yaml_encoder(expr).is_none()
+        && tail_encodes_yaml(expr);
+    let Some((prefix, tail)) = split_write_then_collect(expr, encodes_yaml).or_else(|| {
+        encodes_yaml
+            .then(|| {
+                writes_moved_before_navigation(expr, true, &|n| reaches_containers(n, cursor))
+                    .and_then(|moved| split_write_then_collect(&moved, true))
+            })
+            .flatten()
+    }) else {
         return Ok(None);
     };
     if !cursor

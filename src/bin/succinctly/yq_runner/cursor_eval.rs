@@ -707,7 +707,7 @@ pub(super) fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
                 return Ok(results);
             }
         }
-        if need_comments {
+        if need_comments || (!cursor.index().is_json_sourced() && tail_encodes_yaml(expr)) {
             let flags = AliasEvalFlags {
                 need_comments,
                 strip_style,

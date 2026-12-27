@@ -154,9 +154,8 @@ const ROWS: &[(&str, &[&str], &str, &str)] = &[
     ("a: &a {p: 1}\nb: {x: *a}\n", &["-o=json"], ".b | explode(.) | to_yaml", "\"{x: {p: 1}}\\n\"\n"),
     ("a: &a {p: 1}\nb: {x: *a}\n", &["-P"], ".b | explode(.) | to_yaml", "{x: {p: 1}}\n\n"),
     ("a: &a {p: 1}\nb: {x: *a}\n", &[], ".missing | explode(.) | to_yaml", "null\n\n"),
-    // Known gap: navigated writes other than `explode(.)` on aliased documents expand dangling
-    // aliases soundly (#8909) and fall back to block style (yq prints `{x: *a, y: 2}`).
-    ("a: &a {p: 1}\nb: {x: *a}\n", &[], ".b | .y = 2 | to_yaml", "x:\n  p: 1\ny: 2\n\n"),
+    // Navigated writes on aliased documents keep flow style and expand dangling aliases soundly (#8909).
+    ("a: &a {p: 1}\nb: {x: *a}\n", &[], ".b | .y = 2 | to_yaml", "{x: {p: 1}, y: 2}\n\n"),
     ("a: &a {p: 1} # ac\nb: {x: *a} # bc\n", &[], ".b | explode(.) | to_yaml", "{x: {p: 1}} # bc\n\n"),
     ("a: &a {p: 1} # ac\nb: {x: *a} # bc\n", &[], "explode(.) | to_yaml", "a: {p: 1} # ac\nb: {x: {p: 1}} # bc\n\n"),
     ("a: &a\n  p: 1\nb:\n  x: *a\n", &[], "explode(.) | to_yaml", "a:\n  p: 1\nb:\n  x:\n    p: 1\n\n"),
@@ -168,8 +167,8 @@ const ROWS: &[(&str, &[&str], &str, &str)] = &[
     ("a: &a 1\nb: *a\n", &[], ".b | explode(.) | to_yaml", "1\n\n"),
     ("a: 1\n", &[], ".a | . style = \"double\" | to_yaml", "1\n\n"),
     ("a: 1\n", &[], "\"\\(.a | . + 1)\"", "2\n"),
-    // Known gap: multi-part interpolation falls back to block style (yq prints `"x={p: 5}"`).
-    ("o: {p: 1}\n", &["-o=json"], "\"x=\\(.o | .p = 5)\"", "\"x=p: 5\"\n"),
+    // Multi-part interpolation preserves flow style of navigated writes (#6933).
+    ("o: {p: 1}\n", &["-o=json"], "\"x=\\(.o | .p = 5)\"", "\"x={p: 5}\"\n"),
 ];
 
 #[test]

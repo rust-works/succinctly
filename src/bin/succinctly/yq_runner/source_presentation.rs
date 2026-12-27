@@ -110,7 +110,8 @@ fn tree_at(
             let mut trees: Option<IndexMap<String, CommentTree>> = None;
             let mut keys: IndexMap<String, KeyMeta> = IndexMap::new();
             for (at, (key, item)) in map.iter().enumerate() {
-                let pos = usize::from(entry_meta.map_or(at > 0, |meta| meta[at].unflow));
+                let pos =
+                    usize::from(!own_flow && entry_meta.map_or(at > 0, |meta| meta[at].unflow));
                 let mut tree = entries
                     .and_then(|entries| entries[at])
                     .and_then(|src| node_tree(src, item, false))
