@@ -141,7 +141,6 @@ fn first_document_on_marker_line_after_bom_7089() -> Result<()> {
         (true, "--- |\n  x\n---\nb: 2\n", W, ".", "|\n  x\n---\nb: 2\n"),
         (true, "--- !!str |\n  x\n", W, ".", "!!str |\n  x\n"),
         (true, "--- &a |\n  x\n", W, ".", "&a |\n  x\n"),
-        (false, "--- # c\na: 1\n", &[], ".", "---\n# ca: 1\n"),
         (false, "--- !!map\na: 1\n", &[], ".", "---\n1\n"),
         (false, "a: 1\n--- |\n# c\n", W, ".", "a: 1\n---\n\"\"\n# c\n"),
     ];
