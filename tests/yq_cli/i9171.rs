@@ -141,12 +141,11 @@ fn test_spelled_scalars_anchors_and_soundness_9171() -> Result<()> {
             ),
         ],
     )?;
-    // Arithmetic over a bridged scalar stays conservative so changed values or `!!binary`/`!!merge`
-    // tags are never misattributed.
-    check(D, &[("[.c[]] | [.[0] + 1]", "- 2\n")])?;
+    // Arithmetic over a built collection replays through `reshape_presentation` (#9171).
+    check(D, &[("[.c[]] | [.[0] + 1]", "- 2 # c0\n")])?;
     check(
         "bn: !!binary aGk= # bn\n",
-        &[("[.bn] | [.[0] + \"\"]", "- aGk=\n")],
+        &[("[.bn] | [.[0] + \"\"]", "- !!str aGk= # bn\n")],
     )?;
     let (stdout, code) = run_yq_stdin("[.c[]] | [.[]]", D, JSON)?;
     assert_eq!((stdout.as_str(), code), ("[1,\"two\",3]\n", 0));

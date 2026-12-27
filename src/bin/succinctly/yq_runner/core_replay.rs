@@ -95,6 +95,7 @@ pub(super) fn replay_presentation<W: AsRef<[u64]> + Clone>(
             {
                 if docs[0].0 == traced {
                     docs[0].1 = tree;
+                    reconciles = true;
                 }
             }
         }

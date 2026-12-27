@@ -50,9 +50,9 @@ fn test_bound_arith_append_and_mixed_streams_9171() -> Result<()> {
 .arr[1:] as $s | [$s[-1] + "!"] => - 'three!' # three
 .arr[1:2] as $s | [$s[1] + "!"] => - '!'
 [(.n, 1) | select(true)] => - 5 # nc\n- 1
-.n as $v | .s as $w | [($v, $w) + 0] => - 5 # nc\n- hi0
-.n as $v | .b | [$v + .n] => - 104
-.s as $k | {($k): 1} => hi: 1
+.n as $v | .s as $w | [($v, $w) + 0] => - 5 # nc\n- "hi0" # sc
+.n as $v | .b | [$v + .n] => - 104 # nc
+.s as $k | {($k): 1} => "hi": 1 # sc
 .n as $v | [$v // 0] => - 5 # nc
 "#,
     )?;

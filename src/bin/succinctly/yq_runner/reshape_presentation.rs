@@ -1192,9 +1192,40 @@ pub(super) fn navigation_construction(expr: &Expr) -> bool {
                     .all(|e| matches!(e.key, ObjectKey::Literal(_)) && entry(&e.value))
         }
         Expr::Array(inner) => {
-            !is_closed_literal(expr) && array_operands(inner).iter().all(|e| entry(e))
+            !is_closed_literal(expr)
+                && array_operands(inner).iter().all(|e| {
+                    entry(e)
+                        || comma_arith_branches(e)
+                            .is_some_and(|branches| branches.iter().all(entry))
+                })
         }
         _ => false,
+    }
+}
+
+/// Expand arithmetic with a comma on one side (`(a, b) + r` or `l + (c, d)`) (#9171).
+fn comma_arith_branches(expr: &Expr) -> Option<Vec<Expr>> {
+    let Expr::Arithmetic {
+        op, left, right, ..
+    } = unwrap_paren_expr(expr)
+    else {
+        return None;
+    };
+    if !plain_op(op) {
+        return None;
+    }
+    match (unwrap_paren_expr(left), unwrap_paren_expr(right)) {
+        (Expr::Comma(ls), r) if !matches!(r, Expr::Comma(_)) => Some(
+            ls.iter()
+                .map(|l| Expr::arithmetic(*op, l.clone(), (**right).clone()))
+                .collect(),
+        ),
+        (l, Expr::Comma(rs)) if !matches!(l, Expr::Comma(_)) => Some(
+            rs.iter()
+                .map(|r| Expr::arithmetic(*op, (**left).clone(), r.clone()))
+                .collect(),
+        ),
+        _ => None,
     }
 }
 
@@ -1215,9 +1246,14 @@ fn static_or_slice_path(expr: &Expr, in_slice: bool) -> Option<bool> {
 }
 
 /// Unbind leading read-only `as` bindings (`E as $v | ... | BODY`) when each bound RHS is a
-/// static read, slice, literal, or scalar arithmetic and every use sits at the same `.` (#9171).
+/// static read, slice, literal, or scalar arithmetic (including static navigation shifts) (#9171).
 pub(super) fn unbind_read_vars(expr: &Expr, top_object: bool) -> Option<Expr> {
-    matches!(unwrap_paren_expr(expr), Expr::As { .. })
+    let has_as = matches!(unwrap_paren_expr(expr), Expr::As { .. })
+        || matches!(
+            unwrap_paren_expr(expr),
+            Expr::Pipe(ps) if ps.iter().any(|p| matches!(unwrap_paren_expr(p), Expr::As { .. }))
+        );
+    has_as
         .then(|| unbind_read_vars_cold(expr, top_object))
         .flatten()
 }
@@ -1225,22 +1261,54 @@ pub(super) fn unbind_read_vars(expr: &Expr, top_object: bool) -> Option<Expr> {
 #[cold]
 #[inline(never)]
 fn unbind_read_vars_cold(expr: &Expr, top_object: bool) -> Option<Expr> {
-    let mut bindings: Vec<(&str, Expr)> = Vec::new();
+    let (mut bindings, mut prefix, mut tail): (Vec<(&str, Expr)>, Vec<Expr>, &[Expr]) =
+        (Vec::new(), Vec::new(), &[]);
     let mut cur = unwrap_paren_expr(expr);
-    while let Expr::As {
-        expr: rhs,
-        var,
-        body,
-    } = cur
-    {
-        let resolved = sub_read_vars(rhs, &bindings)?;
-        if !bind_read_rhs_ok(&resolved) {
-            return None;
+    loop {
+        match cur {
+            Expr::As {
+                expr: rhs,
+                var,
+                body,
+            } => {
+                let resolved = sub_read_vars(rhs, &bindings, &prefix)?;
+                if !bind_read_rhs_ok(&resolved) {
+                    return None;
+                }
+                bindings.push((var.as_str(), resolved));
+                cur = unwrap_paren_expr(body);
+            }
+            Expr::Pipe(parts) => {
+                let n = parts.iter().take_while(|p| static_path(p)).count();
+                let Some(rest) = parts.get(n..).filter(|r| n > 0 && !r.is_empty()) else {
+                    break;
+                };
+                if !((rest.len() == 1 && matches!(unwrap_paren_expr(&rest[0]), Expr::As { .. }))
+                    || (!bindings.is_empty()
+                        && contains_var(&rest[0])
+                        && !rest[1..].iter().any(contains_var)))
+                {
+                    break;
+                }
+                prefix.extend(parts[..n].iter().filter(|p| !p.is_pure_identity()).cloned());
+                cur = unwrap_paren_expr(&rest[0]);
+                if rest.len() > 1 {
+                    tail = &rest[1..];
+                    break;
+                }
+            }
+            _ => break,
         }
-        bindings.push((var.as_str(), resolved));
-        cur = unwrap_paren_expr(body);
     }
-    let unbound = sub_read_vars(cur, &bindings)?;
+    if bindings.is_empty() {
+        return None;
+    }
+    let head = sub_read_vars(cur, &bindings, &prefix)?;
+    let unbound = if tail.is_empty() {
+        head
+    } else {
+        Expr::pipe(std::iter::once(head).chain(tail.iter().cloned()).collect())
+    };
     // Top-level mapping `+` / `*` stays on `#6933`'s `source_presentation` route.
     let top_obj_merge = top_object
         && matches!(
@@ -1250,7 +1318,11 @@ fn unbind_read_vars_cold(expr: &Expr, top_object: bool) -> Option<Expr> {
                 ..
             }
         );
-    (!top_obj_merge && (navigation_construction(&unbound) || needed(&unbound))).then_some(unbound)
+    (!top_obj_merge
+        && (navigation_construction(&unbound)
+            || computed_key_construction(&unbound)
+            || needed(&unbound)))
+    .then_some(unbound)
 }
 
 fn contains_var(expr: &Expr) -> bool {
@@ -1270,30 +1342,46 @@ fn bind_read_rhs_ok(expr: &Expr) -> bool {
     }
 }
 
-fn sub_read_vars(expr: &Expr, bindings: &[(&str, Expr)]) -> Option<Expr> {
+fn sub_read_vars(expr: &Expr, bindings: &[(&str, Expr)], prefix: &[Expr]) -> Option<Expr> {
     match expr {
         Expr::Var(name) => bindings
             .iter()
             .rev()
             .find(|(k, _)| *k == name.as_str())
             .map(|(_, val)| Expr::paren(val.clone())),
-        Expr::Paren(inner) => sub_read_vars(inner, bindings).map(Expr::paren),
-        Expr::Array(inner) => sub_read_vars(inner, bindings).map(|e| Expr::Array(Box::new(e))),
+        Expr::Literal(_) => Some(expr.clone()),
+        Expr::Identity if prefix.is_empty() => Some(Expr::Identity),
+        Expr::Field(_) | Expr::Index { .. } => {
+            if prefix.is_empty() {
+                return Some(expr.clone());
+            }
+            let mut out = prefix.to_vec();
+            out.push(expr.clone());
+            Some(Expr::pipe(out))
+        }
+        Expr::Paren(inner) => sub_read_vars(inner, bindings, prefix).map(Expr::paren),
+        Expr::Array(inner) => {
+            sub_read_vars(inner, bindings, prefix).map(|e| Expr::Array(Box::new(e)))
+        }
         Expr::Comma(items) => items
             .iter()
-            .map(|e| sub_read_vars(e, bindings))
+            .map(|e| sub_read_vars(e, bindings, prefix))
             .collect::<Option<Vec<_>>>()
             .map(Expr::Comma),
         Expr::Object(entries) => entries
             .iter()
             .map(|e| {
-                matches!(e.key, ObjectKey::Literal(_))
-                    .then(|| sub_read_vars(&e.value, bindings))
-                    .flatten()
-                    .map(|value| ObjectEntry {
-                        key: e.key.clone(),
-                        value,
-                    })
+                let key = match &e.key {
+                    ObjectKey::Literal(_) => e.key.clone(),
+                    ObjectKey::Expr(k) => {
+                        ObjectKey::Expr(Box::new(sub_read_vars(k, bindings, prefix)?))
+                    }
+                    ObjectKey::Bare => return None,
+                };
+                Some(ObjectEntry {
+                    key,
+                    value: sub_read_vars(&e.value, bindings, prefix)?,
+                })
             })
             .collect::<Option<Vec<_>>>()
             .map(Expr::Object),
@@ -1301,8 +1389,8 @@ fn sub_read_vars(expr: &Expr, bindings: &[(&str, Expr)]) -> Option<Expr> {
             op, left, right, ..
         } => Some(Expr::arithmetic(
             *op,
-            sub_read_vars(left, bindings)?,
-            sub_read_vars(right, bindings)?,
+            sub_read_vars(left, bindings, prefix)?,
+            sub_read_vars(right, bindings, prefix)?,
         )),
         Expr::Pipe(parts) => {
             let (first, rest) = parts.split_first()?;
@@ -1310,11 +1398,13 @@ fn sub_read_vars(expr: &Expr, bindings: &[(&str, Expr)]) -> Option<Expr> {
                 return None;
             }
             let mut out = Vec::with_capacity(parts.len());
-            out.push(sub_read_vars(first, bindings)?);
+            out.push(sub_read_vars(first, bindings, prefix)?);
             out.extend(rest.iter().cloned());
             Some(Expr::pipe(out))
         }
-        other if !contains_var(other) => Some(other.clone()),
+        other if !contains_var(other) && (prefix.is_empty() || is_closed_literal(other)) => {
+            Some(other.clone())
+        }
         _ => None,
     }
 }
@@ -2594,9 +2684,17 @@ fn construct<C: DocumentCursor>(expr: &Expr, root: &C, depth: usize) -> Option<R
             let mut values = Vec::new();
             let mut trees = Vec::new();
             for operand in array_operands(inner) {
-                let (v, t) = entry(operand)?;
-                values.push(v);
-                trees.push(t);
+                if let Some(branches) = comma_arith_branches(operand) {
+                    for branch in &branches {
+                        let (v, t) = entry(branch)?;
+                        values.push(v);
+                        trees.push(t);
+                    }
+                } else {
+                    let (v, t) = entry(operand)?;
+                    values.push(v);
+                    trees.push(t);
+                }
             }
             Some((
                 OwnedValue::Array(values.into_iter().collect()),
@@ -2691,6 +2789,15 @@ fn repeated_key_pair<C: DocumentCursor>(
     Some((value, CommentTree::leaf(meta)))
 }
 
+fn computed_key_value_ok(expr: &Expr) -> bool {
+    match unwrap_paren_expr(expr) {
+        Expr::Arithmetic {
+            op, left, right, ..
+        } => plain_op(op) && computed_key_value_ok(left) && computed_key_value_ok(right),
+        other => static_path(other) || is_closed_literal(other),
+    }
+}
+
 /// Whether `expr` builds a mapping of static reads with a key read from the document,
 /// `{(.s): .n}` (#9171).
 pub(super) fn computed_key_construction(expr: &Expr) -> bool {
@@ -2699,7 +2806,7 @@ pub(super) fn computed_key_construction(expr: &Expr) -> bool {
     };
     entries.iter().any(|e| matches!(e.key, ObjectKey::Expr(_)))
         && entries.iter().all(|e| {
-            (static_path(&e.value) || is_closed_literal(&e.value))
+            computed_key_value_ok(&e.value)
                 && match &e.key {
                     ObjectKey::Literal(_) => true,
                     ObjectKey::Expr(key) => static_path(key),
@@ -2735,62 +2842,15 @@ pub(super) fn trace_computed_key_construction<C: DocumentCursor>(
     let mut trees = IndexMap::new();
     let mut keys = IndexMap::new();
     for (position, entry) in entries.iter().enumerate() {
-        let (value, mut tree) = if is_closed_literal(&entry.value) {
-            closed_literal_pair(&entry.value)?
-        } else {
-            landed_pair(&land_at(&entry.value)?)?
-        };
+        let (value, mut tree) = entry_pair(&entry.value, root, 1)?;
         as_mapping_entry(position, &value, &mut tree);
-        let is_block = tree.alias_name().is_none()
-            && tree.style() != "flow"
-            && match &value {
-                OwnedValue::Object(m) => !m.is_empty(),
-                OwnedValue::Array(a) => !a.is_empty(),
-                _ => false,
-            };
         let (key, key_meta) = match &entry.key {
             ObjectKey::Literal(key) => (key.clone(), KeyMeta::new(None, false, KEY_STYLE_STRING)),
             ObjectKey::Expr(path) => {
                 let at_key = land_at(path)?;
                 at_key.node?;
                 let (key, key_tree) = landed_pair(&at_key)?;
-                let OwnedValue::String(text) = &key else {
-                    return None;
-                };
-                let key_meta = key_tree.meta();
-                if key_tree.alias_name().is_some()
-                    || !key_meta.head_comment().is_empty()
-                    || !key_meta.foot_comment().is_empty()
-                    || !key_meta.value_head().is_empty()
-                    || !key_meta.value_foot().is_empty()
-                {
-                    return None;
-                }
-                let style = match key_meta.style {
-                    // Plain stays plain: go-yaml may not call it `!!str` (`2020-01-01`, `0b11`).
-                    "" => "",
-                    quoted @ ("double" | "single") => quoted,
-                    _ => return None,
-                };
-                let key_comment = if is_block {
-                    key_meta.comment.clone()
-                } else {
-                    if is_scalar(&value)
-                        && tree.alias_name().is_none()
-                        && tree.meta().comment.is_none()
-                    {
-                        tree.meta_mut().comment.clone_from(&key_meta.comment);
-                    }
-                    None
-                };
-                let meta = KeyMeta::with_properties(
-                    key_comment,
-                    false,
-                    style,
-                    key_tree.declared_anchor().map(str::to_string),
-                    key_meta.tag().map(str::to_string),
-                );
-                (text.as_ref().to_owned(), meta)
+                computed_key_entry(&key, &key_tree)?
             }
             ObjectKey::Bare => return None, // patchcov: coverage tolerate-line reason="unreachable: computed_key_construction rejects a bare entry (#9171)"
         };
@@ -3081,18 +3141,53 @@ fn is_collection_write_stage(expr: &Expr) -> bool {
     }
 }
 
-/// Whether `parts` is a built collection piped into writes/`sort_keys`, or a computed-key built
-/// collection piped into further supported stages (#9171).
 fn built_collection_write_pipe(parts: &[Expr]) -> bool {
-    parts.len() >= 2
-        && built_collection_head(&parts[0])
-        && if has_computed_key(&parts[0]) {
-            parts[1..]
-                .iter()
-                .all(|stage| is_collection_write_stage(stage) || supported(stage))
-        } else {
-            parts[1..].iter().all(is_collection_write_stage)
+    if parts.len() < 2 {
+        return false;
+    }
+    let has_arith = |e: &Expr| {
+        succinctly::jq::walk::any_subexpr(e, &mut |x| matches!(x, Expr::Arithmetic { .. }))
+    };
+    let tail_stage = |e: &Expr| match unwrap_paren_expr(e) {
+        Expr::Arithmetic {
+            op, left, right, ..
+        } => {
+            plain_op(op)
+                && (supported(left) || built_collection_head(left))
+                && (supported(right) || built_collection_head(right))
         }
+        Expr::Slice { .. } => true,
+        other => {
+            is_collection_write_stage(other) || built_collection_head(other) || supported(other)
+        }
+    };
+    if built_collection_head(&parts[0]) {
+        return parts[1..].iter().all(is_collection_write_stage)
+            || ((has_computed_key(&parts[0]) || parts[1..].iter().any(has_arith))
+                && parts[1..].iter().all(tail_stage));
+    }
+    let (mut in_slice, mut seen_slice, mut split) = (false, false, 0);
+    while let Some(next) = parts
+        .get(split)
+        .and_then(|p| static_or_slice_path(p, in_slice))
+    {
+        in_slice = next;
+        seen_slice |= next;
+        split += 1;
+    }
+    if !seen_slice || split >= parts.len() {
+        return false;
+    }
+    let tail = &parts[split..];
+    tail.iter().enumerate().all(|(j, stage)| {
+        tail_stage(stage) || (entry_selection(stage) && after_entry_list(parts, split + j))
+    }) && tail.iter().any(|s| {
+        has_arith(s)
+            || matches!(
+                unwrap_paren_expr(s),
+                Expr::Builtin(Builtin::ToEntries | Builtin::WithEntries(_))
+            )
+    })
 }
 
 /// Whether an `Expr::Update` filter edits inside a container (`with(.a; del(.[0]))`,
@@ -3926,6 +4021,30 @@ fn trace_map_seq(
     ))
 }
 
+/// Whether `expr` is a static read landing on an absent mapping key in `value` (#9171).
+fn absent_static_read(expr: &Expr, value: &OwnedValue) -> bool {
+    fn walk<'a>(expr: &Expr, cur: Option<&'a OwnedValue>) -> Option<Option<&'a OwnedValue>> {
+        match unwrap_paren_expr(expr) {
+            Expr::Identity => Some(cur),
+            Expr::Field(k) => match cur {
+                Some(OwnedValue::Object(m)) => Some(m.get(k.as_str())),
+                Some(v) if !v.is_null() => None,
+                _ => Some(None),
+            },
+            Expr::Index { idx, .. } => match cur {
+                Some(OwnedValue::Array(a)) => {
+                    let i = usize::try_from(if *idx < 0 { a.len() as i64 + idx } else { *idx });
+                    Some(Some(i.ok().and_then(|i| a.get(i))?))
+                }
+                _ => None,
+            },
+            Expr::Pipe(ps) => ps.iter().try_fold(cur, |at, p| walk(p, at)),
+            _ => None,
+        }
+    }
+    matches!(walk(expr, Some(value)), Some(None))
+}
+
 fn trace_at_depth(
     expr: &Expr,
     input: &ResultWithComments,
@@ -4385,13 +4504,36 @@ fn trace_at_depth(
         Expr::Builtin(Builtin::Pivot) => pivot_pair(expr, input),
         Expr::Builtin(Builtin::Map(f)) if is_key_expr(f) => key_nodes_pair(input, true),
         Expr::Builtin(Builtin::Map(f)) => trace_map_seq(f, input, depth, true),
+        Expr::Slice { start, end, .. } if tree.alias_name().is_none() => {
+            let OwnedValue::Array(items) = value else {
+                return None;
+            };
+            let r = succinctly::jq::literal_slice_range(*start, *end, items.len());
+            Some((
+                OwnedValue::Array(items.get(r.clone())?.to_vec().into()),
+                CommentTree::array(
+                    NodeMeta::empty(),
+                    r.map(|i| tree.at_index(i).clone()).collect(),
+                ),
+            ))
+        }
         Expr::Arithmetic {
             op, left, right, ..
         } => {
+            let l_absent = *op == ArithOp::Add && absent_static_read(left, value);
+            let r_absent = *op == ArithOp::Add && absent_static_read(right, value);
+            if l_absent && !r_absent {
+                return next(right, input);
+            }
+            if !l_absent && r_absent {
+                return next(left, input);
+            }
             let l = next(left, input)?;
             let r = next(right, input)?;
             let result = evaluated(expr, value)?;
-            let meta = if is_scalar(&l.0) && is_scalar(&r.0) && l.0 != OwnedValue::Null {
+            let meta = if op.yq_null_left_copies_right() && l.0.is_null() {
+                r.1.clone()
+            } else if is_scalar(&l.0) && is_scalar(&r.0) && !l.0.is_null() {
                 // #9027: a scalar is computed on a copy of the left node, as in `entry_pair_opt`.
                 let tag = arithmetic_tag(op, l.1.meta(), r.1.meta(), &l.0, &result);
                 CommentTree::leaf(arithmetic_scalar_meta(op, &l, &r).with_tag(tag))
