@@ -238,7 +238,14 @@ pub(super) fn carry_leading_presentation<W: AsRef<[u64]> + Clone>(
             (shadowed_doc_merge, &docs[0].0, document_tree.as_ref())
         {
             map.iter().next().map_or_else(Vec::new, |(k, _)| {
-                root.field(k).meta().head_comment().to_vec()
+                docs[0]
+                    .1
+                    .field(k)
+                    .meta()
+                    .head_comment()
+                    .is_empty()
+                    .then(|| root.field(k).meta().head_comment().to_vec())
+                    .unwrap_or_default()
             })
         } else {
             Vec::new()

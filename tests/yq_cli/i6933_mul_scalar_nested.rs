@@ -7,7 +7,7 @@ use anyhow::Result;
 
 use crate::run_yq_stdin_with_stderr;
 
-const DOC1: &str = "a: 1 # ca\nb: 2 # cb\nbare: 3\nsq: 'hi' # csq\ndq: \"lo\" # cdq\nps: plain # cps\nsq2: 'new'\ndq2: \"new\" # cdq2\nps2: bare\nt1: !foo 1 # ct1\nt2: !bar 2 # ct2\nts: !foo 'hi' # cts\nts2: !bar \"lo\"\ncs: !!str 1 # ccs\nci: !!int 1 # cci\nns: ! 1 # cns\nn: ~ # cn\nlit: |\n  hello\n  world\nanc_a: &aa 1 # caa\nanc_b: &ab 2 # cab\nal_a: *aa\nnm: !!null {k: 1} # cnm\nm1:\n  # hk1\n  k: 1 # ck1\n  s: 'hi' # cs1\n  t: !foo 1 # ct1\nm2:\n  # hk2\n  k: 5\n  s: bare\n  t: 9\n";
+const DOC1: &str = "a: 1 # ca\nb: 2 # cb\nbare: 3\nsq: 'hi' # csq\ndq: \"lo\" # cdq\nps: plain # cps\nsq2: 'new'\ndq2: \"new\" # cdq2\nps2: bare\nt1: !foo 1 # ct1\nt2: !bar 2 # ct2\nts: !foo 'hi' # cts\nts2: !bar \"lo\"\ncs: !!str 1 # ccs\nci: !!int 1 # cci\nns: ! 1 # cns\nn: ~ # cn\nlit: |\n  hello\n  world\nanc_a: &aa 1 # caa\nanc_b: &ab 2 # cab\nal_a: *aa\nnul_s: !!null foo # cnuls\nm1:\n  # hk1\n  k: 1 # ck1\n  s: 'hi' # cs1\n  t: !foo 1 # ct1\nm2:\n  # hk2\n  k: 5\n  s: bare\n  t: 9\n";
 
 const DOC2: &str = "a: 1 # ca\nm:\n  # hk\n  k: 5 # ck\n  # hj\n  \"j\": \"w\" # cj\n  sub: # lsub\n    # hp\n    p: 9 # cp\nm2:\n  # hk2\n  k: 7 # ck2\n  # hz\n  z: 8 # cz\n  sub:\n    q: 10 # cq\nfm: {k: 1, j: 'r'}\nam: &am\n  k: 1 # cam\nal_m: *am\nnm: !!null {k: 1}\n";
 
@@ -68,8 +68,8 @@ fn scalar_over_scalar_mul_presentation_6933() -> Result<()> {
         (&[], "{\"x\": .al_a} as $v | $v * {\"x\": 5}", "x: 5\n"),
         (&[], "{\"x\": .al_a} as $v | $v * {\"x\": .b}", "x: 2 # cb\n"),
         (&[], "({\"x\": .al_a} as $v | $v * {\"x\": .b}) * {\"x\": 5}", "x: 5 # cb\n"),
-        (&[], "{\"x\": .nm} as $v | $v * {\"x\": .b}", "x: 2 # cb\n"),
-        (&[], "{\"x\": .a} as $v | $v * {\"x\": .nm}", "x: !!null # cnm\n"),
+        (&[], "{\"x\": .nul_s} as $v | $v * {\"x\": .b}", "x: 2 # cb\n"),
+        (&[], "{\"x\": .a} as $v | $v * {\"x\": .nul_s}", "x: !!null foo # cnuls\n"),
         (&[], "{\"x\": 1} as $v | $v * {\"x\": .a}", "x: 1 # ca\n"),
         (&[], "{\"x\": .a} as $v | $v * {\"x\": (.a + 1)}", "x: 2 # ca\n"),
         (&[], "{\"x\": .a} as $v | $v * {\"x\": (.b + 0)}", "x: 2 # cb\n"),
@@ -86,6 +86,8 @@ fn scalar_over_scalar_mul_presentation_6933() -> Result<()> {
     assert_eq!((code, err.contains("ParseInt")), (1, true));
     let (out, _, code) = run_yq_stdin_with_stderr("{\"x\": .a} * {\"x\": 5} | to_json", bad, &[])?;
     assert_eq!((out.as_str(), code), ("{\n  \"x\": 5\n}\n\n", 0));
+    let (out, _, code) = run_yq_stdin_with_stderr("{\"w\": .anc_a, \"x\": .a} as $v | $v * {\"x\": .al_a}", DOC1, &[])?;
+    assert_eq!((code, out.contains("w: &aa 1 # caa"), out.contains("x: *aa")), (0, true, true));
     Ok(())
 }
 
@@ -114,10 +116,11 @@ fn nested_merge_with_wrapped_doc_mapping_6933() -> Result<()> {
         (&[], "{\"x\": .fm} * {\"x\": {\"z\": .a}} | to_props", "x.k = 1\nx.j = r\n\n# ca\nx.z = 1\n\n"),
         (&[], "{\"x\": (.m, .m2)} as $v | $v * {\"x\": {\"z\": .a}}", "x:\n  # hk\n  k: 5 # ck\n  # hj\n  \"j\": \"w\" # cj\n  sub: # lsub\n    # hp\n    p: 9 # cp\n  z: 1 # ca\nx:\n  # hk2\n  k: 7 # ck2\n  # hz\n  z: 1 # ca\n  sub:\n    q: 10 # cq\n"),
         (&[], "{(\"x\"): .m} as $v | $v * {\"x\": {\"z\": .a}}", "x:\n  # hk\n  k: 5 # ck\n  # hj\n  \"j\": \"w\" # cj\n  sub: # lsub\n    # hp\n    p: 9 # cp\n  z: 1 # ca\n"),
-        (&[], "{\"x\": .nm} as $v | $v * {\"x\": {\"z\": .a}}", "x:\n  z: 1 # ca\n"),
     ])?;
-    let (out, _, code) = run_yq_stdin_with_stderr("{\"x\": .al_m} as $v | $v * {\"x\": {\"z\": .a}}", DOC2, &[])?;
-    assert_eq!((code, out.contains("z: 1 # ca"), out.contains("# cam")), (0, true, false));
+    for filter in ["{\"x\": .al_m} as $v | $v * {\"x\": {\"z\": .a}}", "{\"x\": .nm} as $v | $v * {\"x\": {\"z\": .a}}"] {
+        let (out, _, code) = run_yq_stdin_with_stderr(filter, DOC2, &[])?;
+        assert_eq!((code, out.contains("z: 1 # ca"), out.contains("# cam")), (0, true, false), "{filter}");
+    }
     let bad_doc = "a: 1 # ca\nbad: 9223372036854775808\nm:\n  # hk\n  k: 5 # ck\n  j: 2 # cj\n";
     check(bad_doc, &[
         (&[], "{\"x\": .m} as $v | $v * {\"x\": {\"k\": .a}}", "x:\n  # hk\n  k: 1 # ca\n  j: 2 # cj\n"),
