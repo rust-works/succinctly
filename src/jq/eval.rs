@@ -38904,10 +38904,9 @@ pub(crate) fn arith_add<S: EvalSemantics>(
         // `jv_object_merge` iterates the right operand, so `. + {}` hands
         // the left object back unchanged.
         (OwnedValue::Object(mut a), OwnedValue::Object(b)) => {
-            let merged_jm = if S::TAG == EvalTag::Yq
-                && (a.json_merge_view().is_some() || b.json_merge_view().is_some())
-            {
-                Some(merge_object_json_views(&mut a, &b, MergeFlags::default()))
+            let merged_jm = if S::TAG == EvalTag::Yq {
+                (a.json_merge_view().is_some() || b.json_merge_view().is_some())
+                    .then(|| merge_object_json_views(&mut a, &b, MergeFlags::default()))
             } else {
                 None
             };

@@ -7672,8 +7672,10 @@ fn yaml_json_merge_view_cold<'a, W: AsRef<[u64]> + Clone>(
         return None;
     }
     let (json_entries, _) = resolve_merge_keys_in(Some(key), MergeView::JsonRendering, None)?;
-    let has_quoted_merge = YamlFields::raw(Some(key))
-        .any(|r| !is_merge_key_value(&r.key()) && r.key().key_string_kind().0 == "<<");
+    let has_quoted_merge = YamlFields::raw(Some(key)).any(|r| {
+        let k = r.key();
+        is_merge_key_value(&k) && !is_spec_merge_key(&r.key_cursor, &k)
+    });
     let live =
         |list: &[(YamlCursor<'a, W>, YamlCursor<'a, W>)]| -> BTreeMap<String, YamlCursor<'a, W>> {
             list.iter()

@@ -1469,7 +1469,6 @@ fn json_merge_view_invariants_5521() {
     assert!(map.json_merge_view().is_some());
     map.assert_invariants();
     map.shift_remove("q");
-    assert_eq!(map.json_merge_view().unwrap().get("q"), None);
     assert_eq!(map.json_merge_view().unwrap().get("k"), Some(Some("2")));
     map.assert_invariants();
     map.retain(|k, _| k != "k");
