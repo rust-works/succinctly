@@ -1046,8 +1046,8 @@ fn entries_share_their_two_keys_7260() {
     assert_eq!(b.key_at(0).unwrap().as_str(), "key");
     assert_eq!(b.key_at(1).unwrap().as_str(), "value");
     for pos in 0..2 {
-        assert!(a.key_at(pos).unwrap().tag() >= TAG_INLINE_BASE);
-        assert!(b.key_at(pos).unwrap().tag() >= TAG_INLINE_BASE);
+        assert!(SharableString::is_inline_tag(a.key_at(pos).unwrap().tag()));
+        assert!(SharableString::is_inline_tag(b.key_at(pos).unwrap().tag()));
     }
 }
 
@@ -1058,34 +1058,43 @@ fn sharable_string_inline_sso_boundaries_and_mutations() {
         let text = "a".repeat(len);
         let s = SharableString::from(text.as_str());
         assert_eq!(s.as_str(), text.as_str());
-        assert_eq!(s.tag() >= TAG_INLINE_BASE, len <= INLINE_STRING_CAP);
+        assert_eq!(
+            SharableString::is_inline_tag(s.tag()),
+            len <= INLINE_STRING_CAP
+        );
         assert!(!s.is_shared());
         assert!(!s.is_aliased());
         let cloned = s.clone();
         assert_eq!(cloned.as_str(), text.as_str());
-        assert_eq!(cloned.tag() >= TAG_INLINE_BASE, len <= INLINE_STRING_CAP);
+        assert_eq!(
+            SharableString::is_inline_tag(cloned.tag()),
+            len <= INLINE_STRING_CAP
+        );
         assert_eq!(s.into_string(), text);
     }
 
     // Inline push / push_str / truncate / clear / reserve transitions.
     let mut s = SharableString::new();
-    assert!(s.tag() >= TAG_INLINE_BASE);
+    assert!(SharableString::is_inline_tag(s.tag()));
     s.push_str("hello");
     s.push(' ');
     s.push_str("world");
     assert_eq!(s.as_str(), "hello world");
-    assert_eq!(s.tag() >= TAG_INLINE_BASE, 11 <= INLINE_STRING_CAP);
+    assert_eq!(
+        SharableString::is_inline_tag(s.tag()),
+        11 <= INLINE_STRING_CAP
+    );
     s.truncate(5);
     assert_eq!(s.as_str(), "hello");
     s.push_str(&"x".repeat(INLINE_STRING_CAP));
-    assert!(s.tag() < TAG_SHARED);
+    assert!(SharableString::is_heap_tag(s.tag()));
     assert_eq!(s.len(), 5 + INLINE_STRING_CAP);
     s.clear();
     assert_eq!(s.as_str(), "");
 
     // Multibyte UTF-8 inline & From<char>.
     let ch_s = SharableString::from('🦀');
-    assert!(ch_s.tag() >= TAG_INLINE_BASE);
+    assert!(SharableString::is_inline_tag(ch_s.tag()));
     assert_eq!(ch_s.as_str(), "🦀");
 
     // Promote from inline and from heap, then mutate unique vs aliased.
@@ -1100,6 +1109,189 @@ fn sharable_string_inline_sso_boundaries_and_mutations() {
     assert_eq!(short_p.as_str(), "short!");
     assert_eq!(short_c.as_str(), "short");
     assert!(!short_c.is_aliased());
+}
+
+#[test]
+fn sharable_string_time_mark_inline_shared_promote_and_mutations_9315() {
+    use core::hash::{Hash, Hasher};
+
+    fn hash_of(s: &SharableString) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        s.hash(&mut h);
+        h.finish()
+    }
+
+    assert_eq!(
+        core::mem::size_of::<SharableString>(),
+        core::mem::size_of::<String>()
+    );
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(core::mem::size_of::<OwnedValue>(), 32);
+    assert_eq!(TimeMark::default(), TimeMark::Unknown);
+    assert_eq!(
+        format!(
+            "{:?}{:?}{:?}",
+            TimeMark::Unknown,
+            TimeMark::Date,
+            TimeMark::Text
+        ),
+        "UnknownDateText"
+    );
+
+    // Inline strings (0..=INLINE_STRING_CAP) keep Date/Text marks inline with zero heap allocation.
+    for len in [0, 1, 10, INLINE_STRING_CAP - 1, INLINE_STRING_CAP] {
+        let raw = "2001-12-14T10:00:00Z123"[..len].to_string();
+        let unmarked = SharableString::from(raw.as_str());
+        assert_eq!(unmarked.time_mark(), TimeMark::Unknown);
+        assert!(SharableString::is_inline_tag(unmarked.tag()));
+
+        let date = unmarked.clone().with_time_mark(TimeMark::Date);
+        assert_eq!(date.as_str(), raw.as_str());
+        assert_eq!(date.time_mark(), TimeMark::Date);
+        assert!(SharableString::is_inline_tag(date.tag()));
+        assert!(!date.is_shared());
+
+        let text = unmarked.clone().with_time_mark(TimeMark::Text);
+        assert_eq!(text.as_str(), raw.as_str());
+        assert_eq!(text.time_mark(), TimeMark::Text);
+        assert!(SharableString::is_inline_tag(text.tag()));
+        assert!(!text.is_shared());
+
+        // Equality, ordering, and hashing ignore the mark.
+        assert_eq!(date, text);
+        assert_eq!(date, unmarked);
+        assert_eq!(date.cmp(&text), core::cmp::Ordering::Equal);
+        assert_eq!(hash_of(&date), hash_of(&text));
+        assert_eq!(hash_of(&date), hash_of(&unmarked));
+
+        // Clone preserves the inline mark; Unknown leaves it unchanged.
+        let date_clone = date.clone();
+        assert_eq!(date_clone.time_mark(), TimeMark::Date);
+        assert_eq!(
+            date_clone.with_time_mark(TimeMark::Unknown).time_mark(),
+            TimeMark::Date
+        );
+
+        // Re-marking inline switches the mark in place without promoting.
+        let remark = date.clone().with_time_mark(TimeMark::Text);
+        assert_eq!(remark.time_mark(), TimeMark::Text);
+        assert!(!remark.is_shared());
+
+        // promote() carries the mark into TAG_SHARED's tag_word and preserves it on clone.
+        let mut promoted = date.clone();
+        promoted.promote();
+        assert!(promoted.is_shared());
+        assert_eq!(promoted.time_mark(), TimeMark::Date);
+        assert_eq!(promoted.as_str(), raw.as_str());
+        let promoted_clone = promoted.clone();
+        assert!(promoted.ptr_eq(&promoted_clone));
+        assert_eq!(promoted_clone.time_mark(), TimeMark::Date);
+
+        // Re-marking a shared string with the same mark preserves ptr_eq identity.
+        let same_mark = promoted_clone.with_time_mark(TimeMark::Date);
+        assert!(promoted.ptr_eq(&same_mark));
+        assert_eq!(same_mark.time_mark(), TimeMark::Date);
+
+        // Re-marking a shared string with a different mark allocates a fresh Rc<str> without
+        // disturbing the original aliased handle.
+        let diff_mark = same_mark.with_time_mark(TimeMark::Text);
+        assert!(!promoted.ptr_eq(&diff_mark));
+        assert_eq!(diff_mark.time_mark(), TimeMark::Text);
+        assert_eq!(promoted.time_mark(), TimeMark::Date);
+    }
+
+    // Heap-backed string with len <= INLINE_STRING_CAP moves inline when marked.
+    let heap_short = SharableString::from(String::from("2001-12-14"));
+    assert!(SharableString::is_heap_tag(heap_short.tag()));
+    assert_eq!(heap_short.time_mark(), TimeMark::Unknown);
+    let inline_marked = heap_short.with_time_mark(TimeMark::Date);
+    assert!(SharableString::is_inline_tag(inline_marked.tag()));
+    assert!(!inline_marked.is_shared());
+    assert_eq!(inline_marked.time_mark(), TimeMark::Date);
+    assert_eq!(inline_marked.as_str(), "2001-12-14");
+
+    // Longer strings (> INLINE_STRING_CAP, e.g. 25-byte RFC 3339 timestamp with offset) live in
+    // TAG_SHARED (`Rc<str>`), carrying the mark in the low byte of `tag_word`.
+    let long_ts = "2001-12-14T09:30:00-05:00";
+    assert!(long_ts.len() > INLINE_STRING_CAP);
+    let long_unmarked = SharableString::from(long_ts);
+    assert!(SharableString::is_heap_tag(long_unmarked.tag()));
+    assert_eq!(long_unmarked.time_mark(), TimeMark::Unknown);
+
+    let long_date = long_unmarked.clone().with_time_mark(TimeMark::Date);
+    assert!(long_date.is_shared());
+    assert_eq!(long_date.time_mark(), TimeMark::Date);
+    assert_eq!(long_date.as_str(), long_ts);
+
+    let long_text = long_unmarked.clone().with_time_mark(TimeMark::Text);
+    assert!(long_text.is_shared());
+    assert_eq!(long_text.time_mark(), TimeMark::Text);
+    assert_eq!(long_date, long_text);
+    assert_eq!(hash_of(&long_date), hash_of(&long_text));
+
+    // promote() on an already-marked long string is a no-op that keeps identity and mark.
+    let mut long_p = long_date.clone();
+    long_p.promote();
+    assert!(long_p.ptr_eq(&long_date));
+    assert_eq!(long_p.time_mark(), TimeMark::Date);
+
+    // Promoted unmarked inline (TAG_SHARED, mark=0) and promoted heap (TAG_SHARED_BUF) report
+    // Unknown, can be marked, and inline reserve stays within capacity.
+    let mut u_inline = SharableString::from("hello");
+    u_inline.reserve(2);
+    u_inline.promote();
+    assert_eq!(u_inline.time_mark(), TimeMark::Unknown);
+    assert_eq!(
+        u_inline.with_time_mark(TimeMark::Date).time_mark(),
+        TimeMark::Date
+    );
+    let mut u_buf = long_unmarked.clone();
+    u_buf.promote();
+    assert_eq!(u_buf.time_mark(), TimeMark::Unknown);
+    assert_eq!(
+        u_buf.with_time_mark(TimeMark::Text).time_mark(),
+        TimeMark::Text
+    );
+
+    // Mutators drop the mark on both short (inline) and long (TAG_SHARED) strings.
+    let short_mark = |m| SharableString::from("2001-12-14").with_time_mark(m);
+    let check_drop = |s: SharableString, exp: &str| {
+        assert_eq!(s.as_str(), exp);
+        assert_eq!(s.time_mark(), TimeMark::Unknown);
+    };
+    let mut s = short_mark(TimeMark::Date);
+    s.push('!');
+    check_drop(s, "2001-12-14!");
+    let mut s = short_mark(TimeMark::Date);
+    s.push_str("");
+    check_drop(s, "2001-12-14");
+    let mut s = short_mark(TimeMark::Text);
+    s.push_str(&"x".repeat(INLINE_STRING_CAP));
+    assert_eq!(s.time_mark(), TimeMark::Unknown);
+    let mut s = short_mark(TimeMark::Date);
+    s.truncate(4);
+    check_drop(s, "2001");
+    let mut s = short_mark(TimeMark::Date);
+    s.truncate(100);
+    check_drop(s, "2001-12-14");
+    let mut s = short_mark(TimeMark::Text);
+    s.clear();
+    check_drop(s, "");
+    let mut s = short_mark(TimeMark::Date);
+    s.with_mut_string(|b| b.push('Z'));
+    check_drop(s, "2001-12-14Z");
+    let mut long_mut = long_date.clone();
+    long_mut.push_str("x");
+    assert_eq!(long_mut.time_mark(), TimeMark::Unknown);
+    assert_eq!(long_date.time_mark(), TimeMark::Date);
+    let mut long_trunc = long_text.clone();
+    long_trunc.truncate(10);
+    check_drop(long_trunc, "2001-12-14");
+    assert_eq!(long_text.time_mark(), TimeMark::Text);
+    let owned_short = SharableString::from(short_mark(TimeMark::Date).into_string());
+    check_drop(owned_short, "2001-12-14");
+    let owned_long = SharableString::from(long_date.into_string());
+    check_drop(owned_long, long_ts);
 }
 
 #[test]
