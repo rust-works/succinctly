@@ -27862,11 +27862,13 @@ fn yq_reorder_for_descent<'e, S: EvalSemantics, V: DocumentValue>(
         .then_some((cursor, b))
 }
 
+type LazyDescentPlan<'e, V> = (LazyContainer<V>, LazyDescent<'e>, Cow<'e, [Expr]>);
+
 fn try_take_lazy_descent<'e, V: DocumentValue>(
     res: GenericResult<V>,
     expr: &'e Expr,
     outer: &'e [Expr],
-) -> Result<(LazyContainer<V>, LazyDescent<'e>, Cow<'e, [Expr]>), GenericResult<V>> {
+) -> Result<LazyDescentPlan<'e, V>, GenericResult<V>> {
     let spec = matches!(
         res,
         GenericResult::LazySeq(_) | GenericResult::LazyObject(_)

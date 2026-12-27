@@ -20,8 +20,8 @@ fn check(flags: &[&str], doc: &str, rows: &[(&str, &str)]) -> Result<()> {
 }
 
 #[test]
+#[rustfmt::skip]
 fn object_and_reorder_recursive_descent_stop_at_aliases_4223() -> Result<()> {
-    #[rustfmt::skip]
     check(JSON, DOC_MAIN, &[
         (r#"[{"a": .anchors.copy} | ..] | length"#, "2"),
         (r#"{"a": .anchors} | [..] | length"#, "6"),
@@ -35,7 +35,6 @@ fn object_and_reorder_recursive_descent_stop_at_aliases_4223() -> Result<()> {
         (r#"{"b": .anchors.copy, "a": 1} | keys"#, r#"["b","a"]"#),
         ("[.anchors.copy] | (.. | kind)", "\"seq\"\n\"alias\""),
     ])?;
-    #[rustfmt::skip]
     check(JSON, SEQ_DOC, &[
         ("[.s | reverse | ..] | length", "3"),
         (".s | reverse | [.. | kind]", r#"["seq","scalar","alias"]"#),
@@ -48,9 +47,7 @@ fn object_and_reorder_recursive_descent_stop_at_aliases_4223() -> Result<()> {
         (".b | unique | [.. | kind]", r#"["seq","scalar","alias"]"#),
         (".u | unique | [.. | kind]", r#"["seq","scalar","alias"]"#),
     ])?;
-    #[rustfmt::skip]
     check(JSON, ROOT_SEQ, &[("reverse | [..] | length", "6"), ("unique | [..] | length", "6")])?;
-    #[rustfmt::skip]
     check(JQ_EXT, DOC_MAIN, &[
         (r#"{"a": .anchors.copy} | [recurse] | length"#, "2"),
         (r#"{"a": .anchors.copy} | [recurse(.[]?)] | length"#, "2"),
@@ -59,9 +56,7 @@ fn object_and_reorder_recursive_descent_stop_at_aliases_4223() -> Result<()> {
         (r#"first({"a": .anchors.copy, "b": 1} | (.. | kind))"#, r#""map""#),
         (r#"[limit(2; {"a": .anchors.copy, "b": 1} | ...)] | length"#, "2"),
     ])?;
-    #[rustfmt::skip]
     check(JQ_EXT, SEQ_DOC, &[("[limit(2; .s | reverse | ..)] | length", "2")])?;
-    #[rustfmt::skip]
     for (flags, f) in [(JSON, r#".s | reverse | [.. | error("e")]"#), (JSON, r#".s | map(error("e")) | [..]"#), (JQ_EXT, r#".s | reverse | [recurse(.[]?; error("e"))]"#)] {
         assert_ne!(run_yq_stdin_with_stderr(f, SEQ_DOC, flags)?.2, 0, "{f}");
     }
@@ -69,9 +64,9 @@ fn object_and_reorder_recursive_descent_stop_at_aliases_4223() -> Result<()> {
 }
 
 #[test]
+#[rustfmt::skip]
 fn recurse_cond_write_and_del_stop_at_aliases_and_merges_4223() -> Result<()> {
     let inc = r#"{"anchors":{"base":{"p":2,"q":3},"copy":{"p":2,"q":3}},"m":{"p":2,"q":3,"r":4}}"#;
-    #[rustfmt::skip]
     check(JQ_EXT, DOC_MAIN, &[
         (r#"(recurse(.[]?; true) | select(tag == "!!int")) |= . + 1"#, inc),
         (r#"(recurse(.[]?; true) | select(tag == "!!int")) = 9"#, r#"{"anchors":{"base":{"p":9,"q":9},"copy":{"p":9,"q":9}},"m":{"p":9,"q":9,"r":9}}"#),
@@ -81,9 +76,7 @@ fn recurse_cond_write_and_del_stop_at_aliases_and_merges_4223() -> Result<()> {
         (r#".m | (recurse(.[]?; true) | select(tag == "!!int")) |= . + 10"#, r#"{"p":1,"q":2,"r":13}"#),
         (r#".anchors.copy | (recurse(.[]?; true) | select(tag == "!!int")) |= . + 1"#, r#"{"p":1,"q":2}"#),
     ])?;
-    #[rustfmt::skip]
     check(JQ_EXT, "base: &b {p: 1, q: 2}\ncopy: *b\n", &[(r#"del(recurse(.[]?; tag != "!!map") | select(kind == "alias"))"#, r#"{"base":{"p":1,"q":2}}"#)])?;
-    #[rustfmt::skip]
     assert_ne!(run_yq_stdin_with_stderr(r#"del(recurse(.[]?; error("e")))"#, DOC_MAIN, JQ_EXT)?.2, 0);
     Ok(())
 }
