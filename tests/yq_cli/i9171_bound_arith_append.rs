@@ -87,11 +87,11 @@ fn test_bound_arith_append_and_mixed_streams_9171() -> Result<()> {
         ),
         (
             "n: 5 # nc\nb: 0\n",
-            ".n as $x | (.n, .b) = $x + 1 => n: 6 # nc\nb: 6",
+            ".n as $x | (.n, .b) = $x + 1 => n: 6 # nc\\nb: 6",
         ),
         (
             "n: 5 # nc\n",
-            "[(.n, (keys[])) | select(true)] => - 5 # nc\n- n",
+            "[(.n, (keys[])) | select(true)] => - 5 # nc\\n- n",
         ),
         ("p: 1\n", ".p as $v | [$v] as $y | [$y] => - - 1"),
     ] {

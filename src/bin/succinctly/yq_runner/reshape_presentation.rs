@@ -638,6 +638,7 @@ fn arithmetic_scalar_meta(
     let string = match (op, lv, rv) {
         (ArithOp::Mul(_), OwnedValue::String(_), _) => lt,
         (ArithOp::Mul(_), _, OwnedValue::String(_)) => rt,
+        _ if !lv.is_null() => return lt.meta().with_spelling(None),
         _ => return lt.meta().clone(),
     };
     let mut meta = if lt.meta().tag().is_some() {
@@ -1215,15 +1216,15 @@ fn static_or_slice_path(expr: &Expr, in_slice: bool) -> Option<bool> {
 
 /// Unbind leading read-only `as` bindings (`E as $v | ... | BODY`) when each bound RHS is a
 /// static read, slice, literal, or scalar arithmetic and every use sits at the same `.` (#9171).
-pub(super) fn unbind_read_vars(expr: &Expr) -> Option<Expr> {
+pub(super) fn unbind_read_vars(expr: &Expr, top_object: bool) -> Option<Expr> {
     matches!(unwrap_paren_expr(expr), Expr::As { .. })
-        .then(|| unbind_read_vars_cold(expr))
+        .then(|| unbind_read_vars_cold(expr, top_object))
         .flatten()
 }
 
 #[cold]
 #[inline(never)]
-fn unbind_read_vars_cold(expr: &Expr) -> Option<Expr> {
+fn unbind_read_vars_cold(expr: &Expr, top_object: bool) -> Option<Expr> {
     let mut bindings: Vec<(&str, Expr)> = Vec::new();
     let mut cur = unwrap_paren_expr(expr);
     while let Expr::As {
@@ -1240,15 +1241,16 @@ fn unbind_read_vars_cold(expr: &Expr) -> Option<Expr> {
         cur = unwrap_paren_expr(body);
     }
     let unbound = sub_read_vars(cur, &bindings)?;
-    // Top-level `*` stays on `source_presentation` (#6933), which unflows RHS flow mappings.
-    let top_mul = matches!(
-        unwrap_paren_expr(&unbound),
-        Expr::Arithmetic {
-            op: ArithOp::Mul(_),
-            ..
-        }
-    );
-    (!top_mul && (navigation_construction(&unbound) || needed(&unbound))).then_some(unbound)
+    // Top-level mapping `+` / `*` stays on `#6933`'s `source_presentation` route.
+    let top_obj_merge = top_object
+        && matches!(
+            unwrap_paren_expr(&unbound),
+            Expr::Arithmetic {
+                op: ArithOp::Add | ArithOp::Mul(_),
+                ..
+            }
+        );
+    (!top_obj_merge && (navigation_construction(&unbound) || needed(&unbound))).then_some(unbound)
 }
 
 fn contains_var(expr: &Expr) -> bool {
