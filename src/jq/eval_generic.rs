@@ -17986,6 +17986,16 @@ mod update_pos {
     #[cold]
     #[inline(never)]
     fn resolve_rhs(e: &Expr, inp: &OwnedValue, src: &PosNode, tok: usize) -> Option<PosNode> {
+        resolve_rhs_at(e, inp, src, tok, 0)
+    }
+
+    fn resolve_rhs_at(
+        e: &Expr,
+        inp: &OwnedValue,
+        src: &PosNode,
+        tok: usize,
+        depth: usize,
+    ) -> Option<PosNode> {
         fn nav(e: &Expr) -> bool {
             match strip_parens(e) {
                 Expr::Pipe(ss) => !ss.is_empty() && ss.iter().all(nav),
@@ -17993,7 +18003,23 @@ mod update_pos {
             }
         }
         let e = strip_parens(e);
-        if tok == 0 || src.meta.0 != tok || !nav(e) {
+        if tok == 0 || src.meta.0 != tok || depth >= 32 {
+            return None;
+        }
+        if let Expr::Arithmetic {
+            op: ArithOp::Add,
+            left,
+            ..
+        } = e
+        {
+            let out = eval_unique(e, inp)?;
+            if matches!(out, OwnedValue::Object(_) | OwnedValue::Array(_)) {
+                let mut node = resolve_rhs_at(left, inp, src, tok, depth + 1)?;
+                transform_node(e, (inp, &out), &mut node, (Some(src), tok, 0));
+                return Some(node);
+            }
+        }
+        if !nav(e) {
             return None;
         }
         let p = eval_unique(&Expr::Builtin(Builtin::Path(Box::new(e.clone()))), inp)?;
