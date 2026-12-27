@@ -1183,7 +1183,10 @@ pub(super) fn apply_tag(tag: &str, value: &mut OwnedValue, node: &mut CommentTre
                     }
                     *value = OwnedValue::String(text.into());
                 }
-                *node.meta_mut() = node.meta().with_tag(source_tagged.then(|| tag.to_string()));
+                *node.meta_mut() = node
+                    .meta()
+                    .with_tag(source_tagged.then(|| tag.to_string()))
+                    .with_spelling(None);
                 return;
             }
             // Any other tag leaves the text alone; a string typed by a source tag is the type

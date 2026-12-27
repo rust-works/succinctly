@@ -1785,7 +1785,9 @@ fn emit_tagged_scalar(
             }
         });
     if comments.style() != "tagged" {
-        return spelled.map(str::to_string);
+        return matches!(comments.style(), "" | "flow" | VALUE_STYLE_UNWRAPPED_TAGGED)
+            .then(|| spelled.map(str::to_string))
+            .flatten();
     }
     let (tag, text) = match value {
         OwnedValue::SpelledScalar(kind, _) => {
@@ -1865,6 +1867,9 @@ pub(super) fn spelling_names_value(spelling: &str, value: &OwnedValue) -> bool {
             ResolvedScalar::Float(a),
             OwnedValue::Float(b) | OwnedValue::NumberLiteral(NumberRepr::Float(b), _),
         ) => a == *b || (a.is_nan() && b.is_nan()),
+        (ResolvedScalar::Str, OwnedValue::String(s)) => {
+            spelling == &**s && succinctly::jq::yq_bad_int_spelling(spelling).is_some()
+        }
         _ => false,
     }
 }

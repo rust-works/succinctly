@@ -3114,12 +3114,16 @@ fn written_scalar_leaf(
     pristine_value: &OwnedValue,
     result_value: &OwnedValue,
 ) -> CommentTree {
+    let rewritten_by_literal = has_fresh_set_here(targets)
+        || targets.iter().any(|(steps, kind, _, _, shape, _)| {
+            steps.is_empty() && *kind == WriteKind::Set && **shape == ArrayWriteShape::AppendsString
+        });
     let mut meta = written_scalar_meta(
         pristine_tree.meta(),
         !same_scalar(pristine_value, result_value),
-        // A closed literal written right here (`.a = true`) brings its own text, even
-        // when the value is the one the node already had (#3028).
-        has_fresh_set_here(targets),
+        // A closed literal or string-building write right here brings its own text, even
+        // when the value is the one the node already had (#3028, #7141).
+        rewritten_by_literal,
         pristine_value,
         result_value,
     );
@@ -3140,7 +3144,21 @@ fn written_scalar_meta(
 ) -> NodeMeta {
     if !changed {
         return if rewritten_by_literal {
-            meta.with_spelling(None)
+            let cleared = if meta.style.is_empty()
+                && meta
+                    .spelling()
+                    .is_some_and(|s| succinctly::jq::yq_bad_int_spelling(s).is_some())
+            {
+                meta.with_spelling(None).with_style(VALUE_STYLE_STRING)
+            } else {
+                meta.with_spelling(None)
+            };
+            match cleared.tag() {
+                Some(tag) if !is_custom_tag(tag) && tag != core_tag_of(now) => {
+                    cleared.with_tag(None)
+                }
+                _ => cleared,
+            }
         } else {
             meta.clone()
         };

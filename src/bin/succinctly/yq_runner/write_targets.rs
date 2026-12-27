@@ -392,6 +392,7 @@ fn update_replaces_with_literal(expr: &Expr) -> bool {
     };
     match strip_parens(expr) {
         Expr::Pipe(stages) => is_closed_literal(expr) || stages.iter().any(id_lit),
+        Expr::Builtin(Builtin::ToString) => true,
         other => is_closed_literal(other) || builds_bool(other) || id_lit(other),
     }
 }

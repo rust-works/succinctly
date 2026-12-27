@@ -1274,11 +1274,20 @@ fn propagate_appended_copy_presentation_inner(
     tree: &mut CommentTree,
     applied: &mut bool,
 ) {
-    let stages: Vec<&Expr> = match strip_parens(expr) {
+    let mut stages: Vec<&Expr> = match strip_parens(expr) {
         Expr::Pipe(parts) => parts.iter().map(strip_parens).collect(),
         lone => vec![lone],
     };
     let lone = stages.len() == 1;
+    while stages.len() > 1
+        && matches!(
+            stages.last(),
+            Some(Expr::Builtin(Builtin::Del(p)))
+                if static_nav_steps(p).is_some_and(|s| matches!(s.last(), Some(TreeStep::Key(_))))
+        )
+    {
+        stages.pop();
+    }
     // Each stage's target, right side, and whether it writes the sequence from its first slot.
     let mut writes = Vec::with_capacity(stages.len());
     for stage in stages {
@@ -1859,7 +1868,11 @@ pub(super) fn copied_scalar_presentation(
     fn scalar_type<'a>(tree: &'a CommentTree, value: &OwnedValue) -> &'a str {
         match tree.meta().tag() {
             Some(tag) if !is_custom_tag(tag) => tag,
-            _ => core_tag_of(value),
+            _ => tree
+                .meta()
+                .spelling()
+                .and_then(succinctly::jq::yq_bad_int_spelling)
+                .unwrap_or_else(|| core_tag_of(value)),
         }
     }
     let old_scalar = old.filter(|(tree, value)| {
@@ -1874,6 +1887,17 @@ pub(super) fn copied_scalar_presentation(
             scalar_type(source, read),
         ),
     };
+    fn bad(m: &NodeMeta) -> Option<&str> {
+        m.spelling()
+            .filter(|s| succinctly::jq::yq_bad_int_spelling(s).is_some())
+    }
+    let src_bad = bad(source.meta());
+    let mut meta = meta;
+    if let (false, Some(_), Some((t, _))) = (takes_style, src_bad, old_scalar) {
+        meta = meta
+            .with_style(t.meta().style)
+            .with_tag(t.meta().tag().map(str::to_string));
+    }
     let tag = copied_tag(
         old_custom_tag(old),
         source.meta().tag(),
@@ -1882,7 +1906,12 @@ pub(super) fn copied_scalar_presentation(
     )
     .map(str::to_string);
     let meta = if takes_style {
-        meta.with_style(source.meta().style)
+        let m = meta.with_style(source.meta().style);
+        if src_bad.is_some() || bad(&m).is_some() {
+            m.with_spelling(src_bad.map(str::to_string))
+        } else {
+            m
+        }
     } else {
         meta
     };
