@@ -452,7 +452,7 @@ pub(super) fn collect_declared_anchors(
             }
         }
         CommentTree::Object(_, fields, keys) => {
-            for (k, child) in fields {
+            for (k, child) in fields.iter() {
                 let v = value.and_then(|v| v.as_object().and_then(|m| m.get(k.as_str())));
                 collect_declared_anchors(v, child, out);
             }
