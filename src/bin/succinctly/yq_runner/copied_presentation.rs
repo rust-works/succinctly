@@ -828,6 +828,76 @@ fn overlay_merged_keys(target: &mut CommentTree, merged: &CommentTree, value: &O
     }
 }
 
+/// Overlay `*c` clobbered tags and comments from `merged` onto `target` in place (#6674).
+#[cold]
+#[inline(never)]
+fn overlay_clobbered_tags(
+    target: &mut CommentTree,
+    merged: &CommentTree,
+    value: &OwnedValue,
+    clobber_root: bool,
+) {
+    let was_new = matches!(target, CommentTree::Leaf(_) | CommentTree::Silent(_));
+    let sync = |dst: &mut CommentTree, src: &NodeMeta| {
+        if (clobber_root || (was_new && dst.meta().tag().is_none()))
+            && dst.meta().tag() != src.tag()
+        {
+            dst.set_meta(dst.meta().with_tag(src.tag().map(str::to_string)));
+        }
+    };
+    let take_new = |dst: &mut CommentTree, src: &NodeMeta| {
+        let mut meta = dst.take_meta();
+        if src.style == "flow" {
+            meta.style = "flow";
+        }
+        meta
+    };
+    match (value, merged) {
+        (OwnedValue::Object(members), CommentTree::Object(m_meta, m_fields, _)) => {
+            if was_new {
+                *target =
+                    CommentTree::object(take_new(target, m_meta), IndexMap::new(), IndexMap::new());
+            }
+            sync(target, m_meta);
+            if let CommentTree::Object(_, t_fields, _) = target {
+                for (k, v) in members {
+                    if let Some(mc) = m_fields.get(k) {
+                        let slot = t_fields
+                            .entry(k.to_owned())
+                            .or_insert_with(CommentTree::empty);
+                        overlay_clobbered_tags(slot, mc, v, true);
+                    }
+                }
+            }
+        }
+        (OwnedValue::Array(items), CommentTree::Array(m_meta, m_items)) => {
+            if was_new {
+                *target = CommentTree::array(take_new(target, m_meta), Vec::new());
+            }
+            sync(target, m_meta);
+            if let CommentTree::Array(_, t_items) = target {
+                t_items.resize_with(t_items.len().max(items.len()), CommentTree::empty);
+                for ((item, tc), mc) in items.iter().zip(t_items.iter_mut()).zip(m_items.iter()) {
+                    overlay_clobbered_tags(tc, mc, item, true);
+                }
+            }
+        }
+        (_, CommentTree::Leaf(m_meta))
+            if target.meta().tag().is_some_and(is_custom_tag) || m_meta.tag().is_some() =>
+        {
+            let mut next = target
+                .meta()
+                .with_tag(m_meta.tag().map(str::to_string))
+                .with_style(m_meta.style);
+            if m_meta.comment.is_some() {
+                next.comment.clone_from(&m_meta.comment);
+            }
+            target.set_meta(next);
+        }
+        _ => {}
+    }
+}
+
 /// Apply `*` merge-write key presentation onto targets in `tree` (#9299).
 #[cold]
 #[inline(never)]
@@ -854,13 +924,25 @@ fn propagate_merge_write_keys(
     else {
         return;
     };
-    let overlay = |at: &[MetaPathStep], v: &OwnedValue, m: &CommentTree, t: &mut CommentTree| {
-        if owned_value_at(value, at) == Some(v) {
-            if let Some(dst) = comment_tree_at_path_or_create_mut(t, &meta_path_to_tree_steps(at)) {
-                overlay_merged_keys(dst, m, v);
-            }
-        }
+    let has_c = |e: &Expr| {
+        jq::walk::any_subexpr(
+            e,
+            &mut |x| matches!(x, Expr::Arithmetic { op: ArithOp::Mul(f), .. } | Expr::CompoundAssign { op: AssignOp::Mul(f), .. } if f.clobber_tags),
+        )
     };
+    let overlay =
+        |at: &[MetaPathStep], v: &OwnedValue, m: &CommentTree, t: &mut CommentTree, c, root| {
+            if owned_value_at(value, at) == Some(v) {
+                if let Some(dst) =
+                    comment_tree_at_path_or_create_mut(t, &meta_path_to_tree_steps(at))
+                {
+                    overlay_merged_keys(dst, m, v);
+                    if c {
+                        overlay_clobbered_tags(dst, m, v, root);
+                    }
+                }
+            }
+        };
     for (idx, stage) in stages.iter().enumerate() {
         let kind = match strip_parens(stage) {
             Expr::CompoundAssign {
@@ -927,7 +1009,7 @@ fn propagate_merge_write_keys(
             Stage::Assign(r) => {
                 if let Some((v, m)) = trace_doc(res.as_ref().unwrap_or(r)) {
                     for at in cur.iter().filter(|at| is_box(at)) {
-                        overlay(at, &v, &m, tree);
+                        overlay(at, &v, &m, tree, has_c(r), false);
                     }
                 }
             }
@@ -943,11 +1025,12 @@ fn propagate_merge_write_keys(
                         .filter(rp::assign_rhs_supported)
                         .and_then(|e| trace_doc(&e))
                     {
-                        overlay(at, &v, &m, tree);
+                        overlay(at, &v, &m, tree, flags.clobber_tags, true);
                     }
                 }
             }
             Stage::Update(mf) => {
+                let clobber_root = matches!(mf, Cow::Owned(_));
                 for at in cur.iter().filter(|at| is_box(at)) {
                     let sub_t = comment_tree_at_path(pristine, &meta_path_to_tree_steps(at))
                         .cloned()
@@ -955,7 +1038,7 @@ fn propagate_merge_write_keys(
                     if let Some((v, m)) = owned_value_at(pristine_value, at)
                         .and_then(|sv| rp::trace(&mf, &(sv.clone(), sub_t)))
                     {
-                        overlay(at, &v, &m, tree);
+                        overlay(at, &v, &m, tree, has_c(&mf), clobber_root);
                     }
                 }
             }
@@ -1626,7 +1709,7 @@ pub(super) fn copied_node(
         meta.comment.clone_from(&source.meta().comment);
     }
     if matches!(copy, CommentTree::Leaf(_)) {
-        meta = copied_scalar_presentation(meta, source, read, old);
+        meta = copied_scalar_presentation(meta, source, read, old, false);
     } else {
         if copied_container_takes_style(&copy, source, old.map(|(tree, _)| tree)) {
             meta.style = source.meta().style;
@@ -1865,10 +1948,14 @@ pub(super) fn copied_scalar_presentation(
     source: &CommentTree,
     read: &OwnedValue,
     old: Option<(&CommentTree, &OwnedValue)>,
+    clobber_tags: bool,
 ) -> NodeMeta {
     fn scalar_type<'a>(tree: &'a CommentTree, value: &OwnedValue) -> &'a str {
         match tree.meta().tag() {
             Some(tag) if !is_custom_tag(tag) => tag,
+            Some(_) if matches!(value, OwnedValue::String(_)) => {
+                value.as_str().map_or("!!str", go_yaml_resolved_tag)
+            }
             _ => tree
                 .meta()
                 .spelling()
@@ -1880,12 +1967,13 @@ pub(super) fn copied_scalar_presentation(
         matches!(tree, CommentTree::Leaf(_))
             && !matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
     });
+    let source_type = scalar_type(source, read);
     let takes_style = match old_scalar {
         None => true,
         Some((tree, value)) => copy_takes_style(
             tree.meta().style.is_empty() && tree.meta().tag().is_none(),
             scalar_type(tree, value),
-            scalar_type(source, read),
+            source_type,
         ),
     };
     fn bad(m: &NodeMeta) -> Option<&str> {
@@ -1899,11 +1987,13 @@ pub(super) fn copied_scalar_presentation(
             .with_style(t.meta().style)
             .with_tag(t.meta().tag().map(str::to_string));
     }
-    let tag = copied_tag(
+    let tag = copied_tag_with_clobber(
         old_custom_tag(old),
         source.meta().tag(),
         meta.tag(),
         takes_style,
+        clobber_tags,
+        source_type,
     )
     .map(str::to_string);
     let meta = if takes_style {
@@ -1943,6 +2033,25 @@ pub(super) fn copied_tag<'a>(
         (None, Some(tag)) if is_custom_tag(tag) => Some(tag),
         (None, tag) if takes_style => tag,
         (None, _) => kept,
+    }
+}
+
+pub(super) fn copied_tag_with_clobber<'a>(
+    target_custom: Option<&'a str>,
+    source: Option<&'a str>,
+    kept: Option<&'a str>,
+    takes_style: bool,
+    clobber_tags: bool,
+    source_resolved_type: &'a str,
+) -> Option<&'a str> {
+    if clobber_tags && target_custom.is_some() {
+        match source {
+            Some(tag) if is_custom_tag(tag) => Some(tag),
+            tag if takes_style => tag,
+            tag => tag.or(Some(source_resolved_type)),
+        }
+    } else {
+        copied_tag(target_custom, source, kept, takes_style)
     }
 }
 

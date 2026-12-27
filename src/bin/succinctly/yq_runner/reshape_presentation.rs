@@ -5,8 +5,8 @@
 //! value against the authoritative generic result before using its tree.
 
 use super::{
-    collect_write_targets, copied_scalar_presentation, copied_tag, copy_takes_style, core_tag_of,
-    go_yaml_resolved_tag, is_closed_literal, is_custom_tag, is_quoted_string_style,
+    collect_write_targets, copied_scalar_presentation, copied_tag_with_clobber, copy_takes_style,
+    core_tag_of, go_yaml_resolved_tag, is_closed_literal, is_custom_tag, is_quoted_string_style,
     reconcile_presentation, record_wearer, resolve_plain_yq, CommentTree, Expr, IndexMap,
     KeyCounts, NodeMeta, NumberRepr, ObjectMap, OwnedValue, ResolvedScalar, ResultWithComments,
 };
@@ -97,7 +97,7 @@ pub(super) fn supported(expr: &Expr) -> bool {
                 && if matches!(unwrap_paren_expr(path), Expr::Identity) {
                     compound_as_arithmetic(op).is_some_and(|op| plain_op(&op))
                 } else {
-                    !matches!(op, AssignOp::Mul(flags) if flags.clobber_tags) && static_path(path)
+                    static_path(path)
                 }
         }
         Expr::Assign { path, value } => static_path(path) && supported(value),
@@ -570,11 +570,20 @@ fn pure_select_condition(expr: &Expr) -> bool {
             | Builtin::AsciiUpcase
             | Builtin::Downcase
             | Builtin::Upcase
-            | Builtin::Empty,
+            | Builtin::Empty
+            | Builtin::Length
+            | Builtin::Keys
+            | Builtin::KeysUnsorted
+            | Builtin::ToString
+            | Builtin::ToNumber,
         ) => true,
-        Expr::Builtin(Builtin::Startswith(arg) | Builtin::Endswith(arg) | Builtin::Test(arg)) => {
-            pure_select_condition(arg)
-        }
+        Expr::Builtin(
+            Builtin::Startswith(arg)
+            | Builtin::Endswith(arg)
+            | Builtin::Test(arg)
+            | Builtin::Has(arg)
+            | Builtin::Contains(arg),
+        ) => pure_select_condition(arg),
         Expr::Builtin(Builtin::TestFlags(re, flags)) => {
             pure_select_condition(re) && pure_select_condition(flags)
         }
@@ -630,10 +639,9 @@ fn sort_key_filter(f: &Expr) -> bool {
 }
 
 /// Whether `op` is one whose result tree is built by [`merge_tree`]: `+`, a plain `*`, and a `*`
-/// with any combination of the merge flags `+`, `?`, `n` or `d` (#6900, #6674), whose rules it
-/// follows. `c` (clobber custom tags) is not, and keeps the route that carries no presentation.
-fn plain_op(op: &ArithOp) -> bool {
-    !matches!(op, ArithOp::Mul(flags) if flags.clobber_tags)
+/// with any combination of the merge flags `+`, `?`, `n`, `d` or `c` (#6900, #6674).
+fn plain_op(_op: &ArithOp) -> bool {
+    true
 }
 
 /// Whether `value` is a scalar: not a sequence or a mapping.
@@ -3180,14 +3188,10 @@ fn is_collection_write_stage(expr: &Expr) -> bool {
                 compound_as_arithmetic(op).is_some_and(|op| plain_op(&op))
                     && (supported(value) || built_collection_head(value))
             } else {
-                !matches!(op, AssignOp::Mul(flags) if flags.clobber_tags)
-                    && ((static_path(path) && (supported(value) || built_collection_head(value)))
-                        || (matches!(op, AssignOp::Add)
-                            && is_comma_static_path(path)
-                            && matches!(
-                                unwrap_paren_expr(value),
-                                Expr::Literal(Literal::String(_))
-                            )))
+                (static_path(path) && (supported(value) || built_collection_head(value)))
+                    || (matches!(op, AssignOp::Add)
+                        && is_comma_static_path(path)
+                        && matches!(unwrap_paren_expr(value), Expr::Literal(Literal::String(_))))
             }
         }
         _ => false,
@@ -3285,7 +3289,11 @@ fn has_reshape(expr: &Expr) -> bool {
         }
         Expr::Paren(inner) => has_reshape(inner),
         // #5439: `. *= load("f")` writes the merge back, and `.a = load("f")` the loaded node.
-        Expr::CompoundAssign { value, .. } | Expr::Assign { value, .. } => is_load(value),
+        Expr::CompoundAssign { op, path, value } => {
+            is_load(value)
+                || matches!(op, AssignOp::Mul(f) if f.clobber_tags && matches!(unwrap_paren_expr(path), Expr::Identity))
+        }
+        Expr::Assign { value, .. } => is_load(value),
         // #8009: `.a |= env(X)` writes the decoded node, whatever `.a` was.
         // #9480: `.a |= group_by(f)` keeps each member's presentation without value matching.
         // #5003: `.a |= pick(keys)` keeps each kept member's presentation (including reordered indices).
@@ -4005,6 +4013,92 @@ pub(super) fn carry_document_leading(rebuilt: &mut CommentTree, root: &CommentTr
         .with_preamble(root.meta().preamble().map(str::to_string));
 }
 
+/// Guards `map(select(c))` / `with_entries(select(c))` against cursor-metadata hazards when `c`
+/// uses `length`/`keys`/`has`/`contains` (bit 1), `tostring` (bit 2), or `tonumber` (bit 4) (#6674).
+#[cold]
+#[inline(never)]
+fn select_input_safe(cond: &Expr, has_tail: bool, value: &OwnedValue, tree: &CommentTree) -> bool {
+    let mut mask = 0u8;
+    succinctly::jq::walk::any_subexpr(cond, &mut |e| {
+        if let Expr::Builtin(b) = e {
+            mask |= match b {
+                Builtin::Length
+                | Builtin::Keys
+                | Builtin::KeysUnsorted
+                | Builtin::Has(_)
+                | Builtin::Contains(_) => 1,
+                Builtin::ToString => 2,
+                Builtin::ToNumber => 4,
+                _ => 0,
+            };
+        }
+        false
+    });
+    if mask == 0 {
+        return true;
+    }
+    fn hazard(item: &OwnedValue, tree: &CommentTree, mask: u8, depth: usize) -> bool {
+        if depth >= MAX_VALUE_TREE_DEPTH {
+            return true; // patchcov: coverage tolerate-line reason="defensive: OwnedValue nesting is bounded by MAX_VALUE_TREE_DEPTH (#6674)"
+        }
+        let tag = tree.meta().tag();
+        if tree.alias_name().is_some() || (mask & 6 != 0 && tag.is_some()) {
+            return true;
+        }
+        match item {
+            OwnedValue::Array(es) => {
+                mask & 2 != 0
+                    || (mask & 1 != 0 && tag == Some("!!null"))
+                    || es
+                        .iter()
+                        .enumerate()
+                        .any(|(i, e)| hazard(e, tree.at_index(i), mask, depth + 1))
+            }
+            OwnedValue::Object(m) => {
+                mask & 2 != 0
+                    || (mask & 1 != 0
+                        && (tag == Some("!!null")
+                            || m.has_copied_merge()
+                            || m.has_shadows()
+                            || tree.meta().has_validated_merge()
+                            || m.keys().any(|k| {
+                                tree.key_style(k) == KEY_STYLE_PLAIN_MERGE
+                                    || !matches!(
+                                        m.key_note(k),
+                                        None | Some(KeyNote::Str | KeyNote::Text)
+                                    )
+                            })))
+                    || m.iter()
+                        .any(|(k, v)| hazard(v, tree.field(k), mask, depth + 1))
+            }
+            _ => false,
+        }
+    }
+    let pairs: Vec<_> = match value {
+        OwnedValue::Array(items) => items
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (v, tree.at_index(i)))
+            .collect(),
+        OwnedValue::Object(fields) => fields.iter().map(|(k, v)| (v, tree.field(k))).collect(),
+        _ => return true,
+    };
+    fn key_text(v: &OwnedValue) -> Option<Cow<'_, str>> {
+        match v {
+            OwnedValue::Object(m) if m.len() == 2 => m.get("key").and_then(listed_key_text),
+            _ => None,
+        }
+    }
+    !pairs.iter().any(|(v, t)| hazard(v, t, mask, 0))
+        || (!has_tail
+            && pairs.len() <= 64
+            && pairs.iter().enumerate().all(|(i, (l, _))| {
+                !pairs[i + 1..].iter().any(|(r, _)| {
+                    l == r || key_text(l).zip(key_text(r)).is_some_and(|(x, y)| x == y)
+                })
+            }))
+}
+
 /// Whether `select_expr` (`Expr::Builtin(Builtin::Select(cond))`) keeps `item` under yq's own
 /// `select` semantics (#6674, #6130): `Some(true)` if it emits once, `Some(false)` if it emits
 /// nothing (including a field read on a scalar, which is empty in yq), and `None` on error or
@@ -4012,8 +4106,8 @@ pub(super) fn carry_document_leading(rebuilt: &mut CommentTree, root: &CommentTr
 #[cold]
 #[inline(never)]
 fn select_keeps(select_expr: &Expr, item: &OwnedValue) -> Option<bool> {
-    use succinctly::jq::{self, JqSemantics, QueryResult, YqSemantics};
-    let doc = std::rc::Rc::new(item.reindexed_without_provenance::<JqSemantics>().ok()?);
+    use succinctly::jq::{self, QueryResult};
+    let doc = std::rc::Rc::new(item.reindexed_without_provenance::<YqSemantics>().ok()?);
     match jq::eval_reindexed_document::<YqSemantics>(select_expr, &doc) {
         QueryResult::None => Some(false),
         QueryResult::Owned(_) | QueryResult::One(_) | QueryResult::OneCursor(_) => Some(true),
@@ -4033,8 +4127,19 @@ fn trace_map_seq(
     let (value, tree) = input;
     let next = |e: &Expr, pair: &ResultWithComments| trace_at_depth(e, pair, &[], depth + 1);
     let (mut values, mut trees, mut first_dropped) = (Vec::new(), Vec::new(), false);
-    let select = select_prefix(f)
-        .map(|(cond, tail)| (Expr::Builtin(Builtin::Select(Box::new(cond.clone()))), tail));
+    let select = select_prefix(f).map(|(cond, tail)| {
+        (
+            cond,
+            Expr::Builtin(Builtin::Select(Box::new(cond.clone()))),
+            tail,
+        )
+    });
+    if let Some((cond, _, tail)) = &select {
+        if !select_input_safe(cond, tail.is_some(), value, tree) {
+            return None;
+        }
+    }
+    let select = select.map(|(_, sel, tail)| (sel, tail));
     let bool_body = select.is_none() && pure_condition(f) && super::builds_bool(f);
     let eval_item = |item: &OwnedValue, t: CommentTree| {
         if bool_body {
@@ -4247,7 +4352,7 @@ fn trace_at_depth(
                 parts.as_slice(),
                 [Expr::Builtin(Builtin::ToEntries), between @ .., Expr::Builtin(Builtin::FromEntries)]
                     if between.iter().all(edits_entries_in_place)
-            ) && matches!(value, OwnedValue::Object(_))
+            ) && matches!(value, OwnedValue::Object(_) | OwnedValue::Array(_))
             {
                 restore_head(&mut pair.1, tree);
             }
@@ -4511,7 +4616,7 @@ fn trace_at_depth(
             // #6674: yq's `with_entries` keeps the document's head comment even when its filter
             // drops the first entry, where the same steps written out (`to_entries | map(...) |
             // from_entries`) drop it with that entry.
-            if matches!(value, OwnedValue::Object(_)) {
+            if matches!(value, OwnedValue::Object(_) | OwnedValue::Array(_)) {
                 restore_head(&mut rebuilt, tree);
             }
             Some((result, rebuilt))
@@ -6002,6 +6107,7 @@ fn copied_key<'a>(
     left_note: Option<&KeyNote>,
     right: &'a CommentTree,
     right_note: Option<&KeyNote>,
+    clobber_tags: bool,
 ) -> Option<(&'static str, Option<String>, Option<String>)> {
     let special = |tree: &CommentTree| {
         tree.key_style(key) == KEY_STYLE_PLAIN_MERGE
@@ -6039,27 +6145,30 @@ fn copied_key<'a>(
             _ => go_yaml_resolved_tag(key),
         }
     };
+    let right_type = type_of(right, right_note);
     if matches!(right_note, Some(KeyNote::Text))
         && style_of(right, right_note).is_empty()
         && right.key_tag(key).is_none()
-        && type_of(right, right_note) != "!!str"
+        && right_type != "!!str"
         && type_of(left, left_note) == "!!str"
     {
         return None;
     }
     let plain =
         matches!(style_of(left, left_note), "" | KEY_STYLE_STRING) && left.key_tag(key).is_none();
-    let takes_style = copy_takes_style(plain, type_of(left, left_note), type_of(right, right_note));
+    let takes_style = copy_takes_style(plain, type_of(left, left_note), right_type);
     let style = if takes_style {
         style_of(right, right_note)
     } else {
         style_of(left, left_note)
     };
-    let tag = copied_tag(
+    let tag = copied_tag_with_clobber(
         left.key_tag(key).filter(|tag| is_custom_tag(tag)),
         right.key_tag(key),
         left.key_tag(key),
         takes_style,
+        clobber_tags,
+        right_type,
     );
     // A custom tag already says how the key reads, so a built string under one is written bare.
     let style = if style == KEY_STYLE_STRING && tag.is_some_and(is_custom_tag) {
@@ -6072,6 +6181,22 @@ fn copied_key<'a>(
         tag.map(str::to_string),
         right.key_anchor(key).map(str::to_string),
     ))
+}
+
+fn merged_container_tag(
+    left: Option<&str>,
+    right: Option<&str>,
+    clobber_tags: bool,
+    default_tag: Option<&str>,
+) -> Option<String> {
+    let left_custom = left.is_some_and(is_custom_tag);
+    if clobber_tags && left_custom {
+        right.or(default_tag).map(str::to_string)
+    } else if !left_custom && right.is_some_and(is_custom_tag) {
+        right.map(str::to_string)
+    } else {
+        left.map(str::to_string)
+    }
 }
 
 fn merge_tree(
@@ -6096,8 +6221,20 @@ fn merge_tree(
     if let (OwnedValue::Array(l), OwnedValue::Array(r)) = (lv, rv) {
         // An empty left array is no node to keep: `*`, `*+` and `*d` answer the right one as it is
         // (`[]` merged with `[1]` prints a block sequence in yq, not the `[]`'s flow style).
-        if deep && l.is_empty() && !flags.only_new && !flags.only_existing {
-            return (result == rv).then(|| rt.clone());
+        if deep
+            && l.is_empty()
+            && !flags.only_new
+            && !flags.only_existing
+            && !flags.deep_merge_arrays
+            && (!flags.append_arrays || !lt.meta().tag().is_some_and(is_custom_tag))
+        {
+            return (result == rv).then(|| {
+                let mut out = rt.clone();
+                if !flags.clobber_tags && lt.meta().tag().is_some_and(is_custom_tag) {
+                    out.set_meta(out.meta().with_tag(lt.meta().tag().map(str::to_string)));
+                }
+                out
+            });
         }
         // `n` keeps an existing array when `+` disables `d` (`*n`, `*+n`, `*+dn`, `*+n?`, `*+dn?`).
         if deep && flags.only_new && (!flags.deep_merge_arrays || flags.append_arrays) {
@@ -6156,11 +6293,20 @@ fn merge_tree(
             let mut meta = if flags.only_new {
                 lt.meta().clone()
             } else {
-                lt.meta().without_declared_anchor()
+                let tag = merged_container_tag(
+                    lt.meta().tag(),
+                    rt.meta().tag(),
+                    flags.clobber_tags,
+                    Some("!!seq"),
+                );
+                lt.meta().without_declared_anchor().with_tag(tag)
             };
             if l.is_empty() && !out.is_empty() && meta.style == "flow" {
                 meta.style = "";
                 meta.comment = None;
+                if meta.tag().is_some_and(|t| !is_custom_tag(t)) {
+                    meta = meta.with_tag(None);
+                }
             }
             return Some(CommentTree::array(meta, children));
         }
@@ -6168,8 +6314,10 @@ fn merge_tree(
         // comment) around the right items, whose presentation they bring along.
         if result == rv {
             let children = (0..r.len()).map(|i| rt.at_index(i).clone()).collect();
+            let tag =
+                merged_container_tag(lt.meta().tag(), rt.meta().tag(), flags.clobber_tags, None);
             return Some(CommentTree::array(
-                assigned_comments(&lt.meta().without_declared_anchor(), rt.meta()),
+                assigned_comments(&lt.meta().without_declared_anchor(), rt.meta()).with_tag(tag),
                 children,
             ));
         }
@@ -6318,7 +6466,14 @@ fn merge_tree(
             let copies_key =
                 deep && !flags.only_new && !merge_dropped && lvalue.is_some() && rvalue.is_some();
             let copied_key = if copies_key {
-                copied_key(key, lt, l.key_note(key), rt, r.key_note(key))
+                copied_key(
+                    key,
+                    lt,
+                    l.key_note(key),
+                    rt,
+                    r.key_note(key),
+                    flags.clobber_tags,
+                )
             } else {
                 None
             };
@@ -6373,7 +6528,13 @@ fn merge_tree(
             }
         }
         let mut own = if deep && !flags.only_new {
-            assigned_comments(&lt.meta().without_declared_anchor(), rt.meta())
+            let tag = merged_container_tag(
+                lt.meta().tag(),
+                rt.meta().tag(),
+                flags.clobber_tags,
+                Some("!!map"),
+            );
+            assigned_comments(&lt.meta().without_declared_anchor(), rt.meta()).with_tag(tag)
         } else {
             lt.meta().without_declared_anchor()
         };
@@ -6382,6 +6543,9 @@ fn merge_tree(
         if l.is_empty() && !out.is_empty() && own.style == "flow" {
             own.style = "";
             own.comment = None;
+            if own.tag().is_some_and(|t| !is_custom_tag(t)) {
+                own = own.with_tag(None);
+            }
         }
         Some(CommentTree::object(own, fields, keys))
     } else if !matches!(lv, OwnedValue::Array(_) | OwnedValue::Object(_))
@@ -6390,27 +6554,26 @@ fn merge_tree(
         // #9239: the scalar a merge writes is the right node's, so it is spelled as that node was:
         // the left one's spelling (`~`) also names the plain `null` that replaced it.
         let right_spelling = || rt.meta().spelling().map(str::to_string);
-        Some(CommentTree::leaf(if flags.only_new {
-            if lv.is_null() {
-                assigned_comments(lt.meta(), rt.meta()).with_spelling(right_spelling())
-            } else {
+        Some(CommentTree::leaf(
+            if flags.only_new && (!lv.is_null() || result != rv) {
                 lt.meta().clone()
-            }
-        } else if deep && result == rv {
-            // #9025: a `*` merge that replaces a scalar sets the left node from the right one as a
-            // plain assignment's copy does (go-yaml's `Set`): a value of another type brings its own
-            // style and tag, so `!!int 1` merged with `x` is `x`, not `!!int x`, and a custom tag on
-            // the left stays.
-            copied_scalar_presentation(
-                assigned_comments(lt.meta(), rt.meta()),
-                rt,
-                rv,
-                Some((lt, lv)),
-            )
-            .with_spelling(right_spelling())
-        } else {
-            assigned_scalar(lt.meta(), rt.meta())
-        }))
+            } else if deep && result == rv {
+                // #9025: a `*` merge that replaces a scalar sets the left node from the right one as a
+                // plain assignment's copy does (go-yaml's `Set`): a value of another type brings its own
+                // style and tag, so `!!int 1` merged with `x` is `x`, not `!!int x`, and a custom tag on
+                // the left stays.
+                copied_scalar_presentation(
+                    assigned_comments(lt.meta(), rt.meta()),
+                    rt,
+                    rv,
+                    Some((lt, lv)),
+                    flags.clobber_tags,
+                )
+                .with_spelling(right_spelling())
+            } else {
+                assigned_scalar(lt.meta(), rt.meta())
+            },
+        ))
     } else if flags.only_new && !lv.is_null() {
         // `*n` (#6900): a left value that is there stays, whatever the right one is.
         Some(lt.clone())
@@ -6473,7 +6636,6 @@ mod tests {
             "with_entries(.value = now)",
             "to_entries | map(.value = env(HOME))",
             "to_entries | map(error(\"stop\"))",
-            ".a *c .b",
         ] {
             let expr =
                 succinctly::jq::parse_with_mode(filter, succinctly::jq::ParserMode::Yq).unwrap();
