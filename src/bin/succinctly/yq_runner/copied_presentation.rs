@@ -1226,11 +1226,20 @@ fn propagate_appended_copy_presentation_inner(
     tree: &mut CommentTree,
     applied: &mut bool,
 ) {
-    let stages: Vec<&Expr> = match strip_parens(expr) {
+    let mut stages: Vec<&Expr> = match strip_parens(expr) {
         Expr::Pipe(parts) => parts.iter().map(strip_parens).collect(),
         lone => vec![lone],
     };
     let lone = stages.len() == 1;
+    while stages.len() > 1
+        && matches!(
+            stages.last(),
+            Some(Expr::Builtin(Builtin::Del(p)))
+                if static_nav_steps(p).is_some_and(|s| matches!(s.last(), Some(TreeStep::Key(_))))
+        )
+    {
+        stages.pop();
+    }
     // Each stage's target, right side, and whether it writes the sequence from its first slot.
     let mut writes = Vec::with_capacity(stages.len());
     for stage in stages {

@@ -1,9 +1,5 @@
-//! #7141 Part 7: scalar/container reads out of nested constructed containers (`[[.a]][0][0]`,
-//! `[{"k": .a}][0].k`, `{"m": [.a]}.m[0]`, `{"a": {"b": .a}}.a.b`, `[{"m": .k}][0].m.x`) and
-//! writes (`.c = 1`, `.b = .a`, `.b = .k`, `del(.ok)`, `.arr += [2]`, `.ok |= . + 1`,
-//! `.b = .a | del(.a)`, `.b = [.a] | del(.a)`, plus overwrite/delete/retag/style negative cases)
-//! over `[2^63, 2^64)` ints, invalid `!!int` tags, and underscore-run `!!float` scalars. Every row
-//! is verified against yq v4.53.3.
+//! #7141 Part 7: nested constructed container reads and writes over `[2^63, 2^64)` ints,
+//! invalid `!!int` tags, and underscore-run `!!float` scalars (verified against yq v4.53.3).
 
 use anyhow::Result;
 
@@ -16,20 +12,16 @@ fn nested_reads_and_writes_bad_int_and_float_7141() -> Result<()> {
     let (hex, abc, uf) = ("a: 0x8000000000000000\nb: \"old\"\nok: 1\n", "a: !!int abc\nok: 1\n", "a: 9223372036854775808__0\nok: 1\n");
     let (d1, h1) = ("a: 9223372036854775808\nok: 1\n", "a: 0x8000000000000000\nok: 1\n");
     let (ali, ali_h, ali_a) = ("a: &a 9223372036854775808\nb: *a\nok: 1\n", "a: &a 0x8000000000000000\nb: *a\nok: 1\n", "a: &a !!int abc\nb: *a\nok: 1\n");
-    let jf: &[&str] = &["-o", "json", "-I=0"];
-    let w = "json: error calling MarshalJSON for type *yqlib.CandidateNode: ";
+    let (jf, w): (&[&str], &str) = (&["-o", "json", "-I=0"], "json: error calling MarshalJSON for type *yqlib.CandidateNode: ");
     let mj = |n: usize, tail: &str| format!("Error: {}{tail}", w.repeat(n));
-    let pi_d = "strconv.ParseInt: parsing \"9223372036854775808\": value out of range";
-    let pi_h = "strconv.ParseInt: parsing \"8000000000000000\": value out of range";
-    let pi_a = "strconv.ParseInt: parsing \"abc\": invalid syntax";
-    let pi_e = "strconv.ParseInt: parsing \"\": invalid syntax";
-    let pf_u = "strconv.ParseFloat: parsing \"9223372036854775808__0\": invalid syntax";
-    let b64 = "Error: cannot encode !!int as base64, can only operate on strings";
+    let (pi_d, pi_h) = ("strconv.ParseInt: parsing \"9223372036854775808\": value out of range", "strconv.ParseInt: parsing \"8000000000000000\": value out of range");
+    let (pi_a, pi_e) = ("strconv.ParseInt: parsing \"abc\": invalid syntax", "strconv.ParseInt: parsing \"\": invalid syntax");
+    let (pf_u, b64) = ("strconv.ParseFloat: parsing \"9223372036854775808__0\": invalid syntax", "Error: cannot encode !!int as base64, can only operate on strings");
 
     let errs: &[(&str, &str, &[&str], String)] = &[
         (dec, "[[.a]][0][0]", jf, mj(1, pi_d)), (dec, "[[.a]][0][0] | to_json", &[], mj(1, pi_d)), (dec, "[[.a]][0][0] | @json", &[], mj(1, pi_d)),
         (dec, "[[.a]][0][0] + 1", &[], format!("Error: {pi_d}")), (dec, "[[.a]][0][0] < 1", &[], format!("Error: {pi_d}")), (dec, "[[.a]][0][0] | @base64", &[], b64.into()),
-        (dec, "[[.a]][-1][-1] + 1", &[], format!("Error: {pi_d}")), (dec, "[[.a]] | (.[0][0] + 1)", &[], format!("Error: {pi_d}")), (dec, "[{\"k\": .a}][0].k + 1", &[], format!("Error: {pi_d}")),
+        (dec, "[[.a]][-1][-1] + 1", &[], format!("Error: {pi_d}")), (dec, "([[.a]] | .[0][0]) + 1", &[], format!("Error: {pi_d}")), (dec, "[{\"k\": .a}][0].k + 1", &[], format!("Error: {pi_d}")),
         (dec, "[{\"k\": .a}][0].k | to_json", &[], mj(1, pi_d)), (dec, "{\"m\": [.a]}.m[0] + 1", &[], format!("Error: {pi_d}")), (dec, "{\"m\": [.a]}.m[0] | to_json", &[], mj(1, pi_d)),
         (dec, "{\"a\": {\"b\": .a}}.a.b + 1", &[], format!("Error: {pi_d}")), (dec, "{\"a\": {\"b\": .a}}.a.b | to_json", &[], mj(1, pi_d)), (dec, "[{\"m\": .k}][0].m.x + 1", &[], format!("Error: {pi_d}")),
         (dec, "[{\"m\": .k}][0].m | to_json", &[], mj(2, pi_d)), (hex, "[[.a]][0][0] + 1", &[], format!("Error: {pi_h}")), (hex, "[[.a]][0][0]", jf, mj(1, pi_h)),

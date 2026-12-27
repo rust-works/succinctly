@@ -28930,6 +28930,20 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
 }
 
 #[inline]
+fn yq_try_stamped_owned_pipe<S: EvalSemantics, V: DocumentValue>(
+    owned: &OwnedValue,
+    stages: &[Expr],
+    cursor: Option<V::Cursor>,
+    needs_path: bool,
+    optional: bool,
+) -> Option<GenericResult<V>> {
+    (S::TAG == EvalTag::Yq && !needs_path && crate::jq::presentation_src::stamped())
+        .then(|| cursor.filter(DocumentCursor::document_may_hold_bad_int))
+        .flatten()
+        .and_then(|root| yq_step_stamped_owned_pipe::<V>(owned, stages, root, optional))
+}
+
+#[inline]
 fn fold_pipe_stages_or_stamped<S: EvalSemantics, V: DocumentValue>(
     current: GenericResult<V>,
     stages: &[Expr],
@@ -28937,15 +28951,13 @@ fn fold_pipe_stages_or_stamped<S: EvalSemantics, V: DocumentValue>(
     needs_path: bool,
     optional: bool,
 ) -> GenericResult<V> {
-    if let GenericResult::Owned(ref owned) = current {
-        let bad = S::TAG == EvalTag::Yq && !needs_path && crate::jq::presentation_src::stamped();
-        if let Some(res) = bad
-            .then(|| cursor.filter(DocumentCursor::document_may_hold_bad_int))
-            .flatten()
-            .and_then(|root| yq_step_stamped_owned_pipe::<V>(owned, stages, root, optional))
-        {
-            return res;
+    if let Some(res) = match &current {
+        GenericResult::Owned(o) => {
+            yq_try_stamped_owned_pipe::<S, V>(o, stages, cursor, needs_path, optional)
         }
+        _ => None,
+    } {
+        return res;
     }
     fold_pipe_stages::<S, V>(current, stages, optional)
 }
@@ -39513,6 +39525,18 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                         };
                         let _vc = (rest_vc != node_origin::var_copy())
                             .then(|| node_origin::enter_var_copy::<S>(rest_vc));
+                        if let Some(res) = match &item {
+                            GenericItem::Owned(o) => yq_try_stamped_owned_pipe::<S, V>(
+                                o,
+                                target_rest.stages(),
+                                cursor,
+                                needs_path,
+                                optional,
+                            ),
+                            _ => None,
+                        } {
+                            return drain_result_generic(res, &mut *snk);
+                        }
                         continue_pipe_element_generic::<S, V>(
                             item,
                             target_rest,
