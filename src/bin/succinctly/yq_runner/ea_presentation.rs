@@ -27,11 +27,11 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 use succinctly::jq::document::{DocumentCursor, DocumentElements, DocumentFields, DocumentValue};
-use succinctly::jq::{presentation_src, ReindexedDoc, SrcRef};
+use succinctly::jq::{self, presentation_src, ReindexedDoc, SrcRef};
 use succinctly::yaml::{YamlCursor, YamlField, YamlIndex, YamlValue};
 
 use super::source_presentation;
-use super::{CommentTree, GatheredSource, OwnedValue};
+use super::{CommentTree, Expr, GatheredSource, OwnedValue, QueryResult};
 use crate::cli::InputFormat;
 
 type Yaml<'a> = YamlCursor<'a, Vec<u64>>;
@@ -121,20 +121,36 @@ pub(super) struct EaPresentation {
     /// member value's, for a mapping asked more than [`WALKS`] times.
     copy_members: RefCell<IdMap<(usize, usize), IdMap<usize, usize>>>,
     result_nodes: Vec<Option<SrcRef>>,
+    pub(super) direct_yaml: bool,
     // Declared last, so that it closes after everything above is dropped.
     _gate: presentation_src::Guard,
+}
+
+pub(super) fn any_bad_int_bytes(srcs: &[GatheredSource]) -> bool {
+    let u = |c: u8| c.is_ascii_digit() || matches!(c, b'_' | b'.');
+    srcs.iter().any(|(b, f, ..)| {
+        *f == InputFormat::Yaml
+            && (b.contains(&b'!')
+                || b.windows(2).any(|w| {
+                    (w[0] == b'0' && b"xXoObB".contains(&w[1]))
+                        || (w[0] == b'_' && u(w[1]))
+                        || (w[1] == b'_' && u(w[0]))
+                })
+                || b.split(|c| !c.is_ascii_digit()).any(|s| s.len() >= 19))
+    })
 }
 
 /// Which of the run's `sources` may hold presentation a result's handles name: each YAML source
 /// whose text spells some, where the output is YAML (`presents`); none otherwise, so that
 /// `-o=json` and plain YAML keep no index and open no gate.
 pub(super) fn presented_sources(presents: bool, all: bool, srcs: &[GatheredSource]) -> Vec<bool> {
-    if !presents && !all {
+    let bad = any_bad_int_bytes(srcs);
+    if !presents && !all && !bad {
         return Vec::new();
     }
     let marked: Vec<bool> = srcs
         .iter()
-        .map(|(b, f, ..)| *f == InputFormat::Yaml && (all || spells_presentation(b)))
+        .map(|(b, f, ..)| *f == InputFormat::Yaml && (all || bad || spells_presentation(b)))
         .collect();
     if marked.contains(&true) {
         marked
@@ -240,7 +256,30 @@ pub(super) fn enter(
         );
         places.push((source.unwrap_or(usize::MAX), *document));
     }
+    let direct_yaml = places.iter().any(|&(s, d)| {
+        indexes
+            .get(s)
+            .and_then(Option::as_ref)
+            .and_then(|(x, r)| x.root(&sources.get(s)?.0).at_node_id(*r.get(d)?))
+            .is_some_and(|r| jq::yq_cursor_json_int_error(&r.value(), Some(&r)).is_some())
+    });
+    if direct_yaml {
+        wanted = vec![false; sources.iter().map(|s| s.4 + 1).max().unwrap_or(0)];
+        sources
+            .iter()
+            .zip(&indexes)
+            .for_each(|(s, idx)| wanted[s.4] = idx.is_some());
+    }
     let gate = presentation_src::enter_documents(wanted)?;
+    if direct_yaml {
+        for (s, idx) in sources
+            .iter()
+            .zip(&indexes)
+            .filter_map(|(s, i)| Some((s, &i.as_ref()?.0)))
+        {
+            presentation_src::register_document(s.4, idx.root(&s.0).document_token());
+        }
+    }
     Some(EaPresentation {
         documents: places,
         kept: Vec::new(),
@@ -254,11 +293,73 @@ pub(super) fn enter(
         asked: RefCell::new(Box::new([None; SLOTS])),
         copy_members: RefCell::default(),
         result_nodes: Vec::new(),
+        direct_yaml,
         _gate: gate,
     })
 }
 
 impl EaPresentation {
+    fn direct_cursor<'a>(&'a self, src: SrcRef, srcs: &'a [GatheredSource]) -> Option<Yaml<'a>> {
+        let (f, id) = presentation_src::resolve_document(src)?;
+        let s = srcs.iter().position(|x| x.4 == f)?;
+        let (idx, _) = self.indexes.get(s)?.as_ref()?;
+        idx.root(&srcs[s].0).at_node_id(id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn eval_direct<'a>(
+        &mut self,
+        expr: &Expr,
+        docs: &[(OwnedValue, usize, usize, bool)],
+        origins: bool,
+        srcs: &[GatheredSource],
+    ) -> (QueryResult<'a, Vec<u64>>, Option<Vec<jq::ResultOrigin>>) {
+        use super::format_yaml_value_from_tree as fmt_yaml;
+        use presentation_src::SourceFormat as Sf;
+        let cursors: Vec<_> = self
+            .documents
+            .iter()
+            .map(|&(s, d)| {
+                let (x, r) = self.indexes.get(s)?.as_ref()?;
+                x.root(&srcs.get(s)?.0).at_node_id(*r.get(d)?)
+            })
+            .collect();
+        let (mut orgs, mut nodes) = (origins.then(Vec::new), Vec::new());
+        let cur = |s| self.direct_cursor(s, srcs);
+        let fmt = |v: &OwnedValue, f: Sf| match f {
+            Sf::JsonIntError(d) => jq::yq_owned_json_int_error_msg_with(v, &cur, d),
+            Sf::Yaml(i, nl) => Some(fmt_yaml(v, &self.tree_of(v, srcs)?, i, nl)),
+            Sf::Props => Some(jq::format_yq_props_from_tree(v, &self.tree_of(v, srcs)?)),
+        };
+        let res = presentation_src::with_yaml_formatter(&fmt, || {
+            jq::eval_yaml_documents_together(expr, &cursors, docs, orgs.as_mut(), Some(&mut nodes))
+        });
+        self.result_nodes = nodes;
+        (res, orgs)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn json_int_error(
+        &self,
+        i: usize,
+        item: &OwnedValue,
+        total: usize,
+        srcs: &[GatheredSource],
+    ) -> Option<String> {
+        if !self.direct_yaml {
+            return None;
+        }
+        let cur = |s| self.direct_cursor(s, srcs);
+        if let Some(n) = (self.result_nodes.len() == total)
+            .then(|| self.result_nodes[i].and_then(cur))
+            .flatten()
+        {
+            return jq::yq_cursor_json_int_error_msg_at_depth::<YamlValue<'_>>(&n, 1);
+        }
+        jq::yq_owned_json_int_error_msg_with(item, &cur, 1)
+    }
     /// Keeps the reindexed copies the evaluation hands back, which the handles name.
     pub(super) fn keep(&mut self, kept: Vec<Option<ReindexedDoc>>, nodes: Vec<Option<SrcRef>>) {
         // A run that stamped nothing has nothing to follow: its copies are dropped now, as they
@@ -311,6 +412,16 @@ impl EaPresentation {
             return None;
         }
         let src = self.result_nodes.get(index).copied().flatten()?;
+        if self.direct_yaml {
+            let (f, id) = presentation_src::resolve_document(src)?;
+            let s = sources.iter().position(|x| x.4 == f)?;
+            if let Some(at) = self.documents.iter().position(|&(ds, d)| {
+                ds == s && self.indexes[s].as_ref().and_then(|(_, r)| r.get(d)) == Some(&id)
+            }) {
+                return self.root_tree(at, item, sources).map(|t| (t, true));
+            }
+            return self.node_tree(src, item, sources).map(|t| (t, false));
+        }
         let (at, node) = presentation_src::resolve_document(src)?;
         let copy_node = self.kept.get(at)?.as_ref()?.root().at_node_id(node)?;
         if copy_node.document_parent().is_none() {
@@ -340,7 +451,7 @@ impl EaPresentation {
         let (bytes, ..) = sources.get(source_at)?;
         let (index, roots) = self.indexes.get(source_at)?.as_ref()?;
         let root = index.root(bytes).at_node_id(*roots.get(in_source)?)?;
-        root.may_hold_presentation().then_some(())?;
+        (self.direct_yaml || root.may_hold_presentation()).then_some(())?;
         let (value, mut tree) =
             super::to_owned_with_comments::<_, super::YqSemantics>(&root.value(), Some(&root))
                 .ok()?;
@@ -433,6 +544,11 @@ impl EaPresentation {
         item: &OwnedValue,
         sources: &[GatheredSource],
     ) -> Option<CommentTree> {
+        if self.direct_yaml {
+            let node = self.direct_cursor(src, sources)?;
+            return source_presentation::node_tree_where(&node, item, copy_holds)
+                .and_then(non_empty_tree);
+        }
         let (at, node) = presentation_src::resolve_document(src)?;
         let copy = kept.get(at)?.as_ref()?;
         let copy_root = copy.root();

@@ -138285,11 +138285,16 @@ fn bind_yq_update<'e>(
     if inert {
         Cow::Borrowed(expr)
     } else {
+        let splice = if bindings.iter().any(|(_, v)| v.source().is_some()) {
+            LoopVarSplice::Shared
+        } else {
+            LoopVarSplice::Literal
+        };
         Cow::Owned(substitute_fold_step(
             expr,
             bindings,
             all_var_names,
-            LoopVarSplice::Literal,
+            splice,
             false,
             true,
         ))

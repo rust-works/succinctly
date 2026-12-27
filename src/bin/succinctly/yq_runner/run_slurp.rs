@@ -141,7 +141,10 @@ pub(super) fn run(
         });
     }
 
-    if can_slurp_fast_path {
+    let bad_int_slurp =
+        args.front_matter.is_none() && ea_presentation::any_bad_int_bytes(&input_sources);
+    if can_slurp_fast_path && !(output_config.output_format == OutputFormat::Json && bad_int_slurp)
+    {
         // M2 streaming fast path (#478): stream each source's document
         // cursor(s) directly into one combined YAML sequence, skipping
         // the OwnedValue DOM. `evaluate_input`'s JSON round-trip below
@@ -271,6 +274,40 @@ pub(super) fn run(
             _ => InputFormat::Yaml,
         };
         let output_config = output_config.for_source(args, uniform_format);
+        if bad_int_slurp {
+            let kept = ea_presentation::presented_sources(false, true, &input_sources);
+            let (docs, idxs, aliases) =
+                eval_all_documents_keeping(&input_sources, args.document, &kept, true)?;
+            if let Some(mut pres) =
+                ea_presentation::enter(&input_sources, idxs, &docs, false).filter(|p| p.direct_yaml)
+            {
+                let slurp = Expr::pipe(vec![Expr::Array(Box::new(Expr::Identity)), expr.clone()]);
+                let (qr, _) = eval_documents_together_noting_origins(
+                    &slurp,
+                    &docs,
+                    false,
+                    Some(&mut pres),
+                    &input_sources,
+                    aliases,
+                );
+                let results = query_result_to_owned_values(qr, sink);
+                let render = EvalAllRender {
+                    origins: None,
+                    merged_tree: None,
+                    rename_trees: None,
+                    presented: Some((&pres, &input_sources)),
+                    output_config: &output_config,
+                    has_split_doc,
+                    several_documents: false,
+                    strip_style: args.pretty_print,
+                };
+                let any_truthy = render_eval_all_results(writer, &results, &render)?.any_truthy;
+                return Ok(ArmEnd {
+                    any_truthy,
+                    exit: ArmExit::Finish,
+                });
+            }
+        }
 
         let mut all_docs: Vec<OwnedValue> = Vec::new();
 

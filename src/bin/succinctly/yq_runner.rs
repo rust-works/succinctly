@@ -3032,6 +3032,9 @@ fn eval_documents_together_noting_origins<'a>(
     // ADR-0030 P2 (#5429): under the presentation gate the reindexed documents are kept, since
     // the handles the results carry name their nodes.
     if let Some(presentation) = presentation {
+        if presentation.direct_yaml {
+            return presentation.eval_direct(expr, documents, origins, sources);
+        }
         let mut nodes = Vec::new();
         let (result, origins, kept) = if jq::presentation_src::expr_encodes_yaml(expr) {
             let pres: &ea_presentation::EaPresentation = presentation;
@@ -3153,6 +3156,12 @@ fn eval_all_result_tree<'a>(
             std::borrow::Cow::Borrowed(tree),
         );
     }
+    if render.output_config.output_format == OutputFormat::Json {
+        return (
+            std::borrow::Cow::Borrowed(result),
+            std::borrow::Cow::Owned(CommentTree::empty()),
+        );
+    }
     let from_node = render
         .presented
         .and_then(|(presented, sources)| presented.result_tree(i, result, total, sources));
@@ -3248,6 +3257,14 @@ fn render_eval_all_results<W: Write>(
                 own_marker,
             })
         };
+        if let Some(msg) = render
+            .presented
+            .filter(|_| render.output_config.output_format == OutputFormat::Json)
+            .and_then(|(p, s)| p.json_int_error(i, &value, results.len(), s))
+        {
+            writer.flush()?;
+            anyhow::bail!("{msg}");
+        }
         any_truthy |= !jq::yq_owned_no_match(result);
         emitted_string |= matches!(result, OwnedValue::String(_));
         output_value(writer, &value, &tree, render.output_config, separator)?;
