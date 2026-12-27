@@ -616,7 +616,8 @@ pub use alias_operand::stage_may_read_after_write as alias_stage_may_read_after_
 pub use alias_operand::stage_may_refuse_after_write as alias_stage_may_refuse_after_write;
 pub(crate) use alias_operand::{
     alias_operand_error, is_alias_read_expr, is_reordering_alias_builtin,
-    read_as_yq_after_write as alias_read_after_write,
+    may_read_alias as alias_may_read, read_as_yq_after_write as alias_read_after_write,
+    read_as_yq_expr_after_write as alias_read_expr_after_write,
 };
 
 /// Which binary operator an operand that produced *zero outputs* is being
@@ -4437,6 +4438,19 @@ pub mod alias_identity {
                 eq(par).then_some((None, par))
             })
         }
+        fn live_anchor_path(&self, orig: &[u8]) -> Option<&[OwnedValue]> {
+            let eq = |pos: &[OwnedValue]| position_key(pos).as_deref() == Some(orig);
+            self.orig_defs
+                .iter()
+                .position(|def| eq(def))
+                .map(|idx| self.groups[idx].0.as_slice())
+                .or_else(|| {
+                    self.solo_anchors
+                        .iter()
+                        .find(|(d, _, _)| eq(d))
+                        .and_then(|(_, homes, _)| homes.first().map(Vec::as_slice))
+                })
+        }
         fn live_base_map(&self) -> HashMap<Vec<u8>, &[OwnedValue]> {
             let mut map = HashMap::new();
             let mut add = |k: &[OwnedValue], v| {
@@ -8026,7 +8040,10 @@ pub mod alias_identity {
             .iter()
             .filter_map(|ms| Some((position_key(ms.first()?)?, ms.first()?, ms)));
         for (orig, home, ms) in g_iter.chain(e_iter) {
-            for pos in ms.iter().filter(|pos| path_starts_with(pos, &res)) {
+            for pos in ms
+                .iter()
+                .filter(|pos| path_starts_with(pos, &res) && !tbl.is_rebuilt(pos))
+            {
                 let full = [dst, &pos[res.len()..]].concat();
                 push_uniq(out, (full.clone(), orig.clone(), false));
                 if depth < 8 && pos != home {
@@ -8211,7 +8228,7 @@ pub mod alias_identity {
         {
             BoundLink::Computed(b) => (b.0, None, b.1.map_or_else(Vec::new, |(s, _)| s.to_vec())),
             BoundLink::Alias(b) => (
-                BoundLink::Alias(Box::new((b.0.clone(), LiveAlias::default()))),
+                BoundLink::Alias(Box::new((b.0.clone(), LiveAlias::default(), b.2.clone()))),
                 Some(b.0),
                 Vec::new(),
             ),
@@ -8261,6 +8278,83 @@ pub mod alias_identity {
         )))
     }
 
+    fn stamp_descended(mut out: Vec<BoundAlias>) -> Option<BindStamp> {
+        if let Some(pos) = out.iter().position(|(p, _, m)| p.is_empty() && !*m) {
+            let (_, orig, _) = out.swap_remove(pos);
+            let live = LiveAlias::default();
+            let nested = (!out.is_empty()).then(|| Rc::from(out));
+            let in_table = with_table(|tbl| {
+                let idx = tbl
+                    .orig_defs
+                    .iter()
+                    .position(|def| position_key(def).as_deref() == Some(orig.as_slice()))?;
+                tbl.follow(&tbl.orig_defs[idx], &live);
+                Some(())
+            })
+            .flatten()
+            .is_some();
+            let link = if in_table {
+                BoundLink::Alias(Box::new((orig, live, nested)))
+            } else {
+                BoundLink::Followed(Box::new((live, nested)))
+            };
+            return Some(BindStamp {
+                writes: write_count(),
+                link,
+            });
+        }
+        stamp_subtree(out)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn stamp_in_scope(stamp: &BindStamp) -> BindStamp {
+        let mut scoped = stamp.in_scope();
+        if !active() {
+            return scoped;
+        }
+        with_table(|tbl| match &mut scoped.link {
+            BoundLink::Followed(f) => {
+                if let BoundLink::Alias(b) = &stamp.link {
+                    if let Some(base) = tbl.live_anchor_path(&b.0) {
+                        let mut sub = Vec::new();
+                        extract_path_aliases(tbl, &[], base, &mut sub, 0);
+                        sub.retain(|(p, _, _)| !p.is_empty());
+                        f.1 = (!sub.is_empty()).then(|| Rc::from(sub));
+                    }
+                }
+            }
+            BoundLink::Subtree(s) if s.2 => {
+                let orig_list = &s.0;
+                let mut refreshed = Vec::new();
+                let mut changed = false;
+                for (p, orig, is_m) in orig_list.iter() {
+                    if orig_list.iter().any(|(q, q_orig, qm)| {
+                        !*qm && q.len() < p.len()
+                            && path_starts_with(p, q)
+                            && tbl.live_anchor_path(q_orig).is_some()
+                    }) {
+                        changed = true;
+                        continue;
+                    }
+                    push_uniq(&mut refreshed, (p.clone(), orig.clone(), *is_m));
+                    if !*is_m {
+                        if let Some(base) = tbl.live_anchor_path(orig) {
+                            let before = refreshed.len();
+                            extract_path_aliases(tbl, p, base, &mut refreshed, 0);
+                            changed |= refreshed.len() != before;
+                        }
+                    }
+                }
+                if changed {
+                    s.0 = Rc::from(refreshed);
+                }
+            }
+            _ => {}
+        });
+        scoped
+    }
+
     #[cold]
     #[inline(never)]
     pub(crate) fn descend_bound_stamp(
@@ -8268,16 +8362,24 @@ pub mod alias_identity {
         steps: &[OwnedValue],
     ) -> Option<BindStamp> {
         let mut out = Vec::new();
-        for (rel, orig, m) in active()
-            .then(|| bound_aliases_of_link(&stamp.link))
-            .flatten()?
-            .iter()
-        {
+        let bound = match &stamp.link {
+            BoundLink::Alias(b) if active() => {
+                with_table(|tbl| {
+                    if let Some(base) = tbl.live_anchor_path(&b.0) {
+                        extract_path_aliases(tbl, &[], &[base, steps].concat(), &mut out, 0);
+                    }
+                });
+                return stamp_descended(out);
+            }
+            BoundLink::Followed(b) if active() => Cow::Borrowed(b.1.as_deref()?),
+            link => active().then(|| bound_aliases_of_link(link)).flatten()?,
+        };
+        for (rel, orig, m) in bound.iter() {
             if path_starts_with(rel, steps) {
                 push_uniq(&mut out, (rel[steps.len()..].to_vec(), orig.clone(), *m));
             }
         }
-        stamp_subtree(out)
+        stamp_descended(out)
     }
     fn has_var_head(path: &Expr) -> bool {
         match path {
@@ -8491,7 +8593,7 @@ pub mod alias_identity {
         let st = tv.yq_bind_slot.as_ref()?.stamp()?;
         let live = match &st.link {
             BoundLink::Alias(b) => &b.1,
-            BoundLink::Followed(live) => live,
+            BoundLink::Followed(b) => &b.0,
             BoundLink::Subtree(b) => {
                 return patch_origs(&tv.value, &b.0, &b.1.as_ref()?.0.borrow());
             }
@@ -8963,6 +9065,31 @@ pub mod alias_identity {
     /// Like [`is_alias_at`], but `false` when the slot or an ancestor was rebuilt (#9511).
     pub(crate) fn is_live_alias_at(doc: &OwnedValue, components: &[Expr]) -> bool {
         with_table(|table| is_alias_at_in_table(doc, components, table, true)).unwrap_or(false)
+    }
+
+    /// Whether `rest` below the live anchor for `orig` currently stands at an active alias (#8519).
+    /// Returns `None` when `orig` is absent from the active table (e.g. a navigated sub-scope).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn is_live_alias_below_orig(
+        doc: &OwnedValue,
+        orig: &[u8],
+        rest: &[Expr],
+    ) -> Option<bool> {
+        with_table(|table| {
+            let base = table.live_anchor_path(orig)?;
+            let mut full = vec_with_capacity(base.len() + rest.len());
+            for step in base {
+                match step {
+                    OwnedValue::String(k) => full.push(Expr::Field(k.as_str().into())),
+                    OwnedValue::Int(i) => full.push(Expr::index(*i)),
+                    _ => return None, // patchcov: coverage tolerate-line reason="unreachable: alias anchor paths hold only String keys and Int indices"
+                }
+            }
+            full.extend_from_slice(rest);
+            Some(is_alias_at_in_table(doc, &full, table, true))
+        })
+        .flatten()
     }
 
     /// Whether the mapping at `components` in `doc` (following aliases) holds `<<` (#9511).
@@ -10863,14 +10990,22 @@ pub mod alias_identity {
     pub(crate) fn bound_link(steps: &[YqBindStep], is_node: bool) -> BoundLink {
         with_table(|table| {
             let path: Vec<OwnedValue> = steps.iter().map(bind_step_value).collect::<Option<_>>()?;
-            if let Some(AliasLink::Group(idx)) = position_key(&path).and_then(|k| table.link_of(&k))
-            {
-                let def = &table.orig_defs[idx];
-                let live = LiveAlias::default();
-                if is_node {
-                    table.follow(def, &live);
+            if !table.is_rebuilt(&path) {
+                if let Some(AliasLink::Group(idx)) =
+                    position_key(&path).and_then(|k| table.link_of(&k))
+                {
+                    let def = &table.orig_defs[idx];
+                    let live = LiveAlias::default();
+                    if is_node {
+                        table.follow(def, &live);
+                    }
+                    let mut sub = Vec::new();
+                    extract_path_aliases(table, &[], &table.groups[idx].0, &mut sub, 0);
+                    sub.retain(|(p, _, _)| !p.is_empty());
+                    let nested = (!sub.is_empty()).then(|| Rc::from(sub));
+                    return position_key(def)
+                        .map(|key| BoundLink::Alias(Box::new((key, live, nested))));
                 }
-                return position_key(def).map(|key| BoundLink::Alias(Box::new((key, live))));
             }
             let mut out = Vec::new();
             extract_path_aliases(table, &[], &path, &mut out, 0);
@@ -14960,6 +15095,9 @@ pub mod alias_identity {
         _: &[&Expr],
     ) -> crate::jq::expr::BoundLink {
         crate::jq::expr::BoundLink::Unknown
+    }
+    pub(crate) fn stamp_in_scope(stamp: &BindStamp) -> BindStamp {
+        stamp.in_scope()
     }
     pub(crate) fn descend_bound_stamp(_: &BindStamp, _: &[OwnedValue]) -> Option<BindStamp> {
         None
@@ -24806,6 +24944,22 @@ fn each_label<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
 }
 
+#[cold]
+#[inline(never)]
+fn rewrite_eval_as_post_write<W: Clone + AsRef<[u64]>>(
+    expr: &Expr,
+    value: &StandardJson<'_, W>,
+) -> Option<Box<Expr>> {
+    (super::eval_generic::yq_alias_operands() == super::eval_generic::AliasOperands::InWrites
+        && alias_identity::active()
+        && alias_operand::may_read_alias(expr))
+    .then(|| {
+        let doc = to_owned::<YqSemantics, _>(value).ok()?;
+        alias_operand::read_as_yq_expr_after_write(expr, &doc).map(Box::new)
+    })
+    .flatten()
+}
+
 /// Lazy twin of [`eval_as`] (#1462, widened by #2180 WP2b): the bind
 /// expression (`expr`) now runs through [`fanout_arg_each`] -- the same
 /// demand-forwarding argument fan-out [`each_nth`] already uses for `nth`'s
@@ -24843,6 +24997,9 @@ fn each_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         if let Some(r) = alias_identity::rewrite_var_rebind(expr, var, body) {
             return eval_each::<W, S>(&r, value, optional, sink);
         }
+        if let Some(rw) = rewrite_eval_as_post_write(expr, &value) {
+            return each_as::<W, S>(&rw, var, body, outer, value, optional, sink);
+        }
     }
     let mut bound_any = false;
     let alias_scope = alias_identity::Scope::<S>::enter();
@@ -24870,7 +25027,10 @@ fn each_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 let _body_scope =
                     super::eval_generic::node_origin::restore_as_scope::<S>(&previous);
                 let _suspend = yq_empty_reemit::suspend();
-                eval_each::<W, S>(body, value.clone(), optional, sink)
+                let rw = (S::TAG == EvalTag::Yq)
+                    .then(|| rewrite_eval_as_post_write(body, &value))
+                    .flatten();
+                eval_each::<W, S>(rw.as_deref().unwrap_or(body), value.clone(), optional, sink)
             } else if as_bind_can_use_lexical_env::<S>(true, origin.as_ref(), &bound_val, body) {
                 let _body_scope =
                     super::eval_generic::node_origin::restore_as_scope::<S>(&previous);
@@ -24893,7 +25053,7 @@ fn each_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     } else {
                         None
                     };
-                let substituted_body = substitute_bound_var_from_with_yq_slot::<S>(
+                let mut substituted_body = substitute_bound_var_from_with_yq_slot::<S>(
                     expr,
                     body,
                     var,
@@ -24901,6 +25061,11 @@ fn each_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     origin,
                     yq_bind_slot,
                 );
+                if S::TAG == EvalTag::Yq {
+                    if let Some(rw) = rewrite_eval_as_post_write(&substituted_body, &value) {
+                        substituted_body = *rw;
+                    }
+                }
                 // #2650, #8495, #7180: restore read-only scope, outer origin, and rootness AFTER
                 // `substitute_bound_var_from` captured the bound value's origin.
                 let _body_scope =
@@ -25005,7 +25170,12 @@ fn each_as_empty_source<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 let resolved = substitute_var_expr_yq(body, var, outer_expr);
                 eval_each::<W, S>(&resolved, value, optional, sink)
             }
-            None => eval_each::<W, S>(body, value, optional, sink),
+            None => {
+                let rw = (S::TAG == EvalTag::Yq)
+                    .then(|| rewrite_eval_as_post_write(body, &value))
+                    .flatten();
+                eval_each::<W, S>(rw.as_deref().unwrap_or(body), value, optional, sink)
+            }
         },
     }
 }
@@ -87560,7 +87730,7 @@ fn yq_static_steps_of_path(path: &Expr) -> Option<Vec<YqBindStep>> {
 ///   sibling) becomes `Detached`: its parent is outside the current subtree, so deleting it leaves
 ///   the current subtree untouched without acting as a parentless stop.
 fn detach_followed(stamp: &BindStamp) -> Option<BindStamp> {
-    let mut scoped = stamp.in_scope();
+    let mut scoped = alias_identity::stamp_in_scope(stamp);
     (!matches!(scoped.link, BoundLink::Unknown)).then(|| {
         scoped.writes = alias_identity::UNKNOWN_WRITES;
         scoped
@@ -87590,7 +87760,7 @@ pub(crate) fn rebase_yq_bind_slots<'e>(expr: &'e Expr, prefix: &[YqBindStep]) ->
             if steps.len() > prefix.len() && steps.starts_with(prefix) {
                 Some(YqBindSlot::Live(
                     steps[prefix.len()..].to_vec(),
-                    at.in_scope(),
+                    alias_identity::stamp_in_scope(at),
                 ))
             } else {
                 Some(YqBindSlot::Detached(detach_followed(at)))
@@ -87620,7 +87790,7 @@ fn rebase_yq_update_filter<'e>(filter_expr: &'e Expr, path: &Expr) -> Cow<'e, Ex
             if steps.len() >= prefix.len() && steps.starts_with(&prefix) {
                 Some(YqBindSlot::Live(
                     steps[prefix.len()..].to_vec(),
-                    at.in_scope(),
+                    alias_identity::stamp_in_scope(at),
                 ))
             } else {
                 Some(YqBindSlot::Detached(detach_followed(at)))

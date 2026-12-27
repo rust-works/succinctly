@@ -101,8 +101,8 @@ impl BindStamp {
         Self {
             writes: self.writes,
             link: match &self.link {
-                BoundLink::Alias(b) => BoundLink::Followed(b.1.clone()),
-                BoundLink::Followed(live) => BoundLink::Followed(live.clone()),
+                BoundLink::Alias(b) => BoundLink::Followed(Box::new((b.1.clone(), b.2.clone()))),
+                BoundLink::Followed(b) => BoundLink::Followed(b.clone()),
                 BoundLink::Subtree(b) if !b.0.is_empty() && b.1.is_some() => {
                     BoundLink::Subtree(Box::new((Rc::clone(&b.0), b.1.clone(), true)))
                 }
@@ -151,6 +151,9 @@ impl PartialEq for LiveOrigs {
 #[cfg_attr(not(feature = "std"), allow(dead_code))]
 pub(crate) type SubtreeLink = (Rc<[BoundAlias]>, Option<LiveOrigs>);
 
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
+pub(crate) type NestedAliases = Option<Rc<[BoundAlias]>>;
+
 /// A bound node's alias link as the alias table saw it at the binding (#9051, #9445).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum BoundLink {
@@ -159,13 +162,15 @@ pub(crate) enum BoundLink {
     /// outer scope's table, or a slot the del walk rebuilt.
     Unknown,
     /// An alias of the anchor first read at this position (`alias_identity::position_key` of
-    /// its pristine definition, which no rebase moves), and what that anchor holds now.
+    /// its pristine definition, which no rebase moves), what that anchor holds now, and any
+    /// nested aliases inside that anchor for navigated scopes (#8519).
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
-    Alias(Box<(Vec<u8>, LiveAlias)>),
+    Alias(Box<(Vec<u8>, LiveAlias, NestedAliases)>),
     /// An alias node's live anchor cell kept across scope rebasing or detachment, with the
-    /// outer table's position key dropped so an inner scope's table cannot match it (#9201).
+    /// outer table's position key dropped so an inner scope's table cannot match it (#9201),
+    /// plus any nested aliases inside that anchor (#8519).
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
-    Followed(LiveAlias),
+    Followed(Box<(LiveAlias, NestedAliases)>),
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
     /// No alias itself, with these aliases and merged members inside it. With none, it is an
     /// anchor bound before the filter's first write (#9135). The flag marks a followed subtree

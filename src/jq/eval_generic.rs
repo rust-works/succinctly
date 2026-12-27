@@ -36101,7 +36101,18 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
                     if !reads_var.reads {
                         let _body_scope = node_origin::restore_as_scope::<S>(&previous);
                         let _suspend_reemit = yq_empty_reemit::suspend();
-                        eval_each_generic::<S, V>(body, value.clone(), optional, cursor, sink)
+                        let rw = (S::TAG == EvalTag::Yq
+                            && cursor.is_none()
+                            && yq_alias_operands() == AliasOperands::InWrites)
+                            .then(|| post_write_alias_read::<V>(body, &value))
+                            .flatten();
+                        eval_each_generic::<S, V>(
+                            rw.as_deref().unwrap_or(body),
+                            value.clone(),
+                            optional,
+                            cursor,
+                            sink,
+                        )
                     } else if super::eval::as_bind_can_use_lexical_env::<S>(
                         true,
                         origin.as_ref(),
@@ -36165,6 +36176,12 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
                         if S::TAG == EvalTag::Yq {
                             if let Some(c) = cursor.as_ref() {
                                 materialize_yq_update_origins(&mut substituted_body, c);
+                            } else if yq_alias_operands() == AliasOperands::InWrites {
+                                if let Some(rw) =
+                                    post_write_alias_read::<V>(&substituted_body, &value)
+                                {
+                                    substituted_body = *rw;
+                                }
                             }
                         }
                         // Restore read-only scope, outer origin, and rootness AFTER
@@ -36662,7 +36679,20 @@ fn each_as_empty_source_generic<S: EvalSemantics, V: DocumentValue>(
                 let resolved = substitute_var_expr_yq(body, var, outer_expr);
                 eval_each_generic::<S, V>(&resolved, value, optional, cursor, sink)
             }
-            None => eval_each_generic::<S, V>(body, value, optional, cursor, sink),
+            None => {
+                let rw = (S::TAG == EvalTag::Yq
+                    && cursor.is_none()
+                    && yq_alias_operands() == AliasOperands::InWrites)
+                    .then(|| post_write_alias_read::<V>(body, &value))
+                    .flatten();
+                eval_each_generic::<S, V>(
+                    rw.as_deref().unwrap_or(body),
+                    value,
+                    optional,
+                    cursor,
+                    sink,
+                )
+            }
         },
     }
 }
@@ -36892,6 +36922,17 @@ fn yq_each_as_computed<S: EvalSemantics, V: DocumentValue>(
     Some(control.map_or(Flow::Exhausted, Flow::Escaped))
 }
 
+#[cold]
+#[inline(never)]
+fn post_write_alias_read<V: DocumentValue>(expr: &Expr, value: &V) -> Option<Box<Expr>> {
+    (super::eval::alias_identity::active() && super::eval::alias_may_read(expr))
+        .then(|| {
+            let doc = to_owned::<YqSemantics, V>(value).ok()?;
+            super::eval::alias_read_expr_after_write(expr, &doc).map(Box::new)
+        })
+        .flatten()
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn each_as_mode_ext<S: EvalSemantics, V: DocumentValue>(
@@ -36909,6 +36950,22 @@ fn each_as_mode_ext<S: EvalSemantics, V: DocumentValue>(
         if let Some(r) = super::eval::alias_identity::rewrite_var_rebind(expr, var, body) {
             let v = value.clone();
             return Some(eval_each_generic::<S, V>(&r, v, optional, cursor, sink));
+        }
+        if cursor.is_none() && !has_outer && yq_alias_operands() == AliasOperands::InWrites {
+            if let Some(rw) = post_write_alias_read::<V>(expr, value) {
+                let next = Expr::As {
+                    expr: rw,
+                    var: var.into(),
+                    body: Box::new(body.clone()),
+                };
+                return Some(eval_each_generic::<S, V>(
+                    &next,
+                    value.clone(),
+                    optional,
+                    None,
+                    sink,
+                ));
+            }
         }
         let root = cursor?;
         if !has_outer {
@@ -66919,7 +66976,9 @@ fn cursor_parent_and_slot<C: DocumentCursor>(
 #[inline(never)]
 pub(crate) fn may_need_var_slot(expr: &Expr) -> bool {
     (super::eval::alias_identity::active()
-        && super::eval::alias_identity::expr_may_write_alias(expr))
+        && (super::eval::alias_identity::expr_may_write_alias(expr)
+            || (yq_alias_operands() == AliasOperands::InWrites
+                && super::eval::alias_may_read(expr))))
         || any_subexpr(expr, &mut |e| matches!(e, Expr::Builtin(Builtin::Del(_))))
 }
 
