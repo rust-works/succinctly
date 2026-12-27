@@ -6,7 +6,67 @@ use super::*;
 enum MapMetaTarget<'a> {
     Direct(&'a Expr),
     Update { path: &'a Expr, body: &'a Expr },
+    WithMap { path: &'a Expr, body: &'a Expr },
     UpdateBody { path: &'a Expr, body: &'a Expr },
+}
+
+/// Extract `BODY` from `with(PATH; map(BODY))` (`PATH |= reduce map(BODY) as $_ (.; .)`, #7069).
+fn discarded_map_body(expr: &Expr) -> Option<std::borrow::Cow<'_, Expr>> {
+    use std::borrow::Cow;
+    let Expr::Reduce {
+        input,
+        init,
+        update,
+        ..
+    } = strip_parens(expr)
+    else {
+        return None;
+    };
+    let ok = matches!(strip_parens(init), Expr::Identity)
+        && matches!(strip_parens(update), Expr::Identity);
+    let body = match strip_parens(input) {
+        Expr::Builtin(Builtin::Map(b)) if ok => Cow::Borrowed(b.as_ref()),
+        Expr::Pipe(ps) if ok && ps.len() == 2 && jq::is_yq_map_over_the_list(&ps[0], &ps[1]) => {
+            let Expr::If { then_branch, .. } = &ps[0] else {
+                return None; // patchcov: coverage tolerate-line reason="unreachable: is_yq_map_over_the_list requires If"
+            };
+            let Expr::Array(inner) = then_branch.as_ref() else {
+                return None; // patchcov: coverage tolerate-line reason="unreachable: is_yq_map_over_the_list requires Array"
+            };
+            let Expr::Pipe(ss) = inner.as_ref() else {
+                return None; // patchcov: coverage tolerate-line reason="defensive: list-walk wraps Iterate pipe"
+            };
+            Cow::Owned(Expr::pipe(ss.strip_prefix(&[Expr::Iterate])?.to_vec()))
+        }
+        _ => return None,
+    };
+    (count_meta_assigns(&body) > 0).then_some(body)
+}
+
+/// Whether `with(PATH; map(BODY))` can run in place without leaving unhandled writes behind (#7069).
+#[cold]
+#[inline(never)]
+fn with_map_body_supported(body: &Expr) -> bool {
+    let mut stages = Vec::new();
+    flatten_plain_pipe(body, &mut stages);
+    stages
+        .iter()
+        .position(|stage| {
+            let u = strip_parens(stage);
+            !match u {
+                Expr::Identity => true,
+                Expr::Builtin(Builtin::Select(cond)) => !holds_write(cond),
+                Expr::MetaAssign { slot, .. } => *slot != MetaSlot::KeyName,
+                Expr::Builtin(Builtin::Map(inner)) if has_map_meta_assign(u) => {
+                    with_map_body_supported(inner)
+                }
+                _ => is_in_place_write(u) && !reads_style(u),
+            }
+        })
+        .is_none_or(|from| {
+            let tail = pipe_of(&stages[from..]);
+            count_meta_assigns(&tail) == 0 && !holds_write(&tail)
+        })
 }
 
 fn is_update_meta_stage(stage: &Expr) -> bool {
@@ -65,8 +125,9 @@ pub(super) fn evaluate_map_meta_assign<W: AsRef<[u64]> + Clone>(
     else {
         return Ok(None);
     };
+    let owned_body;
     let (target, body) = match strip_parens(stages[idx]) {
-        Expr::Builtin(Builtin::Map(body)) => (MapMetaTarget::Direct(body), body),
+        Expr::Builtin(Builtin::Map(body)) => (MapMetaTarget::Direct(body), body.as_ref()),
         Expr::Update { path, filter } => {
             let bad = !is_pure_navigation(path)
                 || jq::walk::any_subexpr(path, &mut |e| {
@@ -83,11 +144,21 @@ pub(super) fn evaluate_map_meta_assign<W: AsRef<[u64]> + Clone>(
                 return Ok(None);
             }
             match strip_parens(filter) {
-                Expr::Builtin(Builtin::Map(body)) => (MapMetaTarget::Update { path, body }, body),
-                _ if is_update_meta_stage(stages[idx]) => {
-                    (MapMetaTarget::UpdateBody { path, body: filter }, filter)
+                Expr::Builtin(Builtin::Map(b)) => {
+                    (MapMetaTarget::Update { path, body: b }, b.as_ref())
                 }
-                _ => return Ok(None),
+                other => match discarded_map_body(other) {
+                    Some(b) if with_map_body_supported(&b) => {
+                        owned_body = b;
+                        let body = owned_body.as_ref();
+                        (MapMetaTarget::WithMap { path, body }, body)
+                    }
+                    None if is_update_meta_stage(stages[idx]) => (
+                        MapMetaTarget::UpdateBody { path, body: filter },
+                        filter.as_ref(),
+                    ),
+                    _ => return Ok(None),
+                },
             }
         }
         _ => return Ok(None),
@@ -131,7 +202,7 @@ pub(super) fn evaluate_map_meta_assign<W: AsRef<[u64]> + Clone>(
             MapMetaTarget::Direct(body) if aliased => {
                 if !AliasedMap::run(
                     (&mut val, &mut tree),
-                    (&[], body, false),
+                    (&[], body, false, false),
                     (sink, start, keep_style),
                 )? {
                     return Ok(Some(Vec::new()));
@@ -144,7 +215,8 @@ pub(super) fn evaluate_map_meta_assign<W: AsRef<[u64]> + Clone>(
                     None => return Ok(Some(Vec::new())),
                 }
             }
-            MapMetaTarget::Update { path, body } => {
+            MapMetaTarget::Update { path, body } | MapMetaTarget::WithMap { path, body } => {
+                let in_with = matches!(target, MapMetaTarget::WithMap { .. });
                 let path_expr = Expr::Builtin(Builtin::Path(Box::new(path.clone())));
                 let (mut paths, mut missing) = (Vec::new(), false);
                 for pv in evaluate_input_quiet(&val, &path_expr).unwrap_or_default() {
@@ -175,11 +247,24 @@ pub(super) fn evaluate_map_meta_assign<W: AsRef<[u64]> + Clone>(
                     out_docs.append(&mut created);
                     continue;
                 }
+                if in_with
+                    && (missing
+                        || paths.iter().any(|p| match owned_value_at(&val, p) {
+                            Some(OwnedValue::Object(m)) => m
+                                .keys()
+                                .any(|k| matches!(m.key_note(k), Some(KeyNote::Collection(_)))),
+                            Some(owned_null!()) => comment_tree_at_path(&tree, &tree_steps_of(p))
+                                .is_some_and(|n| n.alias_name().is_some()),
+                            _ => false,
+                        }))
+                {
+                    return Ok(None);
+                }
                 for p in paths {
-                    if aliased {
+                    if aliased || in_with {
                         if !AliasedMap::run(
                             (&mut val, &mut tree),
-                            (&p, body, true),
+                            (&p, body, true, in_with),
                             (sink, start, keep_style),
                         )? {
                             return Ok(Some(Vec::new()));
@@ -289,6 +374,7 @@ struct AliasedMap<'a> {
     tree: &'a mut CommentTree,
     keep_style: bool,
     in_update: bool,
+    in_with: bool,
     sink: &'a mut ErrorSink,
     start: usize,
     deferred: Vec<Expr>,
@@ -297,7 +383,7 @@ struct AliasedMap<'a> {
 impl<'a> AliasedMap<'a> {
     fn run(
         (val, tree): (&'a mut OwnedValue, &'a mut CommentTree),
-        (path, body, keep): (&[MetaPathStep], &Expr, bool),
+        (path, body, keep, in_with): (&[MetaPathStep], &Expr, bool, bool),
         (sink, start, keep_style): (&'a mut ErrorSink, usize, bool),
     ) -> Result<bool> {
         Self {
@@ -305,6 +391,7 @@ impl<'a> AliasedMap<'a> {
             tree,
             keep_style,
             in_update: false,
+            in_with,
             sink,
             start,
             deferred: Vec::new(),
@@ -337,6 +424,7 @@ impl<'a> AliasedMap<'a> {
             tree,
             keep_style,
             in_update: true,
+            in_with: false,
             sink,
             start,
             deferred: Vec::new(),
@@ -473,12 +561,12 @@ impl<'a> AliasedMap<'a> {
                 return Ok(Some(false));
             }
             snap = Some((pair, path.as_ref(), value.as_ref()));
-        } else if !self.deferred.is_empty() && (is_del || copies) {
+        } else if !self.deferred.is_empty() && (is_del || copies || self.in_with) {
             if self.keep_style {
                 if !self.flush_styles()? {
                     return Ok(Some(false));
                 }
-            } else if is_del {
+            } else if is_del || self.in_with {
                 self.deferred.clear();
             }
         }
@@ -542,7 +630,7 @@ impl<'a> AliasedMap<'a> {
                         }
                         kept.resize(
                             kept.len()
-                                + if self.in_update {
+                                + if self.in_update || self.in_with {
                                     usize::from(!got.is_empty())
                                 } else {
                                     got.len()
@@ -630,6 +718,27 @@ impl<'a> AliasedMap<'a> {
         let (ok, snap) = self.style_snapshot(tail.as_ref().is_some_and(reads_style))?;
         if !ok {
             return Ok(false);
+        }
+        if self.in_with {
+            if let Some(tail) = tail {
+                let (sv, st) = snap
+                    .as_ref()
+                    .map_or((&*self.val, &*self.tree), |(v, t)| (v, t));
+                let navs: Vec<Expr> = if cands.is_empty() {
+                    let f = Expr::Literal(Literal::Bool(false));
+                    vec![Expr::Builtin(Builtin::Select(Box::new(f)))]
+                } else {
+                    cands.iter().filter_map(|c| nav_expr_of(c)).collect()
+                };
+                for nav in navs {
+                    let probe = Expr::pipe(vec![nav, tail.clone()]);
+                    eval_with_reindexed_doc(sv, st, &probe, self.sink, MAP_META_INNER)?;
+                    if meta_failed(self.sink, self.start) {
+                        return Ok(false);
+                    }
+                }
+            }
+            return self.flush_styles();
         }
         if tail.is_none() && !self.flush_styles()? {
             return Ok(false);
@@ -1105,6 +1214,9 @@ pub(super) fn evaluate_staged_metadata_write<W: AsRef<[u64]> + Clone>(
     let docs = evaluate_yaml_cursor_in_document(cursor, &prefix, sink, true, false, false)?;
     if sink.report_count() != reports_start || sink.halted().is_some() {
         return Ok(Some(Vec::new()));
+    }
+    if docs.is_empty() && !condition_has_effect(&prefix) {
+        return Ok(None);
     }
     eval_tail_over_docs(docs, &tail, sink, flags, reports_start).map(Some)
 }
