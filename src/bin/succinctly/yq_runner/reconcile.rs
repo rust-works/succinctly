@@ -3138,7 +3138,7 @@ fn written_scalar_meta(
             let cleared = if meta.style.is_empty()
                 && meta
                     .spelling()
-                    .is_some_and(succinctly::jq::yq_bad_int_spelling)
+                    .is_some_and(|s| succinctly::jq::yq_bad_int_spelling(s).is_some())
             {
                 meta.with_spelling(None).with_style(VALUE_STYLE_STRING)
             } else {

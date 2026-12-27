@@ -4434,13 +4434,13 @@ pub fn yq_owned_json_int_error_msg<C: DocumentCursor>(
     None
 }
 
-/// Whether a plain YAML scalar spelling is a `#7141` `[2^63, 2^64)` integer or underscore-run
-/// float that yq's JSON encoder rejects.
+/// Core tag (`"!!int"` or `"!!float"`) of a `#7141` bad int/float spelling.
 #[doc(hidden)]
 #[must_use]
-pub fn yq_bad_int_spelling(text: &str) -> bool {
-    crate::yaml::int_past_i64_failure(text).is_some()
-        || crate::yaml::underscored_float_failure(text).is_some()
+pub fn yq_bad_int_spelling(text: &str) -> Option<&'static str> {
+    crate::yaml::int_past_i64_failure(text)
+        .map(|_| "!!int")
+        .or_else(|| crate::yaml::underscored_float_failure(text).map(|_| "!!float"))
 }
 
 fn collect_declared_anchors<'a>(tree: &'a CommentTree, out: &mut Vec<&'a str>) {
@@ -7735,7 +7735,7 @@ fn source_spelling<C: DocumentCursor>(
         return target
             .plain_scalar_source(&tv)
             .filter(|sp| {
-                yq_bad_int_spelling(sp)
+                yq_bad_int_spelling(sp).is_some()
                     && (matches!(value, OwnedValue::NumberLiteral(NumberRepr::Float(_), _))
                         || matches!(value, OwnedValue::String(s) if **sp == **s))
             })
@@ -7745,7 +7745,7 @@ fn source_spelling<C: DocumentCursor>(
         return bad_int_doc
             .then(|| cursor.plain_scalar_source(raw))
             .flatten()
-            .filter(|sp| **sp == **s && yq_bad_int_spelling(sp))
+            .filter(|sp| **sp == **s && yq_bad_int_spelling(sp).is_some())
             .map(Cow::into_owned);
     }
     // The cheap, allocation-free answers first: the overwhelmingly common scalar is
@@ -7815,7 +7815,7 @@ fn source_spelling<C: DocumentCursor>(
             false
         }
         OwnedValue::NumberLiteral(_, literal) => {
-            source == **literal && !(bad_int_doc && yq_bad_int_spelling(&source))
+            source == **literal && !(bad_int_doc && yq_bad_int_spelling(&source).is_some())
         }
         // A document `.inf`/`.nan` is a `NumberLiteral` since #1071 (matched above), so a bare
         // non-finite here (a 400-digit integer) never spells as its source does: it falls to

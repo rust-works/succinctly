@@ -1868,7 +1868,7 @@ pub(super) fn spelling_names_value(spelling: &str, value: &OwnedValue) -> bool {
             OwnedValue::Float(b) | OwnedValue::NumberLiteral(NumberRepr::Float(b), _),
         ) => a == *b || (a.is_nan() && b.is_nan()),
         (ResolvedScalar::Str, OwnedValue::String(s)) => {
-            spelling == &**s && succinctly::jq::yq_bad_int_spelling(spelling)
+            spelling == &**s && succinctly::jq::yq_bad_int_spelling(spelling).is_some()
         }
         _ => false,
     }
