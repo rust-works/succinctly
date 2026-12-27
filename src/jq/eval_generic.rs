@@ -17469,24 +17469,16 @@ mod update_pos {
     fn write_meta(n: &mut PosNode, io: (Option<&OwnedValue>, Option<&OwnedValue>), mode: u8) {
         use OwnedValue as O;
         let Some((_, m)) = &mut n.meta.1 else { return };
-        *m &= !POS_NODE_EXACT;
-        if mode == 2 {
-            *m &= !super::META_ANCHOR;
-        }
-        if mode != 0 {
-            *m |= POS_NODE_REPLACED;
-        }
         let keep = match io {
             (Some(O::String(_)), Some(O::String(_))) => true,
             (Some(O::Array(a)), Some(O::Array(_))) => !a.is_empty() || mode == 3,
-            (Some(O::Object(l)), Some(O::Object(r))) => {
-                !l.is_empty() || (mode >= 2 && r.is_empty())
-            }
+            (Some(O::Object(l)), Some(O::Object(r))) => !l.is_empty() || (mode > 1 && r.is_empty()),
             _ => false,
         };
-        if !keep {
-            *m &= !super::META_STYLE;
-        }
+        let clr = POS_NODE_EXACT
+            | (u8::from(mode == 2) * super::META_ANCHOR)
+            | (u8::from(!keep) * super::META_STYLE);
+        *m = (*m & !clr) | (u8::from(mode != 0) * POS_NODE_REPLACED);
     }
 
     fn clear_filled(cur: &mut PosNode, io: (&OwnedValue, &OwnedValue), path: &[OwnedValue]) {
@@ -17782,9 +17774,8 @@ mod update_pos {
         node: &mut PosNode,
         lhs: Option<&OwnedValue>,
         rhs: &OwnedValue,
-        fl: (bool, bool, bool),
+        (fresh, append, in_map): (bool, bool, bool),
     ) {
-        let (fresh, append, in_map) = fl;
         let is_c = |v: &OwnedValue| v.as_array().is_some() || v.as_object().is_some();
         let mode = match (lhs, rhs) {
             (Some(OwnedValue::Array(_)), OwnedValue::Array(_)) if append => 1,
@@ -17799,10 +17790,10 @@ mod update_pos {
             return;
         };
         let lo = lhs.and_then(OwnedValue::as_object);
-        let sub = (fresh, append, true);
         for (k, _, child) in &mut *entries {
             if let Some(rv) = ro.get(k.as_str()) {
-                sync_merge(child, lo.and_then(|m| m.get(k.as_str())), rv, sub);
+                let lv = lo.and_then(|m| m.get(k.as_str()));
+                sync_merge(child, lv, rv, (fresh, append, true));
             }
         }
         if !fresh {
@@ -47642,7 +47633,11 @@ fn yq_cross_result_identity<V: DocumentValue>(
         {
             keeps &= !META_STYLE;
         }
-        if stage_merges_mappings(stage) && matches!(output, OwnedValue::Object(_)) {
+        if stage_merges_mappings(
+            stage,
+            output.as_object().is_some(),
+            output.as_array().is_some(),
+        ) {
             keeps &= !META_ANCHOR;
         }
         id.meta & (keeps | META_UNPLACED)
@@ -78575,7 +78570,7 @@ impl<V: DocumentValue> OwnedIdentity<V> {
         if keeps & META_STYLE != 0 && stage_clears_empty_flow_style(stage, input, output) {
             keeps &= !META_STYLE;
         }
-        if stage_merges_mappings(stage) && input.is_mapping() {
+        if stage_merges_mappings(stage, input.is_mapping(), output.as_array().is_some()) {
             keeps &= !META_ANCHOR;
         }
         let placed_items = self.has_placed_items()
@@ -83086,17 +83081,18 @@ fn stage_clears_empty_flow_style(stage: &Expr, input: NodeShape, output: &OwnedV
 /// Whether `stage` is the merge `*` of a node with something (#4711): the merged copy of a
 /// mapping does not carry the anchor, whether spelled `. * {}` or `. *= {}`, where `*` of
 /// scalars and a `*=` into a child (`.k *= 2`) keep it (captured from yq v4.53.3).
-fn stage_merges_mappings(stage: &Expr) -> bool {
+fn stage_merges_mappings(stage: &Expr, is_map: bool, is_arr: bool) -> bool {
+    let d = |a| is_map || (is_arr && !a);
     match strip_parens(stage) {
         Expr::Arithmetic {
-            op: ArithOp::Mul(_),
+            op: ArithOp::Mul(f),
             ..
-        } => true,
+        } => d(f.append_arrays),
         Expr::CompoundAssign {
-            op: AssignOp::Mul(_),
+            op: AssignOp::Mul(f),
             path,
             ..
-        } => matches!(strip_parens(path), Expr::Identity),
+        } => matches!(strip_parens(path), Expr::Identity) && d(f.append_arrays),
         _ => false,
     }
 }
@@ -86108,12 +86104,9 @@ fn owned_identity_live_node_for<V: DocumentValue>(
     is_yq: bool,
 ) -> Option<V::Cursor> {
     let bit = is_yq.then(|| node_getter_meta_bit(b))?;
+    let ex_bit = u8::from(id.exact || id.exact_meta_cursor) * update_pos::POS_NODE_EXACT;
     let (c, m) = if let Some(kc) = owned_identity_live_key_node(id) {
-        (id.meta & bit != 0).then_some((
-            kc,
-            (u8::from(id.exact || id.exact_meta_cursor) * update_pos::POS_NODE_EXACT)
-                | update_pos::POS_NODE_REPLACED,
-        ))?
+        (id.meta & bit != 0).then_some((kc, ex_bit | update_pos::POS_NODE_REPLACED))?
     } else if id.key_node == KeyNode::None
         && id.meta_cursor.is_none()
         && !id.ancestors.is_empty()
@@ -86121,18 +86114,14 @@ fn owned_identity_live_node_for<V: DocumentValue>(
     {
         pos_tree_cursor(id, bit, false)?
     } else {
-        let ex = u8::from(id.exact || id.exact_meta_cursor) * update_pos::POS_NODE_EXACT;
-        (owned_identity_live_node(id, bit)?, ex)
+        (owned_identity_live_node(id, bit)?, ex_bit)
     };
     let ex = m & update_pos::POS_NODE_EXACT != 0;
     let ok = if matches!(b, Builtin::Alias) {
         ex || (m & update_pos::POS_NODE_REPLACED == 0
             && (c.alias().is_some() || matches!(v, owned_null!())))
     } else if matches!(b, Builtin::Style) {
-        ex || matches!(
-            v,
-            OwnedValue::String(_) | OwnedValue::Array(_) | OwnedValue::Object(_)
-        )
+        ex || v.as_str().is_some() || v.as_array().is_some() || v.as_object().is_some()
     } else {
         true
     };
