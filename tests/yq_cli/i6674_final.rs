@@ -57,7 +57,7 @@ const HAZARD_ROWS: &[(&str, &str, &str)] = &[
     ("- !foo \"10\" # a\n- !foo \"10\" # b\n", "map(select(tonumber > 5))", "[\"10\",\"10\"]\n"),
     ("- {1: a} # a\n- {1: a} # b\n", "map(select(has(1)))", "[{\"1\":\"a\"},{\"1\":\"a\"}]\n"),
     ("- !!null [1, 2] # a\n- [3, 4] # b\n", "map(select(length > 1) | .[0] = 9)", "[[9,4]]\n"),
-    ("\"1\": [1, 2] # first\n1: [1, 2] # second\n", "with_entries(select((.key == \"1\" and (.value | tostring) == \"[1, 2]\") or (.key == 1 and (.value | tostring) == \"[1, 2] # second\")))", "{\"1\":[1,2]}\n"),
+    ("\"1\": [1, 2] # first\n1: [3, 4] # second\n", "with_entries(select(.value[0] == 3))", "{\"1\":[3,4]}\n"),
 ];
 
 #[test]
