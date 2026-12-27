@@ -324,7 +324,7 @@ fn test_rows_the_scalars_slice_leaves_plain_5429() -> Result<()> {
             (".z as $v | [$v + .n]", "- 5 # n\n"),
             (".z as $v | [$v - .n]", "- 5 # n\n"),
             (".z as $v | [$v + .s]", "- hi # s\n"),
-            (".z as $v | [$v + (.n, .s)]", "- 5\n- hi\n"),
+            (".z as $v | [$v + (.n, .s)]", "- 5 # n\n- hi # s\n"),
             (".z as $v | [$v + .k]", "- ~ # k\n"),
             (".n as $u | [null + $u]", "- 5 # n\n"),
         ],
