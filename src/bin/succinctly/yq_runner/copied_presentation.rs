@@ -1809,10 +1809,10 @@ pub(super) fn copied_scalar_presentation(
             scalar_type(source, read),
         ),
     };
-    let bad = |m: &NodeMeta| {
+    fn bad(m: &NodeMeta) -> Option<&str> {
         m.spelling()
             .filter(|s| succinctly::jq::yq_bad_int_spelling(s).is_some())
-    };
+    }
     let src_bad = bad(source.meta());
     let mut meta = meta;
     if let (false, Some(_), Some((t, _))) = (takes_style, src_bad, old_scalar) {
