@@ -32,7 +32,7 @@ fn post_write_child_metadata_and_update_body_positions_4712() -> Result<()> {
         (".arr[0] = 9 | [.arr[] | [line, style, anchor, line_comment]]", "[[18,\"\",\"a0\",\"lc0\"],[20,\"single\",\"a1\",\"lc1\"],[21,\"flow\",\"a2\",\"lc2\"]]\n"),
         (".arr | del(.[0]) | [map([line, style, anchor, line_comment]), sort_by(style), (group_by(style) | length), (unique_by(style) | length)]", "[[[20,\"single\",\"a1\",\"lc1\"],[21,\"flow\",\"a2\",\"lc2\"]],[{\"k\":\"val\"},\"one\"],2,2]\n"),
         (".a.d | del(.f) | [line, map(style), map(anchor), map(line_comment), map_values(style)]", "[6,[\"single\"],[\"ae\"],[\"lce\"],{\"e\":\"single\"}]\n"),
-        (".a.b = .a.c | .a.b | [line, style, anchor, alias, line_comment]", "[4,\"\",\"ab\",\"see\",\"\"]\n"), // conservative vs yq RHS copy: never leaks target style/comment
+        (".a.b = .a.c | .a.b | [line, style, anchor, alias, line_comment]", "[4,\"single\",\"ab\",\"see\",\"lcc\"]\n"),
         ("[(.a.al += \"!\" | .a.al | [line, style, anchor, alias, line_comment]), (.a.al |= . + \"!\" | .a.al | [line, style, anchor, alias, line_comment]), (.x = 9 | .a.al | . + \"!\" | [line, style, anchor, alias, line_comment])]", "[[12,\"\",\"\",\"ab\",\"lcal\"],[12,\"\",\"\",\"ab\",\"lcal\"],[12,\"\",\"\",\"ab\",\"lcal\"]]\n"),
         (".x = 9 | [(.a.n | . + . | [line, alias]), (.a.n3 | . + . | [line, alias])]", "[[13,\"~\"],[14,\"\"]]\n"),
         (".a.al = \"new\" | .a.n = null | [(.a.al | [line, alias, line_comment]), (.a.n | [line, alias])]", "[[12,\"new\",\"lcal\"],[13,\"null\"]]\n"),

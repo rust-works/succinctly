@@ -17839,6 +17839,12 @@ mod update_pos {
     const LOST_POS: (usize, usize) = (usize::MAX, 0);
     pub(super) const POS_NODE_EXACT: u8 = 1 << 6;
     pub(super) const POS_NODE_REPLACED: u8 = 1 << 7;
+    const HAS_STYLE: u8 = 1;
+    const HAS_LC: u8 = 2;
+    const HAS_HC: u8 = 4;
+    const HAS_FC: u8 = 8;
+    const FLAG_COPIED: u8 = 16;
+    type Anc<'a> = &'a [(Rc<OwnedValue>, OwnedValue)];
     #[cold]
     #[inline(never)]
     fn lost_pos_error() -> EvalError {
@@ -17850,7 +17856,7 @@ mod update_pos {
         }
         let pos = if lost { LOST_POS } else { (0, 0) };
         while items.len() < target {
-            items.push(PosNode::new(pos, PosChildren::Lost));
+            items.push(PosNode::new(pos, fresh_children(!lost)));
         }
         true
     }
@@ -17865,13 +17871,24 @@ mod update_pos {
     // mode: 0 = arithmetic, 1 = replace, 2 = merge, 3 = reorder/rebuild keeping empty-flow style.
     fn write_meta(n: &mut PosNode, io: (Option<&OwnedValue>, Option<&OwnedValue>), mode: u8) {
         use OwnedValue as O;
-        let Some((_, m)) = &mut n.meta.1 else { return };
         let keep = match io {
             (Some(O::String(_)), Some(O::String(_))) => true,
             (Some(O::Array(a)), Some(O::Array(_))) => !a.is_empty() || mode == 3,
             (Some(O::Object(l)), Some(O::Object(r))) => !l.is_empty() || (mode > 1 && r.is_empty()),
             _ => false,
         };
+        if !keep {
+            n.flags &= !HAS_STYLE;
+        }
+        if let Some((s, af)) = n.ovr.as_deref_mut() {
+            s[0] = s[0].filter(|_| keep);
+            (s[1], *af) = if mode != 0 {
+                (None, 0)
+            } else {
+                (s[1], *af & !POS_NODE_EXACT)
+            };
+        }
+        let Some((_, m)) = &mut n.meta.1 else { return };
         let clr = POS_NODE_EXACT
             | (u8::from(mode == 2) * super::META_ANCHOR)
             | (u8::from(!keep) * super::META_STYLE);
@@ -17884,12 +17901,129 @@ mod update_pos {
             let p = &path[..i];
             if owned_at(io.0, p).is_some_and(empty) && owned_at(io.1, p).is_some_and(|v| !empty(v))
             {
+                c.flags &= !HAS_STYLE;
+                if let Some((s, _)) = c.ovr.as_deref_mut() {
+                    s[0] = None;
+                }
                 if let Some((_, m)) = &mut c.meta.1 {
                     *m &= !super::META_STYLE;
                 }
             }
             c.step_mut(step)
         });
+    }
+
+    fn slot_nid(n: &PosNode, sl: usize, bit: u8) -> Option<usize> {
+        n.ovr.as_deref().map_or_else(
+            || n.meta.1.and_then(|(id, m)| (m & bit != 0).then_some(id)),
+            |(s, _)| s[sl],
+        )
+    }
+
+    fn mark_copied(n: &mut PosNode) {
+        n.flags |= FLAG_COPIED;
+        match &mut n.children {
+            PosChildren::Seq(it) => it.iter_mut().for_each(mark_copied),
+            PosChildren::Map(es) => es.iter_mut().for_each(|(_, _, c)| mark_copied(c)),
+            _ => {}
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn assign_from_rhs(
+        t: &mut PosNode,
+        r: &PosNode,
+        io: (Option<&OwnedValue>, Option<&OwnedValue>),
+    ) {
+        use OwnedValue as O;
+        let same = matches!(
+            io,
+            (Some(O::String(_)), Some(O::String(_)))
+                | (Some(O::Array(_)), Some(O::Array(_)))
+                | (Some(O::Object(_)), Some(O::Object(_)))
+        ) && !io
+            .0
+            .is_some_and(|v| super::NodeShape::of_owned(v).is_empty_container());
+        let (mut fl, mut slots) = (t.flags & FLAG_COPIED, [None; 5]);
+        for (hb, sl, mb) in [
+            (HAS_STYLE, 0, super::META_STYLE),
+            (HAS_LC, 2, super::META_LINE_COMMENT),
+            (HAS_HC, 3, super::META_HEAD_FOOT),
+            (HAS_FC, 4, super::META_HEAD_FOOT),
+        ] {
+            let (first, second): (&PosNode, Option<&PosNode>) = match (sl == 0, same) {
+                (true, true) => (t, Some(r)),
+                (true, false) => (r, None),
+                (false, _) => (r, Some(t)),
+            };
+            let pick = (first.flags & hb != 0)
+                .then_some(first)
+                .or_else(|| second.filter(|s| s.flags & hb != 0));
+            if let Some(s) = pick {
+                (fl, slots[sl]) = (fl | hb, slot_nid(s, sl, mb));
+            }
+        }
+        let (al, af) = match (r.ovr.as_deref(), r.meta.1) {
+            (Some((rs, f)), _) => (rs[1], *f),
+            (None, Some((id, m))) if m & super::META_ANCHOR != 0 => {
+                (Some(id), m & (POS_NODE_EXACT | POS_NODE_REPLACED))
+            }
+            _ => (None, 0),
+        };
+        slots[1] = al;
+        if let Some((_, m)) = &mut t.meta.1 {
+            *m = (*m & (super::META_POS | super::META_ANCHOR)) | POS_NODE_REPLACED;
+        }
+        (t.flags, t.ovr, t.children) = (fl, Some(Box::new((slots, af))), r.children.clone());
+        match &mut t.children {
+            PosChildren::Seq(it) => it.iter_mut().for_each(mark_copied),
+            PosChildren::Map(es) => es.iter_mut().for_each(|(_, _, c)| mark_copied(c)),
+            _ => {}
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_rhs(e: &Expr, inp: &OwnedValue, src: &PosNode, tok: usize) -> Option<PosNode> {
+        resolve_rhs_at(e, inp, src, tok, 0)
+    }
+
+    fn resolve_rhs_at(
+        e: &Expr,
+        inp: &OwnedValue,
+        src: &PosNode,
+        tok: usize,
+        depth: usize,
+    ) -> Option<PosNode> {
+        fn nav(e: &Expr) -> bool {
+            match strip_parens(e) {
+                Expr::Pipe(ss) => !ss.is_empty() && ss.iter().all(nav),
+                e => matches!(e, Expr::Identity | Expr::Field(_) | Expr::Index { .. }),
+            }
+        }
+        let e = strip_parens(e);
+        if tok == 0 || src.meta.0 != tok || depth >= 32 {
+            return None;
+        }
+        if let Expr::Arithmetic {
+            op: ArithOp::Add,
+            left,
+            ..
+        } = e
+        {
+            let out = eval_unique(e, inp)?;
+            if matches!(out, OwnedValue::Object(_) | OwnedValue::Array(_)) {
+                let mut node = resolve_rhs_at(left, inp, src, tok, depth + 1)?;
+                transform_node(e, (inp, &out), &mut node, (Some(src), tok, 0));
+                return Some(node);
+            }
+        }
+        if !nav(e) {
+            return None;
+        }
+        let p = eval_unique(&Expr::Builtin(Builtin::Path(Box::new(e.clone()))), inp)?;
+        p.as_array()?.iter().try_fold(src, PosNode::step).cloned()
     }
     fn map_key(step: &OwnedValue) -> Option<Cow<'_, str>> {
         step.as_str()
@@ -17943,7 +18077,33 @@ mod update_pos {
                 children,
                 settled: 0,
                 meta: (0, None, None),
+                flags: 0,
+                ovr: None,
             }
+        }
+        fn ensure_at_mut(&mut self, path: &[OwnedValue], tok: usize) -> Option<&mut Self> {
+            path.iter().try_fold(self, |cur, step| {
+                if matches!(cur.children, PosChildren::None) && step.as_i64().is_none() {
+                    cur.children = PosChildren::Map(Vec::new());
+                }
+                match &mut cur.children {
+                    PosChildren::Seq(it) => seq_idx(it.len(), step.as_i64()?).map(|i| &mut it[i]),
+                    PosChildren::Map(es) => {
+                        let k = map_key(step)?;
+                        let p = es
+                            .iter()
+                            .rposition(|(n, _, _)| n == &*k)
+                            .unwrap_or_else(|| {
+                                let mut b = Self::new((0, 0), PosChildren::None);
+                                b.meta.0 = tok;
+                                es.push((k.into_owned(), (0, 0), b));
+                                es.len() - 1
+                            });
+                        Some(&mut es[p].2)
+                    }
+                    _ => None,
+                }
+            })
         }
         #[cold]
         #[inline(never)]
@@ -17992,12 +18152,12 @@ mod update_pos {
             &self,
             ancestors: &[(Rc<OwnedValue>, OwnedValue)],
             at_key: bool,
-        ) -> Option<(usize, usize)> {
+        ) -> Option<((usize, usize), bool)> {
             let mut cur = self;
             let mut key_pos = None;
             for (parent, step) in ancestors {
                 let (next, kp) = match (&cur.children, step) {
-                    (PosChildren::Lost, _) => return Some(LOST_POS),
+                    (PosChildren::Lost, _) => return Some((LOST_POS, false)),
                     (PosChildren::Seq(items), OwnedValue::Int(i)) => {
                         // `.a[-1]` counts from the end of the value: an append leaves the tree short.
                         let i = usize::try_from(*i)
@@ -18019,10 +18179,11 @@ mod update_pos {
                 cur = next;
                 key_pos = kp;
             }
+            let copied = cur.flags & FLAG_COPIED != 0;
             if at_key {
-                key_pos
+                key_pos.map(|kp| (kp, copied))
             } else {
-                Some(cur.pos)
+                Some((cur.pos, copied))
             }
         }
 
@@ -18054,6 +18215,7 @@ mod update_pos {
 
         fn is_whole(&self) -> bool {
             self.pos != LOST_POS
+                && self.flags & FLAG_COPIED == 0
                 && match &self.children {
                     PosChildren::None => true,
                     PosChildren::Truncated | PosChildren::Lost => false,
@@ -18130,7 +18292,43 @@ mod update_pos {
 
     #[cold]
     #[inline(never)]
-    fn mark_obj_add(node: &mut PosNode, value: &Expr, ro: &OwnedValue, fresh: bool) {
+    fn append_seq_add(
+        it: &mut Vec<PosNode>,
+        rhs: &Expr,
+        len: usize,
+        inp: &OwnedValue,
+        (src, tok): (Option<&PosNode>, usize),
+    ) -> bool {
+        let need = len.saturating_sub(it.len());
+        if len > MAX_POS_NODES || (need > 0 && it.try_reserve(need).is_err()) {
+            return false; // patchcov: coverage tolerate-line reason="defensive: MAX_POS_NODES cap or OOM guard"
+        }
+        if need == 0 || is_fresh_expr(rhs) {
+            return pad_seq(it, len, false);
+        }
+        match src.and_then(|s| resolve_rhs(rhs, inp, s, tok)) {
+            Some(PosNode {
+                children: PosChildren::Seq(mut r),
+                ..
+            }) if r.len() == need => {
+                r.iter_mut().for_each(mark_copied);
+                it.extend(r);
+                true
+            }
+            _ => pad_seq(it, len, true),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn mark_obj_add(
+        node: &mut PosNode,
+        value: &Expr,
+        ro: &OwnedValue,
+        inp: &OwnedValue,
+        (src, tok): (Option<&PosNode>, usize),
+    ) {
+        let fresh = is_fresh_expr(value);
         let (PosChildren::Map(map), Some(ro)) = (&mut node.children, ro.as_object()) else {
             if !matches!(node.children, PosChildren::Lost) {
                 node.children = fresh_children(fresh);
@@ -18146,21 +18344,41 @@ mod update_pos {
             }
             _ => &[],
         };
+        let rhs_map = (!fresh && es.is_empty())
+            .then(|| src.and_then(|s| resolve_rhs(value, inp, s, tok)))
+            .flatten();
+        let rhs_es = match &rhs_map {
+            Some(PosNode {
+                children: PosChildren::Map(e),
+                ..
+            }) => e.as_slice(),
+            _ => &[],
+        };
         for (k, _) in ro {
-            let lost = !fresh
-                && (es.is_empty()
-                    || es.iter().any(|e| {
-                        matches!(&e.key, super::ObjectKey::Literal(ek) if ek == k)
-                            && !is_fresh_expr(&e.value)
-                    }));
-            let c = PosNode::new(if lost { LOST_POS } else { (0, 0) }, fresh_children(!lost));
+            let (kp, c) = rhs_es.iter().rev().find(|(n, _, _)| n == k).map_or_else(
+                || {
+                    let lost = !fresh
+                        && (es.is_empty()
+                            || es.iter().any(|e| {
+                                matches!(&e.key, super::ObjectKey::Literal(ek) if ek == k)
+                                    && !is_fresh_expr(&e.value)
+                            }));
+                    let pos = if lost { LOST_POS } else { (0, 0) };
+                    (pos, PosNode::new(pos, fresh_children(!lost)))
+                },
+                |(_, kp, c)| {
+                    let mut c = c.clone();
+                    mark_copied(&mut c);
+                    (*kp, c)
+                },
+            );
             match map.iter_mut().rev().find(|(n, _, _)| n == k) {
                 Some((_, _, oc)) => {
                     let kn = oc.meta.2;
                     *oc = c;
                     oc.meta.2 = kn;
                 }
-                None => map.push((k.to_string(), c.pos, c)),
+                None => map.push((k.to_string(), kp, c)),
             }
         }
     }
@@ -18208,16 +18426,17 @@ mod update_pos {
         }
     }
 
+    // fl: bit 0 = at_root, bit 1 = in_update, bit 2 = apply_left.
     #[cold]
     #[inline(never)]
     fn transform_node(
         stage: &Expr,
         io: (&OwnedValue, &OwnedValue),
         node: &mut PosNode,
-        at_root: bool,
-        in_update: bool,
+        (src, tok, fl): (Option<&PosNode>, usize, u8),
     ) {
         let (inp, out) = io;
+        let (at_root, in_update, apply_left) = (fl & 1 != 0, fl & 2 != 0, fl & 4 != 0);
         let stage = strip_parens(stage);
         let ep = |expr: &Expr, s| {
             let mut ps = Vec::new();
@@ -18239,7 +18458,7 @@ mod update_pos {
                     let n = (i + 1 == ss.len())
                         .then(|| out.clone())
                         .or_else(|| eval1(s, &c))?;
-                    transform_node(s, (&c, &n), node, at_root, in_update);
+                    transform_node(s, (&c, &n), node, (None, tok, fl | 4));
                     Some(n)
                 });
             }
@@ -18247,15 +18466,31 @@ mod update_pos {
                 let a = matches!(stage, Expr::Assign { .. });
                 let ps = if a { tp(path, false) } else { ep(path, false) };
                 let fresh = is_fresh_expr(value);
+                let rhs = (!fresh)
+                    .then(|| {
+                        let snap = src.is_none().then(|| node.clone());
+                        resolve_rhs(value, inp, src.or(snap.as_ref())?, tok)
+                    })
+                    .flatten();
                 for p in ps {
                     clear_filled(node, io, &p);
+                    if let Some(r) = rhs.as_ref() {
+                        if let Some(n) = node.ensure_at_mut(&p, tok) {
+                            assign_from_rhs(n, r, (owned_at(inp, &p), owned_at(out, &p)));
+                            continue;
+                        }
+                    }
                     if let Some(n) = node.at_mut(&p) {
                         if fresh {
                             write_meta(n, (owned_at(inp, &p), owned_at(out, &p)), 1);
                             n.pos = if n.pos == LOST_POS { (0, 0) } else { n.pos };
                             n.children = PosChildren::None;
-                        } else if let Some((_, m)) = &mut n.meta.1 {
-                            *m = (*m & (super::META_POS | super::META_ANCHOR)) | POS_NODE_REPLACED;
+                        } else {
+                            if let Some((_, m)) = &mut n.meta.1 {
+                                *m = (*m & (super::META_POS | super::META_ANCHOR))
+                                    | POS_NODE_REPLACED;
+                            }
+                            (n.ovr, n.flags) = (None, n.flags & FLAG_COPIED);
                         }
                     }
                     if !fresh {
@@ -18281,13 +18516,16 @@ mod update_pos {
                         (owned_at(inp, &p), owned_at(out, &p), node.at_mut(&p))
                     {
                         let (saved, saved_key) = (sn.pos, sn.meta.2);
-                        transform_node(filter, (si, so), sn, false, true);
+                        transform_node(filter, (si, so), sn, (None, tok, 6));
                         (sn.pos, sn.meta.2) = (saved, saved_key);
                     }
                 }
             }
             Expr::CompoundAssign { op, path, value } => {
                 let fresh = is_fresh_expr(value);
+                let snap =
+                    (!fresh && matches!(op, AssignOp::Add) && src.is_none()).then(|| node.clone());
+                let rctx = (src.or(snap.as_ref()), tok);
                 for p in tp(path, true) {
                     clear_filled(node, io, &p);
                     if let (Some(si), Some(so), Some(sn)) =
@@ -18305,7 +18543,7 @@ mod update_pos {
                                     if let PosChildren::Seq(it) = &mut sn.children {
                                         if b.len() > MAX_POS_NODES
                                             || !pad_seq(it, a.len(), false)
-                                            || !pad_seq(it, b.len(), true)
+                                            || !append_seq_add(it, value, b.len(), inp, rctx)
                                         {
                                             sn.children = PosChildren::Lost; // patchcov: coverage tolerate-line reason="defensive: MAX_POS_NODES cap or OOM guard"
                                         }
@@ -18314,7 +18552,7 @@ mod update_pos {
                             }
                             (AssignOp::Add, OwnedValue::Object(_), OwnedValue::Object(_)) => {
                                 if let Some(ro) = eval1(value, inp) {
-                                    mark_obj_add(sn, value, &ro, fresh);
+                                    mark_obj_add(sn, value, &ro, inp, rctx);
                                 }
                             }
                             (AssignOp::Mul(fl), _, _) => {
@@ -18345,9 +18583,10 @@ mod update_pos {
                         op: ArithOp::Mul(_),
                         ..
                     }
-                ) {
+                ) && apply_left
+                {
                     if let Some(lv) = lhs.as_deref() {
-                        transform_node(left, (inp, lv), node, at_root, in_update);
+                        transform_node(left, (inp, lv), node, (src, tok, fl | 4));
                     }
                 }
                 if let Some(rv) = eval1(right, inp) {
@@ -18368,9 +18607,10 @@ mod update_pos {
                         op: ArithOp::Add,
                         ..
                     }
-                ) {
+                ) && apply_left
+                {
                     match lhs.as_deref() {
-                        Some(lv) => transform_node(left, (inp, lv), node, at_root, in_update),
+                        Some(lv) => transform_node(left, (inp, lv), node, (src, tok, fl | 4)),
                         None => {
                             node.children = PosChildren::Lost;
                             return;
@@ -18379,25 +18619,16 @@ mod update_pos {
                 }
                 write_meta(node, (lhs.as_deref(), Some(out)), 0);
                 let fresh = is_fresh_expr(right);
+                let snap = (!fresh && src.is_none()).then(|| node.clone());
+                let rctx = (src.or(snap.as_ref()), tok);
                 match out {
                     OwnedValue::Object(_) => match eval_unique(right, inp) {
-                        Some(rv) => mark_obj_add(node, right, &rv, fresh),
+                        Some(rv) => mark_obj_add(node, right, &rv, inp, rctx),
                         None => node.children = PosChildren::Lost,
                     },
                     OwnedValue::Array(b) if !in_update => match &mut node.children {
-                        PosChildren::Seq(it) if fresh => {
-                            if b.len() > MAX_POS_NODES
-                                || it.try_reserve(b.len().saturating_sub(it.len())).is_err()
-                            {
-                                node.children = PosChildren::Lost; // patchcov: coverage tolerate-line reason="defensive: MAX_POS_NODES cap or OOM guard"
-                            } else {
-                                while it.len() < b.len() {
-                                    it.push(PosNode::new((0, 0), PosChildren::None));
-                                }
-                            }
-                        }
                         PosChildren::Seq(it) => {
-                            if b.len() > MAX_POS_NODES || !pad_seq(it, b.len(), true) {
+                            if !append_seq_add(it, right, b.len(), inp, rctx) {
                                 node.children = PosChildren::Lost; // patchcov: coverage tolerate-line reason="defensive: MAX_POS_NODES cap or OOM guard"
                             }
                         }
@@ -18451,26 +18682,31 @@ mod update_pos {
     #[inline(never)]
     pub(super) fn transform_at(
         mut tree: PosNode,
-        anc: &[(Rc<OwnedValue>, OwnedValue)],
+        (anc, src): (Anc<'_>, Option<(&PosNode, Anc<'_>)>),
         stage: &Expr,
         io: (&OwnedValue, &OwnedValue),
-        at_root: bool,
+        fl: u8,
         settled: Option<u64>,
     ) -> Rc<PosNode> {
+        let tok = tree.meta.0;
+        let src = src.and_then(|(s, a)| a.iter().try_fold(s, |n, (_, st)| n.step(st)));
         tree.settled = settled
-            .filter(|_| at_root && anc.is_empty() && yq_write_keeps_positions(stage, io.0))
+            .filter(|_| fl & 1 != 0 && anc.is_empty() && yq_write_keeps_positions(stage, io.0))
             .unwrap_or(0);
         if let Some(t) = anc.iter().try_fold(&mut tree, |n, (_, s)| n.step_mut(s)) {
-            transform_node(stage, io, t, at_root, false);
+            transform_node(stage, io, t, (src, tok, fl));
         }
         Rc::new(tree)
     }
 
-    fn check_pos(pos: (usize, usize)) -> Result<(usize, usize), EvalError> {
-        match (pos == LOST_POS, WRITE_POS_CHECK.with(Cell::get) > 0) {
+    fn check_pos((pos, copied): ((usize, usize), bool)) -> Result<(usize, usize), EvalError> {
+        match (
+            pos == LOST_POS || copied,
+            WRITE_POS_CHECK.with(Cell::get) > 0,
+        ) {
             (false, _) => Ok(pos),
             (true, true) => Err(lost_pos_error()),
-            (true, false) => Ok((0, 0)),
+            (true, false) => Ok(if pos == LOST_POS { (0, 0) } else { pos }),
         }
     }
 
@@ -18485,6 +18721,7 @@ mod update_pos {
     pub(super) fn lookup_node(
         mut c: &PosNode,
         anc: &[(Rc<OwnedValue>, OwnedValue)],
+        b: &Builtin,
         key: bool,
     ) -> Option<(usize, u8)> {
         for (p, s) in anc {
@@ -18499,6 +18736,17 @@ mod update_pos {
         if key {
             return c.meta.2.map(|id| (id, super::META_ALL | POS_NODE_EXACT));
         }
+        if let Some((s, af)) = c.ovr.as_deref() {
+            let (i, bit) = match b {
+                Builtin::Style => (0, super::META_STYLE | POS_NODE_EXACT),
+                Builtin::Alias => (1, super::META_ANCHOR | *af),
+                Builtin::LineComment => (2, super::META_LINE_COMMENT | POS_NODE_EXACT),
+                Builtin::HeadComment => (3, super::META_HEAD_FOOT | POS_NODE_EXACT),
+                Builtin::FootComment => (4, super::META_HEAD_FOOT | POS_NODE_EXACT),
+                _ => return c.meta.1,
+            };
+            return s[i].map(|id| (id, bit));
+        }
         c.meta.1
     }
 
@@ -18506,6 +18754,7 @@ mod update_pos {
     #[inline(never)]
     pub(super) fn has_lost(tree: &PosNode) -> bool {
         tree.pos == LOST_POS
+            || tree.flags & FLAG_COPIED != 0
             || match &tree.children {
                 PosChildren::Lost => true,
                 PosChildren::Seq(it) => it.iter().any(has_lost),
@@ -18602,7 +18851,12 @@ mod update_pos {
             .iter()
             .try_fold(tree, |cur, (_, s)| cur.step(s))
             .and_then(|cur| cur.step(step))
-            .is_some_and(|n| n.pos != (0, 0) && n.pos != LOST_POS)
+            .is_some_and(|n| {
+                n.pos != (0, 0)
+                    && n.pos != LOST_POS
+                    && n.flags & FLAG_COPIED == 0
+                    && n.ovr.is_none()
+            })
     }
 
     pub(super) fn write_pos_check() -> bool {
@@ -18673,6 +18927,8 @@ mod update_pos {
         })
     }
 
+    #[cold]
+    #[inline(never)]
     fn build_tree<C: DocumentCursor>(cursor: &C, depth: usize, budget: &mut usize) -> PosNode {
         let pos = ambient_source_position::<YqSemantics, C>(cursor)
             .unwrap_or_else(|| (cursor.line(), cursor.column()));
@@ -18706,11 +18962,21 @@ mod update_pos {
             }
         };
         let node = Some((cursor.node_id(), super::META_ALL | POS_NODE_EXACT));
+        let flags = (u8::from(!super::node_style_getter(cursor).is_empty()) * HAS_STYLE)
+            | (u8::from(
+                !matches!(super::line_comment_of_cursor::<YqSemantics, C>(cursor), Ok(s) if s.is_empty()),
+            ) * HAS_LC)
+            | (u8::from(!super::head_comment_with_deferred::<YqSemantics, C>(cursor).is_empty())
+                * HAS_HC)
+            | (u8::from(!super::foot_comment_of_cursor::<YqSemantics, C>(cursor).is_empty())
+                * HAS_FC);
         PosNode {
             pos,
             children,
             settled: 0,
             meta: (cursor.document_token(), node, None),
+            flags,
+            ovr: None,
         }
     }
 
@@ -18773,6 +19039,7 @@ mod update_pos {
 
     pub(super) const POS_NODE_EXACT: u8 = 1 << 6;
     pub(super) const POS_NODE_REPLACED: u8 = 1 << 7;
+    type Anc<'a> = &'a [(Rc<OwnedValue>, OwnedValue)];
     pub(super) fn lookup(
         _: &NodePos,
         _: &[(Rc<OwnedValue>, OwnedValue)],
@@ -18783,6 +19050,7 @@ mod update_pos {
     pub(super) fn lookup_node(
         _: &NodePos,
         _: &[(Rc<OwnedValue>, OwnedValue)],
+        _: &Builtin,
         _: bool,
     ) -> Option<(usize, u8)> {
         None
@@ -18843,10 +19111,10 @@ mod update_pos {
     }
     pub(super) fn transform_at(
         t: NodePos,
-        _: &[(Rc<OwnedValue>, OwnedValue)],
+        _: (Anc<'_>, Option<(&NodePos, Anc<'_>)>),
         _: &Expr,
         _: (&OwnedValue, &OwnedValue),
-        _: bool,
+        _: u8,
         _: Option<u64>,
     ) -> Rc<NodePos> {
         Rc::new(t)
@@ -36078,6 +36346,8 @@ fn wrap_pos_at_chain(chain: &AncestorChain, mut cur: NodePos) -> NodePos {
             children: NodePosChildren::Map(vec![(key, (0, 0), cur)]),
             settled: 0,
             meta: (tok, None, None),
+            flags: 0,
+            ovr: None,
         };
     }
     cur
@@ -36197,6 +36467,8 @@ fn cursor_origin_to_owned<C: DocumentCursor>(
                                 children: NodePosChildren::Seq(items),
                                 settled: 0,
                                 meta: (seq.document_token(), None, None),
+                                flags: 0,
+                                ovr: None,
                             },
                         )))
                     })
@@ -83464,6 +83736,7 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
                         || (S::TAG == EvalTag::Yq
                             && (loses_child_positions(stage)
                                 || is_add_pos_stage(stage, output, placed_exact))));
+                let fresh_tree = out_id.pos_tree.is_none();
                 if let Some(t) = out_id.pos_tree.as_deref().cloned().or_else(|| {
                     need.then(|| out_id.base.as_ref().and_then(update_pos::build_if_sourced))
                         .flatten()
@@ -83479,8 +83752,33 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
                         .as_ref()
                         .map_or(id.exact, |tree| tree.settled == id.root);
                     let settled = from_settled.then_some(out_id.root);
-                    let io = (value, output);
-                    out_id.pos_tree = Some(update_pos::transform_at(t, a, stage, io, r, settled));
+                    let src_owned = (id.pos_tree.is_none()
+                        && S::TAG == EvalTag::Yq
+                        && matches!(
+                            strip_parens(stage),
+                            Expr::Arithmetic { op: ArithOp::Add, right, .. }
+                                if !update_pos::is_fresh_expr(right) || !placed_exact
+                        )
+                        && id.base.is_some_and(|b| {
+                            out_id.ancestors.len() != id.ancestors.len()
+                                || out_id.base.is_none_or(|ob| !b.same_node(&ob))
+                        }))
+                    .then(|| id.base.as_ref().and_then(update_pos::build_if_sourced))
+                    .flatten();
+                    let src = id
+                        .pos_tree
+                        .as_deref()
+                        .or(src_owned.as_ref())
+                        .map(|pt| (pt, id.ancestors.as_slice()));
+                    let fl = u8::from(r) | (u8::from(fresh_tree) * 4);
+                    out_id.pos_tree = Some(update_pos::transform_at(
+                        t,
+                        (a, src),
+                        stage,
+                        (value, output),
+                        fl,
+                        settled,
+                    ));
                 }
             } else if S::TAG == EvalTag::Yq
                 && (is_rebuild_pos_stage(stage)
@@ -83492,10 +83790,10 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
                             && out_id.base.is_none_or(|b| b.document_parent().is_none());
                         update_pos::transform_at(
                             t,
-                            &out_id.ancestors,
+                            (&out_id.ancestors, None),
                             stage,
                             (value, output),
-                            r,
+                            u8::from(r),
                             None,
                         )
                     })
@@ -86677,6 +86975,7 @@ fn stage_steps_to_bound_node(stage: &Expr) -> bool {
 #[inline(never)]
 fn pos_tree_cursor<V: DocumentValue>(
     id: &OwnedIdentity<V>,
+    builtin: &Builtin,
     bit: u8,
     key: bool,
 ) -> Option<(V::Cursor, u8)> {
@@ -86684,7 +86983,7 @@ fn pos_tree_cursor<V: DocumentValue>(
     let b = id.base.filter(|b| {
         id.meta & META_POS != 0 && !id.is_unplaced() && b.document_token() == t.meta.0
     })?;
-    let (nid, m) = update_pos::lookup_node(t, &id.ancestors, key)?;
+    let (nid, m) = update_pos::lookup_node(t, &id.ancestors, builtin, key)?;
     if m & bit == 0 {
         return None;
     }
@@ -86694,7 +86993,7 @@ fn pos_tree_cursor<V: DocumentValue>(
 #[cold]
 #[inline(never)]
 fn pos_tree_key_cursor<V: DocumentValue>(id: &OwnedIdentity<V>) -> Option<V::Cursor> {
-    let (kc, _) = pos_tree_cursor(id, META_POS, true)?;
+    let (kc, _) = pos_tree_cursor(id, &Builtin::Line, META_POS, true)?;
     let (p, comp) = id.ancestors.last()?;
     (yq_key_cursor_matches_parent::<V>(p, comp, &kc)
         && matches!(cursor_slot(&kc), Ok(Some(CursorSlot::Key(_)))))
@@ -86712,8 +87011,17 @@ fn owned_identity_live_node<V: DocumentValue>(id: &OwnedIdentity<V>, bit: u8) ->
     if let Some(c) = id.meta_cursor {
         return (id.meta & bit != 0).then_some(c);
     }
-    if !id.ancestors.is_empty() && id.pos_tree.is_some() {
-        return pos_tree_cursor(id, bit, false).map(|(c, _)| c);
+    if id
+        .pos_tree
+        .as_deref()
+        .is_some_and(|t| !id.ancestors.is_empty() || t.ovr.is_some())
+    {
+        let b = if bit == META_STYLE {
+            Builtin::Style
+        } else {
+            Builtin::Line
+        };
+        return pos_tree_cursor(id, &b, bit, false).map(|(c, _)| c);
     }
     if id.meta & bit == 0 {
         return None;
@@ -86750,10 +87058,12 @@ fn owned_identity_live_node_for<V: DocumentValue>(
         (id.meta & bit != 0).then_some((kc, ex_bit | update_pos::POS_NODE_REPLACED))?
     } else if id.key_node == KeyNode::None
         && id.meta_cursor.is_none()
-        && !id.ancestors.is_empty()
-        && id.pos_tree.is_some()
+        && id
+            .pos_tree
+            .as_deref()
+            .is_some_and(|t| !id.ancestors.is_empty() || t.ovr.is_some())
     {
-        pos_tree_cursor(id, bit, false)?
+        pos_tree_cursor(id, b, bit, false)?
     } else {
         (owned_identity_live_node(id, bit)?, ex_bit)
     };
@@ -90683,10 +90993,10 @@ fn owned_identity_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
                     let r = cursor.document_parent().is_none();
                     Some(update_pos::transform_at(
                         tree,
-                        &[],
+                        (&[], None),
                         stage,
                         (&inp, output),
-                        r,
+                        u8::from(r) | 4,
                         Some(oid.root),
                     ))
                 });
