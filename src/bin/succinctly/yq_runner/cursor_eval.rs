@@ -852,15 +852,15 @@ pub(super) fn close_filtering_nav_route_unless_all<'a, W: AsRef<[u64]> + Clone +
     FilteringNavRouteScope
 }
 
-/// `expr` as [`evaluate_yaml_cursor_in_document`] runs it on `document`, after the rewrites it makes
-/// first (a write target resolved on the cursor, a reorder answered as a write), so the run's
-/// check sees the program each document's check sees.
+/// `expr` as [`evaluate_yaml_cursor`] runs it on `document`, after the rewrites it makes
+/// first (inner writes hoisted, a write target resolved on the cursor, a reorder answered as a
+/// write), so the run's check sees the program each document's check sees.
 fn program_for_document<W: AsRef<[u64]> + Clone>(
     document: YamlCursor<'_, W>,
     expr: &Expr,
     need_comments: bool,
 ) -> Expr {
-    let mut program = expr.clone();
+    let mut program = hoist_inner_writes(document, expr).unwrap_or_else(|| expr.clone());
     loop {
         if let Some(resolved) = resolve_metadata_write_targets(document, &program) {
             program = resolved; // patchcov: coverage tolerate-line reason="unreachable today: only a program split_leading_filtering_nav takes gets here, and the resolution rewrites a write that is the program or its first stage, never one behind a leading navigation; kept so the run judges what each document runs if that changes"

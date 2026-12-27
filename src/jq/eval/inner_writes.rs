@@ -40,6 +40,9 @@ fn run<S: EvalSemantics>(
     doc: Option<&OwnedValue>,
     top: bool,
 ) -> Option<Expr> {
+    if let Some(out) = lift_under_nav::<S>(expr, at, doc, top) {
+        return Some(out);
+    }
     let mut doc = doc.map(Cow::Borrowed);
     let mut expr = Cow::Borrowed(expr);
     let (mut done, mut lifted) = (Vec::new(), false);
@@ -99,6 +102,9 @@ struct Earlier {
     live: bool,
     /// Whether no write may change the node itself.
     pinned: bool,
+    /// Whether the place walks `[]` or indexes from the end, so padding or removing a list item
+    /// would change which nodes it names.
+    length_sensitive: bool,
 }
 
 struct Scope<'d> {
@@ -162,7 +168,7 @@ impl Scope<'_> {
             }
             Expr::Builtin(Builtin::Map(body)) => {
                 let at = path_below(&self.at, &Expr::Iterate);
-                **body = run::<S>(body, &at, self.doc, false)?;
+                **body = run::<S>(body, &at, self.doc, true)?;
                 Vec::new()
             }
             Expr::Comma(items) => {
@@ -198,24 +204,36 @@ impl Scope<'_> {
             }
             Expr::Update { path, filter } if is_path(path) => {
                 let at = path_below(&self.at, path);
-                **filter = run::<S>(filter, &at, self.doc, false)?;
+                **filter = run::<S>(filter, &at, self.doc, true)?;
                 Vec::new()
             }
             // yq finds the target of `=`, then runs its right side over the document (#9475).
-            // Only as a stage at the root: the metadata pass refuses a write in front of a
-            // `select`, a binding's source or a navigation to the target.
+            // Only as a stage (at the root, behind a navigation, or inside `|=` / `map`): the
+            // metadata pass refuses a write in front of a `select` or a binding's source.
             Expr::MetaAssign {
                 target,
                 slot,
                 value,
                 is_update: false,
-            } if top && is_root(&self.at) && is_fixed_path(target) => {
-                // The value of a bare write is the whole document, which no slot takes.
-                if leading_writes(value, is_step).is_some_and(|(_, _, rest)| rest.is_empty()) {
+            } if top && is_meta_slot(*slot) && is_path(target) => {
+                let target_idx = self.earlier.len();
+                let creates = self.hold_target(target, *slot)?;
+                if creates && any_subexpr(value, &mut from_the_end) {
                     return None;
                 }
-                self.hold_target(target, *slot)?;
-                let (writes, rest) = self.lift::<S>(value, true)?;
+                let (writes, rest) = self
+                    .lift_stages::<S>(value, true)
+                    .or_else(|| self.lift::<S>(value, true))?;
+                if self.doc.is_some_and(|doc| {
+                    creates
+                        && (!(matches!(unwrap_paren(&rest), Expr::Identity)
+                            || self.ignores_creation(&rest, target_idx, doc))
+                            || !writes
+                                .iter()
+                                .all(|w| self.write_ignores_creation(w, target_idx, doc)))
+                }) {
+                    return None;
+                }
                 **value = rest;
                 writes
             }
@@ -254,6 +272,9 @@ impl Scope<'_> {
             let mut places: Vec<(&Expr, Place)> = vec_with_capacity(writes.len());
             for &stage in self.doc.map_or(&[][..], |_| &writes) {
                 let doc = self.doc?;
+                if !nav.is_empty() && deletes_root(stage) {
+                    return None;
+                }
                 let path = path_below(&nav_path, &write_target_path(stage)?);
                 let at = Place::new(path_below(&self.at, &path), doc)?;
                 if !at.lands(doc)
@@ -265,6 +286,8 @@ impl Scope<'_> {
                         keeps(stage, &at, &read.place, doc)
                             && (read.live || !at.overlaps(&read.place))
                             && !(read.pinned && at.reaches(&read.place))
+                            && !(read.length_sensitive
+                                && (!at.exists(doc) || at.removes_list_item(stage)))
                     })
                 {
                     return None;
@@ -289,6 +312,7 @@ impl Scope<'_> {
         let seen = seen || later.iter().any(|stage| reads_parent(stage));
         let below = path_below(&self.at, &flatten_components(cloned(&nav)));
         let at = core::mem::replace(&mut self.at, below);
+        self.top &= nav.is_empty();
         let found = self.lift::<S>(rest[0], seen);
         self.at = at;
         let (writes, first) = found?;
@@ -298,32 +322,61 @@ impl Scope<'_> {
         Some((under(&nav, writes), flatten_components(left)))
     }
 
-    /// Notes the node at `target` that a metadata write of `slot` found. `None` where it is not
-    /// there yet, or where the slot cannot take the lifted write.
-    fn hold_target(&mut self, target: &Expr, slot: MetaSlot) -> Option<()> {
-        if let Some(doc) = self.doc {
-            let path = path_below(&self.at, target);
-            // A new anchor on an alias, or on what one names, would break the alias.
-            if matches!(slot, MetaSlot::Anchor | MetaSlot::Alias) && touches_shared_node(&path, doc)
-            {
-                return None;
-            }
-            let place = Place::new(path, doc)?;
-            if !place.lands(doc) || place.pads(doc) {
-                return None;
-            }
-            // These comments are placed by the node's kind, which a write of it may change.
-            let pinned = matches!(
-                slot,
-                MetaSlot::HeadComment | MetaSlot::FootComment | MetaSlot::Comments
-            );
-            self.earlier.push(Earlier {
-                place,
-                live: true,
-                pinned,
-            });
+    /// Notes the node at `target` that a metadata write of `slot` found, and returns whether
+    /// `target` creates a missing key or pads a list. `None` where the slot cannot take the lifted
+    /// write.
+    fn hold_target(&mut self, target: &Expr, slot: MetaSlot) -> Option<bool> {
+        let Some(doc) = self.doc else {
+            return Some(false);
+        };
+        let path = path_below(&self.at, target);
+        // A new anchor on an alias, or on what one names, would break the alias.
+        if matches!(slot, MetaSlot::Anchor | MetaSlot::Alias) && touches_shared_node(&path, doc) {
+            return None;
         }
-        Some(())
+        let place = Place::new(path, doc)?;
+        let length_sensitive = any_subexpr(target, &mut |e| {
+            matches!(e, Expr::Iterate) || from_the_end(e)
+        });
+        let creates = !place.exists(doc);
+        if creates && length_sensitive {
+            return None;
+        }
+        // These comments are placed by the node's kind, which a write of it may change.
+        let pinned = matches!(
+            slot,
+            MetaSlot::HeadComment | MetaSlot::FootComment | MetaSlot::Comments
+        );
+        self.earlier.push(Earlier {
+            place,
+            live: true,
+            pinned,
+            length_sensitive,
+        });
+        Some(creates)
+    }
+
+    /// Whether `expr` answers the same before `self.earlier[target_idx]` creates a missing key or
+    /// pads a list as after it.
+    fn ignores_creation(&self, expr: &Expr, target_idx: usize, doc: &OwnedValue) -> bool {
+        reads_no_input(expr)
+            || (!matches!(unwrap_paren(expr), Expr::Identity)
+                && is_fixed_path(expr)
+                && Place::new(path_below(&self.at, expr), doc).is_some_and(|place| {
+                    place.exists(doc) && !place.overlaps(&self.earlier[target_idx].place)
+                }))
+    }
+
+    /// Whether lifted `write` produces the same document before `self.earlier[target_idx]` creates
+    /// a missing key or pads a list as after it.
+    fn write_ignores_creation(&self, write: &Expr, target_idx: usize, doc: &OwnedValue) -> bool {
+        match unwrap_paren(write) {
+            Expr::Assign { value, .. } | Expr::CompoundAssign { value, .. } => {
+                self.ignores_creation(value, target_idx, doc)
+            }
+            Expr::Builtin(Builtin::Del(_)) => true,
+            _ => false,
+        }
     }
 
     /// Notes what `expr`, evaluated before the write, reads. `None` where that cannot be told.
@@ -365,6 +418,7 @@ impl Scope<'_> {
                         place,
                         live,
                         pinned: false,
+                        length_sensitive: false,
                     });
                 }
                 Some(())
@@ -403,11 +457,67 @@ fn is_fixed_path(expr: &Expr) -> bool {
     })
 }
 
-/// Whether `at` is the document itself.
-fn is_root(at: &Expr) -> bool {
+/// Keeps leading navigation in front when lifting inside a metadata write behind it (#9475): the
+/// metadata pass refuses a write placed ahead of a navigation stage.
+fn lift_under_nav<S: EvalSemantics>(
+    expr: &Expr,
+    at: &Expr,
+    doc: Option<&OwnedValue>,
+    top: bool,
+) -> Option<Expr> {
+    if !top {
+        return None;
+    }
     let mut stages = Vec::new();
-    flatten_stages(at, &mut stages);
+    flatten_stages(expr, &mut stages);
+    let walked = stages.iter().take_while(|stage| is_step(stage)).count();
+    if walked == 0 || walked == stages.len() {
+        return None;
+    }
+    let (nav, rest) = stages.split_at(walked);
+    if !has_top_meta_assign(rest) || rest.iter().any(|stage| reads_parent(stage)) {
+        return None;
+    }
+    let below = path_below(at, &flatten_components(cloned(nav)));
+    let tail = run::<S>(&flatten_components(cloned(rest)), &below, doc, true)?;
+    let mut out = cloned(nav);
+    let mut tail_stages = Vec::new();
+    flatten_stages(&tail, &mut tail_stages);
+    out.extend(tail_stages.into_iter().cloned());
+    Some(flatten_components(out))
+}
+
+const fn is_meta_slot(slot: MetaSlot) -> bool {
+    !matches!(slot, MetaSlot::KeyName | MetaSlot::Explode)
+}
+
+const fn from_the_end(expr: &Expr) -> bool {
+    matches!(expr, Expr::Index { idx: ..0, .. })
+}
+
+fn deletes_root(stage: &Expr) -> bool {
+    let Expr::Builtin(Builtin::Del(target)) = unwrap_paren(stage) else {
+        return false;
+    };
+    let mut stages = Vec::new();
+    flatten_stages(target, &mut stages);
     stages.is_empty()
+}
+
+fn has_top_meta_assign(stages: &[&Expr]) -> bool {
+    stages.iter().any(|stage| match unwrap_paren(stage) {
+        Expr::MetaAssign {
+            slot,
+            is_update: false,
+            ..
+        } => is_meta_slot(*slot),
+        Expr::As { body, .. } => {
+            let mut inner = Vec::new();
+            flatten_stages(body, &mut inner);
+            has_top_meta_assign(&inner)
+        }
+        _ => false,
+    })
 }
 
 fn cloned(stages: &[&Expr]) -> Vec<Expr> {

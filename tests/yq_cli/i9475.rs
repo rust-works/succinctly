@@ -26,6 +26,11 @@ const KEPT_WRITES: &[(&str, &str)] = &[
     (r#".s[0] tag = (.s[1] = 9 | "!!str")"#, r#"{"n":5,"s":["4",9],"m":{"p":1,"q":[2]}}"#),
     (r#".n tag = (.m.p = 9 | "!!str")"#, r#"{"n":"5","s":[4,6],"m":{"p":9,"q":[2]}}"#),
     (r#".n tag = (.n = 9 | "!!str")"#, r#"{"n":"9","s":[4,6],"m":{"p":1,"q":[2]}}"#),
+    (r#".s[] line_comment = (.s[0] = 9 | "c") | .s"#, "[9,6]"),
+    (r#".zz line_comment = (.s[0] = 9 | "c") | .s"#, "[9,6]"),
+    (r#".m | .p line_comment = (.q[0] = 9 | "c")"#, r#"{"p":1,"q":[9]}"#),
+    (r#".s[5] line_comment = (.s[0] = 9 | "c") | .s[0]"#, "9"),
+    (".n line_comment = (.s[0] = 9) | .s", "[9,6]"),
 ];
 
 #[rustfmt::skip]
@@ -46,16 +51,11 @@ const DROPPED_AS_IN_YQ: &[(&str, &str)] = &[
     (r#".n line_comment = (.new = 9 | "c")"#, r#"{"n":5,"s":[4,6],"m":{"p":1,"q":[2]}}"#),
 ];
 
-/// Left as they were, though yq keeps each write: a target that is not one node that is there, a
-/// metadata write that is not a stage at the root, a right side that is the write alone, and a
-/// comment slot above or below the node that the write changes. yq keeps each of these writes.
+/// Left as they were, though yq keeps each write: a metadata write that is part of a stage
+/// (`select`, a binding's source), and a comment slot above or below the node that the write
+/// changes. yq keeps each of these writes.
 #[rustfmt::skip]
 const STILL_DROPPED: &[(&str, &str)] = &[
-    (r#".s[] line_comment = (.s[0] = 9 | "c") | .s"#, "[4,6]"),
-    (r#".zz line_comment = (.s[0] = 9 | "c") | .s"#, "[4,6]"),
-    (r#".m | .p line_comment = (.q[0] = 9 | "c")"#, r#"{"p":1,"q":[2]}"#),
-    (r#".s[5] line_comment = (.s[0] = 9 | "c") | .s[0]"#, "4"),
-    (".n line_comment = (.s[0] = 9) | .s", "[4,6]"),
     (r#"select(.n line_comment = (.s[0] = 9 | "c")) | .s"#, "[4,6]"),
     (r#"(.n line_comment = (.s[0] = 9 | "c")) as $x | .s"#, "[4,6]"),
     (r#".n foot_comment = (.n = {"a": 1} | "c") | .n"#, "5"),
