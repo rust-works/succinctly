@@ -137,7 +137,10 @@ pub(super) fn evaluate_map_meta_assign<W: AsRef<[u64]> + Clone>(
                         }
                         (MapMetaTarget::WithMap { path, body }, body)
                     } else if is_update_meta_stage(stages[idx]) {
-                        (MapMetaTarget::UpdateBody { path, body: filter }, filter)
+                        (
+                            MapMetaTarget::UpdateBody { path, body: filter },
+                            filter.as_ref(),
+                        )
                     } else {
                         return Ok(None);
                     }

@@ -134,7 +134,7 @@ fn resolve_dots_select_branch(
         let OwnedValue::Array(pair) = item else {
             continue; // patchcov: coverage tolerate-line reason="defensive: query emits [is_key, path, val]"
         };
-        let [OwnedValue::Bool(is_key), OwnedValue::Array(steps), raw_val] = pair.as_slice() else {
+        let [OwnedValue::Bool(is_key), OwnedValue::Array(steps), raw_val] = &pair[..] else {
             continue; // patchcov: coverage tolerate-line reason="defensive: query emits [Bool, Array, Value]"
         };
         let n = steps.len().saturating_sub(usize::from(*is_key));
