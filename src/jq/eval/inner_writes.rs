@@ -59,6 +59,7 @@ fn run<S: EvalSemantics>(
                     doc: doc.as_deref(),
                     earlier: Vec::new(),
                     top,
+                    in_top: top,
                 };
                 let Some(found) = scope.lift::<S>(&expr, false) else {
                     break;
@@ -100,8 +101,6 @@ fn run<S: EvalSemantics>(
 struct Earlier {
     place: Place,
     live: bool,
-    /// Whether no write may change the node itself.
-    pinned: bool,
     /// Whether the place walks `[]` or indexes from the end, so padding or removing a list item
     /// would change which nodes it names.
     length_sensitive: bool,
@@ -114,6 +113,8 @@ struct Scope<'d> {
     earlier: Vec<Earlier>,
     /// Whether the expression that is looked at next is a stage of the filter.
     top: bool,
+    /// Whether lifted writes land at a pipeline stage rather than inside an embedded `as` body.
+    in_top: bool,
 }
 
 impl Scope<'_> {
@@ -198,6 +199,9 @@ impl Scope<'_> {
                 if leading_writes(value, is_step).is_none() =>
             {
                 let (mut stages, rest) = self.lift::<S>(value, true)?;
+                if stages.iter().any(is_meta_assign) {
+                    return None;
+                }
                 stages.push(rest);
                 **value = Expr::Paren(Box::new(Expr::Pipe(stages.into())));
                 Vec::new()
@@ -208,20 +212,23 @@ impl Scope<'_> {
                 Vec::new()
             }
             // yq finds the target of `=`, then runs its right side over the document (#9475).
-            // Only as a stage (at the root, behind a navigation, or inside `|=` / `map`): the
-            // metadata pass refuses a write in front of a `select` or a binding's source.
+            // When embedded inside a stage (`!top`), the metadata write itself is lifted right
+            // behind its right-side writes so the metadata pass sees it as a pipe stage.
             Expr::MetaAssign {
                 target,
                 slot,
                 value,
                 is_update: false,
-            } if top && is_meta_slot(*slot) && is_path(target) => {
+            } if self.in_top && is_meta_slot(*slot) && is_path(target) => {
                 let target_idx = self.earlier.len();
                 let creates = self.hold_target(target, *slot)?;
+                if !top && (creates || self.meta_conflicts_earlier(target_idx)) {
+                    return None;
+                }
                 if creates && any_subexpr(value, &mut from_the_end) {
                     return None;
                 }
-                let (writes, rest) = self
+                let (mut writes, rest) = self
                     .lift_stages::<S>(value, true)
                     .or_else(|| self.lift::<S>(value, true))?;
                 if self.doc.is_some_and(|doc| {
@@ -235,6 +242,13 @@ impl Scope<'_> {
                     return None;
                 }
                 **value = rest;
+                if !top {
+                    if any_subexpr(value, &mut |e| write_target_path(e).is_some()) {
+                        return None;
+                    }
+                    writes.push(out);
+                    out = Expr::Identity;
+                }
                 writes
             }
             _ => {
@@ -285,7 +299,6 @@ impl Scope<'_> {
                     || !self.earlier.iter().all(|read| {
                         keeps(stage, &at, &read.place, doc)
                             && (read.live || !at.overlaps(&read.place))
-                            && !(read.pinned && at.reaches(&read.place))
                             && !(read.length_sensitive
                                 && (!at.exists(doc) || at.removes_list_item(stage)))
                     })
@@ -316,6 +329,9 @@ impl Scope<'_> {
         let found = self.lift::<S>(rest[0], seen);
         self.at = at;
         let (writes, first) = found?;
+        if !nav.is_empty() && writes.iter().any(is_meta_assign) {
+            return None;
+        }
         let mut left = cloned(&nav);
         left.push(first);
         left.extend(later.into_iter().cloned());
@@ -342,18 +358,25 @@ impl Scope<'_> {
         if creates && length_sensitive {
             return None;
         }
-        // These comments are placed by the node's kind, which a write of it may change.
-        let pinned = matches!(
-            slot,
-            MetaSlot::HeadComment | MetaSlot::FootComment | MetaSlot::Comments
-        );
         self.earlier.push(Earlier {
             place,
             live: true,
-            pinned,
             length_sensitive,
         });
         Some(creates)
+    }
+
+    /// Whether lifting a metadata write at `self.earlier[target_idx]` would alter a copy read
+    /// earlier in the same stage.
+    fn meta_conflicts_earlier(&self, target_idx: usize) -> bool {
+        let Some(doc) = self.doc else {
+            return false;
+        };
+        let target = &self.earlier[target_idx].place;
+        self.earlier[..target_idx].iter().any(|read| {
+            !read.live
+                && (target.overlaps(&read.place) || target.shares_node_with(&read.place, doc))
+        })
     }
 
     /// Whether `expr` answers the same before `self.earlier[target_idx]` creates a missing key or
@@ -417,7 +440,6 @@ impl Scope<'_> {
                     self.earlier.push(Earlier {
                         place,
                         live,
-                        pinned: false,
                         length_sensitive: false,
                     });
                 }
@@ -475,11 +497,17 @@ fn lift_under_nav<S: EvalSemantics>(
         return None;
     }
     let (nav, rest) = stages.split_at(walked);
-    if !has_top_meta_assign(rest) || rest.iter().any(|stage| reads_parent(stage)) {
+    let direct = has_top_meta_assign(rest);
+    if (!direct && !rest.iter().any(|s| any_subexpr(s, &mut is_meta_assign)))
+        || rest.iter().any(|stage| reads_parent(stage))
+    {
         return None;
     }
     let below = path_below(at, &flatten_components(cloned(nav)));
     let tail = run::<S>(&flatten_components(cloned(rest)), &below, doc, true)?;
+    if !direct && !super::is_alias_sensitive_assign(&tail) {
+        return None;
+    }
     let mut out = cloned(nav);
     let mut tail_stages = Vec::new();
     flatten_stages(&tail, &mut tail_stages);
@@ -489,6 +517,17 @@ fn lift_under_nav<S: EvalSemantics>(
 
 const fn is_meta_slot(slot: MetaSlot) -> bool {
     !matches!(slot, MetaSlot::KeyName | MetaSlot::Explode)
+}
+
+fn is_meta_assign(expr: &Expr) -> bool {
+    matches!(
+        unwrap_paren(expr),
+        Expr::MetaAssign {
+            slot,
+            is_update: false,
+            ..
+        } if is_meta_slot(*slot)
+    )
 }
 
 const fn from_the_end(expr: &Expr) -> bool {

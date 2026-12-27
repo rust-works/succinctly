@@ -198,12 +198,14 @@ fn split_write_then_collect(expr: &Expr, encodes_yaml: bool) -> Option<(Expr, Ex
     let (prefix, tail) = if let Some(split) = leading_write_prefix_end(&stages) {
         let rest = &stages[split + 1..];
         let tail = pipe_of(rest);
+        let prefix = pipe_of(&stages[..=split]);
         if !(rest.iter().any(|stage| is_array_collect_stage(stage))
-            || (encodes_yaml && tail_encodes_yaml(&tail)))
+            || (encodes_yaml && tail_encodes_yaml(&tail))
+            || count_meta_assigns(&prefix) > 0)
         {
             return None;
         }
-        (pipe_of(&stages[..=split]), tail)
+        (prefix, tail)
     } else {
         let Expr::Array(inner) = strip_parens(*stages.first()?) else {
             return None;

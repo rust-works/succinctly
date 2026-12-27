@@ -154,9 +154,9 @@ impl Place {
             && !matches!(self.steps.last(), Some(Step::Key(_)))
     }
 
-    /// Whether a write here changes the node at `other` itself, or one that holds it.
-    pub(super) fn reaches(&self, other: &Self) -> bool {
-        self.steps.len() <= other.steps.len() && self.overlaps(other)
+    /// Whether `self` and `other` both touch a shared node (anchor, alias, or merge).
+    pub(super) fn shares_node_with(&self, other: &Self, doc: &OwnedValue) -> bool {
+        touches_shared_node(&self.path, doc) && touches_shared_node(&other.path, doc)
     }
 
     /// Whether one of the two places may be the other, or hold it.
@@ -174,7 +174,7 @@ fn meet(a: &[Step], b: &[Step]) -> bool {
 /// Whether the node at `other`, found before the write `stage` ran at `at`, is still the one that
 /// its path names.
 pub(super) fn keeps(stage: &Expr, at: &Place, other: &Place, doc: &OwnedValue) -> bool {
-    if touches_shared_node(&at.path, doc) && touches_shared_node(&other.path, doc) {
+    if at.shares_node_with(other, doc) {
         return false;
     }
     if is_explode(stage) {
