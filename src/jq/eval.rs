@@ -611,12 +611,12 @@ mod changed_ancestor;
 mod rhs_reread;
 
 mod alias_operand;
+pub use alias_operand::stage_may_read_after_write as alias_stage_may_read_after_write;
 #[cfg(feature = "std")]
 pub use alias_operand::stage_may_refuse_after_write as alias_stage_may_refuse_after_write;
 pub(crate) use alias_operand::{
     alias_operand_error, is_alias_read_expr, is_reordering_alias_builtin,
     read_as_yq_after_write as alias_read_after_write,
-    stage_may_read_after_write as alias_stage_may_read_after_write,
 };
 
 /// Which binary operator an operand that produced *zero outputs* is being

@@ -375,13 +375,10 @@ fn a_body_that_copies_a_node_into_itself_adds_one_level_9311() -> Result<()> {
             stdout.len()
         );
     }
-    let (out, err, code) = run_yq_stdin_with_stderr(
-        ".refs[] |= (.e.prev = (.e | to_entries))",
-        &doc,
-        &["-o=json", "-I=0"],
-    )?;
+    let f = ".refs[] |= (.e.prev = (.e | to_entries))";
+    let (o, e, c) = run_yq_stdin_with_stderr(f, &doc, &["-o=json", "-I=0"])?;
     assert_eq!(
-        (out.as_str(), err.trim_end(), code),
+        (o.as_str(), e.trim_end(), c),
         ("", "Error:  has no keys", 1)
     );
     Ok(())

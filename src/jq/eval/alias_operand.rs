@@ -28,12 +28,10 @@ pub(crate) fn alias_operand_error(op: ArithOp, left: &OwnedValue) -> Option<Eval
     }))
 }
 
+pub use write::stage_may_read_after_write;
 #[cfg(feature = "std")]
 pub use write::stage_may_refuse_after_write;
-pub(crate) use write::{
-    is_alias_read_expr, is_reordering_alias_builtin, read_as_yq_after_write,
-    stage_may_read_after_write,
-};
+pub(crate) use write::{is_alias_read_expr, is_reordering_alias_builtin, read_as_yq_after_write};
 #[cfg(feature = "std")]
 pub(super) use write::{is_built_alias_read, refuse_at, refused, refused_after_write};
 pub(super) use write::{may_check_alias, may_read_alias, read_as_yq, read_as_yq_at_target};
@@ -51,7 +49,7 @@ mod write {
     pub(crate) const fn read_as_yq_after_write(_: &[E], _: &V) -> Option<E> {
         None
     }
-    pub(crate) const fn stage_may_read_after_write(_: &E, _: &[E]) -> bool {
+    pub const fn stage_may_read_after_write(_: &E, _: &[E]) -> bool {
         false
     }
     pub(crate) const fn is_alias_read_expr(_: &E) -> bool {
@@ -606,7 +604,7 @@ mod write {
             && is_write_stage(first)
     }
 
-    pub(crate) fn stage_may_read_after_write(first: &Expr, rest: &[Expr]) -> bool {
+    pub fn stage_may_read_after_write(first: &Expr, rest: &[Expr]) -> bool {
         yq_alias_operands() == AliasOperands::InWrites
             && rest.iter().any(may_read_alias)
             && is_write_stage(first)
@@ -615,9 +613,11 @@ mod write {
     #[cold]
     #[inline(never)]
     pub(crate) fn read_as_yq_after_write(stages: &[Expr], doc: &OwnedValue) -> Option<Expr> {
-        table_tells(false)
-            .then(|| stages_with_alias_reads(stages, &[], doc, true))
-            .flatten()
+        (yq_alias_operands() == AliasOperands::InWrites
+            && !yq_together_rhs::from_several_documents()
+            && shows_what_yq_reads())
+        .then(|| stages_with_alias_reads(stages, &[], doc, true))
+        .flatten()
     }
 
     std::thread_local! {
