@@ -433,6 +433,25 @@ pub(super) fn tree_has_any_mistagged_spelling(tree: &CommentTree) -> bool {
         }
 }
 
+/// Whether any node in `tree` carries an untagged non-canonical null (`""`/`~`/`Null`/`NULL`) or
+/// an explicit `!!null` tag with a non-canonical spelling (#9215).
+pub(super) fn tree_null_spellings(tree: &CommentTree) -> (bool, bool) {
+    let meta = tree.meta();
+    let untagged = meta.tag().is_none()
+        && meta.style.is_empty()
+        && matches!(meta.spelling(), Some("" | "~" | "Null" | "NULL"));
+    let explicit = meta.tag() == Some("!!null") && meta.spelling().is_some_and(|sp| sp != "null");
+    let fold = |acc: (bool, bool), ch: &CommentTree| {
+        let (un, ex) = tree_null_spellings(ch);
+        (acc.0 || un, acc.1 || ex)
+    };
+    match tree {
+        CommentTree::Array(_, items) => items.iter().fold((untagged, explicit), fold),
+        CommentTree::Object(_, fields, _) => fields.values().fold((untagged, explicit), fold),
+        CommentTree::Leaf(_) | CommentTree::Silent(_) => (untagged, explicit),
+    }
+}
+
 /// Whether `expr` is a bare single-stage exact-index sequence reshape (`|= reverse`, `|= .[S:E]`,
 /// `= (.d | reverse)`, `= (.d | .[S:E])`), where [`array_sources`] aligns every element by exact
 /// index without value matching (#8770, #9215).
@@ -908,10 +927,14 @@ pub(super) fn has_unfollowed_write(expr: &Expr) -> bool {
         | Expr::AlternativeAssign { path, value } => holds_a_write(path) || holds_a_write(value),
         // A filter that is writes is walked into; any other gives up all of its target.
         Expr::Update { path, filter } => {
+            let body = match strip_parens(filter) {
+                Expr::Builtin(Builtin::Map(inner)) => inner.as_ref(),
+                other => other,
+            };
             holds_a_write(path)
-                || if is_write_chain(filter) {
-                    has_unfollowed_write(filter)
-                        || jq::walk::contains_builtin(filter, |b| {
+                || if is_write_chain(body) {
+                    has_unfollowed_write(body)
+                        || jq::walk::contains_builtin(body, |b| {
                             matches!(b, Builtin::Parent | Builtin::ParentN(_))
                         })
                 } else {
