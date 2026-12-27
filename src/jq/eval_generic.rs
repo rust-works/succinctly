@@ -83082,7 +83082,7 @@ fn stage_clears_empty_flow_style(stage: &Expr, input: NodeShape, output: &OwnedV
 /// mapping does not carry the anchor, whether spelled `. * {}` or `. *= {}`, where `*` of
 /// scalars and a `*=` into a child (`.k *= 2`) keep it (captured from yq v4.53.3).
 fn stage_merges_mappings(stage: &Expr, is_map: bool, is_arr: bool) -> bool {
-    let d = |a| is_map || (is_arr && !a);
+    let d = |a: bool| is_map || (is_arr && !a);
     match strip_parens(stage) {
         Expr::Arithmetic {
             op: ArithOp::Mul(f),
