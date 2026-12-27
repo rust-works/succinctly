@@ -3107,7 +3107,7 @@ fn written_scalar_leaf(
 ) -> CommentTree {
     let rewritten_by_literal = has_fresh_set_here(targets)
         || targets.iter().any(|(steps, kind, _, _, shape, _)| {
-            steps.is_empty() && *kind == WriteKind::Set && *shape == ArrayWriteShape::AppendsString
+            steps.is_empty() && *kind == WriteKind::Set && **shape == ArrayWriteShape::AppendsString
         });
     let mut meta = written_scalar_meta(
         pristine_tree.meta(),
