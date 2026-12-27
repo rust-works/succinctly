@@ -216,7 +216,6 @@ pub(super) fn gather_and_evaluate(
                     run.presented.as_mut(),
                     &gathered.0,
                     alias_tables,
-                    &gathered.0,
                 );
                 let results = query_result_to_owned_values(query_result, sink);
                 run.result_origins = origins;
@@ -427,7 +426,6 @@ pub(super) fn finish(
                 run.presented.as_mut(),
                 &input_sources,
                 alias_tables,
-                &input_sources,
             );
             let results = query_result_to_owned_values(query_result, sink);
             run.result_origins = origins;

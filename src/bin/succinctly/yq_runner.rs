@@ -3017,7 +3017,6 @@ fn eval_documents_together_noting_origins<'a>(
     presentation: Option<&mut ea_presentation::EaPresentation>,
     sources: &[GatheredSource],
     alias_tables: EaAliasTables,
-    sources: &[GatheredSource],
 ) -> (QueryResult<'a, Vec<u64>>, Option<Vec<jq::ResultOrigin>>) {
     let _ea_aliases =
         (!alias_tables.is_empty()).then(|| alias_identity::enter_eval_all_tables(alias_tables));

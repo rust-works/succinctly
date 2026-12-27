@@ -284,8 +284,8 @@ pub(super) fn run(
                     &docs,
                     false,
                     Some(&mut pres),
-                    aliases,
                     &input_sources,
+                    aliases,
                 );
                 let results = query_result_to_owned_values(qr, sink);
                 let render = EvalAllRender {
