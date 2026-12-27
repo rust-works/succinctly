@@ -30,12 +30,13 @@ pub(crate) fn alias_operand_error(op: ArithOp, left: &OwnedValue) -> Option<Eval
 
 #[cfg(feature = "std")]
 pub use write::stage_may_refuse_after_write;
-pub(super) use write::{
-    is_alias_read_expr, is_reordering_alias_builtin, may_check_alias, may_read_alias, read_as_yq,
-    read_as_yq_after_write, read_as_yq_at_target, stage_may_read_after_write,
+pub(crate) use write::{
+    is_alias_read_expr, is_reordering_alias_builtin, read_as_yq_after_write,
+    stage_may_read_after_write,
 };
 #[cfg(feature = "std")]
 pub(super) use write::{is_built_alias_read, refuse_at, refused, refused_after_write};
+pub(super) use write::{may_check_alias, may_read_alias, read_as_yq, read_as_yq_at_target};
 
 #[cfg(not(feature = "std"))]
 mod write {
@@ -47,16 +48,16 @@ mod write {
     pub(in super::super) const fn read_as_yq_at_target(_: bool, _: &E, _: &V, _: &E) -> Opt {
         None
     }
-    pub(in super::super) const fn read_as_yq_after_write(_: &[E], _: &V) -> Option<E> {
+    pub(crate) const fn read_as_yq_after_write(_: &[E], _: &V) -> Option<E> {
         None
     }
-    pub(in super::super) const fn stage_may_read_after_write(_: &E, _: &[E]) -> bool {
+    pub(crate) const fn stage_may_read_after_write(_: &E, _: &[E]) -> bool {
         false
     }
-    pub(in super::super) const fn is_alias_read_expr(_: &E) -> bool {
+    pub(crate) const fn is_alias_read_expr(_: &E) -> bool {
         false
     }
-    pub(in super::super) const fn is_reordering_alias_builtin(_: &E) -> bool {
+    pub(crate) const fn is_reordering_alias_builtin(_: &E) -> bool {
         false
     }
     pub(in super::super) const fn may_read_alias(_: &E) -> bool {
@@ -187,11 +188,11 @@ mod write {
         }
     }
 
-    pub(in super::super) fn is_alias_read_expr(expr: &Expr) -> bool {
+    pub(crate) fn is_alias_read_expr(expr: &Expr) -> bool {
         alias_read_of(expr).is_some()
     }
 
-    pub(in super::super) fn is_reordering_alias_builtin(expr: &Expr) -> bool {
+    pub(crate) fn is_reordering_alias_builtin(expr: &Expr) -> bool {
         matches!(alias_read_of(expr), Some(AliasRead::Reorder(_)))
     }
 
@@ -595,7 +596,7 @@ mod write {
             && is_write_stage(first)
     }
 
-    pub(in super::super) fn stage_may_read_after_write(first: &Expr, rest: &[Expr]) -> bool {
+    pub(crate) fn stage_may_read_after_write(first: &Expr, rest: &[Expr]) -> bool {
         yq_alias_operands() == AliasOperands::InWrites
             && rest.iter().any(may_read_alias)
             && is_write_stage(first)
@@ -603,10 +604,7 @@ mod write {
 
     #[cold]
     #[inline(never)]
-    pub(in super::super) fn read_as_yq_after_write(
-        stages: &[Expr],
-        doc: &OwnedValue,
-    ) -> Option<Expr> {
+    pub(crate) fn read_as_yq_after_write(stages: &[Expr], doc: &OwnedValue) -> Option<Expr> {
         table_tells(false)
             .then(|| stages_with_alias_reads(stages, &[], doc, true))
             .flatten()

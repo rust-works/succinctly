@@ -70745,7 +70745,7 @@ fn eval_update_body_for_one<S: EvalSemantics>(
     let table = alias_identity::checkpoint();
     let mut doc = result.clone();
     let as_yq = alias_operand::read_as_yq_at_target(
-        first_write,
+        first_write.0,
         alias.unwrap_or(target),
         &doc,
         filter_expr,
