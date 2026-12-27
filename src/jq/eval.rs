@@ -14076,23 +14076,27 @@ pub mod alias_identity {
         let partial = dsts.len() > 1
             && op.is_some()
             && root_res.as_ref().is_some_and(|((_, ra), _)| !ra.is_empty());
-        let is_merge = |d: &[OwnedValue], k: &[u8]| {
-            !tbl.merged.is_empty()
-                && (tbl.merged_by_member.contains_key(k)
-                    || tbl.merged_prefixes.contains(k)
-                    || tbl
-                        .merged
-                        .iter()
-                        .any(|m| path_starts_with(&m.write_home, d) || m.render_home == d))
+        let is_merge = |d: &[OwnedValue]| {
+            tbl.merged.iter().any(|m| {
+                path_starts_with(d, &m.member)
+                    || path_starts_with(d, &m.write_home)
+                    || path_starts_with(d, &m.render_home)
+            })
         };
         let eval_one = |dst: Vec<OwnedValue>| -> Option<(Vec<OwnedValue>, PL)> {
             let key = position_key(&dst)?;
-            if tbl.link_of(&key).is_some() || is_merge(&dst, &key) {
+            if tbl.link_of(&key).is_some() || is_merge(&dst) {
                 return None;
             }
             let at_dst = || dst.iter().try_fold(pre, |v, st| child(Some(v), st));
             let has_al = tbl.alias_prefixes.contains(&key);
-            let dst_cp = || has_al.then(|| aliases_at(&tbl, &dst)).unwrap_or_default();
+            let dst_cp = || {
+                if has_al {
+                    aliases_at(&tbl, &dst)
+                } else {
+                    Vec::new()
+                }
+            };
             let (mut did, res) = match &root_res {
                 Some((r, d)) => (*d, r.clone()),
                 None => {
@@ -14124,11 +14128,9 @@ pub mod alias_identity {
             if let Some(plan) = eval_one(dst.clone()) {
                 plans.push(plan);
             } else if !partial
-                || position_key(&dst).is_none_or(|k| {
-                    tbl.link_of(&k).is_some()
-                        || tbl.alias_prefixes.contains(&k)
-                        || is_merge(&dst, &k)
-                })
+                || is_merge(&dst)
+                || position_key(&dst)
+                    .is_none_or(|k| tbl.link_of(&k).is_some() || tbl.alias_prefixes.contains(&k))
                 || tbl.groups.iter().any(|(d, _)| path_starts_with(d, &dst))
             {
                 return false;
