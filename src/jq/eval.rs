@@ -12940,7 +12940,7 @@ pub mod alias_identity {
     fn expand_iterated_steps(path: &Expr, doc: &OwnedValue) -> Option<Vec<Vec<OwnedValue>>> {
         let mut comps = Vec::new();
         push_path_components(&mut comps, path);
-        let is_iter = |c: &&Expr| matches!(unwrap_path_component(c).0, Expr::Iterate);
+        let is_iter = |c: &Expr| matches!(unwrap_path_component(c).0, Expr::Iterate);
         if !comps.iter().any(is_iter) {
             return None;
         }
