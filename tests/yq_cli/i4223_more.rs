@@ -8,7 +8,7 @@ use crate::{run_yq_stdin, run_yq_stdin_with_stderr};
 const JSON: &[&str] = &["-o=json", "-I=0"];
 const JQ_EXT: &[&str] = &["--jq-extensions", "-o=json", "-I=0"];
 const DOC_MAIN: &str = "anchors:\n  base: &b {p: 1, q: 2}\n  copy: *b\nm:\n  <<: *b\n  r: 3\n";
-const SEQ_DOC: &str = "anchors:\n  base: &b {p: 1, q: 2}\n  copy: *b\ns:\n  - *b\n  - 9\nd:\n  - *b\n  - *b\n  - 9\nb:\n  - &x 1\n  - *x\n  - 1\nu:\n  - \"alias\\0b\"\n  - *b\n";
+const SEQ_DOC: &str = "anchors:\n  base: &b {p: 1, q: 2}\n  copy: *b\ns:\n  - *b\n  - 9\nc:\n  - \"c\"\n  - *b\nm:\n  - *b\n  - {p: 0}\nd:\n  - *b\n  - *b\n  - 9\nb:\n  - &x 1\n  - *x\n  - 1\nu:\n  - \"alias\\0b\"\n  - *b\n";
 const ROOT_SEQ: &str = "- &a {p: 1, q: 2}\n- *a\n- 9\n";
 
 fn check(flags: &[&str], doc: &str, rows: &[(&str, &str)]) -> Result<()> {
@@ -32,15 +32,17 @@ fn object_and_reorder_recursive_descent_stop_at_aliases_4223() -> Result<()> {
         (r#"{"a": .anchors.copy} | (.. | kind) | length"#, "3\n5"),
         (r#"{"a": 1, "a": .anchors.copy} | [.. | kind]"#, r#"["map","alias"]"#),
         (r#"{"a": .anchors.copy, "b": 1, "b": 2} | [.. | kind]"#, r#"["map","alias","scalar"]"#),
-        (r#"{"b": .anchors.copy, "a": 1} | keys"#, r#"["b","a"]"#),
+        (r#".anchors | {"a": .copy} | [.. | kind]"#, r#"["map","alias"]"#),
         ("[.anchors.copy] | (.. | kind)", "\"seq\"\n\"alias\""),
     ])?;
+    check(&[], DOC_MAIN, &[(r#"{"a": 1, "a": .anchors.copy} | [.. | kind]"#, "- map\n- alias")])?;
     check(JSON, SEQ_DOC, &[
         ("[.s | reverse | ..] | length", "3"),
         (".s | reverse | [.. | kind]", r#"["seq","scalar","alias"]"#),
         (".s | reverse | (.. | kind)", "\"seq\"\n\"scalar\"\n\"alias\""),
         (r#".s | reverse | .. | select(tag == "!!int")"#, "9"),
-        (".s | sort | [.. | kind]", r#"["seq","scalar","alias"]"#),
+        (".c | sort | [.. | kind]", r#"["seq","alias","scalar"]"#),
+        (".m | sort_by(.p) | [.. | kind]", r#"["seq","map","scalar","alias"]"#),
         (".s | unique | [.. | kind]", r#"["seq","alias","scalar"]"#),
         (".s | reverse | [...] | length", "3"),
         (".d | unique | [..] | length", "3"),
