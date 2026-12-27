@@ -41825,14 +41825,16 @@ pub fn yq_sort_permutation(items: &[OwnedValue], key_expr: Option<&Expr>) -> Opt
 #[cold]
 #[inline(never)]
 pub fn yq_unique_indices(items: &[OwnedValue], key_expr: Option<&Expr>) -> Option<Vec<usize>> {
-    let dk = |vl| yq_dedup_key::<YqSemantics>(vl, false);
     let mut cur = key_expr;
     while let Some(Expr::Paren(inner)) = cur {
         cur = Some(inner);
     }
     let Some(key_fn) = cur.filter(|ex| !matches!(ex, Expr::Identity)) else {
         return Some(yq_first_of_each_key(
-            items.iter().enumerate().map(|(ix, vl)| (dk(Some(vl)), ix)),
+            items
+                .iter()
+                .enumerate()
+                .map(|(ix, vl)| (yq_dedup_key::<YqSemantics>(Some(vl), false), ix)),
         ));
     };
     let _scope = by_key_scope::<YqSemantics>();
@@ -41842,7 +41844,7 @@ pub fn yq_unique_indices(items: &[OwnedValue], key_expr: Option<&Expr>) -> Optio
         let key = super::eval_generic::with_reindexed_document(&doc, || {
             collect_array_items::<Vec<u64>, YqSemantics>(key_fn, doc.root().value(), false).ok()
         })?;
-        keyed.push((dk(key.first()), idx));
+        keyed.push((yq_dedup_key::<YqSemantics>(key.first(), false), idx));
     }
     Some(yq_first_of_each_key(keyed.into_iter()))
 }
