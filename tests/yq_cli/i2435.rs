@@ -52,30 +52,253 @@ fn test_a_numeric_index_names_the_matched_key_by_its_own_value_2435() -> Result<
     Ok(())
 }
 
-/// What still differs, pinned so a change to it is a decision: a mapping a filter built, or one read
-/// inside `map(...)` or behind an `as` binding after a pipe, keeps no key types, so a numeric index
-/// into it names its member by the index (yq: `"5"` for a quoted key).
-/// Each row is `(filter, what succinctly prints, what yq prints)`.
+/// Mappings built or merged by a filter (`+`, `*`, object construction, `del`, `pick`,
+/// `with_entries`), read inside `map(...)`/`map_values(...)`, or bound behind `as` after a pipe
+/// keep their key types (`KeyNotes`), so a numeric index into them names a matched member by the
+/// key's own value as yq v4.53.3 does (`-o=json -I=0`).
 #[test]
 fn test_a_computed_mappings_key_types_stay_recorded_2435() -> Result<()> {
-    let rows: &[(&str, &str, &str)] = &[
-        ("(.a | . + {}) | .[5] | key", "5\n", "\"5\"\n"),
+    let rows: &[(&str, &str)] = &[
+        // Previously pinned computed-mapping, `map(...)`, and post-pipe `as` cases.
+        ("(.a | . + {}) | .[5] | key", "\"5\"\n"),
+        ("(.a | . + {}) | .[5] | path", "[\"a\",\"5\"]\n"),
+        ("(.a | . + {}) | .[5] | key | tag", "\"!!str\"\n"),
+        ("(.a | . + {}) | .[5] | key | line", "1\n"),
         (
-            "(.a | . + {}) | .[5] | path",
-            "[\"a\",5]\n",
-            "[\"a\",\"5\"]\n",
+            "(.a | . + {}) | .[5] | parent | [key, path]",
+            "[\"a\",[\"a\"]]\n",
         ),
-        ("[.a] | map(.[5] | key)", "[5]\n", "[\"5\"]\n"),
-        (".a | .[5] as $v | $v | key", "5\n", "\"5\"\n"),
+        ("[.a] | map(.[5] | key)", "[\"5\"]\n"),
+        (".a | .[5] as $v | $v | key", "\"5\"\n"),
+        // Built, merged, and constructed mappings.
+        (
+            "(.a | . + {\"x\": 1}) | .[5] | [key, path]",
+            "[\"5\",[\"a\",\"5\"]]\n",
+        ),
+        ("({} + .a) | .[5] | [key, path]", "[\"5\",[\"5\"]]\n"),
+        ("(.a * {}) | .[5] | [key, path]", "[\"5\",[\"a\",\"5\"]]\n"),
+        ("(.a * .q) | .[5] | [key, path]", "[\"5\",[\"a\",\"5\"]]\n"),
+        ("(.a * .q) | .[7] | [key, path]", "[7,[\"a\",7]]\n"),
+        ("(.q * .a) | .[5] | [key, path]", "[\"5\",[\"q\",\"5\"]]\n"),
+        ("(.q * .a) | .[7] | [key, path]", "[7,[\"q\",7]]\n"),
+        ("(.q | . + {}) | .[7] | [key, path]", "[7,[\"q\",7]]\n"),
+        ("(.q | . + {}) | .[7] | key | tag", "\"!!int\"\n"),
+        ("(.q | . + {}) | .[7] | key | line", "3\n"),
+        ("(.q | . + {}) | .[16] | [key, path]", "[16,[\"q\",16]]\n"),
+        (
+            "(.f | . + {}) | .[1.5] | [key, path]",
+            "[1.5,[\"f\",\"1.5\"]]\n",
+        ),
+        (
+            "(.f | . + {}) | .[1.0] | [key, path]",
+            "[1.0,[\"f\",\"1.0\"]]\n",
+        ),
+        (
+            "(.f | . + {}) | .[1e3] | [key, path]",
+            "[1e3,[\"f\",\"1e3\"]]\n",
+        ),
+        (
+            "(.t | . + {}) | .[5] | [key, path]",
+            "[\"5\",[\"t\",\"5\"]]\n",
+        ),
+        ("(.t | . + {}) | .[6] | [key, path]", "[6,[\"t\",6]]\n"),
+        ("(.b | . + {}) | .[5] | [key, path]", "[5,[\"b\",5]]\n"),
+        ("(.b | . + {}) | .[1.5] | key", "1.5\n"),
+        (
+            "{\"-5\": \"s\"} | .[-5] | [key, path]",
+            "[\"-5\",[\"-5\"]]\n",
+        ),
+        ("{-5: \"i\"} | .[-5] | [key, path]", "[-5,[-5]]\n"),
+        (
+            "5 as $k | (.b | . + {})[$k] | [key, path]",
+            "[5,[\"b\",5]]\n",
+        ),
+        (
+            "{\"5\": \"five\", 7: \"seven\"} | .[5] | [key, path]",
+            "[\"5\",[\"5\"]]\n",
+        ),
+        (
+            "{\"5\": \"five\", 7: \"seven\"} | .[7] | [key, path]",
+            "[7,[7]]\n",
+        ),
+        ("{\"5\": \"five\"} | .[5] | key | tag", "\"!!str\"\n"),
+        ("{5: \"five\"} | .[5] | key | tag", "\"!!int\"\n"),
+        // Type-changing overrides in `+` and `*`.
+        (
+            "(.a | . + {\"5\": \"override\"}) | .[5] | key | tag",
+            "\"!!str\"\n",
+        ),
+        (
+            "(.a | . + {5: \"override\"}) | .[5] | [key, path]",
+            "[5,[\"a\",5]]\n",
+        ),
+        (
+            "(.a | . + {5: \"override\"}) | .[5] | key | tag",
+            "\"!!int\"\n",
+        ),
+        (
+            "(.q | . + {\"7\": \"override\"}) | .[7] | [key, path]",
+            "[\"7\",[\"q\",\"7\"]]\n",
+        ),
+        (
+            "(.q | . + {\"7\": \"override\"}) | .[7] | key | tag",
+            "\"!!str\"\n",
+        ),
+        (
+            "(.q | . + {7: \"override\"}) | .[7] | key | tag",
+            "\"!!int\"\n",
+        ),
+        (
+            "(.a * {5: \"override\"}) | .[5] | [key, path]",
+            "[5,[\"a\",5]]\n",
+        ),
+        ("(.a * {5: \"override\"}) | .[5] | key | tag", "\"!!int\"\n"),
+        (
+            "(.q * {\"7\": \"override\"}) | .[7] | [key, path]",
+            "[\"7\",[\"q\",\"7\"]]\n",
+        ),
+        (
+            "(.q * {\"7\": \"override\"}) | .[7] | key | tag",
+            "\"!!str\"\n",
+        ),
+        // `del`, `pick`, `with_entries`, and computed bracket keys on built mappings.
+        (
+            "(.a | del(.k)) | .[5] | [key, path]",
+            "[\"5\",[\"a\",\"5\"]]\n",
+        ),
+        (
+            "(.a | pick([\"5\"])) | .[5] | [key, path]",
+            "[\"5\",[\"a\",\"5\"]]\n",
+        ),
+        ("(.q | pick([7])) | .[7] | [key, path]", "[7,[\"q\",7]]\n"),
+        (
+            "(.a | with_entries(.)) | .[5] | [key, path]",
+            "[\"5\",[\"5\"]]\n",
+        ),
+        ("(.q | with_entries(.)) | .[7] | [key, path]", "[7,[7]]\n"),
+        ("(.a | . + {})[5] | [key, path]", "[\"5\",[\"a\",\"5\"]]\n"),
+        (
+            "5 as $k | (.a | . + {})[$k] | [key, path]",
+            "[\"5\",[\"a\",\"5\"]]\n",
+        ),
+        (
+            "7 as $k | (.q | . + {})[$k] | [key, path]",
+            "[7,[\"q\",7]]\n",
+        ),
+        // Inside `map(...)`, `map_values(...)`, and array iteration.
+        ("[.a] | map(.[5] | path)", "[[0,\"5\"]]\n"),
+        ("[.a] | map(.[5] | key | tag)", "[\"!!str\"]\n"),
+        ("[.q] | map(.[7] | [key, path])", "[[7,[0,7]]]\n"),
+        ("[.q] | map(.[16] | path)", "[[0,16]]\n"),
+        (
+            "[.a, .q, .b] | map(.[5] | [key, path])",
+            "[[\"5\",[0,\"5\"]],[\"5\",[1,\"5\"]],[5,[2,5]]]\n",
+        ),
+        ("[.t] | map(.[5] | key)", "[\"5\"]\n"),
+        ("[.t] | map(.[6] | key)", "[6]\n"),
+        ("[.f] | map(.[1.5] | [key, path])", "[[1.5,[0,\"1.5\"]]]\n"),
+        (
+            "map_values(.[5] | key)",
+            "{\"a\":\"5\",\"b\":5,\"q\":\"5\",\"f\":5,\"t\":\"5\"}\n",
+        ),
+        ("[.a] | .[] | .[5] | [key, path]", "[\"5\",[0,\"5\"]]\n"),
+        (
+            "5 as $k | [.a] | map(.[$k] | [key, path])",
+            "[[\"5\",[0,\"5\"]]]\n",
+        ),
+        // Bound behind `as` after a pipe.
+        (".a | .[5] as $v | $v | path", "[\"a\",\"5\"]\n"),
+        (".a | .[5] as $v | $v | key | tag", "\"!!str\"\n"),
+        (".a | .[5] as $v | $v | key | line", "1\n"),
+        (".q | .[7] as $v | $v | [key, path]", "[7,[\"q\",7]]\n"),
+        (".q | .[7] as $v | $v | key | line", "3\n"),
+        (
+            ".f | .[1.5] as $v | $v | [key, path]",
+            "[1.5,[\"f\",\"1.5\"]]\n",
+        ),
+        (
+            ".t | .[5] as $v | $v | [key, path]",
+            "[\"5\",[\"t\",\"5\"]]\n",
+        ),
+        (".t | .[6] as $v | $v | [key, path]", "[6,[\"t\",6]]\n"),
+        (".a as $m | $m[5] | [key, path]", "[\"5\",[\"a\",\"5\"]]\n"),
+        (
+            ".a as $m | $m | .[5] | [key, path]",
+            "[\"5\",[\"a\",\"5\"]]\n",
+        ),
+        (
+            "(.a | . + {}) | .[5] as $v | $v | [key, path]",
+            "[\"5\",[\"a\",\"5\"]]\n",
+        ),
     ];
-    for (filter, ours, yq) in rows {
+    for (filter, want) in rows {
         let (stdout, code) = run_yq_stdin(filter, DOC, ARGS)?;
         assert_eq!(code, 0, "exit code of {filter:?}");
-        assert_eq!(&stdout, ours, "{filter:?}");
-        assert_ne!(
-            ours, yq,
-            "{filter:?} now matches yq: drop it from the limitations"
-        );
+        assert_eq!(&stdout, want, "{filter:?}");
+    }
+    let tagged_doc = "t: {!!str 5: s, !!int \"6\": i, !!float \"2.5\": fl, !custom 8: c}\n";
+    let tagged_rows: &[(&str, &str)] = &[
+        (
+            "(.t | . + {}) | .[2.5] | [key, path]",
+            "[2.5,[\"t\",\"2.5\"]]\n",
+        ),
+        ("({} + .t) | .[2.5] | [key, path]", "[2.5,[\"2.5\"]]\n"),
+        (
+            "(.t * {\"8\": \"override\"}) | .[8] | key | tag",
+            "\"!custom\"\n",
+        ),
+        (
+            "(.t *c {\"8\": \"override\"}) | .[8] | key | tag",
+            "\"!!str\"\n",
+        ),
+        (
+            "(.t | . + {\"8\": \"override\"}) | .[8] | key | tag",
+            "\"!!str\"\n",
+        ),
+        ("[.t] | map(.[8] | key | tag)", "[\"!custom\"]\n"),
+        (".t | .[8] as $v | $v | key | tag", "\"!custom\"\n"),
+    ];
+    for (filter, want) in tagged_rows {
+        let (stdout, code) = run_yq_stdin(filter, tagged_doc, ARGS)?;
+        assert_eq!(code, 0, "exit code of {filter:?}");
+        assert_eq!(&stdout, want, "{filter:?}");
+    }
+    let extra_cases: &[(&str, &str, &str)] = &[
+        (
+            "t: {!!float \"5\": fi, !!float \"2.5\": fl}\n",
+            "({} + .t) | .[\"5\"] | [key, (key | tag)]",
+            "[5.0,\"!!float\"]\n",
+        ),
+        (
+            "t: {!!float \"5\": fi, !!float \"2.5\": fl}\n",
+            "({} + .t) | .[5] | [key, path, (key | tag)]",
+            "[5.0,[5],\"!!float\"]\n",
+        ),
+        (
+            "t: {!!float \"5\": fi, !!float \"2.5\": fl}\n",
+            "({} + .t) | .[2.5] | [key, path, (key | tag)]",
+            "[2.5,[\"2.5\"],\"!!float\"]\n",
+        ),
+        (
+            "t: {!!float \"5\": fi, !!float \"2.5\": fl}\n",
+            "(.t | . + {}) | .[5] | [key, path, (key | tag)]",
+            "[5.0,[\"t\",5],\"!!float\"]\n",
+        ),
+        (
+            "a: {\"true\": 1}\nb: {true: 1}\n",
+            "(.a * {(\"true\"): 9}) | .[\"true\"] | [key, path, (key | tag), (key | line)]",
+            "[\"true\",[\"a\",\"true\"],\"!!str\",1]\n",
+        ),
+        (
+            "a: {\"true\": 1}\nb: {true: 1}\n",
+            "(.b * {(\"true\"): 9}) | .[\"true\"] | [key, path, (key | tag)]",
+            "[\"true\",[\"b\",\"true\"],\"!!str\"]\n",
+        ),
+    ];
+    for (doc, filter, want) in extra_cases {
+        let (stdout, code) = run_yq_stdin(filter, doc, ARGS)?;
+        assert_eq!(code, 0, "exit code of {filter:?}");
+        assert_eq!(&stdout, want, "{filter:?}");
     }
     Ok(())
 }
