@@ -1309,11 +1309,10 @@ fn sub_read_vars(expr: &Expr, bindings: &[(&str, Expr)]) -> Option<Expr> {
     }
 }
 
+type SlicedLand<C> = (Landed<C>, Option<(usize, usize)>);
+
 /// Follow a path containing literal slices (`.a[1:]`, `.a[1:] | .[0]`, `.a[1:] | .[1:] | .[0]`).
-fn land_sliced<C: DocumentCursor>(
-    expr: &Expr,
-    root: &C,
-) -> Option<(Landed<C>, Option<(usize, usize)>)> {
+fn land_sliced<C: DocumentCursor>(expr: &Expr, root: &C) -> Option<SlicedLand<C>> {
     let (mut node, mut element, mut slice) = (Some(*root), false, None);
     let mut stages = Vec::new();
     flatten_pipe(expr, &mut stages);
