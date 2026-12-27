@@ -395,6 +395,8 @@ const CONSTRUCTION_LEADING_FINAL_ROWS: &[Row] = &[
     (MAP, &[], r#"{"x": ., "x": {"z": 2}} | .x | tostring"#, "# c\n---\na: 1\nb: 2\nz: 2\n"),
     ("# c1\n---\na: 1\n---\n# c2\nb: 2\n", &["-o=json"], r#"{"x": ., "x": 1} | .x | to_yaml"#, "\"# c1\\n---\\n1\\n\"\n\"1\\n\"\n"),
     ("# c1\n---\na: 1\n---\n# c2\nb: 2\n", &[], r#"{"x": ., "x": {"z": 2}} | .x"#, "# c1\n---\na: 1\nz: 2\n---\n# c2\nb: 2\nz: 2\n"),
+    ("# c1\n---\na: 1\n---\n# c2\nb: 2\n", &[], r#"{"x": ., "x": {"z": 2}} | .x | to_yaml"#, "# c1\n---\na: 1\nz: 2\n\n---\n# c2\nb: 2\nz: 2\n\n"),
+    ("# c1\n---\na: 1\n---\n# c2\n- 2\n", &[], r#"{"x": ., "x": {"z": 2}} | .x"#, "# c1\n---\na: 1\nz: 2\n---\nz: 2\n"),
     ("# c1\n---\n5\n---\n# c2\n6\n", &[], r#"{"x": ., "x": 1} | .x"#, "# c1\n---\n1\n---\n1\n"),
     ("# c1\n---\n5\n---\n# c2\n6\n", &["--unwrapScalar=false"], r#"{"x": ., "x": 1} | .x"#, "# c1\n---\n1\n---\n# c2\n1\n"),
     ("# c1\n---\n5\n---\n# c2\n6\n", &[], r#"{"x": ., "x": 1} | .x | to_yaml"#, "# c1\n---\n1\n\n---\n1\n\n"),
