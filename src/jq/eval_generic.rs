@@ -39629,7 +39629,7 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                 }
             }
         });
-        match yq_reorder_for_descent::<S, V>(first, rest.stages().first(), cursor) {
+        match yq_reorder_for_descent::<S, V>(first, exprs.get(1), cursor) {
             Some((c, b)) => drain_result_generic(
                 eval_builtin_in::<S, _>(Some(first), b, value, optional, Some(c), true),
                 &mut driver,
