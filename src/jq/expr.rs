@@ -605,6 +605,10 @@ pub struct NodePos {
     pub settled: u64,
     /// Source `(doc_token, node_and_meta, key_node)` for post-write child metadata (#4712).
     pub meta: (usize, Option<(usize, u8)>, Option<usize>),
+    /// Bits 0..4: non-empty `[style, line_comment, head_comment, foot_comment]`; bit 4: copied.
+    pub flags: u8,
+    /// Sourced-`=` overrides: `([style, alias, lc, hc, fc], alias_flags)` (#4712).
+    pub ovr: Option<Box<([Option<usize>; 5], u8)>>,
 }
 
 /// Whether an owned position stands on a key emitted by `key` (#2471, #9467).
