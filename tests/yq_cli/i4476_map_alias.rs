@@ -35,8 +35,11 @@ fn suite(spec: &str) -> Result<()> {
 #[test]
 fn test_4476_del_map_preserves_alias_and_merge_slots() -> Result<()> {
     let alias = "x: &x\n  p: 1\n  q: 2\ny: *x\na:\n  - *x\n";
-    let yaml_out = run_yq_stdin("del(.a | map(.) | .[0].p)", alias, &[])?;
-    assert_eq!(yaml_out, "x: &x\n  q: 2\ny: *x\na:\n  - *x\n");
+    let (yaml_out, code) = run_yq_stdin("del(.a | map(.) | .[0].p)", alias, &[])?;
+    assert_eq!(
+        (yaml_out.as_str(), code),
+        ("x: &x\n  q: 2\ny: *x\na:\n  - *x\n", 0)
+    );
     let spec = r#"
         @doc x: &x\n  p: 1\n  q: 2\ny: *x\na:\n  - *x\n
         @want {"x":{"q":2},"y":{"q":2},"a":[{"q":2}]}
