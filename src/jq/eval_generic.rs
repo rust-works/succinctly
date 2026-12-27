@@ -85412,7 +85412,7 @@ fn owned_identity_member_cursor<V: DocumentValue>(
     if id.meta & META_POS == 0 {
         return None;
     }
-    let OwnedValue::Object(obj) = parent else {
+    let OwnedValue::Object(obj) = &**parent else {
         return None;
     };
     let key_buf: Cow<'_, str> = match comp {
