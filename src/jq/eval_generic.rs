@@ -86111,7 +86111,7 @@ fn owned_identity_live_node_for<V: DocumentValue>(
     let (c, m) = if let Some(kc) = owned_identity_live_key_node(id) {
         (id.meta & bit != 0).then_some((
             kc,
-            u8::from(id.exact || id.exact_meta_cursor) * update_pos::POS_NODE_EXACT
+            (u8::from(id.exact || id.exact_meta_cursor) * update_pos::POS_NODE_EXACT)
                 | update_pos::POS_NODE_REPLACED,
         ))?
     } else if id.key_node == KeyNode::None
