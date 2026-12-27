@@ -122,7 +122,9 @@ pub(super) fn gather_and_evaluate(
             // index they are read through.
             let split_keep_all = split_expr.is_some_and(split_reads_context);
             let presented_sources = ea_presentation::presented_sources(
-                eval_all_presents(args, input_files) || split_for_enc,
+                eval_all_presents(args, input_files)
+                    || split_for_enc
+                    || jq::presentation_src::expr_encodes_yaml(expr),
                 split_keep_all || nav_meta_write,
                 &gathered.0,
             );
@@ -210,6 +212,7 @@ pub(super) fn gather_and_evaluate(
                     &all_docs,
                     eval_all_origins,
                     run.presented.as_mut(),
+                    &gathered.0,
                     alias_tables,
                 );
                 let results = query_result_to_owned_values(query_result, sink);
@@ -396,7 +399,8 @@ pub(super) fn finish(
         Some(results) => results,
         None => {
             let presented_sources = ea_presentation::presented_sources(
-                eval_all_presents(args, input_files),
+                eval_all_presents(args, input_files)
+                    || jq::presentation_src::expr_encodes_yaml(expr),
                 false,
                 &input_sources,
             );
@@ -418,6 +422,7 @@ pub(super) fn finish(
                 &all_docs,
                 eval_all_origins,
                 run.presented.as_mut(),
+                &input_sources,
                 alias_tables,
             );
             let results = query_result_to_owned_values(query_result, sink);
@@ -485,6 +490,7 @@ pub(super) fn finish(
         presented: run
             .presented
             .as_ref()
+            .filter(|_| output_config.output_format == OutputFormat::Yaml || split_expr.is_some())
             .map(|presented| (presented, &input_sources[..])),
         output_config: &output_config,
         has_split_doc,

@@ -44004,35 +44004,52 @@ fn map_over<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     f: &Expr,
     elements: impl Iterator<Item = StandardJson<'a, W>>,
     optional: bool,
+    meta: super::eval_generic::SeqMeta,
 ) -> QueryResult<'a, W> {
-    let mut results = Vec::new();
-    for elem in elements {
+    let collect_refs = S::TAG == EvalTag::Yq && super::presentation_bridge::active();
+    let (mut results, mut refs) = (Vec::new(), Vec::new());
+    let push_borrowed = |v: &StandardJson<'_, W>,
+                         results: &mut Vec<OwnedValue>,
+                         refs: &mut Vec<Option<super::value::SrcRef>>|
+     -> Result<(), EvalError> {
         // STYLE-0012: `map(f)` is `[.[] | f]` -- array construction, atomic in
         // jq for the same reason `eval_array_construction` is (this function's
         // own `Partial` arm below already says so). `optional` is forwarded
         // into `f`'s evaluation and never consulted here; the inner filter's
         // own `QueryResult::Error` arm returns bare too.
-        match eval_single::<W, S>(f, elem, optional).materialize_cursor() {
-            // STYLE-0012: atomic array construction -- see the `map(f)` comment
-            // at the top of this loop.
-            QueryResult::One(v) => match to_owned::<S, _>(&v) {
-                Ok(owned) => results.push(owned),
-                Err(e) => return QueryResult::Error(e),
-            },
+        let owned = to_owned::<S, _>(v)?;
+        if collect_refs {
+            let (owned, src) = standard_json_node_cursor(v)
+                .map_or((owned, None), |c| presented_at::<S, _>(&c, owned));
+            results.push(owned);
+            refs.push(src);
+        } else {
+            results.push(owned);
+        }
+        Ok(())
+    };
+    for elem in elements {
+        let pushed = match eval_single::<W, S>(f, elem, optional).materialize_cursor() {
+            QueryResult::One(v) => push_borrowed(&v, &mut results, &mut refs),
             QueryResult::OneCursor(_) => unreachable!(),
-            QueryResult::Owned(v) => results.push(v),
-            QueryResult::Many(vs) => {
-                for v in &vs {
-                    // STYLE-0012: same array-construction atomicity as the
-                    // `One` arm above.
-                    match to_owned::<S, _>(v) {
-                        Ok(owned) => results.push(owned),
-                        Err(e) => return QueryResult::Error(e),
-                    }
+            QueryResult::Owned(v) => {
+                results.push(v);
+                if collect_refs {
+                    refs.push(None);
                 }
+                Ok(())
             }
-            QueryResult::ManyOwned(vs) => results.extend(vs),
-            QueryResult::None => {}
+            QueryResult::Many(vs) => vs
+                .iter()
+                .try_for_each(|v| push_borrowed(v, &mut results, &mut refs)),
+            QueryResult::ManyOwned(vs) => {
+                if collect_refs {
+                    refs.extend(core::iter::repeat_n(None, vs.len()));
+                }
+                results.extend(vs);
+                Ok(())
+            }
+            QueryResult::None => Ok(()),
             QueryResult::Error(e) => return QueryResult::Error(e),
             QueryResult::Break(label) => return QueryResult::Break(label),
             QueryResult::Halt(code) => return QueryResult::Halt(code),
@@ -44042,9 +44059,19 @@ fn map_over<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             QueryResult::Partial(_, Control::Error(e)) => return QueryResult::Error(e),
             QueryResult::Partial(_, Control::Break(label)) => return QueryResult::Break(label),
             QueryResult::Partial(_, Control::Halt(code)) => return QueryResult::Halt(code),
+        };
+        if let Err(e) = pushed {
+            return QueryResult::Error(e);
         }
     }
-    QueryResult::Owned(OwnedValue::array_from(results))
+    let arr = OwnedValue::array_from(results);
+    if S::TAG == EvalTag::Yq && (meta != (0, None) || refs.iter().any(Option::is_some)) {
+        QueryResult::Owned(super::eval_generic::with_elem_sources_and_flow(
+            arr, refs, meta,
+        ))
+    } else {
+        QueryResult::Owned(arr)
+    }
 }
 
 #[cold]
@@ -44085,19 +44112,13 @@ fn builtin_map<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     } else {
         (0, None)
     };
-    let finish = |res: QueryResult<'a, W>| match res {
-        QueryResult::Owned(v) if meta != (0, None) => QueryResult::Owned(
-            super::eval_generic::with_elem_sources_and_flow(v, Vec::new(), meta),
-        ),
-        other => other,
-    };
     // map(f) is [.[] | f], and .[] over an object iterates its values, so jq
     // accepts an object here as readily as an array (#422).
     match value {
-        StandardJson::Array(elements) => finish(map_over::<W, S>(f, elements, optional)),
+        StandardJson::Array(elements) => map_over::<W, S>(f, elements, optional, meta),
         // #8325: the members of the object jq iterates, a repeated key once.
         StandardJson::Object(fields) => match object_values::<W, S>(fields) {
-            Ok(members) => finish(map_over::<W, S>(f, members, optional)),
+            Ok(members) => map_over::<W, S>(f, members, optional, meta),
             Err(e) => QueryResult::Error(e),
         },
         // #1907: real yq no-ops a scalar target for `map` entirely -- `f`
@@ -66141,12 +66162,71 @@ pub fn eval_documents_together_presenting<'a, W: Clone + AsRef<[u64]>, S: EvalSe
     (result, origins.then_some(noted), kept)
 }
 
+#[cfg(feature = "std")]
+type EaSourceFormatter<'f> = &'f dyn Fn(
+    &[Option<super::value::ReindexedDoc>],
+    &OwnedValue,
+    super::presentation_src::SourceFormat,
+) -> Option<String>;
+
+/// [`eval_documents_together_presenting`] with an inline YAML/props source formatter active over
+/// the live reindexed documents during evaluation (`to_yaml`, `@yaml`, `tostring`, #7018).
+#[cfg(feature = "std")]
+#[doc(hidden)]
+#[allow(clippy::type_complexity)]
+pub fn eval_documents_together_presenting_formatted<
+    'a,
+    W: Clone + AsRef<[u64]>,
+    S: EvalSemantics,
+>(
+    expr: &Expr,
+    documents: &[(OwnedValue, usize, usize, bool)],
+    origins: bool,
+    result_nodes: Option<&mut Vec<Option<super::value::SrcRef>>>,
+    formatter: EaSourceFormatter<'_>,
+) -> (
+    QueryResult<'a, W>,
+    Option<Vec<super::eval_generic::ResultOrigin>>,
+    Vec<Option<super::value::ReindexedDoc>>,
+) {
+    let mut kept = Vec::new();
+    let mut noted = Vec::new();
+    let result = eval_documents_together_with_fmt::<W, S>(
+        expr,
+        documents,
+        origins.then_some(&mut noted),
+        Some(&mut kept),
+        result_nodes,
+        Some(formatter),
+    );
+    (result, origins.then_some(noted), kept)
+}
+
 fn eval_documents_together_recording<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     expr: &Expr,
     documents: &[(OwnedValue, usize, usize, bool)],
     origins: Option<&mut Vec<super::eval_generic::ResultOrigin>>,
     keep: Option<&mut Vec<Option<super::value::ReindexedDoc>>>,
     result_nodes: Option<&mut Vec<Option<super::value::SrcRef>>>,
+) -> QueryResult<'a, W> {
+    eval_documents_together_with_fmt::<W, S>(
+        expr,
+        documents,
+        origins,
+        keep,
+        result_nodes,
+        #[cfg(feature = "std")]
+        None,
+    )
+}
+
+fn eval_documents_together_with_fmt<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    expr: &Expr,
+    documents: &[(OwnedValue, usize, usize, bool)],
+    origins: Option<&mut Vec<super::eval_generic::ResultOrigin>>,
+    keep: Option<&mut Vec<Option<super::value::ReindexedDoc>>>,
+    result_nodes: Option<&mut Vec<Option<super::value::SrcRef>>>,
+    #[cfg(feature = "std")] formatter: Option<EaSourceFormatter<'_>>,
 ) -> QueryResult<'a, W> {
     use super::eval_generic::{
         eval_yq_documents_together, reindex_bridge_is_identity, NodeOrigin, YqDocument,
@@ -66212,6 +66292,17 @@ fn eval_documents_together_recording<'a, W: Clone + AsRef<[u64]>, S: EvalSemanti
         })
         .collect();
 
+    #[cfg(feature = "std")]
+    let result = match formatter {
+        Some(fmt) => {
+            let bound = |v: &OwnedValue, f: super::presentation_src::SourceFormat| fmt(&docs, v, f);
+            super::presentation_src::with_yaml_formatter(&bound, || {
+                eval_yq_documents_together::<S, _>(expr, &inputs, origins, result_nodes)
+            })
+        }
+        None => eval_yq_documents_together::<S, _>(expr, &inputs, origins, result_nodes),
+    };
+    #[cfg(not(feature = "std"))]
     let result = eval_yq_documents_together::<S, _>(expr, &inputs, origins, result_nodes);
     let result = detach_from_temp_document::<_, S>(generic_to_query_result::<_, S>(result));
     // The throwaway documents are dropped on return, and a later one could be allocated where

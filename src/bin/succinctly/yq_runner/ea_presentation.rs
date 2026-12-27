@@ -372,19 +372,35 @@ impl EaPresentation {
         value: &OwnedValue,
         sources: &[GatheredSource],
     ) -> Option<CommentTree> {
+        self.tree_of_in(&self.kept, value, sources)
+    }
+
+    /// [`Self::tree_of`] against a live slice of reindexed documents during evaluation (#7018).
+    pub(super) fn tree_of_in(
+        &self,
+        kept: &[Option<ReindexedDoc>],
+        value: &OwnedValue,
+        sources: &[GatheredSource],
+    ) -> Option<CommentTree> {
         source_presentation::tree_with(
             value,
-            &|src, item| self.node_tree(src, item, sources),
-            &|src, flow_only| self.map_meta(src, flow_only, sources),
+            &|src, item| self.node_tree_in(kept, src, item, sources),
+            &|src, flow_only| self.map_meta_in(kept, src, flow_only, sources),
         )
     }
 
     #[cold]
     #[inline(never)]
-    fn map_meta(&self, src: SrcRef, flow_only: bool, sources: &[GatheredSource]) -> (bool, bool) {
+    fn map_meta_in(
+        &self,
+        kept: &[Option<ReindexedDoc>],
+        src: SrcRef,
+        flow_only: bool,
+        sources: &[GatheredSource],
+    ) -> (bool, bool) {
         (|| {
             let (at, node) = presentation_src::resolve_document(src)?;
-            let copy = self.kept.get(at)?.as_ref()?.root().at_node_id(node)?;
+            let copy = kept.get(at)?.as_ref()?.root().at_node_id(node)?;
             let &(src_at, doc_at) = self.documents.get(at)?;
             let (idx, roots) = self.indexes.get(src_at)?.as_ref()?;
             let root = idx
@@ -407,8 +423,18 @@ impl EaPresentation {
         item: &OwnedValue,
         sources: &[GatheredSource],
     ) -> Option<CommentTree> {
+        self.node_tree_in(&self.kept, src, item, sources)
+    }
+
+    fn node_tree_in(
+        &self,
+        kept: &[Option<ReindexedDoc>],
+        src: SrcRef,
+        item: &OwnedValue,
+        sources: &[GatheredSource],
+    ) -> Option<CommentTree> {
         let (at, node) = presentation_src::resolve_document(src)?;
-        let copy = self.kept.get(at)?.as_ref()?;
+        let copy = kept.get(at)?.as_ref()?;
         let copy_root = copy.root();
         let copy_node = copy_root.at_node_id(node)?;
         let (source_at, in_source) = *self.documents.get(at)?;

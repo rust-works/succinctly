@@ -3015,6 +3015,7 @@ fn eval_documents_together_noting_origins<'a>(
     documents: &[(OwnedValue, usize, usize, bool)],
     origins: bool,
     presentation: Option<&mut ea_presentation::EaPresentation>,
+    sources: &[GatheredSource],
     alias_tables: EaAliasTables,
 ) -> (QueryResult<'a, Vec<u64>>, Option<Vec<jq::ResultOrigin>>) {
     let _ea_aliases =
@@ -3023,12 +3024,39 @@ fn eval_documents_together_noting_origins<'a>(
     // the handles the results carry name their nodes.
     if let Some(presentation) = presentation {
         let mut nodes = Vec::new();
-        let (result, origins, kept) = jq::eval_documents_together_presenting::<Vec<u64>, YqSemantics>(
-            expr,
-            documents,
-            origins,
-            Some(&mut nodes),
-        );
+        let (result, origins, kept) = if jq::presentation_src::expr_encodes_yaml(expr) {
+            let pres: &ea_presentation::EaPresentation = presentation;
+            let fmt = |kept: &[Option<jq::ReindexedDoc>],
+                       v: &OwnedValue,
+                       fmt: jq::presentation_src::SourceFormat| {
+                if !matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_))
+                    || matches!(fmt, jq::presentation_src::SourceFormat::JsonIntError(_))
+                {
+                    return None;
+                }
+                let tree = pres.tree_of_in(kept, v, sources)?;
+                Some(match fmt {
+                    jq::presentation_src::SourceFormat::Yaml(indent, trailing_newline) => {
+                        format_yaml_value_from_tree(v, &tree, indent, trailing_newline)
+                    }
+                    _ => jq::format_yq_props_from_tree(v, &tree),
+                })
+            };
+            jq::eval_documents_together_presenting_formatted::<Vec<u64>, YqSemantics>(
+                expr,
+                documents,
+                origins,
+                Some(&mut nodes),
+                &fmt,
+            )
+        } else {
+            jq::eval_documents_together_presenting::<Vec<u64>, YqSemantics>(
+                expr,
+                documents,
+                origins,
+                Some(&mut nodes),
+            )
+        };
         presentation.keep(kept, nodes);
         return (result, origins);
     }
