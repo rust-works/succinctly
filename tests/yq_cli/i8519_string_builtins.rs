@@ -1,7 +1,7 @@
 //! String builtins of an alias node in a write keep the anchor's value (#8519).
 //!
-//! yq v4.53.3 applies them to the alias node's own text, the anchor's name, and writes the result over
-//! the data: `.t |= trim` over `w: &w " ab"` / `t: *w` writes `w`. That is refused under ADR-0018 rule
+//! yq v4.53.3 applies them to the alias node's own text, the anchor's name, and writes what that gives
+//! over the data: `.t |= trim` over `w: &w " ab"` / `t: *w` writes `w`. That is refused under ADR-0018 rule
 //! 4(b) and recorded in `limitations.md`. Each row's comment is yq's answer.
 
 use crate::{run_yq_file, run_yq_stdin_with_stderr};
@@ -15,20 +15,25 @@ const JSON: &[&str] = &["-o=json", "-I=0"];
 #[test]
 fn a_write_keeps_the_anchors_value_8519() -> Result<()> {
     for (filter, want) in [
-        (r#".t |= sub("a"; "q") | .t"#, r#"" qb""#),        // "w"
-        (".t |= trim | .t", r#""ab""#),                     // "w"
-        (".t |= upcase | .t", r#"" AB""#),                  // "W"
-        (".t |= downcase | .t", r#"" ab""#),                // "w"
-        (r#".t |= split("a") | .t"#, r#"[" ","b"]"#),       // ["w"]
-        (r#".t |= test("ab") | .t"#, "true"),               // false
-        ("with(.t; . |= trim) | .t", r#""ab""#),            // "w"
-        (".c = (.t | trim) | .c", r#""ab""#),               // "w"
-        (r#".c = (.t | sub("a"; "q")) | .c"#, r#"" qb""#),  // "w"
-        (r#".c = (.t | test("ab")) | .c"#, "true"),         // false
+        (r#".t |= sub("a"; "q") | .t"#, r#"" qb""#),  // "w"
+        (".t |= trim | .t", r#""ab""#),               // "w"
+        (".t |= upcase | .t", r#"" AB""#),            // "W"
+        (".t |= downcase | .t", r#"" ab""#),          // "w"
+        (r#".t |= split("a") | .t"#, r#"[" ","b"]"#), // ["w"]
+        (r#".t |= test("ab") | .t"#, "true"),         // false
+        ("with(.t; . |= trim) | .t", r#""ab""#),      // "w"
+        (
+            r#".t |= match("ab") | .t"#,
+            r#"{"string":"ab","offset":1,"length":2,"captures":[]}"#,
+        ), // " ab"
+        (r#".t |= match("w") | .t"#, r#"" ab""#),     // the match object for "w"
+        (".c = (.t | trim) | .c", r#""ab""#),         // "w"
+        (r#".c = (.t | sub("a"; "q")) | .c"#, r#"" qb""#), // "w"
+        (r#".c = (.t | test("ab")) | .c"#, "true"),   // false
         (r#".c = (.t | split("a")) | .c"#, r#"[" ","b"]"#), // ["w"]
         (r#".c = (.t | capture("(?P<k>ab)")) | .c"#, r#"{"k":"ab"}"#), // "z"
-        (".c += (.t | trim) | .c", r#""zab""#),             // "zw"
-        (".t as $v | .c = ($v | trim) | .c", r#""ab""#),    // "w"
+        (".c += (.t | trim) | .c", r#""zab""#),       // "zw"
+        (".t as $v | .c = ($v | trim) | .c", r#""ab""#), // "w"
     ] {
         let (out, err, code) = run_yq_stdin_with_stderr(filter, DOC, JSON)?;
         let got = (out.trim_end(), err.as_str(), code);
