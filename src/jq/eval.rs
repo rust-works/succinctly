@@ -150735,6 +150735,13 @@ fn yq_del_detaches_builtin(builtin: &Builtin, check_args: Option<&[&str]>) -> bo
     }
 }
 
+/// Whether `expr` is `min` or `max` without parentheses. As the operand of an operator yq reads it
+/// another way (`.a | (min + 1)` is the item itself, `min == 1` answers nothing), so a `del()` target
+/// that holds one there is not walked (#4476). `(min) + 1` reads as written.
+const fn is_bare_extremum(expr: &Expr) -> bool {
+    matches!(expr, Expr::Builtin(Builtin::Min | Builtin::Max))
+}
+
 /// Whether `expr` can be walked faithfully by [`yq_del_walk_expr`] (#8728, #8454, #4476, #8267).
 /// Declined shapes (`DefCall`/`FuncDef`, metadata readers, `reduce`/`foreach`, `try`/`catch`, `if`,
 /// fractional literal indices/slices, path-context conditions like `key`, and
@@ -150767,7 +150774,7 @@ fn yq_del_walk_admitted_in(expr: &Expr, bound_vars: &[&str], in_subexpr: bool) -
         | Expr::Error(_)
         | Expr::Not
         | Expr::Format(_)
-        | Expr::Builtin(Builtin::Empty | Builtin::Parent) => true,
+        | Expr::Builtin(Builtin::Empty | Builtin::Parent | Builtin::Min | Builtin::Max) => true,
         Expr::Builtin(b)
             if yq_del_keeps_builtin(b, Some(bound_vars))
                 || yq_del_detaches_builtin(b, Some(bound_vars)) =>
@@ -150855,7 +150862,9 @@ fn yq_del_walk_admitted_in(expr: &Expr, bound_vars: &[&str], in_subexpr: bool) -
         | Expr::Compare { left, right, .. }
         | Expr::And(left, right)
         | Expr::Or(left, right) => {
-            yq_del_walk_admitted_in(left, bound_vars, in_subexpr)
+            !is_bare_extremum(left)
+                && !is_bare_extremum(right)
+                && yq_del_walk_admitted_in(left, bound_vars, in_subexpr)
                 && yq_del_walk_admitted_in(right, bound_vars, in_subexpr)
         }
         Expr::IndexExpr { target, key } => {
@@ -150871,7 +150880,7 @@ fn yq_del_walk_admitted_in(expr: &Expr, bound_vars: &[&str], in_subexpr: bool) -
             var,
             body,
         } => {
-            if !yq_del_subexpr_admitted(rhs) {
+            if is_bare_extremum(rhs) || !yq_del_subexpr_admitted(rhs) {
                 return false;
             }
             let mut next_bound = bound_vars.to_vec();
@@ -150879,7 +150888,10 @@ fn yq_del_walk_admitted_in(expr: &Expr, bound_vars: &[&str], in_subexpr: bool) -
             yq_del_walk_admitted_in(body, &next_bound, in_subexpr)
         }
         Expr::YqAsWithOuter(b) => {
-            if !yq_del_subexpr_admitted(&b.expr) || !yq_del_subexpr_admitted(&b.outer) {
+            if is_bare_extremum(&b.expr)
+                || !yq_del_subexpr_admitted(&b.expr)
+                || !yq_del_subexpr_admitted(&b.outer)
+            {
                 return false;
             }
             let mut next_bound = bound_vars.to_vec();
@@ -152709,6 +152721,43 @@ fn yq_del_walk_filter(
     Ok(out)
 }
 
+/// Evaluates yq's `min` (`max` where `want_max`) during `del()` (#4476): each container hands on the
+/// item it picks, which is a node of its own slot, and vivifies `null` to `[]` as `.[]` does. A scalar
+/// or an empty container answers nothing. yq compares an alias by its own node, not by the anchor's
+/// value, and refuses it, so an alias among several items is refused here too.
+#[inline(never)]
+fn yq_del_walk_extremum(
+    want_max: bool,
+    nodes: Vec<YqDelNode>,
+    doc: &mut OwnedValue,
+    optional: bool,
+    mode: YqDelWalkMode,
+) -> Result<Vec<YqDelNode>, EvalEscape> {
+    let mut out = Vec::new();
+    for node in nodes {
+        let mut items = yq_del_walk_expr_inner(&Expr::Iterate, vec![node], doc, false, mode)?;
+        if items.is_empty() {
+            continue;
+        }
+        let view: &OwnedValue = doc;
+        if items.len() > 1 {
+            if let Some(alias) = items.iter().find(|item| yq_del_node_is_alias(item, view)) {
+                return Err(EvalError::invalid_path_expression_guessed(alias.value(view)).into());
+            }
+        }
+        let picked = {
+            let values: Vec<&OwnedValue> = items.iter().map(|item| item.value(view)).collect();
+            yq_extremum_index(&values, want_max)
+        };
+        match picked {
+            Ok(at) => out.push(items.swap_remove(at)),
+            Err(e) if suppresses(&e, optional) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(out)
+}
+
 /// Evaluates a pure owned expression over each node in `nodes` during yq's `del()` walk (#4476),
 /// attaching each output to the node's slot (`keeps_parent == true`, `CreateReplacement`) or as a
 /// `Parentless` node (`keeps_parent == false`).
@@ -153382,6 +153431,8 @@ fn yq_del_walk_expr_inner(
         Expr::Builtin(Builtin::Filter(pred)) => {
             yq_del_walk_filter(pred, nodes, doc, optional, mode)
         }
+        Expr::Builtin(Builtin::Min) => yq_del_walk_extremum(false, nodes, doc, optional, mode),
+        Expr::Builtin(Builtin::Max) => yq_del_walk_extremum(true, nodes, doc, optional, mode),
         Expr::Builtin(Builtin::Parent) => {
             let mut out = Vec::new();
             for node in nodes {
