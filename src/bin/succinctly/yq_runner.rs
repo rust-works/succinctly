@@ -58,7 +58,8 @@ use succinctly::yaml::{
 
 use super::m2_gate::{
     can_use_m2_streaming_yq, eval_all_key_rename_per_document, eval_all_matches_per_document,
-    eval_all_single_doc_write_per_document, is_array_of_nodes, is_slice_of_nodes,
+    eval_all_single_doc_write_per_document, eval_all_write_pipe_per_document, is_array_of_nodes,
+    is_slice_of_nodes,
 };
 use super::{FrontMatterMode, InputFormat, OnError, OutputFormat, YqCommand};
 use crate::cli::front_matter;
