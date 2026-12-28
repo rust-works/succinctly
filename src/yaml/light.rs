@@ -4348,7 +4348,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         };
         // The first piece ends the line of the node before, the last leads this node's line.
         let mut pieces = gap.split(|&b| b == b'\n');
-        pieces.next();
+        let mut line_above = pieces.next().unwrap_or_default();
         if !pieces.next_back().is_some_and(properties_only) {
             return Vec::new();
         }
@@ -4370,6 +4370,8 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         // Built from the value upwards, then reversed.
         let mut lines: Vec<String> = Vec::new();
         let mut blank = false;
+        // How many of `lines` are below the topmost line of the node's own anchor or tag.
+        let mut below_property = 0;
         let push = |lines: &mut Vec<String>, blank: &mut bool, comment: &[u8]| {
             if let Ok(comment) = core::str::from_utf8(comment) {
                 if core::mem::take(blank) && !lines.is_empty() {
@@ -4394,9 +4396,23 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                 if !printed_elsewhere(line.as_ptr() as usize - text.as_ptr() as usize) {
                     push(&mut lines, &mut blank, line);
                 }
-            } else if !properties_only(line) {
+            } else if properties_only(line) {
+                below_property = lines.len();
+            } else {
+                line_above = line;
                 break;
             }
+        }
+        // The index holds the whole head of a flow sequence's element, so a comment read here is the
+        // foot of the element before it, or no node's, unless the element's anchor or tag is above
+        // it (#6334).
+        if !lines.is_empty()
+            && !ends_in_property(line_above)
+            && node.parent().is_some_and(|parent| {
+                parent.style() == "flow" && matches!(parent.value(), YamlValue::Sequence(_))
+            })
+        {
+            lines.truncate(below_property);
         }
         lines.reverse();
         lines
@@ -15124,6 +15140,16 @@ fn head_comment_lines_with_blanks(
         prev_end = Some(end);
     }
     out
+}
+
+/// Whether the last word of `line`, in a flow collection, is an anchor or a tag (`[a, &x`).
+fn ends_in_property(line: &[u8]) -> bool {
+    !line.contains(&b'#')
+        && line
+            .trim_ascii_end()
+            .rsplit(|&b| matches!(b, b' ' | b'\t' | b',' | b'['))
+            .next()
+            .is_some_and(|word| matches!(word.first(), Some(b'&' | b'!')))
 }
 
 /// Where the `,` or `:` is, when that is what comes first between two comments (#6334).

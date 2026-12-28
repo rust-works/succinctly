@@ -8704,11 +8704,22 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         owner: FlowOwner,
         on_comma_line: CommaLine,
     ) -> Option<usize> {
-        let from = self.pos;
         let already_held = self.flow_own_comments.len();
         let mut same_line = true;
+        // Where the token before the cursor ends: a plain scalar's scan stops past a blank line.
+        let mut from = self.pos;
         // Line breaks since the last comment (or `from`): two hold a blank line.
         let mut breaks = 0usize;
+        while from > 0 {
+            match self.input[from - 1] {
+                b' ' | b'\t' => from -= 1,
+                b'\n' | b'\r' => {
+                    from -= self.prev_break_len_at(from).max(1);
+                    breaks += 1;
+                }
+                _ => break,
+            }
+        }
         // Whether no blank line has come since `from`.
         let mut in_first_block = true;
         let mut foot = None;

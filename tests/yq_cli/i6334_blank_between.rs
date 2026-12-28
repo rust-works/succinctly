@@ -68,6 +68,32 @@ const CLOSING: &[Row] = &[
     ("z: 0\nv: {\n  a: ,\n  # c\n\n  # d\n}\nw: 1\n", ".", &[], "z: 0\nv: {a: null}\n# c\n\n# d\n\nw: 1\n"),
 ];
 
+/// `head_comment` of an element leaves out the comments that are the foot of the one before it, or
+/// nobody's, and keeps those below the element's own anchor or tag.
+#[rustfmt::skip]
+const HEAD_GETTER: &[Row] = &[
+    ("z: 0\nv: [\n  # c\n\n  # d\n  a\n]\nw: 1\n", ".v[0] | head_comment", &[], "d\n"),
+    ("z: 0\nv: [\n  # c\n\n  a\n]\nw: 1\n", ".v[0] | head_comment", &[], "\n"),
+    ("z: 0\nv: [\n  a,\n  # c\n\n  b\n]\nw: 1\n", ".v[1] | head_comment", &[], "\n"),
+    ("z: 0\nv: [\n  [1],\n  # c\n\n  # d\n  [2]\n]\nw: 1\n", ".v[1] | head_comment", &[], "d\n"),
+    ("z: 0\nv: [\n  [1],\n  # c\n\n  # d\n  [2]\n]\nw: 1\n", ".v[1]", &[], "# d\n[2]\n"),
+    ("z: 0\nv: [\n  a: 1,\n  # c\n\n  # d\n  b\n]\nw: 1\n", ".v[1] | head_comment", &[], "d\n"),
+    ("z: 0\nv: [\n  a,\n  # c\n\n  # d\n  b\n]\nw: 1\n", "[.v[1]]", &[], "# d\n- b\n"),
+    ("z: 0\nv: [a, &x\n  # h\n  b\n]\nw: 1\n", ".v[1] | head_comment", &[], "h\n"),
+    ("z: 0\nv: [\n  a,\n  # g\n  &x\n  # h\n  b\n]\nw: 1\n", ".v[1] | head_comment", &[], "g\nh\n"),
+];
+
+/// A blank line straight after a plain scalar, whose own scan reads it.
+#[rustfmt::skip]
+const AFTER_PLAIN: &[Row] = &[
+    ("z: 0\nv: [\n  a\n\n  # c\n\n  # d\n]\nw: 1\n", ".", &[], "z: 0\nv: [a,\n  # c\n\n  # d\n]\nw: 1\n"),
+    ("z: 0\nv: [\n  a\n\n  # c\n\n  , b\n]\nw: 1\n", ".", &[], "z: 0\nv: [a,\n  # c\n  b]\nw: 1\n"),
+    ("z: 0\nv: {\n  a: 1\n\n  # c\n\n  # d\n}\nw: 1\n", ".", &[], "z: 0\nv: {a: 1,\n  # c\n\n  # d\n}\nw: 1\n"),
+    ("z: 0\nv: {\n  ? a\n\n  # c\n\n  # d\n  : 1\n}\nw: 1\n", ".", &[], "z: 0\nv: {a: 1,\n  # c\n\n  # d\n}\nw: 1\n"),
+    ("z: 0\nv: [\n  ? a\n\n  # c\n\n  # d\n]\nw: 1\n", ".", &[], "z: 0\nv: [{a: null,\n    # c\n\n    # d\n}]\nw: 1\n"),
+    ("z: 0\nv: [\n  'a'\n\n  # c\n\n  # d\n]\nw: 1\n", ".", &[], "z: 0\nv: ['a',\n  # c\n\n  # d\n]\nw: 1\n"),
+];
+
 /// Nothing owns a block under the opening bracket with a blank line below it, and yq drops it; one
 /// after a colon is not a foot, and neither is one in a collection that has only read the first line.
 #[rustfmt::skip]
@@ -162,14 +188,16 @@ const CRLF: &[Row] = &[
 ];
 
 fn check(rows: &[Row]) -> Result<()> {
+    let mut wrong = String::new();
     for &(doc, filter, flags, expected) in rows {
         let (stdout, code) = run_yq_stdin(filter, doc, flags)?;
-        assert_eq!(
-            (stdout.as_str(), code),
-            (expected, 0),
-            "{flags:?} {filter} on {doc:?}"
-        );
+        if (stdout.as_str(), code) != (expected, 0) {
+            wrong += &format!(
+                "\n{flags:?} {filter} on {doc:?}\n  got {stdout:?} ({code})\n want {expected:?}"
+            );
+        }
     }
+    assert!(wrong.is_empty(), "{wrong}");
     Ok(())
 }
 
@@ -191,6 +219,16 @@ fn test_flow_block_below_an_opening_bracket_or_a_colon_is_no_foot_6334() -> Resu
 #[test]
 fn test_flow_blank_line_around_a_comma_line_6334() -> Result<()> {
     check(COMMA)
+}
+
+#[test]
+fn test_flow_element_head_comment_leaves_out_the_foot_above_it_6334() -> Result<()> {
+    check(HEAD_GETTER)
+}
+
+#[test]
+fn test_flow_blank_line_after_a_plain_scalar_is_not_lost_6334() -> Result<()> {
+    check(AFTER_PLAIN)
 }
 
 #[test]
