@@ -111,3 +111,35 @@ fn test_del_through_a_bracket_key_that_cannot_fail_still_deletes_4569() -> Resul
         (r#"del(.a[0:2] | .[("0", "1")])"#, UNCHANGED),
     ])
 }
+
+/// An index into the empty sequence is a null, whose slice yq still tags `!!null`: a bracket step
+/// takes that for a null and cannot fail, where a dotted field does.
+#[test]
+fn test_del_through_a_bracket_key_on_a_slice_of_a_null_deletes_the_rest_4569() -> Result<()> {
+    assert_prints(&[
+        (r#"del(.a[0:2][0][0:1]["x"], .q)"#, WITHOUT_Q),
+        (r#"del(.a[0:2]["0"][0:1]["x"], .q)"#, WITHOUT_Q),
+        (r#"del(.a[0:2].0[0:1]["x"], .q)"#, WITHOUT_Q),
+        (r#"del(.a[0:2][5][0:1]["x"], .q)"#, WITHOUT_Q),
+        (r#"del(.a[0:2][0][1+0:]["x"], .q)"#, WITHOUT_Q),
+        (r#"del(.a[0:2][0][0:1][0:1]["x"], .q)"#, WITHOUT_Q),
+        (r#"del(.a[0:2][0][0:1]["-1"], .q)"#, WITHOUT_Q),
+        (r#"del(.a[0:2][0][0:1]["x"].y, .q)"#, WITHOUT_Q),
+        (r#"del(.a[0:2][0]["x"][0:1]["y"], .q)"#, WITHOUT_Q),
+        ("del(.a[0:2][0][0:1][.n], .q)", WITHOUT_Q),
+        (r#"del(.a[0:2][0] | .[0:1] | .["x"], .q)"#, WITHOUT_Q),
+        (r#"del(.a[0:2][0] | .[0:1] | .["x" + "y"], .q)"#, WITHOUT_Q),
+        (r#"del(.a[0:2] | .[1 + 0] | .[0:1]["x"], .q)"#, WITHOUT_Q),
+        (
+            r#"del(.["a"][0:2] | select(true) | .[0] | .[0:1]["x"], .q)"#,
+            WITHOUT_Q,
+        ),
+        (r#"del(.[.k][0:2][0][0:1]["x"], .q)"#, WITHOUT_Q),
+        (r#"del((.a, .b)[0:2][0][0:1]["x"], .q)"#, WITHOUT_Q),
+    ])?;
+    assert_fails(&[
+        ("del(.a[0:2][0][0:1].x, .q)", FIELD_X),
+        (r#"del(.["a"][0:2]["0"][0:1].x, .q)"#, FIELD_X),
+        (r#"del(.a[0:2][0:1]["x"], .q)"#, FIELD_X),
+    ])
+}

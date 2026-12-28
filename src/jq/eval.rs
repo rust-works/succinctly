@@ -64850,11 +64850,11 @@ pub(crate) fn yq_del_empty_slice_checks(target: &Expr) -> Vec<YqDelSliceCheck> {
         return checks;
     }
     for leaf in &leaves {
-        let plain = leaf.iter().take_while(|s| is_plain_read_step(s)).count();
-        let read = &leaf[..plain];
+        let plain = plain_read_prefix(leaf);
+        let read: Vec<DeleteStep> = leaf[..plain].iter().map(bracket_key_as_field).collect();
         let slice = read.iter().position(|s| is_any_slice(&s.component));
         checks.push(YqDelSliceCheck {
-            target: delete_steps_expr(read),
+            target: delete_steps_expr(&read),
             node: slice
                 .filter(|at| at + 1 < plain)
                 .map(|at| delete_steps_expr(&read[..at])),
@@ -64869,8 +64869,8 @@ pub(crate) fn yq_del_empty_slice_checks(target: &Expr) -> Vec<YqDelSliceCheck> {
 }
 
 /// [`flatten_delete_path`] for a target that is read ahead: a literal bracket key, which a `del()`
-/// argument keeps (#2126), reads as the field it names, so `E["k"]` is the steps of `E` and then
-/// `.k`. A `?` after the bracket covers that step alone.
+/// argument keeps (#2126), is a step of its own, so `E["k"]` is the steps of `E` and then
+/// `.["k"]`. A `?` after the bracket covers that step alone.
 fn flatten_delete_read(expr: &Expr, optional: bool, out: &mut Vec<DeleteStep>) {
     let mut steps = Vec::new();
     flatten_delete_path(expr, optional, &mut steps);
@@ -64879,13 +64879,51 @@ fn flatten_delete_read(expr: &Expr, optional: bool, out: &mut Vec<DeleteStep>) {
             Some((target, name)) => {
                 flatten_delete_read(target, false, out);
                 out.push(DeleteStep {
-                    component: Expr::Field(name.into()),
+                    component: Expr::index_by(
+                        Expr::Identity,
+                        Expr::Literal(Literal::String(name.into())),
+                    ),
                     optional: step.optional,
                 });
             }
             None => out.push(step),
         }
     }
+}
+
+/// `step`, with a literal bracket key spelled as the field a read of it is.
+fn bracket_key_as_field(step: &DeleteStep) -> DeleteStep {
+    match step.component.literal_bracket_key() {
+        Some((_, name)) => DeleteStep {
+            component: Expr::Field(name.into()),
+            optional: step.optional,
+        },
+        None => step.clone(),
+    }
+}
+
+/// How many of `leaf`'s steps, from its first, are read ahead.
+///
+/// An index into the empty sequence of a slice is a null, and yq keeps the null's tag on a slice
+/// of that. Its bracket step takes a null-tagged node for a null and cannot fail there
+/// (`.a[0:2][0][0:1]["x"]`), where a read of the untagged `[]` would, so the walk ends before it.
+/// A dotted `.x` does fail.
+fn plain_read_prefix(leaf: &[DeleteStep]) -> usize {
+    let (mut sliced, mut indexed, mut null_tagged) = (false, false, false);
+    leaf.iter()
+        .take_while(|step| {
+            match &step.component {
+                Expr::IndexExpr { .. } if null_tagged => return false,
+                Expr::Field(_) | Expr::Index { .. } | Expr::IndexExpr { .. } => indexed |= sliced,
+                slice if is_any_slice(slice) => {
+                    null_tagged |= indexed;
+                    sliced = true;
+                }
+                _ => {}
+            }
+            is_plain_read_step(step)
+        })
+        .count()
 }
 
 /// Spells `steps` once per combination of their commas' branches. `false` when there are more
