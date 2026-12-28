@@ -91022,6 +91022,8 @@ type YqObjAcc<V> = (
     Vec<(SharableString, SliceSlot<V>)>,
 );
 type YqBuiltSeq<V> = Result<(OwnedValue, Option<Rc<SliceMembers<V>>>), Control>;
+/// A sequence's members, each with its live slot and its presentation handle.
+type YqSeqMembers<V> = Vec<(OwnedValue, SliceSlot<V>, Option<SrcRef>)>;
 
 fn yq_ok(e: &Expr) -> bool {
     use Builtin as B;
@@ -91148,6 +91150,15 @@ fn yq_seq_pair<V: DocumentValue>(
     (OwnedValue::array_from(items), mem)
 }
 
+/// The live slot of the value `id` places.
+fn yq_identity_slot<V: DocumentValue>(id: &OwnedIdentity<V>) -> SliceSlot<V> {
+    match (id.yq_exact_cursor(), &id.slice_members) {
+        (Some(c), _) => SliceSlot::Cursor(c),
+        (None, Some(m)) => SliceSlot::Nested(Rc::clone(m)),
+        (None, None) => SliceSlot::None,
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn collect_yq_slots<V: DocumentValue>(
@@ -91163,12 +91174,7 @@ fn collect_yq_slots<V: DocumentValue>(
         id.clone(),
         opt,
         OwnedIdentityTail::SlotPairs(&mut |v, vid| {
-            let s = match (vid.yq_exact_cursor(), &vid.slice_members) {
-                (Some(c), _) => SliceSlot::Cursor(c),
-                (None, Some(m)) => SliceSlot::Nested(Rc::clone(m)),
-                (None, None) => SliceSlot::None,
-            };
-            out.push((v.into_owned(), s));
+            out.push((v.into_owned(), yq_identity_slot(&vid)));
             Flow::Exhausted
         }),
     ) {
@@ -91189,7 +91195,8 @@ fn yq_stage_builds(s: &Expr) -> bool {
                 b,
                 B::Reverse | B::Sort | B::SortBy(_) | B::Unique | B::UniqueBy(_)
             );
-            r || matches!(b, B::ToEntries | B::Map(_))
+            let nests = matches!(b, B::Flatten | B::FlattenDepth(_) | B::GroupBy(_));
+            r || nests || matches!(b, B::ToEntries | B::Map(_))
         }
         _ => false,
     }
@@ -91324,6 +91331,9 @@ fn try_yq_alias_stage<V: DocumentValue>(
         Expr::Builtin(B::Map(f)) if yq_ok(f) => eval_yq_alias_map::<V>(f, v, id, opt)?,
         Expr::Builtin(b @ (B::Reverse | B::Sort | B::SortBy(_) | B::Unique | B::UniqueBy(_))) => {
             eval_yq_alias_reorder::<V>(b, v, id, opt)?
+        }
+        Expr::Builtin(b @ (B::Flatten | B::FlattenDepth(_) | B::GroupBy(_))) => {
+            eval_yq_alias_renest::<V>(b, v, id, opt)?
         }
         _ => return None,
     };
@@ -91611,6 +91621,122 @@ fn eval_yq_alias_reorder<V: DocumentValue>(
         _ => return None,
     };
     Some(Ok(yq_seq_pair(vs, sls)))
+}
+
+/// The members of the sequence `es` that stands at `slot`; `None` where they cannot be told.
+fn yq_seq_members<V: DocumentValue>(
+    es: &super::value::ArrayVec,
+    slot: &SliceSlot<V>,
+) -> Option<YqSeqMembers<V>> {
+    let slots = yq_seq_slots(es.len(), slot)?;
+    let mut srcs = vec![None; es.len()];
+    if crate::jq::presentation_src::is_open() {
+        srcs = elem_sources(es);
+        for (src, slot) in srcs.iter_mut().zip(&slots) {
+            if let SliceSlot::Cursor(c) = slot {
+                *src = src.or_else(|| stamp_cursor(c));
+            }
+        }
+    }
+    let members = es.iter().cloned().zip(slots).zip(srcs);
+    Some(members.map(|((v, slot), src)| (v, slot, src)).collect())
+}
+
+/// The sequence built from `members`, with their slots and presentation handles beside it.
+fn yq_seq_of_members<V: DocumentValue>(
+    members: YqSeqMembers<V>,
+) -> (OwnedValue, Option<Rc<SliceMembers<V>>>) {
+    let (mut vals, mut slots) = (Vec::new(), Vec::new());
+    let mut srcs = Vec::new();
+    for (v, slot, src) in members {
+        vals.push(v);
+        slots.push(slot);
+        srcs.push(src);
+    }
+    let (seq, mem) = yq_seq_pair(vals, slots);
+    (with_elem_sources(seq, srcs), mem)
+}
+
+/// Append to `out` the members of `es`, with the sequences among them opened `depth` levels down
+/// (all of them where it is negative). An alias to a sequence is a member, as in yq.
+fn yq_flatten_members<V: DocumentValue>(
+    es: &super::value::ArrayVec,
+    slot: &SliceSlot<V>,
+    (depth, level): (i64, usize),
+    out: &mut YqSeqMembers<V>,
+) -> Option<()> {
+    guard_nesting_depth(level).ok()?;
+    for (v, slot, src) in yq_seq_members(es, slot)? {
+        let is_alias = matches!(&slot, SliceSlot::Cursor(c) if c.is_alias());
+        match &v {
+            OwnedValue::Array(inner) if depth != 0 && !is_alias => {
+                yq_flatten_members(inner, &slot, (depth - 1, level + 1), out)?;
+            }
+            _ => out.push((v, slot, src)),
+        }
+    }
+    Some(())
+}
+
+/// yq's `flatten`, `flatten(n)` and `group_by(f)` over a sequence whose members are live nodes, so
+/// that `..` after it stops at the aliases among them (#4223). `None` hands the stage back to the
+/// ordinary evaluator, which owns the refusals.
+#[cold]
+#[inline(never)]
+fn eval_yq_alias_renest<V: DocumentValue>(
+    b: &Builtin,
+    val: &OwnedValue,
+    id: &OwnedIdentity<V>,
+    opt: bool,
+) -> Option<YqBuiltSeq<V>> {
+    let slot = yq_identity_slot(id);
+    let OwnedValue::Array(es) = val else {
+        return None;
+    };
+    (!matches!(slot, SliceSlot::None)).then_some(())?;
+    let depth = match b {
+        Builtin::GroupBy(f) => {
+            yq_ok(f).then_some(())?;
+            let (parent, _scope) = (Rc::new(val.clone()), by_key_scope::<YqSemantics>());
+            let mut keyed = vec_with_capacity(es.len());
+            for (i, member) in yq_seq_members(es, &slot)?.into_iter().enumerate() {
+                let cid = id.child_for::<YqSemantics>(&parent, OwnedValue::Int(i as i64));
+                let keys = match collect_yq_slots::<V>(f, &member.0, &cid, opt) {
+                    Ok(keys) => keys,
+                    Err(c) => return Some(Err(c)),
+                };
+                // yq keys an alias on the anchor's name.
+                let key = match keys.first() {
+                    Some((_, SliceSlot::Cursor(c))) if c.is_alias() => {
+                        String::from(c.alias().unwrap_or_default())
+                    }
+                    first => yq_dedup_key::<YqSemantics>(first.map(|(v, _)| v), true),
+                };
+                keyed.push((key, member));
+            }
+            let groups = crate::jq::eval::yq_group_in_order(keyed.into_iter());
+            let (vals, slots) = groups
+                .into_iter()
+                .map(|group| {
+                    let (seq, mem) = yq_seq_of_members(group);
+                    (seq, mem.map_or(SliceSlot::None, SliceSlot::Nested))
+                })
+                .unzip();
+            return Some(Ok(yq_seq_pair(vals, slots)));
+        }
+        Builtin::FlattenDepth(n) => match strip_parens(n) {
+            Expr::Literal(Literal::Int(n) | Literal::NumberLiteral(NumberRepr::Int(n), _))
+                if *n >= 0 =>
+            {
+                *n
+            }
+            _ => return None,
+        },
+        _ => -1,
+    };
+    let mut out = Vec::new();
+    yq_flatten_members(es, &slot, (depth, 0), &mut out)?;
+    Some(Ok(yq_seq_of_members(out)))
 }
 
 /// Evaluate yq `to_entries` against its live document cursor inside [`eval_owned_identity_stages`]
