@@ -597,6 +597,7 @@ mod imp {
         Yaml(usize, bool),
         Props,
         JsonIntError(usize),
+        ShadowedRootYaml(usize, bool, bool),
     }
 
     const MERGED_SLOT: u32 = u32::MAX;
@@ -688,6 +689,31 @@ mod imp {
             return None;
         }
         format_cold(value, SourceFormat::JsonIntError(base_depth))
+    }
+
+    /// Whether a single-document YAML source formatter is active for `token` (#7099).
+    #[inline]
+    pub(crate) fn has_yaml_formatter_for(token: usize) -> bool {
+        YAML_FORMATTER.with(|slot| slot.get().is_some())
+            && OPEN.with(|open| {
+                open.get()
+                    .is_some_and(|g| g.documents == 0 && g.token == token)
+            })
+    }
+
+    /// Formats a value from a shadowed first-key root construction through the active YAML source
+    /// formatter (#7099).
+    #[inline]
+    pub(crate) fn format_shadowed_root_yaml(
+        value: &super::OwnedValue,
+        indent: usize,
+        trailing_newline: bool,
+        unwrap_scalar: bool,
+    ) -> Option<String> {
+        format_cold(
+            value,
+            SourceFormat::ShadowedRootYaml(indent, trailing_newline, unwrap_scalar),
+        )
     }
 
     #[cold]
@@ -1121,6 +1147,21 @@ mod imp {
     ) -> Option<alloc::string::String> {
         None
     }
+
+    #[inline]
+    pub(crate) fn has_yaml_formatter_for(_token: usize) -> bool {
+        false
+    }
+
+    #[inline]
+    pub(crate) fn format_shadowed_root_yaml(
+        _value: &super::OwnedValue,
+        _indent: usize,
+        _trailing_newline: bool,
+        _unwrap_scalar: bool,
+    ) -> Option<alloc::string::String> {
+        None
+    }
 }
 
 /// Whether `expr` contains a yq operator that writes its input's presentation (`to_yaml`,
@@ -1146,7 +1187,9 @@ pub fn tostring_indent() -> usize {
     super::eval::yq_tostring_indent()
 }
 
-pub(crate) use imp::{format_props, format_yaml, json_int_error};
+pub(crate) use imp::{
+    format_props, format_shadowed_root_yaml, format_yaml, has_yaml_formatter_for, json_int_error,
+};
 #[cfg(feature = "std")]
 pub use imp::{with_yaml_formatter, SourceFormat};
 

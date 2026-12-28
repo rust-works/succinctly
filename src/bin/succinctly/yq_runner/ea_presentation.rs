@@ -331,6 +331,7 @@ impl EaPresentation {
             Sf::JsonIntError(d) => jq::yq_owned_json_int_error_msg_with(v, &cur, d),
             Sf::Yaml(i, nl) => Some(fmt_yaml(v, &self.tree_of(v, srcs)?, i, nl)),
             Sf::Props => Some(jq::format_yq_props_from_tree(v, &self.tree_of(v, srcs)?)),
+            Sf::ShadowedRootYaml(..) => None,
         };
         let res = presentation_src::with_yaml_formatter(&fmt, || {
             jq::eval_yaml_documents_together(expr, &cursors, docs, orgs.as_mut(), Some(&mut nodes))

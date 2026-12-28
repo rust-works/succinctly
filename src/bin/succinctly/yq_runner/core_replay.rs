@@ -231,7 +231,8 @@ pub(super) fn carry_leading_presentation<W: AsRef<[u64]> + Clone>(
             Vec::new()
         } else if scalar_document_leading
             && DocumentCursor::document_index(&cursor) != Some(0)
-            && WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
+            && (matches!(docs[0].0, OwnedValue::Array(_) | OwnedValue::Object(_))
+                || WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst))
         {
             DocumentCursor::head_comment_raw(&cursor)
         } else if let (true, OwnedValue::Object(map), Some(root)) =
