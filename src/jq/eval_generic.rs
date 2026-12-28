@@ -1873,11 +1873,26 @@ fn yaml_scalar_in_one_resolve<S: EvalSemantics, W: AsRef<[u64]> + Clone>(
             // `None` skips a second resolve.
             if let Some(tag) = cursor.explicit_tag_at(None) {
                 if let Some(resolved) = crate::yaml::resolve_tagged(&text, tag) {
-                    return Some(resolved_scalar_to_owned::<S>(resolved, text));
+                    let mut owned = resolved_scalar_to_owned::<S>(resolved, text);
+                    if S::TAG == EvalTag::Yq
+                        && matches!(
+                            tag,
+                            "!!str" | "tag:yaml.org,2002:str" | "!<tag:yaml.org,2002:str>"
+                        )
+                    {
+                        if let OwnedValue::String(s) = &mut owned {
+                            *s = yq_mark_text_string(core::mem::take(s));
+                        }
+                    }
+                    return Some(owned);
                 }
             }
             if !s.is_unquoted() {
-                return Some(OwnedValue::String(text.into()));
+                let mut out: SharableString = text.into();
+                if S::TAG == EvalTag::Yq {
+                    out = yq_mark_text_string(out);
+                }
+                return Some(OwnedValue::String(out));
             }
             Some(match s.resolve_plain_scalar(&text) {
                 // ADR-0028: as the accessor chain does, keeping the spelling.
@@ -2619,7 +2634,7 @@ fn cursor_string_is_explicit_str<C: DocumentCursor>(cursor: &C, text: &str) -> b
     }
     let target = cursor.alias_target_cursor().unwrap_or(*cursor);
     match target.explicit_tag() {
-        Some("!!str" | "tag:yaml.org,2002:str") => true,
+        Some("!!str" | "tag:yaml.org,2002:str" | "!<tag:yaml.org,2002:str>") => true,
         Some(_) => false,
         None => !target.style().is_empty(),
     }
