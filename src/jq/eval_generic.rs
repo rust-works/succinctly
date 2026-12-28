@@ -46948,7 +46948,7 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
     // which yq raises before it evaluates the right side (`.r.x = (.b | error(.))` over `r: [1]` /
     // `b: 2` raises `cannot index array with 'x'`).
     let has_bi = S::TAG == EvalTag::Yq && has_bad_int(cur);
-    let mut rhs_ref = None;
+    let rhs_ref;
     let (outputs, list_error): (Option<Vec<OwnedValue>>, Option<Control>) = {
         // `assignUpdateOperator` evaluates its right side through `ReadOnlyClone` (#2470).
         let _read_only = yq_read_only_context::enter();
@@ -47073,8 +47073,9 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
             .is_some()
             .then(super::eval::enter_unread_rhs_scope);
         let _reread_done = reread_done.then(|| super::eval::yq_assign_reread_done::enter(true));
-        let prev_skip = cur.skip_stamp.get();
-        cur.skip_stamp.set(prev_skip || list_error.is_some());
+        let ps = cur
+            .skip_stamp
+            .replace(cur.skip_stamp.get() || list_error.is_some());
         let prev_pre = cur.pre_rhs.replace(pre_rhs.clone());
         let walked = collect_yq_context::<S, V>(
             core::slice::from_ref(stage),
@@ -47082,7 +47083,7 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
             optional,
             cur,
         );
-        cur.skip_stamp.set(prev_skip);
+        cur.skip_stamp.set(ps);
         cur.pre_rhs.replace(prev_pre);
         drop(_reread_done);
         drop(_unread);
@@ -47986,10 +47987,10 @@ fn collect_together<S: EvalSemantics, V: DocumentValue>(
         None
     };
     let tracked_var_inner = tracked_var_inner.or_else(|| match unwrap_paren(stage) {
-        Expr::Array(inner) if S::TAG == EvalTag::Yq && has_bad_int(cur) => context
+        Expr::Array(in_) if S::TAG == EvalTag::Yq && has_bad_int(cur) => context
             .iter()
             .any(|it| item_owned(&it.node).is_some())
-            .then(|| yq_flat(inner)),
+            .then(|| yq_flat(in_)),
         _ => None,
     });
     let mut merged: Vec<OwnedValue> = Vec::new();
@@ -49361,9 +49362,8 @@ fn yq_flat(ex: &Expr) -> Vec<Expr> {
 }
 
 fn has_bad_int<C: DocumentCursor>(cur: &YqContextCursor<'_, C>) -> bool {
-    let anc = cur.anchors;
-    super::presentation_src::is_open_for_documents()
-        && anc.iter().any(|(nd, _)| nd.document_may_hold_bad_int())
+    let has = |(nd, _): &(C, _)| nd.document_may_hold_bad_int();
+    super::presentation_src::is_open_for_documents() && cur.anchors.iter().any(has)
 }
 
 fn res_anc<C: DocumentCursor>(src: SrcRef, anc: &[(C, Option<NodeOrigin>)]) -> Option<(usize, C)> {
@@ -49463,7 +49463,8 @@ fn carry_bad_refs(
     };
     let ar = match aft {
         OwnedValue::Object(am) if !am.has_shadows() => {
-            let bm = bef.as_object().filter(|mp| !mp.has_shadows());
+            let no_sh = !matches!(bef, OwnedValue::Object(mp) if mp.has_shadows());
+            let bm = bef.as_object().filter(|_| no_sh);
             let at = |(ky, ac): (&str, &mut OwnedValue)| {
                 let bp = bm.and_then(|mp| mp.get_index_of(ky));
                 let bc = bp.and_then(|ps| bm?.get_index(ps)).map_or(null, |en| en.1);
@@ -49509,8 +49510,8 @@ fn raw_step<V: DocumentValue>(
     cur: &YqContextCursor<'_, V::Cursor>,
 ) -> Result<Vec<YqContextItem<V>>, Control> {
     let prev = cur.skip_stamp.replace(true);
-    let one = core::slice::from_ref;
-    let out = collect_yq_context::<YqSemantics, V>(one(st), one(it), opt, cur);
+    let (ss, is) = (core::slice::from_ref(st), core::slice::from_ref(it));
+    let out = collect_yq_context::<YqSemantics, V>(ss, is, opt, cur);
     cur.skip_stamp.set(prev);
     out
 }
@@ -49586,8 +49587,8 @@ fn eval_yq_stamped_write_one<V: DocumentValue>(
     };
     base.tag.together = false;
     let pstep = |sg: &OwnedValue| match sg {
-        OwnedValue::String(ky) => Some(Expr::Field(ky.clone())),
-        OwnedValue::Int(&idx) => Some(Expr::Index { idx, key: None }),
+        OwnedValue::String(ky) => Some(Expr::Field(String::from(ky.as_str()))),
+        OwnedValue::Int(ix) => Some(Expr::index(*ix)),
         _ => None,
     };
     let pexpr = |pt: &[OwnedValue]| Expr::pipe(pt.iter().filter_map(pstep).collect());
@@ -49606,10 +49607,12 @@ fn eval_yq_stamped_write_one<V: DocumentValue>(
         } else {
             let _ro = yq_read_only_context::enter();
             let _wr = super::eval::yq_write_rhs::enter();
-            match eval_e(value, &base)?.pop() {
-                Some(it) => (Some(yown(&it)?), item_bad_ref(&it), false),
-                None => (None, None, false),
-            }
+            let pp = eval_e(value, &base)?.pop();
+            (
+                pp.as_ref().map(yown).transpose()?,
+                pp.as_ref().and_then(item_bad_ref),
+                false,
+            )
         };
         if !bbad && rr.is_none() && !opt_v.as_ref().is_some_and(has_s) {
             return Ok(None);
@@ -49698,24 +49701,22 @@ fn eval_yq_stamped_write_one<V: DocumentValue>(
         let tgt = read_at(pt, &base).ok()?;
         let br = item_bad_ref(&tgt);
         if let Expr::MetaAssign {
-            slot,
+            slot: MetaSlot::Tag,
             value,
             is_update,
             ..
         } = stage
         {
-            let fl = tgt
+            let tg = tgt
                 .cursor()
-                .map(|cn| cn.alias_target_cursor().unwrap_or(cn))
-                .and_then(|cn| yq_cursor_int_failure(&cn.value(), Some(&cn)));
-            if let (MetaSlot::Tag, Some(fl)) = (slot, fl) {
+                .map(|nd| nd.alias_target_cursor().unwrap_or(nd));
+            if let Some(fl) = tg.and_then(|nd| yq_cursor_int_failure(&nd.value(), Some(&nd))) {
                 let _ro = yq_read_only_context::enter();
                 let ot = eval_e(value, if *is_update { &tgt } else { &base }).ok();
                 let vl = ot.and_then(|it| own(it.first()?).ok());
                 let sv = vl.as_ref().and_then(OwnedValue::as_str);
-                return sv
-                    .is_none_or(|tg| !tg.starts_with("!!") || tg == fl.tag())
-                    .then_some(br)?;
+                let ok_t = |st: &str| !st.starts_with("!!") || st == fl.tag();
+                return sv.is_none_or(ok_t).then_some(br)?;
             }
         }
         br
@@ -49843,9 +49844,13 @@ fn eval_yq_stamped_step<V: DocumentValue>(
             })
             .map_err(Flow::Escaped),
         Expr::Arithmetic { .. } | Expr::Compare { .. } if any_o || trk => {
-            inputs.iter().try_fold(Vec::new(), |mut out, it| {
-                let rs = cross_together::<YqSemantics, V>(stage, one(it), optional, cur)?;
-                out.extend(rs);
+            inputs.iter().try_fold(Vec::new(), |mut out, item| {
+                out.extend(cross_together::<YqSemantics, V>(
+                    stage,
+                    one(item),
+                    optional,
+                    cur,
+                )?);
                 Ok(out)
             })
         }
@@ -49856,8 +49861,10 @@ fn eval_yq_stamped_step<V: DocumentValue>(
                     .and_then(|vl| step_stamped_owned::<V>(stage, vl, cur.anchors))
                 {
                     Some(ns) => out.extend(ns.into_iter().map(|n| YqContextItem::new(n, item.tag))),
-                    None => out
-                        .extend(raw_step::<V>(stage, item, optional, cur).map_err(Flow::Escaped)?),
+                    None => match raw_step::<V>(stage, item, optional, cur) {
+                        Ok(vs) => out.extend(vs),
+                        Err(er) => return Some(Flow::Escaped(er)),
+                    },
                 }
             }
             Ok(out)
@@ -49866,7 +49873,7 @@ fn eval_yq_stamped_step<V: DocumentValue>(
             if any_src && (is_arr || inputs.iter().all(is_a)) =>
         {
             let mut ms: Vec<_> = (!is_arr).then_some(Expr::Iterate).into_iter().collect();
-            yq_flatten_pipe_stages(one(body), &mut ms);
+            yq_flatten_pipe_stages(core::slice::from_ref(body), &mut ms);
             inputs
                 .iter()
                 .map(|item| {
@@ -49888,8 +49895,10 @@ fn eval_yq_stamped_step<V: DocumentValue>(
                     if refs.iter().any(Option::is_some) {
                         arr = with_elem_sources(arr, refs);
                     }
-                    let tag = YqContextTag::fresh();
-                    Ok(YqContextItem::new(YqContextNode::Owned(arr), tag))
+                    Ok(YqContextItem::new(
+                        YqContextNode::Owned(arr),
+                        YqContextTag::fresh(),
+                    ))
                 })
                 .collect()
         }
