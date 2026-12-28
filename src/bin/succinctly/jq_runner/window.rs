@@ -2299,7 +2299,7 @@ impl WindowedFile {
                     (gate.checked, gate.search_from, gate.lines_at, gate.lines) = (0, 0, 0, 0);
                     line_sync = None;
                     self.buf.drain(..drop_n);
-                    base = self.as_read(0);
+                    base += drop_n;
                     debug_assert_eq!(base, st.input.expect("open file").offset);
                     let empty = HeldBytes {
                         bytes: &[],
