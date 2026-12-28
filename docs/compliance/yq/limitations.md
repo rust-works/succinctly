@@ -7653,6 +7653,10 @@ Divergences, each classified by `scripts/yq-comment-oracle-fuzz.py`:
   Also different there: after a first comment indented deeper than the item's keys, the middle block of a run goes to the next item here, where yq puts it above that item.
   A deferred block is printed before the next item's first key's own foot, where yq prints it after.
   Before an item that opens with a complex explicit key (`- ? [1]`), yq drops the block or puts it inside the key, and it stays after the whole key here.
+  An input that does not end in a line break leaves the blocks at or left of its last column open, so a dedented comment there with no blank line before it is the foot of the innermost of them, as in yq: `s:` / `  i: d` / `# c` prints `  # c` below `i`, and `# c` at column 0 when a line break follows it (`tests/yq_cli/i5053_end_of_input.rs`).
+  Not reproduced there: a run of dedented comments at different columns (yq keeps both on `s` for `- s:` / `# a` / ` # b`, and drops the first below `- a: 1`), and one split by a blank line below nested blocks.
+  Also different: comments below a last key with no value (`steps:` / `# - uses: a` / blank / `# note`) are the document's foot in yq, with the blank line kept, and stay the key's foot here.
+  Moving them would lose them wherever a new value is built from the root (`with_entries(.)`, `reverse`), since the document's foot is not carried there.
   Not reproduced: a navigated sequence item's comment lines after a write (`.z = 2 | .items[1]`).
   The first document's *header* is reproduced as
   yq prints it ([#5053](https://github.com/rust-works/succinctly/issues/5053), item 3): its
