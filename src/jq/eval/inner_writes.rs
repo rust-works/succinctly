@@ -13,7 +13,7 @@ use super::rhs_writes::{keeps, leading_writes, shifts_a_shared_node, write_targe
 use super::{
     any_subexpr, eval_owned_multi, flatten_components, flatten_stages, path_below, reads_no_input,
     reads_parent, unwrap_paren, vec_with_capacity, without_missing_keys, Builtin, EvalSemantics,
-    Expr, ObjectKey, OwnedValue, StringPart,
+    Expr, ObjectKey, OwnedValue, StringPart, YqSemantics,
 };
 use crate::jq::expr::{ArithOp, CompareOp, FormatType, Literal, MetaSlot};
 
@@ -74,7 +74,7 @@ fn run<S: EvalSemantics>(
         // The rest is looked at again only where it may have more.
         let more = any_subexpr(&rest, &mut |e| write_target_path(e).is_some());
         let advanced = match doc.as_deref() {
-            Some(now) if more && !writes.is_empty() => advance_doc::<S>(at, &writes, now)
+            Some(now) if more && !writes.is_empty() => advance_doc(at, &writes, now)
                 .map(|next| doc = Some(Cow::Owned(next)))
                 .is_some(),
             _ => true,
@@ -94,7 +94,6 @@ fn run<S: EvalSemantics>(
 }
 
 /// A place read before the write that is being moved, and whether yq kept the node or a copy of it.
-#[derive(Clone)]
 struct Earlier {
     place: Place,
     live: bool,
@@ -141,6 +140,8 @@ impl Scope<'_> {
         out
     }
 
+    #[cold]
+    #[inline(never)]
     fn lift_in<S: EvalSemantics>(&mut self, expr: &Expr, seen: bool) -> Option<Lifted> {
         // A part of a stage is not one, unless an arm below says so.
         let top = core::mem::replace(&mut self.top, false);
@@ -196,25 +197,25 @@ impl Scope<'_> {
             }
             Expr::Comma(items) => {
                 let seen = seen || items.iter().filter(|e| !reads_no_input(e)).nth(1).is_some();
-                self.lift_first::<S>(items.iter_mut(), true, seen)?
+                self.lift_first::<S>(&mut items.iter_mut(), true, seen)?
             }
             Expr::Object(entries) => {
-                let parts = entries.iter_mut().flat_map(|entry| {
+                let mut parts = entries.iter_mut().flat_map(|entry| {
                     let key = match &mut entry.key {
                         ObjectKey::Expr(key) => Some(&mut **key),
                         ObjectKey::Literal(_) | ObjectKey::Bare => None,
                     };
                     key.into_iter().chain(core::iter::once(&mut entry.value))
                 });
-                self.lift_first::<S>(parts, false, true)?
+                self.lift_first::<S>(&mut parts, false, true)?
             }
             Expr::StringInterpolation(parts) => {
                 let seen = seen || parts.len() > 1;
-                let parts = parts.iter_mut().filter_map(|part| match part {
+                let mut parts = parts.iter_mut().filter_map(|part| match part {
                     StringPart::Expr(slot) => Some(&mut **slot),
                     StringPart::Literal(_) => None,
                 });
-                self.lift_first::<S>(parts, false, seen)?
+                self.lift_first::<S>(&mut parts, false, seen)?
             }
             // Only brought to the front of the right side, where `rhs_writes` finds it.
             Expr::Assign { value, .. } | Expr::CompoundAssign { value, .. }
@@ -239,7 +240,10 @@ impl Scope<'_> {
                 value,
                 is_update: false,
             } if self.in_top && is_meta_slot(*slot) && is_path(target) => {
-                let (mut writes, keep) = self.lift_meta_assign::<S>(target, *slot, value, top)?;
+                let target_idx = self.earlier.len();
+                let res = self.lift_meta_assign::<S>(target, *slot, value, top, target_idx);
+                self.earlier.truncate(target_idx);
+                let (mut writes, keep) = res?;
                 if !top {
                     if keep {
                         writes.push(out);
@@ -257,9 +261,11 @@ impl Scope<'_> {
     }
 
     /// [`Self::lift`] over `parts`, evaluated one after the other, each kept as its node or as a copy.
-    fn lift_first<'e, S: EvalSemantics>(
+    #[cold]
+    #[inline(never)]
+    fn lift_first<S: EvalSemantics>(
         &mut self,
-        parts: impl Iterator<Item = &'e mut Expr>,
+        parts: &mut dyn Iterator<Item = &mut Expr>,
         live: bool,
         seen: bool,
     ) -> Option<Vec<Expr>> {
@@ -347,82 +353,80 @@ impl Scope<'_> {
         slot: MetaSlot,
         value: &mut Expr,
         top: bool,
+        target_idx: usize,
     ) -> Option<(Vec<Expr>, bool)> {
-        let target_idx = self.earlier.len();
         let creates = self.hold_target(target, slot)?;
-        let res = (|| -> Option<(Vec<Expr>, bool)> {
-            let (missing, drop_missing) = match (creates, self.doc, self.earlier.get(target_idx)) {
-                (true, Some(d), Some(e)) => {
-                    let missing = !e.place.lands(d);
-                    (
-                        missing,
-                        !top && missing && self.no_auto_create && !e.place.pads(d),
-                    )
-                }
-                _ => (false, false),
+        let (missing, pads) = match (creates, self.doc, self.earlier.get(target_idx)) {
+            (true, Some(d), Some(e)) => (!e.place.lands(d), e.place.pads(d)),
+            _ => (false, false),
+        };
+        let drop_missing = !top && missing && self.no_auto_create && !pads;
+        let check_create = creates && !drop_missing;
+        if !top
+            && !drop_missing
+            && (self.meta_conflicts_earlier(target_idx, creates)
+                || (missing && self.no_auto_create))
+        {
+            return None;
+        }
+        let (mut cur_doc, mut cur_val, mut all_writes) =
+            (self.doc.map(Cow::Borrowed), value.clone(), Vec::new());
+        let saved_len = self.earlier.len();
+        loop {
+            let mut inner = Scope {
+                at: core::mem::replace(&mut self.at, Expr::Identity),
+                doc: cur_doc.as_deref(),
+                earlier: core::mem::take(&mut self.earlier),
+                top: false,
+                in_top: self.in_top,
+                no_auto_create: true,
             };
-            let check_create = creates && !drop_missing;
-            if !top
-                && !drop_missing
-                && (self.meta_conflicts_earlier(target_idx, creates)
-                    || (missing && self.no_auto_create))
+            let found = inner
+                .lift_stages::<S>(&cur_val, true)
+                .or_else(|| inner.lift::<S>(&cur_val, true));
+            inner.earlier.truncate(saved_len);
+            self.at = inner.at;
+            self.earlier = inner.earlier;
+            let (writes, rest) = found?;
+            if writes.is_empty()
+                || (check_create
+                    && cur_doc.as_deref().is_some_and(|d| {
+                        !writes
+                            .iter()
+                            .all(|w| self.write_ignores_creation(w, target_idx, d))
+                    }))
             {
                 return None;
             }
-            let (mut cur_doc, mut cur_val, mut all_writes) =
-                (self.doc.map(Cow::Borrowed), value.clone(), Vec::new());
-            loop {
-                let mut inner = Scope {
-                    at: self.at.clone(),
-                    doc: cur_doc.as_deref(),
-                    earlier: self.earlier.clone(),
-                    top: false,
-                    in_top: self.in_top,
-                    no_auto_create: true,
-                };
-                let (writes, rest) = inner
-                    .lift_stages::<S>(&cur_val, true)
-                    .or_else(|| inner.lift::<S>(&cur_val, true))?;
-                if writes.is_empty()
-                    || (check_create
-                        && cur_doc.as_deref().is_some_and(|d| {
-                            !writes
-                                .iter()
-                                .all(|w| self.write_ignores_creation(w, target_idx, d))
-                        }))
-                {
-                    return None;
-                }
-                let more = !top && any_subexpr(&rest, &mut |e| write_target_path(e).is_some());
-                if let Some(now) = more.then_some(cur_doc.as_deref()).flatten() {
-                    cur_doc = Some(Cow::Owned(advance_doc::<S>(&self.at, &writes, now)?));
-                }
-                all_writes.extend(writes);
-                cur_val = rest;
-                if !more {
-                    break;
-                }
+            let more = !top && any_subexpr(&rest, &mut |e| write_target_path(e).is_some());
+            if let Some(now) = more.then_some(cur_doc.as_deref()).flatten() {
+                cur_doc = Some(Cow::Owned(advance_doc(&self.at, &writes, now)?));
             }
-            if (check_create
-                && !matches!(unwrap_paren(&cur_val), Expr::Identity)
-                && cur_doc
-                    .as_deref()
-                    .is_some_and(|d| !self.ignores_creation(&cur_val, target_idx, d)))
-                || (drop_missing
-                    && !is_pure_no_op_meta_rhs(slot, &cur_val, &self.at, cur_doc.as_deref()))
-            {
-                return None;
+            all_writes.extend(writes);
+            cur_val = rest;
+            if !more {
+                break;
             }
-            *value = cur_val;
-            Some((all_writes, !drop_missing))
-        })();
-        self.earlier.truncate(target_idx);
-        res
+        }
+        if (check_create
+            && !matches!(unwrap_paren(&cur_val), Expr::Identity)
+            && cur_doc
+                .as_deref()
+                .is_some_and(|d| !self.ignores_creation(&cur_val, target_idx, d)))
+            || (drop_missing
+                && !is_pure_no_op_meta_rhs(slot, &cur_val, &self.at, cur_doc.as_deref()))
+        {
+            return None;
+        }
+        *value = cur_val;
+        Some((all_writes, !drop_missing))
     }
 
     /// Notes the node at `target` that a metadata write of `slot` found, and returns whether
     /// `target` creates a missing key or pads a list. `None` where the slot cannot take the lifted
     /// write.
+    #[cold]
+    #[inline(never)]
     fn hold_target(&mut self, target: &Expr, slot: MetaSlot) -> Option<bool> {
         let Some(doc) = self.doc else {
             return Some(false);
@@ -450,6 +454,8 @@ impl Scope<'_> {
 
     /// Whether lifting a metadata write at `self.earlier[target_idx]` would alter an earlier read
     /// in the same stage.
+    #[cold]
+    #[inline(never)]
     fn meta_conflicts_earlier(&self, target_idx: usize, creates: bool) -> bool {
         let Some(doc) = self.doc else {
             return false;
@@ -468,6 +474,8 @@ impl Scope<'_> {
 
     /// Whether `expr` answers the same before `self.earlier[target_idx]` creates a missing key or
     /// pads a list as after it.
+    #[cold]
+    #[inline(never)]
     fn ignores_creation(&self, expr: &Expr, target_idx: usize, doc: &OwnedValue) -> bool {
         reads_no_input(expr)
             || (!matches!(unwrap_paren(expr), Expr::Identity)
@@ -479,6 +487,8 @@ impl Scope<'_> {
 
     /// Whether lifted `write` produces the same document before `self.earlier[target_idx]` creates
     /// a missing key or pads a list as after it.
+    #[cold]
+    #[inline(never)]
     fn write_ignores_creation(&self, write: &Expr, target_idx: usize, doc: &OwnedValue) -> bool {
         let target = &self.earlier[target_idx].place;
         if any_subexpr(write, &mut from_the_end)
@@ -498,6 +508,7 @@ impl Scope<'_> {
     }
 
     /// Notes what `expr`, evaluated before the write, reads. `None` where that cannot be told.
+    #[cold]
     #[inline(never)]
     fn hold(&mut self, expr: &Expr, live: bool) -> Option<()> {
         match expr {
@@ -579,6 +590,7 @@ fn is_fixed_path(expr: &Expr) -> bool {
 
 /// Keeps leading navigation in front when lifting inside a metadata write behind it (#9475): the
 /// metadata pass refuses a write placed ahead of a navigation stage.
+#[cold]
 #[inline(never)]
 fn lift_under_nav<S: EvalSemantics>(
     expr: &Expr,
@@ -615,20 +627,17 @@ fn lift_under_nav<S: EvalSemantics>(
 
 #[cold]
 #[inline(never)]
-fn advance_doc<S: EvalSemantics>(
-    at: &Expr,
-    writes: &[Expr],
-    now: &OwnedValue,
-) -> Option<OwnedValue> {
+fn advance_doc(at: &Expr, writes: &[Expr], now: &OwnedValue) -> Option<OwnedValue> {
     let write = Expr::Update {
         path: Box::new(at.clone()),
         filter: Box::new(Expr::Pipe(writes.to_vec().into())),
     };
-    eval_owned_multi::<S>(&write, now)
+    eval_owned_multi::<YqSemantics>(&write, now)
         .ok()
         .and_then(|mut out| out.pop())
 }
 
+#[cold]
 #[inline(never)]
 fn is_pure_no_op_meta_rhs(
     slot: MetaSlot,
@@ -636,28 +645,27 @@ fn is_pure_no_op_meta_rhs(
     at: &Expr,
     doc: Option<&OwnedValue>,
 ) -> bool {
-    let inner = unwrap_paren(expr);
-    if matches!(inner, Expr::Identity) {
-        return true;
-    }
-    if slot == MetaSlot::Style {
-        return matches!(inner, Expr::Literal(Literal::String(s)) if matches!(
+    match (slot, unwrap_paren(expr)) {
+        (_, Expr::Identity) => true,
+        (MetaSlot::Style, Expr::Literal(Literal::String(s))) => matches!(
             s.as_ref(),
             "" | "flow" | "double" | "single" | "literal" | "folded" | "tagged"
-        ));
-    }
-    match inner {
-        Expr::Literal(_) => true,
-        Expr::Arithmetic {
-            op: ArithOp::Add,
-            left,
-            right,
-            ..
-        } => {
+        ),
+        (MetaSlot::Style, _) => false,
+        (_, Expr::Literal(_)) => true,
+        (
+            _,
+            Expr::Arithmetic {
+                op: ArithOp::Add,
+                left,
+                right,
+                ..
+            },
+        ) => {
             matches!(unwrap_paren(left), Expr::Literal(Literal::String(_)))
                 && matches!(unwrap_paren(right), Expr::Literal(Literal::String(_)))
         }
-        other => {
+        (_, other) => {
             is_fixed_path(other)
                 && doc.is_some_and(|d| {
                     Place::new(path_below(at, other), d).is_some_and(|p| p.exists(d))
@@ -687,41 +695,35 @@ fn under_nav_writes(
         .all(|s| !matches!(unwrap_paren(s), Expr::Iterate));
     let (mut out, mut plain) = (Vec::new(), Vec::new());
     for write in writes {
-        let Expr::MetaAssign {
-            target,
-            slot,
-            value,
-            is_update: false,
-        } = unwrap_paren(&write)
-        else {
-            plain.push(write);
-            continue;
-        };
-        if !is_meta_slot(*slot) {
-            plain.push(write);
-            continue;
+        match unwrap_paren(&write) {
+            Expr::MetaAssign {
+                target,
+                slot,
+                value,
+                is_update: false,
+            } if is_meta_slot(*slot) => {
+                out.extend(under(nav, core::mem::take(&mut plain)));
+                if any_subexpr(value, &mut reads_parent) || (!reads_no_input(value) && !single) {
+                    return None;
+                }
+                let new_value = if reads_no_input(value) {
+                    value.clone()
+                } else if matches!(unwrap_paren(value), Expr::Identity) {
+                    Box::new(prefix.clone())
+                } else {
+                    Box::new(Expr::Pipe(
+                        Vec::from([prefix.clone(), (**value).clone()]).into(),
+                    ))
+                };
+                out.push(Expr::MetaAssign {
+                    target: Box::new(path_below(&prefix, target)),
+                    slot: *slot,
+                    value: new_value,
+                    is_update: false,
+                });
+            }
+            _ => plain.push(write),
         }
-        out.extend(under(nav, core::mem::take(&mut plain)));
-        if any_subexpr(value, &mut reads_parent) {
-            return None;
-        }
-        let new_value = if reads_no_input(value) {
-            value.clone()
-        } else if !single {
-            return None;
-        } else if matches!(unwrap_paren(value), Expr::Identity) {
-            Box::new(prefix.clone())
-        } else {
-            Box::new(Expr::Pipe(
-                Vec::from([prefix.clone(), (**value).clone()]).into(),
-            ))
-        };
-        out.push(Expr::MetaAssign {
-            target: Box::new(path_below(&prefix, target)),
-            slot: *slot,
-            value: new_value,
-            is_update: false,
-        });
     }
     out.extend(under(nav, plain));
     Some(out)

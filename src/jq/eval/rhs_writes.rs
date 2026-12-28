@@ -51,14 +51,13 @@ pub(super) fn write_target_path(stage: &Expr) -> Option<Expr> {
 }
 
 /// One step of a path, as the document resolves it.
-#[derive(Clone, PartialEq)]
+#[derive(PartialEq)]
 enum Step {
     Key(String),
     At(usize),
     Each,
 }
 
-#[derive(Clone)]
 pub(super) struct Place {
     path: Expr,
     steps: Vec<Step>,
