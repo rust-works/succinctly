@@ -118,7 +118,7 @@ pub(super) fn replay_presentation<W: AsRef<[u64]> + Clone>(
             .and_then(|input| reshape_presentation::trace_with_aliases(expr, input, alias_groups))
             // #5450: yq spells a merge key inside a built node its own way (`"<<": *a`).
             .filter(|(_, tree)| {
-                !holds_merge_record(tree) || !reshape_presentation::is_key_build(expr)
+                !reshape_presentation::is_key_build(expr) || !holds_merge_record(tree)
             });
         drop(_trace_alias_guard);
         if let Some((traced, tree)) = reshaped {
