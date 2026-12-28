@@ -187,8 +187,6 @@ pub(super) fn tail_encodes_yaml(expr: &Expr) -> bool {
 }
 
 /// Whether `expr` only navigates, binds, or wraps nodes without computing on scalar values.
-#[cold]
-#[inline(never)]
 fn is_structural_tail(expr: &Expr) -> bool {
     match expr {
         Expr::Identity
@@ -210,8 +208,6 @@ fn is_structural_tail(expr: &Expr) -> bool {
 /// Split `WRITE_PREFIX | ... | [...] | ...`, `[WRITE_PREFIX | ...] | ...`, or (when
 /// `encodes_yaml` is true) `WRITE_PREFIX | TAIL_ENCODING_YAML` into its write prefix and tail
 /// (#9463, #6933).
-#[cold]
-#[inline(never)]
 fn split_write_then_collect(expr: &Expr, encodes_yaml: bool, strip: bool) -> Option<(Expr, Expr)> {
     if is_alias_sensitive_assign(expr) {
         return None;

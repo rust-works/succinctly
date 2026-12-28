@@ -1702,7 +1702,6 @@ impl CoreRoute {
 /// (`need_comments`). Supported pure reshapes instead get a traced side-tree
 /// (#3615); other computed values get [`CommentTree::empty`]. See
 /// [`CommentTree`]'s own doc comment for the provenance boundary.
-#[inline(never)]
 pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
     expr: &Expr,

@@ -34,8 +34,6 @@ pub fn hoist<S: EvalSemantics>(program: &Expr, doc: &OwnedValue) -> Option<Expr>
 /// `expr`, evaluated at the node `at` of `doc`, with its inner writes in front. With no `doc`, as if
 /// every check on the document passed. `top`: whether `expr` is the filter itself, or a binding's
 /// body in it, rather than a part of a stage.
-#[cold]
-#[inline(never)]
 fn run<S: EvalSemantics>(
     expr: &Expr,
     at: &Expr,
@@ -117,8 +115,6 @@ struct Scope<'d> {
 
 impl Scope<'_> {
     /// Takes the first write out of `expr`. `seen`: whether something reads the document after it.
-    #[cold]
-    #[inline(never)]
     fn lift<S: EvalSemantics>(&mut self, expr: &Expr, seen: bool) -> Option<Lifted> {
         let saved = self.no_auto_create;
         self.no_auto_create |= matches!(
@@ -140,8 +136,6 @@ impl Scope<'_> {
         out
     }
 
-    #[cold]
-    #[inline(never)]
     fn lift_in<S: EvalSemantics>(&mut self, expr: &Expr, seen: bool) -> Option<Lifted> {
         // A part of a stage is not one, unless an arm below says so.
         let top = core::mem::replace(&mut self.top, false);
@@ -261,8 +255,6 @@ impl Scope<'_> {
     }
 
     /// [`Self::lift`] over `parts`, evaluated one after the other, each kept as its node or as a copy.
-    #[cold]
-    #[inline(never)]
     fn lift_first<S: EvalSemantics>(
         &mut self,
         parts: &mut dyn Iterator<Item = &mut Expr>,
@@ -280,8 +272,6 @@ impl Scope<'_> {
     }
 
     /// [`Self::lift`] of keys and indexes, then writes or a stage that has one inside.
-    #[cold]
-    #[inline(never)]
     fn lift_stages<S: EvalSemantics>(&mut self, expr: &Expr, seen: bool) -> Option<Lifted> {
         if let Some((nav, writes, rest)) = leading_writes(expr, is_step) {
             if !seen {
@@ -345,8 +335,6 @@ impl Scope<'_> {
     }
 
     /// Lifts writes out of a `MetaAssign` right side (atomically when embedded, #9475).
-    #[cold]
-    #[inline(never)]
     fn lift_meta_assign<S: EvalSemantics>(
         &mut self,
         target: &Expr,
@@ -425,8 +413,6 @@ impl Scope<'_> {
     /// Notes the node at `target` that a metadata write of `slot` found, and returns whether
     /// `target` creates a missing key or pads a list. `None` where the slot cannot take the lifted
     /// write.
-    #[cold]
-    #[inline(never)]
     fn hold_target(&mut self, target: &Expr, slot: MetaSlot) -> Option<bool> {
         let Some(doc) = self.doc else {
             return Some(false);
@@ -454,8 +440,6 @@ impl Scope<'_> {
 
     /// Whether lifting a metadata write at `self.earlier[target_idx]` would alter an earlier read
     /// in the same stage.
-    #[cold]
-    #[inline(never)]
     fn meta_conflicts_earlier(&self, target_idx: usize, creates: bool) -> bool {
         let Some(doc) = self.doc else {
             return false;
@@ -474,8 +458,6 @@ impl Scope<'_> {
 
     /// Whether `expr` answers the same before `self.earlier[target_idx]` creates a missing key or
     /// pads a list as after it.
-    #[cold]
-    #[inline(never)]
     fn ignores_creation(&self, expr: &Expr, target_idx: usize, doc: &OwnedValue) -> bool {
         reads_no_input(expr)
             || (!matches!(unwrap_paren(expr), Expr::Identity)
@@ -487,8 +469,6 @@ impl Scope<'_> {
 
     /// Whether lifted `write` produces the same document before `self.earlier[target_idx]` creates
     /// a missing key or pads a list as after it.
-    #[cold]
-    #[inline(never)]
     fn write_ignores_creation(&self, write: &Expr, target_idx: usize, doc: &OwnedValue) -> bool {
         let target = &self.earlier[target_idx].place;
         if any_subexpr(write, &mut from_the_end)
@@ -508,8 +488,6 @@ impl Scope<'_> {
     }
 
     /// Notes what `expr`, evaluated before the write, reads. `None` where that cannot be told.
-    #[cold]
-    #[inline(never)]
     fn hold(&mut self, expr: &Expr, live: bool) -> Option<()> {
         match expr {
             _ if reads_no_input(expr) => Some(()),
@@ -590,8 +568,6 @@ fn is_fixed_path(expr: &Expr) -> bool {
 
 /// Keeps leading navigation in front when lifting inside a metadata write behind it (#9475): the
 /// metadata pass refuses a write placed ahead of a navigation stage.
-#[cold]
-#[inline(never)]
 fn lift_under_nav<S: EvalSemantics>(
     expr: &Expr,
     at: &Expr,
@@ -625,8 +601,6 @@ fn lift_under_nav<S: EvalSemantics>(
     Some(flatten_components(out))
 }
 
-#[cold]
-#[inline(never)]
 fn advance_doc(at: &Expr, writes: &[Expr], now: &OwnedValue) -> Option<OwnedValue> {
     let write = Expr::Update {
         path: Box::new(at.clone()),
@@ -637,8 +611,6 @@ fn advance_doc(at: &Expr, writes: &[Expr], now: &OwnedValue) -> Option<OwnedValu
         .and_then(|mut out| out.pop())
 }
 
-#[cold]
-#[inline(never)]
 fn is_pure_no_op_meta_rhs(
     slot: MetaSlot,
     expr: &Expr,
@@ -675,8 +647,6 @@ fn is_pure_no_op_meta_rhs(
 }
 
 /// `writes` made at `nav`, lifting metadata writes onto prefixed paths (#9475).
-#[cold]
-#[inline(never)]
 fn under_nav_writes(
     nav: &[&Expr],
     writes: Vec<Expr>,
