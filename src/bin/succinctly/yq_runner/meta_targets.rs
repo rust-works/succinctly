@@ -749,10 +749,60 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
                 _ => None,
             };
             retarget_write(write, &mut |target| {
-                cursor_metadata_target(cursor, target, defs, deleting, meta_slot, None)
+                let resolved =
+                    cursor_metadata_target(cursor, target, defs, deleting, meta_slot, None);
+                if resolved.is_none() && deleting {
+                    return picked_item_target(cursor, target);
+                }
+                resolved
             })
         }
     }
+}
+
+/// `NAV | min | REST` (or `max`) with the sequence item it picks named by its index (#4476), so that
+/// every presentation pass sees an ordinary `del()` and each comment stays with its item.
+///
+/// `None` for any other target, for one that picks from anything but a sequence of the document, and
+/// where an alias may be among the items, which the evaluator answers.
+#[cold]
+#[inline(never)]
+fn picked_item_target<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    target: &Expr,
+) -> Option<Expr> {
+    let mut stages = Vec::new();
+    flatten_plain_pipe(target, &mut stages);
+    let at = stages.iter().position(|stage| {
+        matches!(
+            strip_parens(stage),
+            Expr::Builtin(Builtin::Min | Builtin::Max)
+        )
+    })?;
+    let (nav, rest) = (&stages[..at], &stages[at + 1..]);
+    let steps =
+        |stage: &&Expr| is_key_or_index(stage) || matches!(strip_parens(stage), Expr::Identity);
+    if cursor.index().has_aliases() || !nav.iter().all(steps) {
+        return None;
+    }
+    let mut named: Vec<Expr> = nav.iter().map(|stage| (*stage).clone()).collect();
+    if named.is_empty() {
+        named.push(Expr::Identity);
+    }
+    let in_sequence = matches!(
+        eval_with_cursor_using::<YqSemantics, _>(&Expr::pipe(named.clone()), cursor),
+        GenericResult::OneCursor(node) if matches!(node.value(), YamlValue::Sequence(_))
+    );
+    if !in_sequence {
+        return None;
+    }
+    let keys = cursor_answers(cursor, &stages[..=at], Builtin::Key)?;
+    let [OwnedValue::Int(index)] = keys.as_slice() else {
+        return None;
+    };
+    named.push(Expr::index(*index));
+    named.extend(rest.iter().map(|stage| (*stage).clone()));
+    Some(Expr::pipe(named))
 }
 
 /// Resolve a yq `ireduce` fold used as a write/`del()` target to plain document path(s) up front
