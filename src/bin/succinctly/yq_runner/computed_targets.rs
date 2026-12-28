@@ -3,6 +3,7 @@
 //! then has nothing of the document to write to. The evaluator creates nothing there, so `R` found
 //! no `c` (`(.c | tag) = (.c | error(.))` exited 0 where yq raises `null`). A program that is only such
 //! an assignment is run with `.c |= .` before it, which creates what a write to `.c` itself would.
+//! Where `R` is a literal, creating `.c` is all yq does, and `.c |= .` is run in its place (#5828).
 
 use super::*;
 
@@ -27,31 +28,97 @@ fn reads_a_value(stage: &Expr) -> bool {
     matches!(stage, Expr::Builtin(Tag | Kind | Length | ToString))
 }
 
+/// Whether `stage` answers one value for every node and never raises: what [`reads_a_value`] names,
+/// the readers it leaves out for the right side's sake, and a literal (#5828).
+fn answers_any_node(stage: &Expr) -> bool {
+    use Builtin::{
+        Alias, Anchor, Column, DocumentIndex, FileIndex, Filename, FootComment, HeadComment, IsKey,
+        Line, LineComment, PathNoArg, Style, Type,
+    };
+    reads_a_value(stage)
+        || matches!(
+            stage,
+            Expr::Literal(_)
+                | Expr::Not
+                | Expr::Builtin(
+                    Alias
+                        | Anchor
+                        | Column
+                        | DocumentIndex
+                        | FileIndex
+                        | Filename
+                        | FootComment
+                        | HeadComment
+                        | IsKey
+                        | Line
+                        | LineComment
+                        | PathNoArg
+                        | Style
+                        | Type
+                )
+        )
+}
+
 fn is_plain_field(stage: &Expr) -> bool {
     matches!(stage, Expr::Field(name) if !name.contains(['*', '?']))
 }
 
 /// The path `.c` that the left side `(.c | tag)` reads its value through: fields and indexes from
-/// the start, then one reader.
-fn read_through(target: &Expr) -> Option<Vec<&Expr>> {
+/// the start, then one stage, returned beside it, that `reads` takes.
+fn read_through(target: &Expr, reads: fn(&Expr) -> bool) -> Option<(Vec<&Expr>, &Expr)> {
     let mut stages = Vec::new();
     flat_stages(target, &mut stages);
     let reader = stages.pop()?;
     let creatable = |stage: &&Expr| {
         is_plain_field(stage) || matches!(stage, Expr::Index { idx, key: None } if *idx >= 0)
     };
-    (reads_a_value(reader) && !stages.is_empty() && stages.iter().all(creatable)).then_some(stages)
+    (reads(reader) && !stages.is_empty() && stages.iter().all(creatable))
+        .then_some((stages, reader))
 }
 
-/// Whether `value` raises and answers just where yq's does once `created` is there: a literal or
-/// fields and readers under `=` (`plain`), or an `error` on a node `created` passes through (on a
-/// node that is not there it raises `aborted` in yq and answers nothing here).
+/// `PATH |= .`, which creates the steps of `PATH` that are missing.
+fn creating_write(created: Vec<&Expr>) -> Expr {
+    Expr::Update {
+        path: Box::new(Expr::pipe(created.into_iter().cloned().collect())),
+        filter: Box::new(Expr::Identity),
+    }
+}
+
+/// `PATH |= .` for a `program` that is `(PATH | READER) = LITERAL`, `|= LITERAL` or `+= LITERAL`
+/// (#5828). The value it writes to is no node of the document and nothing in it can raise, so
+/// creating `PATH` is its whole effect in yq. It runs instead of the assignment, not before it, so
+/// no `line` is read after a write. `+=` adds a number or a string to any answer but a boolean.
+fn literal_write_as_creation(program: &Expr) -> Option<Expr> {
+    let (path, value, adds) = match program {
+        Expr::Assign { path, value } => (path, value, false),
+        Expr::Update { path, filter } => (path, filter, false),
+        Expr::CompoundAssign {
+            op: AssignOp::Add,
+            path,
+            value,
+        } => (path, value, true),
+        _ => return None,
+    };
+    let Expr::Literal(literal) = strip_parens(value) else {
+        return None;
+    };
+    let (created, reader) = read_through(path, answers_any_node)?;
+    let boolean = matches!(
+        reader,
+        Expr::Not | Expr::Builtin(Builtin::IsKey) | Expr::Literal(Literal::Bool(_) | Literal::Null)
+    );
+    if adds && (boolean || matches!(literal, Literal::Bool(_) | Literal::Null)) {
+        return None;
+    }
+    Some(creating_write(created))
+}
+
+/// Whether `value` raises and answers just where yq's does once `created` is there: fields
+/// and readers under `=` (`plain`), or an `error` on a node `created` passes through (on a node that
+/// is not there it raises `aborted` in yq and answers nothing here).
 fn follows_yq(value: &Expr, created: &[&Expr], plain: bool) -> bool {
     let mut stages = Vec::new();
     flat_stages(value, &mut stages);
-    if let [Expr::Literal(_)] = stages[..] {
-        return plain;
-    }
     let reads = |stage: &Expr| reads_a_value(stage) || matches!(stage, Expr::Builtin(Builtin::Key));
     let raises = matches!(stages.last(), Some(Expr::Error(Some(_))));
     if raises {
@@ -70,12 +137,16 @@ fn follows_yq(value: &Expr, created: &[&Expr], plain: bool) -> bool {
 }
 
 /// `PATH |= . | program` for a `program` that is one assignment `(PATH | READER) = R`, or `+= R`,
-/// and nothing else. `None` for any other program: a later or an earlier stage would see the extra
-/// write (a `line` read after it can answer `0`, a `null` with a tag of its own would become a
-/// mapping, and comments below the root would be lost), and so would an `error(line)` in `R`.
+/// and nothing else, or what [`literal_write_as_creation`] runs for it. `None` for any other program:
+/// a later or an earlier stage would see the extra write (a `line` read after it can answer `0`, a
+/// `null` with a tag of its own would become a mapping, and comments below the root would be lost),
+/// and so would an `error(line)` in `R`.
 #[cold]
 #[inline(never)]
 pub(super) fn create_read_through_path(program: &Expr) -> Option<Expr> {
+    if let Some(creating) = literal_write_as_creation(program) {
+        return Some(creating);
+    }
     let (path, value, plain) = match program {
         Expr::Assign { path, value } => (path, value, true),
         Expr::CompoundAssign {
@@ -85,13 +156,9 @@ pub(super) fn create_read_through_path(program: &Expr) -> Option<Expr> {
         } => (path, value, false),
         _ => return None,
     };
-    let created = read_through(path)?;
+    let (created, _) = read_through(path, reads_a_value)?;
     if !follows_yq(value, &created, plain) || jq::walk::uses_position_builtins(program) {
         return None;
     }
-    let creating = Expr::Update {
-        path: Box::new(Expr::pipe(created.into_iter().cloned().collect())),
-        filter: Box::new(Expr::Identity),
-    };
-    Some(Expr::pipe(vec![creating, program.clone()]))
+    Some(Expr::pipe(vec![creating_write(created), program.clone()]))
 }
