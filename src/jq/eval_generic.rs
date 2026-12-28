@@ -49571,10 +49571,10 @@ fn eval_yq_stamped_write_one<V: DocumentValue>(
     let ok = |vl| bbad || pb || (pre.is_none() && !matches!(unwrap_paren(vl), Expr::Literal(_)));
     let path = match stage {
         Expr::MetaAssign { target, .. } if bbad => super::eval::meta_write_value_target(target),
-        Expr::Builtin(Builtin::Del(pt)) if bbad => Cow::Borrowed(pt),
-        Expr::Update { path: pt, .. } if bbad => Cow::Borrowed(pt),
-        Expr::Assign { path, value } if ok(value) => Cow::Borrowed(path),
-        Expr::CompoundAssign { path, value, .. } if ok(value) => Cow::Borrowed(path),
+        Expr::Builtin(Builtin::Del(pt)) if bbad => Cow::Borrowed(pt.as_ref()),
+        Expr::Update { path: pt, .. } if bbad => Cow::Borrowed(pt.as_ref()),
+        Expr::Assign { path, value } if ok(value) => Cow::Borrowed(path.as_ref()),
+        Expr::CompoundAssign { path, value, .. } if ok(value) => Cow::Borrowed(path.as_ref()),
         _ => return Ok(None),
     };
     let own =
