@@ -1440,7 +1440,7 @@ fn nav_owned_value<'v>(node: &'v OwnedValue, expr: &Expr) -> Option<&'v OwnedVal
 
 /// Evaluate an assignment RHS statically against `cur` when it is a closed literal, static read,
 /// or container construction of those; `None` for any computed expression.
-fn eval_static_rhs_owned(cur: &OwnedValue, expr: &Expr) -> Option<OwnedValue> {
+pub(super) fn eval_static_rhs_owned(cur: &OwnedValue, expr: &Expr) -> Option<OwnedValue> {
     match expr {
         Expr::Paren(inner) | Expr::Optional(inner) => eval_static_rhs_owned(cur, inner),
         _ if is_closed_literal(expr) => evaluate_input_quiet(&OwnedValue::Null, expr)?
@@ -1820,7 +1820,7 @@ pub(super) fn has_dynamic_target(expr: &Expr) -> bool {
 
 /// Whether `expr` reads only values from its input node (no writes, side effects, variables, or
 /// context/presentation builtins such as `key`, `alias`, `anchor`, `tag`, `line`, `parent`).
-fn is_pure_target_expr(expr: &Expr) -> bool {
+pub(super) fn is_pure_target_expr(expr: &Expr) -> bool {
     use Expr::{
         Alternative, And, Arithmetic, Compare, Field, Identity, If, Index, IndexExpr, Iterate,
         Literal, Negate, Not, Optional, Or, Paren, Pipe,

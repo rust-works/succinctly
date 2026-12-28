@@ -402,7 +402,8 @@ fn has_unbindable_shape(expr: &Expr) -> bool {
 
 /// [`resolve_computed_assign_value`] for a chain with no `as` binding (#5249): resolves only the
 /// first plain or `+=`/`-=` assignment when its value operand is a computed read of one node, a
-/// construction containing such reads (#2505), or (for `=`) a comma containing them.
+/// construction containing such reads or slots only the document can count (#2505), or (for `=`) a
+/// comma containing them.
 fn resolve_first_computed_assign_value(
     expr: &Expr,
     root: &OwnedValue,
@@ -410,7 +411,8 @@ fn resolve_first_computed_assign_value(
 ) -> Option<Expr> {
     match expr {
         Expr::Assign { path, value } => {
-            let read = resolve_assign_rhs(value, root, tree, true)?;
+            let read = resolve_open_construction(path, value, root, tree)
+                .or_else(|| resolve_assign_rhs(value, root, tree, true))?;
             Some(Expr::Assign {
                 path: path.clone(),
                 value: Box::new(read),
@@ -421,7 +423,8 @@ fn resolve_first_computed_assign_value(
             path,
             value,
         } => {
-            let read = resolve_assign_rhs(value, root, tree, false)?;
+            let read = resolve_open_construction(path, value, root, tree)
+                .or_else(|| resolve_assign_rhs(value, root, tree, false))?;
             Some(Expr::CompoundAssign {
                 op: *op,
                 path: path.clone(),
@@ -540,6 +543,125 @@ fn resolve_rhs_member(expr: &Expr, root: &OwnedValue, tree: &CommentTree) -> Opt
         }
         _ => None,
     }
+}
+
+/// `value`, an array or object construction, with every slot spelled as one static read or literal
+/// where only the document says how many there are (#2505): `[.l[], 3]` over a two-item `.l` is
+/// `[.l[0], .l[1], 3]`, `{(.k): .b}` takes the key `.k` holds, and a read of a key the document
+/// lacks, which yq leaves out, is dropped. The passes then place each node's alias as they do for
+/// the construction written that way.
+///
+/// `None` when nothing needs spelling out, when a slot is none of those shapes, when `path` is not
+/// static (each target would read what the last one wrote), or when the spelled-out construction
+/// does not build the value the evaluator does. Only for a document with an alias to carry.
+#[cold]
+#[inline(never)]
+fn resolve_open_construction(
+    path: &Expr,
+    value: &Expr,
+    root: &OwnedValue,
+    tree: &CommentTree,
+) -> Option<Expr> {
+    let value = strip_parens(value);
+    if !matches!(value, Expr::Array(_) | Expr::Object(_))
+        || static_nav_targets(path, false).is_none()
+        || !contains_alias_mark(tree)
+    {
+        return None;
+    }
+    let mut opened = false;
+    let spelled = spell_out_construction(value, root, tree, &mut opened)?;
+    if !opened {
+        return None;
+    }
+    let built = evaluate_input_quiet(root, value)?;
+    (built.as_slice() == [eval_static_rhs_owned(root, &spelled)?]).then_some(spelled)
+}
+
+/// [`resolve_open_construction`] for one construction, setting `opened` where a slot changed.
+fn spell_out_construction(
+    expr: &Expr,
+    root: &OwnedValue,
+    tree: &CommentTree,
+    opened: &mut bool,
+) -> Option<Expr> {
+    match expr {
+        Expr::Array(inner) => {
+            let mut slots = Vec::new();
+            for item in comma_items(inner) {
+                slots.extend(spell_out_member(item, root, tree, opened)?);
+            }
+            (!slots.is_empty()).then(|| Expr::array(Expr::comma(slots)))
+        }
+        Expr::Object(entries) => {
+            let mut out = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let key = match &entry.key {
+                    ObjectKey::Literal(key) => key.clone(),
+                    ObjectKey::Expr(key) if is_pure_target_expr(key) => {
+                        let keys = evaluate_input_quiet(root, key)?;
+                        let [OwnedValue::String(key)] = keys.as_slice() else {
+                            return None;
+                        };
+                        *opened = true;
+                        key.to_string()
+                    }
+                    ObjectKey::Expr(_) | ObjectKey::Bare => return None,
+                };
+                let mut members = spell_out_member(strip_parens(&entry.value), root, tree, opened)?;
+                // yq keeps the last of several results, merging mappings: not one node's copy.
+                if members.len() > 1 {
+                    return None;
+                }
+                if let Some(value) = members.pop() {
+                    out.push(jq::ObjectEntry {
+                        key: ObjectKey::Literal(key),
+                        value,
+                    });
+                }
+            }
+            (!out.is_empty()).then(|| Expr::object(out))
+        }
+        _ => None,
+    }
+}
+
+/// The slots one member of a construction fills, each a static read, a literal or a construction.
+fn spell_out_member(
+    item: &Expr,
+    root: &OwnedValue,
+    tree: &CommentTree,
+    opened: &mut bool,
+) -> Option<Vec<Expr>> {
+    if is_closed_literal(item) {
+        return Some(vec![item.clone()]);
+    }
+    if matches!(item, Expr::Array(_) | Expr::Object(_)) {
+        return spell_out_construction(item, root, tree, opened).map(|built| vec![built]);
+    }
+    let holds = |steps: &[MetaPathStep]| owned_value_at(root, steps).is_some();
+    if static_nav_steps(item).is_some_and(|steps| holds(&meta_path_of(&steps))) {
+        return Some(vec![item.clone()]);
+    }
+    // yq compares an alias node itself in a `select`, not the value it stands for.
+    let selects = jq::walk::any_subexpr(item, &mut |e| {
+        matches!(e, Expr::Builtin(Builtin::Select(_)))
+    });
+    let paths = (!selects)
+        .then(|| expand_iterated_targets(item, root, Some(tree), true))
+        .flatten();
+    let Some(paths) = paths else {
+        return resolve_rhs_member(item, root, tree).map(|read| vec![read]);
+    };
+    *opened = true;
+    let mut reads = Vec::with_capacity(paths.len());
+    for path in &paths {
+        let steps = meta_path_of_path_steps(path)?;
+        if holds(&steps) {
+            reads.push(nav_expr_of(&steps)?);
+        }
+    }
+    Some(reads)
 }
 
 /// Whether `expr` can only name at most one document node (never an iterator, slice, or comma),
