@@ -1924,6 +1924,18 @@ fn safe_del_paths(path: &Expr) -> Option<Vec<Vec<PathStep>>> {
     (!conflict).then_some(paths)
 }
 
+/// Whether `stage` is `P = P2`, a copy of one node of the document to another place (#5431).
+fn copies_node(stage: &Expr) -> bool {
+    let is_below_root = |path: &Expr| {
+        let mut steps = Vec::new();
+        static_path_steps(path, &mut steps) && !steps.is_empty()
+    };
+    matches!(
+        strip_parens(stage),
+        Expr::Assign { path, value } if is_below_root(path) && is_below_root(value)
+    )
+}
+
 /// Whether `stage` is one of the writes after which each item of an array is still an item, so
 /// that reconciling it on its own loses no presentation (#5431):
 ///
@@ -1933,6 +1945,8 @@ fn safe_del_paths(path: &Expr) -> Option<Vec<Vec<PathStep>>> {
 /// - `P = (P | f)` for the first six of these, `P = P + [LITERALS]`, `P = [LITERALS] + P`,
 ///   `P += [LITERALS]` and `P = LITERAL`;
 /// - `P op= LITERAL` and `Q[] op= LITERAL`, `Q[] |= . op LITERAL`;
+/// - `P -= [LITERALS]`, `P |= . - [LITERALS]` and `P = P - [LITERALS]`;
+/// - `P = LITERAL` with a sequence or mapping, and `P = P2`, neither of them the root;
 /// - `Q[] = LITERAL` and `Q[] |= LITERAL` with a scalar literal;
 /// - `del(P)`, plus pure `map(select(..))`/`filter(..)`, scalar transforms and `map` key writes.
 ///
@@ -1990,15 +2004,16 @@ pub(super) fn keeps_items(stage: &Expr) -> bool {
                 _ => false,
             }
     }
-    // `P + [LITERALS]` or `[LITERALS] + P`
-    fn extends(value: &Expr, path: &[PathStep]) -> bool {
+    // `P + [LITERALS]`, `[LITERALS] + P` or `P - [LITERALS]`
+    fn resizes(value: &Expr, path: &[PathStep]) -> bool {
         let reads = |e: &Expr| steps_of(e).is_some_and(|steps| steps == path);
-        matches!(
-            strip_parens(value),
-            Expr::Arithmetic { op: ArithOp::Add, left, right, .. }
-                if (reads(left) && is_array_literal(right))
-                    || (is_array_literal(left) && reads(right))
-        )
+        match arith_parts(value) {
+            Some((ArithOp::Add, left, right)) => {
+                (reads(left) && is_array_literal(right)) || (is_array_literal(left) && reads(right))
+            }
+            Some((ArithOp::Sub, left, right)) => reads(left) && is_array_literal(right),
+            _ => false,
+        }
     }
     match strip_parens(stage) {
         Expr::Update { path, filter } if steps_of(path).is_some() => {
@@ -2006,7 +2021,7 @@ pub(super) fn keeps_items(stage: &Expr) -> bool {
                 || rearranges(filter)
                 || filters_items(filter)
                 || computes(filter)
-                || extends(filter, &[])
+                || resizes(filter, &[])
                 || is_scalar_transform(filter, true)
                 || matches!(strip_parens(filter), Expr::Builtin(Builtin::Map(f)) if map_updates_in_place(f) || map_drop_kind(f).is_some())
         }
@@ -2015,7 +2030,8 @@ pub(super) fn keeps_items(stage: &Expr) -> bool {
         }
         Expr::CompoundAssign { path, op, value } => {
             if steps_of(path).is_some() {
-                is_scalar_literal(value) || (matches!(op, AssignOp::Add) && is_array_literal(value))
+                is_scalar_literal(value)
+                    || (matches!(op, AssignOp::Add | AssignOp::Sub) && is_array_literal(value))
             } else {
                 is_scalar_literal(value) && fan_out_write_steps(stage).is_some()
             }
@@ -2024,7 +2040,11 @@ pub(super) fn keeps_items(stage: &Expr) -> bool {
             steps_of(path).is_some() || fan_out_write_steps(stage).is_some()
         }
         Expr::Assign { path, value } => steps_of(path).is_some_and(|written| {
-            extends(value, &written)
+            resizes(value, &written)
+                || copies_node(stage)
+                || (!written.is_empty()
+                    && matches!(strip_parens(value), Expr::Array(_) | Expr::Object(_))
+                    && is_closed_literal(value))
                 || self_pipe_tail(&written, value).is_some_and(|last| {
                     rearranges(last)
                         || filters_items(last)
@@ -2041,17 +2061,33 @@ pub(super) fn keeps_items(stage: &Expr) -> bool {
 }
 
 /// The static path of the array whose items `stage`, one that [`keeps_items`] names, puts at other
-/// slots: `reverse`, a sort, a `unique`, a slice, `map(select(..))`/`filter(..)`, or a prepend (#5431).
+/// slots: `reverse`, a sort, a `unique`, a slice, `map(select(..))`/`filter(..)`, a prepend or the
+/// `-` of an array (#5431).
 fn moved_items_path(stage: &Expr) -> Option<Vec<PathStep>> {
     use Builtin as B;
+    let is_array = |e: &Expr| matches!(strip_parens(e), Expr::Array(_));
     let (path, rhs, is_assign) = match strip_parens(stage) {
         Expr::Assign { path, value } => (path, value, true),
         Expr::Update { path, filter } => (path, filter, false),
+        Expr::CompoundAssign {
+            path,
+            op: AssignOp::Sub,
+            value,
+        } if is_array(value) => {
+            let mut steps = Vec::new();
+            return static_path_steps(path, &mut steps).then_some(steps);
+        }
         _ => return None,
     };
     let moves = match strip_parens(rhs) {
+        // `P - [LITERALS]`
+        Expr::Arithmetic {
+            op: ArithOp::Sub,
+            right,
+            ..
+        } => is_array(right),
         // `[LITERALS] + P`; an append, `P + [LITERALS]`, moves nothing.
-        Expr::Arithmetic { left, .. } => matches!(strip_parens(left), Expr::Array(_)),
+        Expr::Arithmetic { left, .. } => is_array(left),
         // `P = (P | f)`
         Expr::Pipe(parts) if is_assign => parts.last().is_some_and(|last| {
             matches!(
@@ -2095,8 +2131,9 @@ fn may_del_int_key(stage: &Expr, int_keys: &[Vec<OwnedValue>]) -> bool {
 /// `def`s), returning `Some` when a later stage performs a non-fresh wholesale write reading a
 /// static path `P` that an earlier stage wrote or deleted strictly inside (#5431). In a pipe of
 /// nothing but stages that [`keeps_items`] names, an earlier write of `P` itself or through its
-/// `[]` does too, where the document holds an array at `P`, and so does a write or `del` inside `P`
-/// after a stage that moved its items (`.arr |= reverse | .arr[0] = "z"`).
+/// `[]` does too, where the document holds an array at `P`, and so does such a write or
+/// a `del` inside `P` before or after a stage that moved its items (`.arr |= reverse | .arr[0] = "z"`,
+/// `.arr |= .[1:] | .arr += ["n"]`).
 #[inline(never)]
 pub(super) fn array_rewrite_pipe<'e>(
     expr: &'e Expr,
@@ -2164,6 +2201,11 @@ pub(super) fn array_rewrite_pipe<'e>(
     if matches!(pristine_tree, CommentTree::Silent(_)) || !stages.iter().all(|s| keeps_items(s)) {
         return None;
     }
+    // `int_keys` does not say which key of a copy is an integer.
+    let is_del = |stage: &&Expr| matches!(strip_parens(stage), Expr::Builtin(Builtin::Del(_)));
+    if !int_keys.is_empty() && stages.iter().any(|s| copies_node(s)) && stages.iter().any(is_del) {
+        return None;
+    }
     let writes_items = |stage: &Expr, path: &[PathStep]| {
         fan_out_write_steps(stage).is_some_and(|steps| path_prefix_may_overlap(&steps, path))
             || collect_write_targets(stage, None).is_some_and(|targets| {
@@ -2187,9 +2229,9 @@ pub(super) fn array_rewrite_pipe<'e>(
         (has_map_drop
             || moves.iter().any(|(i, path)| {
                 holds_array(path)
-                    && stages[i + 1..]
-                        .iter()
-                        .any(|stage| writes_inside(stage, path))
+                    && stages.iter().enumerate().any(|(at, stage)| {
+                        at != *i && (writes_inside(stage, path) || writes_items(stage, path))
+                    })
             }))
             && !stages.iter().any(|stage| may_del_int_key(stage, int_keys))
     };
