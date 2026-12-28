@@ -5226,7 +5226,8 @@ impl Expr {
 
     /// `PATH` of a metadata-write target spelled `(PATH | key)`: the mapping-key node of the member
     /// `PATH` names, which is where yq keeps the comments above and below an entry (#2796).
-    /// `None` for any other target.
+    /// The path may be spelled in parts (`(.a | (.b | key))` names the key of `.a.b`), as a `with` body
+    /// under its path is (#7069). `None` for any other target.
     #[must_use]
     pub fn key_node_prefix(&self) -> Option<Self> {
         let mut target = self;
@@ -5243,14 +5244,25 @@ impl Expr {
                 })
             }
             Self::Pipe(stages) => {
-                let (last, prefix) = stages.split_last()?;
-                if !matches!(last, Self::Builtin(Builtin::Key)) || prefix.is_empty() {
+                let (mut last, prefix) = stages.split_last()?;
+                if prefix.is_empty() {
                     return None;
                 }
-                Some(match prefix {
-                    [only] => only.clone(),
-                    _ => Self::pipe(prefix.to_vec()),
-                })
+                while let Self::Paren(inner) = last {
+                    last = inner;
+                }
+                let below = match last {
+                    Self::Builtin(Builtin::Key) => Self::Identity,
+                    Self::Pipe(_) => last.key_node_prefix()?,
+                    _ => return None,
+                };
+                let mut steps = prefix.to_vec();
+                match below {
+                    Self::Identity => {}
+                    Self::Pipe(inner) if inner.len() > 1 => steps.extend(inner),
+                    step => steps.push(step),
+                }
+                Some(Self::pipe(steps))
             }
             _ => None,
         }
