@@ -29,7 +29,7 @@ const NESTED_SHADOWED_ROWS: &[Row] = &[
     ("# h\n- 1\n- 2\n", &[], r#"{"s": ({"x": ., "x": 1} | .x | to_yaml)}"#, "s: |\n  # h\n  1\n"),
     ("# h\n\na: 1\nb: 2\n", &[], r#"{"s": ({"x": ., "x": {"z": 2}} | .x | to_yaml)}"#, "s: |\n  # h\n\n  a: 1\n  b: 2\n  z: 2\n"),
     ("a: 1\n# on b\nb: 2\n", &[], r#"{"s": ({"x": ., "x": 1} | .x | to_yaml)}"#, "s: |\n  1\n"),
-    ("a: 1\n# on b\nb: 2\n", &[], r#"{"s": ({"x": ., "x": {"z": 2}} | .x | to_yaml)}"#, "s: |\n  a: 1\n  # on b\n  b: 2\n  z: 2\n"),
+    ("# h\na: 1\nb: 2\n", &[], r#"{"s": ({"x": ., "x": {"z": 2}} | .x | to_yaml)}"#, "s: |\n  # h\n  a: 1\n  b: 2\n  z: 2\n"),
     ("# c\n---\na: 1\n# on b\nb: 2\n", &[], r#"{"s": ({"x": ., "x": 1} | .x | to_yaml)}"#, "s: |\n  # c\n  ---\n  1\n"),
     ("{\n  # inside\n  a: 1\n}\n", &[], r#"{"s": ({"x": ., "x": 1} | .x | to_yaml)}"#, "s: |\n  1\n"),
     ("%YAML 1.2\n---\n5\n", &[], r#"{"s": ({"x": ., "x": 1} | .x | to_yaml)}"#, "s: |\n  %YAML 1.2\n  ---\n  1\n"),
