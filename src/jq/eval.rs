@@ -2468,6 +2468,33 @@ pub(crate) mod yq_pathless_noop {
     }
 }
 
+/// The steps of a resolved yq write path whose key was a bool, a null or a float (`.m[true]`), one
+/// bit per step counted from the leaf (`0` is the last step): the [`Expr::Field`] of `true` reads
+/// the same as that of `"true"`, so a write that creates the key notes it as [`KeyNote::Plain`]
+/// ([`with_plain_notes`], #4136). Counting from the leaf survives a prefix put in front of the path
+/// and an alias redirect. A step more than 128 from the leaf is not recorded and keeps the note
+/// [`insert_field`] gives it.
+#[derive(Clone, Copy, Debug, Default)]
+struct PlainSteps(u128);
+
+impl PlainSteps {
+    const NONE: Self = Self(0);
+
+    fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    fn set(&mut self, from_end: usize) {
+        if from_end < 128 {
+            self.0 |= 1u128 << from_end;
+        }
+    }
+
+    fn get(self, from_end: usize) -> bool {
+        from_end < 128 && (self.0 >> from_end) & 1 != 0
+    }
+}
+
 /// Whether `insert_field` is writing along a static path with no `IndexExpr` or `getpath`, so a
 /// newly created field step other than `~`/`Null`/`NULL` (#8107) gets [`KeyNote::Str`] (#4136).
 mod yq_static_field_keys {
@@ -2718,6 +2745,7 @@ fn resolve_write_target<S: EvalSemantics>(
     create: bool,
     plain_assign: bool,
     vivify_out: Option<&mut Vec<YqVivifyPath>>,
+    plain_out: Option<&mut Vec<PlainSteps>>,
 ) -> ResolvedWriteTarget {
     let write_target = if S::TAG == EvalTag::Yq {
         if plain_assign {
@@ -2729,8 +2757,14 @@ fn resolve_write_target<S: EvalSemantics>(
         YqWriteTarget::None
     };
     let first_vivify = if create { vivify_out } else { None };
-    let first =
-        resolve_dynamic_indexes_with::<S>(path_expr, doc, false, write_target, first_vivify);
+    let first = resolve_dynamic_indexes_plain::<S>(
+        path_expr,
+        doc,
+        false,
+        write_target,
+        first_vivify,
+        plain_out,
+    );
     if first.is_ok()
         || !create
         || S::TAG != EvalTag::Yq
@@ -9013,7 +9047,11 @@ pub mod alias_identity {
     }
 
     /// Like [`redirect_paths`], keeping already-recorded `external_written` entries intact (#9014).
-    fn redirect_paths_preserving_external(paths: &mut Vec<Expr>, doc: &OwnedValue, opts: Redirect) {
+    pub(crate) fn redirect_paths_preserving_external(
+        paths: &mut Vec<Expr>,
+        doc: &OwnedValue,
+        opts: Redirect,
+    ) {
         if !active() {
             return;
         }
@@ -14843,6 +14881,13 @@ pub mod alias_identity {
     }
 
     pub(crate) fn redirect_paths(_paths: &mut Vec<Expr>, _doc: &OwnedValue, _opts: Redirect) {}
+
+    pub(crate) fn redirect_paths_preserving_external(
+        _paths: &mut Vec<Expr>,
+        _doc: &OwnedValue,
+        _opts: Redirect,
+    ) {
+    }
 
     pub(crate) fn redirect_paths_marked(
         paths: Vec<Expr>,
@@ -66830,9 +66875,11 @@ fn yq_resolve_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let resolved =
         match yq_assign_noop_check::<W, S>(path_expr, input, scalar_slice_noop, plain_assign) {
             Ok(YqAssignNoopCheck::Skip(unchanged)) => return Err(QueryResult::Owned(unchanged)),
-            Ok(YqAssignNoopCheck::Continue { pristine, paths }) => {
-                Some(YqNoopResolved::Paths(pristine, paths))
-            }
+            Ok(YqAssignNoopCheck::Continue {
+                pristine,
+                paths,
+                plains,
+            }) => Some(YqNoopResolved::Paths(pristine, paths, plains)),
             Ok(YqAssignNoopCheck::ContinuePrepared { pristine, seq }) => {
                 Some(YqNoopResolved::Prepared { pristine, seq })
             }
@@ -67528,6 +67575,7 @@ enum YqAssignNoopCheck {
     Continue {
         pristine: OwnedValue,
         paths: Vec<Expr>,
+        plains: Vec<PlainSteps>,
     },
     /// Not a no-op, and sequential comma/`//` target resolution already ran
     /// Pass 1 (and Pass 2 for plain `=`) over a working copy (#8973).
@@ -67544,7 +67592,7 @@ enum YqAssignNoopCheck {
 }
 
 enum YqNoopResolved {
-    Paths(OwnedValue, Vec<Expr>),
+    Paths(OwnedValue, Vec<Expr>, Vec<PlainSteps>),
     Prepared {
         pristine: OwnedValue,
         seq: YqSeqResolved,
@@ -67618,8 +67666,15 @@ fn yq_assign_noop_check_owned<S: EvalSemantics>(
     // `NotChecked` on that (unreachable) `Err` arm just means the caller
     // re-derives from scratch. A dynamic one evaluates here, once, and its
     // failure is what yq reports first (#1412).
-    let (resolved, created) =
-        resolve_write_target::<S>(path_expr, &pristine, true, plain_assign, None);
+    let mut plains = Vec::new();
+    let (resolved, created) = resolve_write_target::<S>(
+        path_expr,
+        &pristine,
+        true,
+        plain_assign,
+        None,
+        (S::TAG == EvalTag::Yq).then_some(&mut plains),
+    );
     // #6902: nothing matched past a missing path, and yq still created the steps it walked.
     if let Some(created) = created {
         return Ok(YqAssignNoopCheck::Skip(match created {
@@ -67637,7 +67692,12 @@ fn yq_assign_noop_check_owned<S: EvalSemantics>(
     // #1351: a path descending through an alias position is the anchor's
     // own path -- redirect before the no-op classification so the check
     // and the write below agree on where the write lands.
-    alias_identity::redirect_paths(&mut paths, &pristine, alias_identity::Redirect::THROUGH);
+    redirect_paths_with_plain(
+        &mut paths,
+        &mut plains,
+        &pristine,
+        alias_identity::Redirect::THROUGH,
+    );
     // Classified once per path and reused for both the total-noop and
     // rhs-unused decisions below, instead of walking each path twice via
     // separately-called `yq_assign_is_total_noop`/`yq_assign_rhs_unused`
@@ -67665,7 +67725,11 @@ fn yq_assign_noop_check_owned<S: EvalSemantics>(
                 FilteredCreation::Created(doc) => doc,
             }));
         }
-        return Ok(YqAssignNoopCheck::Continue { pristine, paths });
+        return Ok(YqAssignNoopCheck::Continue {
+            pristine,
+            paths,
+            plains,
+        });
     }
     if outcomes.iter().all(PathAssignOutcome::is_total_noop) {
         return Ok(YqAssignNoopCheck::Skip(pristine));
@@ -67687,9 +67751,12 @@ fn yq_assign_noop_check_owned<S: EvalSemantics>(
         // outcome to be `RhsUnusedButChanges` specifically, just not
         // `NeedsRhs`) already changes nothing, so writing a placeholder
         // through it would be a wasted navigate-and-no-op.
-        for (path, outcome) in paths.iter().zip(&outcomes) {
+        for (i, (path, outcome)) in paths.iter().zip(&outcomes).enumerate() {
             if matches!(outcome, PathAssignOutcome::RhsUnusedButChanges) {
-                set_path::<S>(&mut result, path, OwnedValue::Null, ScalarNoop::On, true)?;
+                let plain = plains.get(i).copied().unwrap_or_default();
+                with_plain_notes::<S, _, _>(&mut result, path, plain, |result| {
+                    set_path::<S>(result, path, OwnedValue::Null, ScalarNoop::On, true)
+                })?;
             }
         }
         if let Some(pre) = &pre {
@@ -67697,7 +67764,11 @@ fn yq_assign_noop_check_owned<S: EvalSemantics>(
         }
         return Ok(YqAssignNoopCheck::Skip(result));
     }
-    Ok(YqAssignNoopCheck::Continue { pristine, paths })
+    Ok(YqAssignNoopCheck::Continue {
+        pristine,
+        paths,
+        plains,
+    })
 }
 
 /// #9421: yq's `=` right-side candidates are nodes of the document, so a branch of a comma that
@@ -69396,6 +69467,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             !skip_absent_paths,
             false,
             (!skip_absent_paths).then_some(&mut alt_vivify_paths),
+            None,
         );
         drop(noop);
         if let Some(FilteredCreation::Created(doc)) = created {
@@ -74336,7 +74408,7 @@ fn yq_prepare_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 pre_vivify: None,
             }));
         }
-        Some(YqNoopResolved::Paths(pristine, paths)) => Some((pristine, paths)),
+        Some(YqNoopResolved::Paths(pristine, paths, plains)) => Some((pristine, paths, plains)),
         None => None,
     };
     if resolved.is_none() && yq_path_needs_sequential_carry(path_expr) {
@@ -74382,8 +74454,8 @@ fn yq_prepare_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // jq-mode arm: a non-decode-failure `to_owned` error and a path
     // resolution error are both swallowed by an outer `?`, a halt never is.
     let mut alt_vivify_paths: Vec<YqVivifyPath> = Vec::new();
-    let (pristine, paths) = match resolved {
-        Some(pair) => pair,
+    let (pristine, paths, plains) = match resolved {
+        Some(triple) => triple,
         None => {
             let pristine = match to_owned::<S, _>(input) {
                 Ok(pristine) => pristine,
@@ -74399,12 +74471,14 @@ fn yq_prepare_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // another document's write could succeed here where yq raises, so a right side that
             // raises is left to.
             let unread = || yq_descent_rhs_unread(value_expr);
-            let paths = match resolve_dynamic_indexes_with::<S>(
+            let mut plains = Vec::new();
+            let paths = match resolve_dynamic_indexes_plain::<S>(
                 path_expr,
                 &pristine,
                 false,
                 write_target,
                 Some(&mut alt_vivify_paths),
+                Some(&mut plains),
             ) {
                 Ok(paths) => paths,
                 Err((_, escape)) => {
@@ -74435,13 +74509,14 @@ fn yq_prepare_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     return Err(QueryResult::Owned(pristine));
                 }
             }
-            (pristine, paths)
+            (pristine, paths, plains)
         }
     };
     let keep_original = yq_detach_safe(path_expr);
     let targets = match yq_assign_targets_from::<S>(
         pristine,
         paths,
+        plains,
         alt_vivify_paths,
         plain_assign.then_some(path_expr),
         value_expr,
@@ -74468,28 +74543,29 @@ fn yq_prepare_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 fn vivify_yq_assign_paths<S: EvalSemantics>(
     doc: &mut OwnedValue,
     paths: &[Expr],
+    plains: &[PlainSteps],
     alt_vivify_paths: &[YqVivifyPath],
     scalar_slice_noop: ScalarNoop,
 ) -> Result<(), EvalEscape> {
+    let vivify = |doc: &mut OwnedValue, path: &Expr, plain, noop| {
+        with_plain_notes::<S, _, _>(doc, path, plain, |doc| {
+            update_path::<S>(doc, path, &Expr::Identity, false, noop, None)
+        })
+    };
     let mut vivify_cursor = 0usize;
     for (idx, path) in paths.iter().enumerate() {
         while vivify_cursor < alt_vivify_paths.len()
             && alt_vivify_paths[vivify_cursor].before_path_idx <= idx
         {
-            update_path::<S>(
-                doc,
-                &alt_vivify_paths[vivify_cursor].path,
-                &Expr::Identity,
-                false,
-                ScalarNoop::On,
-                None,
-            )?;
+            let vp = &alt_vivify_paths[vivify_cursor];
+            vivify(doc, &vp.path, vp.plain, ScalarNoop::On)?;
             vivify_cursor += 1;
         }
-        update_path::<S>(doc, path, &Expr::Identity, false, scalar_slice_noop, None)?;
+        let plain = plains.get(idx).copied().unwrap_or_default();
+        vivify(doc, path, plain, scalar_slice_noop)?;
     }
     for vp in &alt_vivify_paths[vivify_cursor..] {
-        update_path::<S>(doc, &vp.path, &Expr::Identity, false, ScalarNoop::On, None)?;
+        vivify(doc, &vp.path, vp.plain, ScalarNoop::On)?;
     }
     Ok(())
 }
@@ -74860,7 +74936,7 @@ fn yq_vivify_sequential_paths<S: EvalSemantics>(
     }
     if !paths.is_empty() || !alt_vivify_paths.is_empty() {
         let pre = alias_identity::active().then(|| doc.clone());
-        vivify_yq_assign_paths::<S>(doc, paths, alt_vivify_paths, cfg.scalar_slice_noop)
+        vivify_yq_assign_paths::<S>(doc, paths, &[], alt_vivify_paths, cfg.scalar_slice_noop)
             .map_err(YqSeqError::Escape)?;
         if let Some(pre) = &pre {
             alias_identity::mirror_after_write(pre, doc);
@@ -74918,6 +74994,7 @@ fn yq_resolve_sequential_leaf<S: EvalSemantics>(
                 .map(|vp| YqVivifyPath {
                     before_path_idx: vp.before_path_idx,
                     path: prepend_prefix_path(pfx, vp.path.clone()),
+                    plain: vp.plain,
                 })
                 .collect();
             yq_vivify_sequential_paths::<S>(doc, &mut paths, &mut alt_vivify, cfg)?;
@@ -74994,6 +75071,7 @@ fn yq_resolve_sequential_leaf<S: EvalSemantics>(
                         vivify_yq_assign_paths::<S>(
                             doc,
                             &pre_paths,
+                            &[],
                             &pre_vivify,
                             cfg.scalar_slice_noop,
                         )
@@ -75794,9 +75872,11 @@ fn yq_assign_lhs_may_need_reread(path_expr: &Expr) -> bool {
 /// changed anything. Split out (spine 2416, identity pass) so an evaluator
 /// holding an owned input -- the owned identity pipe -- can ask the same
 /// question through [`yq_assign_rhs_document`].
+#[allow(clippy::too_many_arguments)] // STYLE-0004: one caller-resolved plan, taken apart once here
 fn yq_assign_targets_from<S: EvalSemantics>(
     pristine: OwnedValue,
     mut paths: Vec<Expr>,
+    mut plains: Vec<PlainSteps>,
     mut alt_vivify_paths: Vec<YqVivifyPath>,
     plain_assign_path: Option<&Expr>,
     value_expr: &Expr,
@@ -75809,7 +75889,12 @@ fn yq_assign_targets_from<S: EvalSemantics>(
     // own redirect (rule 3's equality gate) rightly refuses. Idempotent for
     // paths `yq_assign_noop_check` already redirected, and a no-op in jq
     // mode, where no table is ever installed.
-    alias_identity::redirect_paths(&mut paths, &pristine, alias_identity::Redirect::THROUGH);
+    redirect_paths_with_plain(
+        &mut paths,
+        &mut plains,
+        &pristine,
+        alias_identity::Redirect::THROUGH,
+    );
     redirect_yq_vivify_paths(&mut alt_vivify_paths, &pristine);
     // Change detection costs a second copy of the whole document, and only
     // ever buys something for a right side that can read one, or for a plain
@@ -75833,7 +75918,13 @@ fn yq_assign_targets_from<S: EvalSemantics>(
         (keep_original && detached_targets::may_nest(&paths)).then(|| pristine.clone());
     let pre_vivify = (!alt_vivify_paths.is_empty()).then(|| pristine.clone());
     let mut doc = pristine;
-    vivify_yq_assign_paths::<S>(&mut doc, &paths, &alt_vivify_paths, scalar_slice_noop)?;
+    vivify_yq_assign_paths::<S>(
+        &mut doc,
+        &paths,
+        &plains,
+        &alt_vivify_paths,
+        scalar_slice_noop,
+    )?;
     if let Some(pre) = &pre_creation {
         alias_identity::mirror_after_write(pre, &mut doc);
     }
@@ -75850,15 +75941,18 @@ fn yq_assign_targets_from<S: EvalSemantics>(
             && !super::eval_generic::has_an_effect(path_expr)
         {
             let mut alt_vivify_paths2: Vec<YqVivifyPath> = Vec::new();
-            if let Ok(mut paths2) = resolve_dynamic_indexes_with::<S>(
+            let mut plains2: Vec<PlainSteps> = Vec::new();
+            if let Ok(mut paths2) = resolve_dynamic_indexes_plain::<S>(
                 path_expr,
                 &doc,
                 false,
                 YqWriteTarget::PlainAssign,
                 Some(&mut alt_vivify_paths2),
+                Some(&mut plains2),
             ) {
-                alias_identity::redirect_paths(
+                redirect_paths_with_plain(
                     &mut paths2,
+                    &mut plains2,
                     &doc,
                     alias_identity::Redirect::THROUGH,
                 );
@@ -75877,6 +75971,7 @@ fn yq_assign_targets_from<S: EvalSemantics>(
                         vivify_yq_assign_paths::<S>(
                             &mut doc,
                             &paths2,
+                            &plains2,
                             &alt_vivify_paths2,
                             scalar_slice_noop,
                         )?;
@@ -75939,12 +76034,14 @@ pub(crate) fn yq_assign_rhs_document<S: EvalSemantics>(
         YqWriteTarget::Update
     };
     let mut alt_vivify_paths: Vec<YqVivifyPath> = Vec::new();
-    let paths = match resolve_dynamic_indexes_with::<S>(
+    let mut plains: Vec<PlainSteps> = Vec::new();
+    let paths = match resolve_dynamic_indexes_plain::<S>(
         path_expr,
         input,
         false,
         write_target,
         Some(&mut alt_vivify_paths),
+        Some(&mut plains),
     ) {
         Ok(paths) => paths,
         Err((_, escape)) => return Err(escape),
@@ -75952,6 +76049,7 @@ pub(crate) fn yq_assign_rhs_document<S: EvalSemantics>(
     let targets = yq_assign_targets_from::<S>(
         input.clone(),
         paths,
+        plains,
         alt_vivify_paths,
         plain_assign.then_some(path_expr),
         value_expr,
@@ -79031,21 +79129,89 @@ impl MappingIndexSteps {
             Expr::Pipe(steps) => steps,
             single => core::slice::from_ref(single),
         };
-        for &at in &self.created {
-            let parent =
-                steps[..at]
-                    .iter()
-                    .try_fold(&mut *root, |value, step| match (value, step) {
-                        (OwnedValue::Object(map), Expr::Field(name)) => map.get_mut(name.as_str()),
-                        (OwnedValue::Array(items), Expr::Index { idx, .. }) => {
-                            array_slot(items.len(), *idx).and_then(|slot| items.get_mut(slot))
-                        }
-                        _ => None,
-                    });
-            if let (Some(OwnedValue::Object(map)), Expr::Field(name)) = (parent, &steps[at]) {
-                map.set_key_note(name, Some(KeyNote::Plain));
+        note_plain_keys(root, steps, &self.created);
+    }
+}
+
+/// Notes the keys the steps `created` of `steps` name in `root` as no strings (#6547).
+#[cold]
+#[inline(never)]
+fn note_plain_keys(root: &mut OwnedValue, steps: &[Expr], created: &[usize]) {
+    for &at in created {
+        let parent = steps[..at].iter().try_fold(&mut *root, |value, step| {
+            match (value, unwrap_path_component(step).0) {
+                (OwnedValue::Object(map), Expr::Field(name)) => map.get_mut(name.as_str()),
+                (OwnedValue::Object(map), Expr::Index { idx, key }) => {
+                    let index = index_component_value(*idx, key.as_ref());
+                    let text = yq_scalar_text::<YqSemantics>(&index)?;
+                    map.get_mut(&*text)
+                }
+                (OwnedValue::Array(items), Expr::Field(name)) => {
+                    let idx = yq_field_name_as_index::<YqSemantics>(name)?;
+                    array_slot(items.len(), idx).and_then(|slot| items.get_mut(slot))
+                }
+                (OwnedValue::Array(items), Expr::Index { idx, .. }) => {
+                    array_slot(items.len(), *idx).and_then(|slot| items.get_mut(slot))
+                }
+                _ => None,
             }
+        });
+        if let (Some(OwnedValue::Object(map)), Expr::Field(name)) =
+            (parent, unwrap_path_component(&steps[at]).0)
+        {
+            map.set_key_note(name, Some(KeyNote::Plain));
         }
+    }
+}
+
+/// Runs `write`, which writes along `path`, and notes the keys it created at the steps `plain`
+/// names as no strings (#4136). A key `root` already has keeps the note it has.
+fn with_plain_notes<S: EvalSemantics, T, E>(
+    root: &mut OwnedValue,
+    path: &Expr,
+    plain: PlainSteps,
+    write: impl FnOnce(&mut OwnedValue) -> Result<T, E>,
+) -> Result<T, E> {
+    if S::TAG != EvalTag::Yq || plain.is_empty() {
+        return write(root);
+    }
+    let mut steps = Vec::new();
+    push_path_components(&mut steps, path);
+    let created: Vec<usize> = (0..steps.len())
+        .filter(|&at| {
+            plain.get(steps.len() - 1 - at)
+                && navigate_prefix_value::<S>(root, &steps[..=at]).is_none()
+        })
+        .collect();
+    let written = write(root)?;
+    note_plain_keys(root, &steps, &created);
+    Ok(written)
+}
+
+/// [`alias_identity::redirect_paths`], keeping each path's entry of `plains` beside it (#4136).
+fn redirect_paths_with_plain(
+    paths: &mut Vec<Expr>,
+    plains: &mut Vec<PlainSteps>,
+    doc: &OwnedValue,
+    opts: alias_identity::Redirect,
+) {
+    if !alias_identity::active() || plains.iter().all(|plain| plain.is_empty()) {
+        alias_identity::redirect_paths(paths, doc, opts);
+        plains.clear();
+        return;
+    }
+    let mut old_plains = core::mem::take(plains).into_iter();
+    for (i, path) in core::mem::take(paths).into_iter().enumerate() {
+        let mut redirected = vec![path];
+        // Only the first may drop what the table recorded for the write before this one (#9014).
+        if i == 0 {
+            alias_identity::redirect_paths(&mut redirected, doc, opts);
+        } else {
+            alias_identity::redirect_paths_preserving_external(&mut redirected, doc, opts);
+        }
+        let plain = old_plains.next().unwrap_or_default();
+        plains.extend(core::iter::repeat_n(plain, redirected.len()));
+        paths.append(&mut redirected);
     }
 }
 
@@ -86999,6 +87165,7 @@ impl YqVarNoop {
 struct YqVivifyPath {
     before_path_idx: usize,
     path: Expr,
+    plain: PlainSteps,
 }
 
 /// Redirect each path in `vivify_paths` through active aliases while preserving its
@@ -87018,6 +87185,7 @@ fn redirect_yq_vivify_paths(vivify_paths: &mut Vec<YqVivifyPath>, doc: &OwnedVal
                 vivify_paths.push(YqVivifyPath {
                     before_path_idx: vp.before_path_idx,
                     path,
+                    plain: vp.plain,
                 });
             }
         }
@@ -87037,6 +87205,7 @@ impl YqAltVivify {
             self.entries.push(YqVivifyPath {
                 before_path_idx: self.emitted_paths,
                 path: assemble_path_prefix(path),
+                plain: path.plain_steps(),
             });
         }
     }
@@ -89879,6 +90048,17 @@ impl Snapshot {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BindPath(Rc<PathPrefix>);
 
+/// Whether a path step's key was a bool, a null or a float ([`PlainSteps`], #4136). It says how a
+/// write spells the key and not which node the step reaches, so any two are equal.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PlainKey(bool);
+
+impl PartialEq for PlainKey {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) enum PathPrefix {
     /// The empty path — `.`, or the root of a fresh chain.
@@ -89891,6 +90071,8 @@ pub(crate) enum PathPrefix {
         /// what keeps `assert_value_tree_depth` O(1) per node in
         /// `resolve_recursive_descent_sink`/`resolve_recurse_sink`.
         depth: usize,
+        /// Set only in a yq write target.
+        plain: PlainKey,
     },
 }
 
@@ -89953,11 +90135,68 @@ impl PathPrefix {
 
     /// O(1): one `Rc::clone` (refcount bump) plus one new allocation.
     fn extend(parent: &Rc<Self>, component: Expr) -> Rc<Self> {
+        Self::extend_plain(parent, component, PlainKey(false))
+    }
+
+    fn extend_plain(parent: &Rc<Self>, component: Expr, plain: PlainKey) -> Rc<Self> {
         Rc::new(Self::Node {
             parent: Rc::clone(parent),
             component,
             depth: parent.depth() + 1,
+            plain,
         })
+    }
+
+    /// Which steps of the path [`assemble_path_prefix`] makes of this chain are plain keys.
+    fn plain_steps(&self) -> PlainSteps {
+        /// How many steps [`push_path_components`] makes of an assembled component.
+        fn steps_of(component: &Expr) -> usize {
+            match component {
+                Expr::Identity => 0,
+                Expr::Paren(inner) | Expr::Optional(inner) => steps_of(inner),
+                Expr::Pipe(steps) => steps.iter().map(steps_of).sum(),
+                _ => 1,
+            }
+        }
+        let mut out = PlainSteps::NONE;
+        let mut from_end = 0;
+        let mut cur = self;
+        while let Self::Node {
+            parent,
+            component,
+            plain,
+            ..
+        } = cur
+        {
+            if plain.0 {
+                out.set(from_end);
+            }
+            from_end += steps_of(component);
+            cur = parent;
+        }
+        out
+    }
+
+    /// `base` extended by every component of `chain`, each still a plain key if it was one.
+    fn join(base: &Rc<Self>, chain: &Self) -> Rc<Self> {
+        let mut steps = vec_with_capacity(chain.depth());
+        let mut cur = chain;
+        while let Self::Node {
+            parent,
+            component,
+            plain,
+            ..
+        } = cur
+        {
+            steps.push((component, *plain));
+            cur = parent;
+        }
+        steps
+            .into_iter()
+            .rev()
+            .fold(Rc::clone(base), |acc, (component, plain)| {
+                Self::extend_plain(&acc, component.clone(), plain)
+            })
     }
 
     /// Extend by `k` new components. O(k) — the same asymptotic cost as
@@ -112415,11 +112654,13 @@ fn same_node_path(a: &Rc<PathPrefix>, b: &Rc<PathPrefix>) -> bool {
                     parent: px,
                     component: cx,
                     depth: dx,
+                    ..
                 },
                 PathPrefix::Node {
                     parent: py,
                     component: cy,
                     depth: dy,
+                    ..
                 },
             ) => {
                 if dx != dy || strip_optional(cx) != strip_optional(cy) {
@@ -118600,14 +118841,21 @@ fn yq_chained_target_key_context<S: EvalSemantics>(
     ) {
         return None;
     }
-    let paths =
-        resolve_dynamic_indexes_with::<S>(target, value, false, YqWriteTarget::Update, None)
-            .ok()?;
+    let mut plains = Vec::new();
+    let paths = resolve_dynamic_indexes_plain::<S>(
+        target,
+        value,
+        false,
+        YqWriteTarget::Update,
+        None,
+        Some(&mut plains),
+    )
+    .ok()?;
     if paths.is_empty() {
         return None;
     }
     let mut created = value.clone();
-    vivify_yq_assign_paths::<S>(&mut created, &paths, &[], ScalarNoop::On).ok()?;
+    vivify_yq_assign_paths::<S>(&mut created, &paths, &plains, &[], ScalarNoop::On).ok()?;
     (created != *value).then_some(created)
 }
 
@@ -119157,13 +119405,21 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
                     PathBranch::yq_var_noop(next_value.into_owned(), *branch_yq_var_noop)
                 }
             } else {
-                let path = PathPrefix::extend(
+                let plain_step = S::TAG == EvalTag::Yq
+                    && for_write
+                    && !matches!(k, OwnedValue::String(_))
+                    && matches!(
+                        &component,
+                        Expr::Field(name) if super::eval_generic::key_text_may_mislead(name)
+                    );
+                let path = PathPrefix::extend_plain(
                     components,
                     if optional {
                         Expr::Optional(Box::new(component))
                     } else {
                         component
                     },
+                    PlainKey(plain_step),
                 );
                 // Untracked non-var targets were rejected above.
                 PathBranch::new(path, next_value, true).with_absolute_path(*branch_absolute_path)
@@ -121840,10 +122096,7 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
                 false,
             )
         } else {
-            (
-                PathPrefix::extend_many(&prefix, components.to_vec()),
-                branch_absolute_path,
-            )
+            (PathPrefix::join(&prefix, &components), branch_absolute_path)
         };
         let trackable =
             reestablished || ((branch_trackable || step_may_reestablish) && step_trackable);
@@ -126432,7 +126685,25 @@ fn resolve_dynamic_indexes_with<S: EvalSemantics>(
     input: &OwnedValue,
     defer_trailing_iterate: bool,
     yq_write_target: YqWriteTarget,
+    yq_alt_vivify: Option<&mut Vec<YqVivifyPath>>,
+) -> Result<Vec<Expr>, (Vec<Expr>, EvalEscape)> {
+    resolve_dynamic_indexes_plain::<S>(
+        expr,
+        input,
+        defer_trailing_iterate,
+        yq_write_target,
+        yq_alt_vivify,
+        None,
+    )
+}
+
+fn resolve_dynamic_indexes_plain<S: EvalSemantics>(
+    expr: &Expr,
+    input: &OwnedValue,
+    defer_trailing_iterate: bool,
+    yq_write_target: YqWriteTarget,
     mut yq_alt_vivify: Option<&mut Vec<YqVivifyPath>>,
+    mut yq_plain: Option<&mut Vec<PlainSteps>>,
 ) -> Result<Vec<Expr>, (Vec<Expr>, EvalEscape)> {
     let _iso = alias_identity::isolate_subexpr::<S>();
     let collect_vivify = yq_alt_vivify.is_some();
@@ -126448,12 +126719,13 @@ fn resolve_dynamic_indexes_with<S: EvalSemantics>(
                 for member in members {
                     let base_idx = out.len();
                     let mut member_vivify = Vec::new();
-                    match resolve_dynamic_indexes_with::<S>(
+                    match resolve_dynamic_indexes_plain::<S>(
                         member,
                         input,
                         defer_trailing_iterate,
                         yq_write_target,
                         collect_vivify.then_some(&mut member_vivify),
+                        yq_plain.as_deref_mut(),
                     ) {
                         Ok(paths) => {
                             if let Some(v) = yq_alt_vivify.as_mut() {
@@ -126475,6 +126747,9 @@ fn resolve_dynamic_indexes_with<S: EvalSemantics>(
     // nothing, and yq still vivifies the `[]` an absent or `null` `.a` iterated (`{"a":[]}`).
     if S::TAG == EvalTag::Yq && !defer_trailing_iterate {
         if let Some(paths) = iterate_of_nothing_target(expr, input) {
+            if let Some(p) = yq_plain.as_mut() {
+                p.extend(core::iter::repeat_n(PlainSteps::NONE, paths.len()));
+            }
             return Ok(paths);
         }
     }
@@ -126482,14 +126757,18 @@ fn resolve_dynamic_indexes_with<S: EvalSemantics>(
     // write-side callers want every resolved expression.
     let mut out = Vec::new();
     let vivify_start = yq_alt_vivify.as_ref().map_or(0, |v| v.len());
+    let plain_start = yq_plain.as_ref().map_or(0, |p| p.len());
     match resolve_dynamic_indexes_sink_with::<S>(
         expr,
         input,
         defer_trailing_iterate,
         yq_write_target,
         yq_alt_vivify.as_deref_mut(),
-        &mut |e| {
+        &mut |e, plain| {
             out.push(e);
+            if let Some(p) = yq_plain.as_deref_mut() {
+                p.push(plain);
+            }
             Demand::Continue
         },
     ) {
@@ -126507,6 +126786,9 @@ fn resolve_dynamic_indexes_with<S: EvalSemantics>(
             if let Some(v) = yq_alt_vivify.as_mut() {
                 v.truncate(vivify_start);
             }
+            if let Some(p) = yq_plain.as_mut() {
+                p.truncate(plain_start);
+            }
             // A comma goes on to its later members (`(.a, [.n][0], .s) = 7` writes `.a` and `.s`):
             // each is resolved on its own, and a member that fails the same way adds nothing.
             match unwrap_paren(expr) {
@@ -126515,12 +126797,13 @@ fn resolve_dynamic_indexes_with<S: EvalSemantics>(
                     for member in members {
                         let base_idx = out.len();
                         let mut member_vivify = Vec::new();
-                        match resolve_dynamic_indexes_with::<S>(
+                        match resolve_dynamic_indexes_plain::<S>(
                             member,
                             input,
                             defer_trailing_iterate,
                             yq_write_target,
                             collect_vivify.then_some(&mut member_vivify),
+                            yq_plain.as_deref_mut(),
                         ) {
                             Ok(paths) => {
                                 if let Some(v) = yq_alt_vivify.as_mut() {
@@ -126574,7 +126857,7 @@ fn resolve_dynamic_indexes_sink<S: EvalSemantics>(
         defer_trailing_iterate,
         write_target,
         None,
-        sink,
+        &mut |e, _| sink(e),
     )
 }
 
@@ -126584,10 +126867,10 @@ fn resolve_dynamic_indexes_sink_with<S: EvalSemantics>(
     defer_trailing_iterate: bool,
     yq_write_target: YqWriteTarget,
     yq_alt_vivify: Option<&mut Vec<YqVivifyPath>>,
-    sink: &mut dyn FnMut(Expr) -> Demand,
+    sink: &mut dyn FnMut(Expr, PlainSteps) -> Demand,
 ) -> Result<(), EvalEscape> {
     if !needs_path_prepass(expr) {
-        sink(expr.clone());
+        sink(expr.clone(), PlainSteps::NONE);
         return Ok(());
     }
 
@@ -126682,7 +126965,14 @@ fn resolve_dynamic_indexes_sink_with<S: EvalSemantics>(
             } else {
                 None
             },
-            &mut |b| sink(assemble_one_branch(&b)),
+            &mut |b| {
+                let plain = if S::TAG == EvalTag::Yq && !defer_trailing_iterate {
+                    b.path.plain_steps()
+                } else {
+                    PlainSteps::NONE
+                };
+                sink(assemble_one_branch(&b), plain)
+            },
         );
     }
     trailing.reverse();
@@ -126698,7 +126988,12 @@ fn resolve_dynamic_indexes_sink_with<S: EvalSemantics>(
         untracked,
         YqWriteTarget::None,
         None,
-        &mut |b| sink(append_trailing(assemble_one_branch(&b), &trailing)),
+        &mut |b| {
+            sink(
+                append_trailing(assemble_one_branch(&b), &trailing),
+                PlainSteps::NONE,
+            )
+        },
     )
 }
 
