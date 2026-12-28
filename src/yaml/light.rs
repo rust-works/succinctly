@@ -15086,6 +15086,9 @@ pub(super) fn blank_line_between_head_lines(
 /// `glue_at`, when `Some(idx)`, concatenates `ranges[idx]` onto the previous line with no line
 /// break or blank line (#7089: behind a byte-order mark, yq concatenates a scalar or flow root's
 /// attached head comment directly onto the detached document-head block above it).
+///
+/// A blank line after the `,` or `:` that separates two of the comments is not in the text go-yaml
+/// joins (#6334); one before it is.
 fn head_comment_lines_with_blanks(
     text: &[u8],
     ranges: &[(u32, u32)],
@@ -15112,7 +15115,8 @@ fn head_comment_lines_with_blanks(
             continue;
         }
         if let Some(pe) = prev_end {
-            if blank_line_between_head_lines(text, pe, start, cut_at_marker) {
+            let gap_end = indicator_line_between(text, pe, start).unwrap_or(start);
+            if blank_line_between_head_lines(text, pe, gap_end, cut_at_marker) {
                 out.push(String::new());
             }
         }
@@ -15120,6 +15124,13 @@ fn head_comment_lines_with_blanks(
         prev_end = Some(end);
     }
     out
+}
+
+/// Where the `,` or `:` is, when that is what comes first between two comments (#6334).
+fn indicator_line_between(text: &[u8], from: usize, to: usize) -> Option<usize> {
+    (from..to)
+        .find(|&at| !matches!(text[at], b' ' | b'\t' | b'\r' | b'\n'))
+        .filter(|&at| matches!(text[at], b',' | b':'))
 }
 
 /// Write a node's standalone *head* comment lines (#2795) so that the node

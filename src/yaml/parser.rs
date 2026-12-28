@@ -132,8 +132,9 @@ enum CommaLine {
     /// The comma starts a line and the element has a line comment already: yq reads the comment
     /// as the head of what follows.
     Head,
-    /// The comma starts a line after a single pair in a flow sequence that has a line comment
-    /// already: yq appends the comment to that pair's line comment.
+    /// The comma starts a line after an element that has a line comment already, and that is a single
+    /// pair in a flow sequence or has its foot above the comma: yq appends the comment to that line
+    /// comment.
     Append,
     /// Comments on lines of their own came before the comma: yq defers a comment on the comma's
     /// line to the next value (or closing collection) while dropping the own-line comments before
@@ -8809,6 +8810,20 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         true
     }
 
+    /// [`Self::give_flow_run_foot`] for the comments after a key at `key_bp` that may have no value.
+    /// Where a `:` follows, those left are held for the value, still apart from the key's foot by a
+    /// blank line.
+    fn give_flow_key_foot(&mut self, run: Option<usize>, key_bp: usize) -> bool {
+        let given = self.give_flow_run_foot(run, Some(key_bp));
+        if given && self.peek() == Some(b':') {
+            if let Some(&(start, _)) = self.flow_own_comments.first() {
+                self.flow_own_comments.insert(0, (start, start));
+            }
+            return false;
+        }
+        given
+    }
+
     /// What a comment on the line of the comma at `comma_pos` is, after the element at `owner` that
     /// ended at `element_end` (#6334): the element's line comment, unless own-line comments came
     /// before the comma (deferred to the next value or closing collection, like [`FlowOwner::NextValue`]),
@@ -8877,7 +8892,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         }
         let foot = &mut self.comments.entry(bp).or_default().foot;
         for range in held {
-            if foot.last().is_none_or(|last| last.1 <= range.0) {
+            // An empty range is a blank line between two comments, so a foot does not start with one.
+            if foot
+                .last()
+                .map_or(range.0 < range.1, |last| last.1 <= range.0)
+            {
                 foot.push(range);
             }
         }
@@ -9180,8 +9199,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// Parse an explicit mapping entry in flow context: `? key : value`
     /// Creates a single-pair mapping as the sequence element.
     ///
-    /// Returns whose a comment after the pair is.
-    fn parse_explicit_flow_mapping_entry(&mut self) -> Result<FlowOwner, YamlError> {
+    /// Returns whose a comment after the pair is, and whether a key with no value has taken its foot,
+    /// which leaves the comments held to the collection (#6334).
+    fn parse_explicit_flow_mapping_entry(&mut self) -> Result<(FlowOwner, bool), YamlError> {
         // Open implicit mapping
         self.set_ib();
         self.write_bp_open();
@@ -9206,7 +9226,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
         // Skip whitespace before possible colon, keeping own-line comments for a keyless entry's
         // foot (`[? a\n# f\n]`) or the value after `:` (#6334).
-        self.skip_flow_whitespace_noting_line_comment(FlowOwner::Nobody, CommaLine::Own);
+        let run = self.skip_flow_whitespace_noting_line_comment(FlowOwner::Nobody, CommaLine::Own);
+        let below_foot = self.give_flow_key_foot(run, key_bp);
 
         // Check for colon (explicit value indicator)
         let owner = if self.peek() == Some(b':') {
@@ -9223,7 +9244,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // Close implicit mapping
         self.write_bp_close();
 
-        Ok(owner)
+        Ok((owner, below_foot))
     }
 
     /// The value of a single-pair mapping in a flow sequence, from just past its `:`. Returns whose
@@ -9543,12 +9564,13 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 let comma_pos = self.pos;
                 let on_comma_line = self.comma_line(prev_element.node(), element_end, comma_pos);
                 // yq appends a later comma-line comment to a single pair's own comment inside its
-                // braces (#6334).
-                let on_comma_line = if matches!(on_comma_line, CommaLine::Head) && after_pair {
-                    CommaLine::Append
-                } else {
-                    on_comma_line
-                };
+                // braces, and to that of any element whose foot is above the comma (#6334).
+                let on_comma_line =
+                    if on_comma_line == CommaLine::Head && (after_pair || below_foot) {
+                        CommaLine::Append
+                    } else {
+                        on_comma_line
+                    };
                 self.advance(); // Skip `,`
                 let own_before_comma = self.flow_own_comments.len();
                 let run =
@@ -9612,8 +9634,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 // other json_strict rejection in this loop.
                 return Err(self.err_unexpected_char(self.pos, "mapping entry inside JSON array"));
             }
+            let mut below_key_foot = false;
             prev_element = if is_explicit_key {
-                self.parse_explicit_flow_mapping_entry()?
+                let (owner, below) = self.parse_explicit_flow_mapping_entry()?;
+                below_key_foot = below;
+                owner
             } else if is_mapping_entry {
                 // Handles all key forms, including a leading anchor or alias
                 // (`[&x k: 1, *x: 2]`, #409), { and [, quoted, and plain scalar
@@ -9631,7 +9656,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             };
             element_end = self.pos;
             let run = self.skip_flow_whitespace_noting_line_comment(prev_element, CommaLine::Own);
-            below_foot = self.give_flow_run_foot(run, last_element);
+            below_foot = self.give_flow_run_foot(run, last_element) || below_key_foot;
         }
         if below_foot || dropped_trailing_comma || matches!(prev_element, FlowOwner::NextValue) {
             self.give_flow_trailing_foot(container_bp_pos);
@@ -9940,6 +9965,12 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     );
                 }
                 let on_comma_line = self.comma_line(prev_value.node(), entry_end, self.pos);
+                // As in a flow sequence (#6334).
+                let on_comma_line = if on_comma_line == CommaLine::Head && below_foot {
+                    CommaLine::Append
+                } else {
+                    on_comma_line
+                };
                 self.advance(); // Skip `,`
                 let own_before_comma = self.flow_own_comments.len();
                 let run = self.skip_flow_whitespace_noting_line_comment(prev_value, on_comma_line);
@@ -10013,7 +10044,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 self.take_flow_deferred(key_bp);
             }
 
-            self.skip_flow_whitespace_noting_line_comment(FlowOwner::Nobody, CommaLine::Own);
+            let run =
+                self.skip_flow_whitespace_noting_line_comment(FlowOwner::Nobody, CommaLine::Own);
+            let below_key_foot = self.give_flow_key_foot(run, key_bp);
 
             // Check for colon - if missing, value is implicitly null
             if self.peek() == Some(b':') {
@@ -10065,7 +10098,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
             entry_end = self.pos;
             let run = self.skip_flow_whitespace_noting_line_comment(prev_value, CommaLine::Own);
-            below_foot = self.give_flow_run_foot(run, last_key);
+            below_foot = self.give_flow_run_foot(run, last_key) || below_key_foot;
         }
         if below_foot || dropped_trailing_comma || matches!(prev_value, FlowOwner::NextValue) {
             self.give_flow_trailing_foot(container_bp_pos);
