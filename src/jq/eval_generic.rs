@@ -19497,13 +19497,6 @@ pub(crate) fn expr_reads_value_non_pos_meta(expr: &Expr) -> bool {
     expr_reads_value_meta_mask(expr, META_ALL_GETTERS & !META_POS, true)
 }
 
-fn stage_update_reads_exact_meta(stage: &Expr) -> bool {
-    crate::jq::walk::any_subexpr(
-        stage,
-        &mut |e| matches!(e, Expr::Update { filter, .. } if expr_reads_value_meta_mask(filter, 0, true)),
-    )
-}
-
 fn eval_update_pos_meta<V: DocumentValue>(
     id: &OwnedIdentity<V>,
     b: &Builtin,
@@ -80186,7 +80179,7 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             // update's position table), navigation keeps `META_POS | META_CHILD` down the path.
             meta: (self.meta & (META_UNPLACED | META_JQ_EXT))
                 | if self.base.is_none() && !self.is_unplaced() && self.meta & META_CHILD != 0 {
-                    META_POS | META_CHILD
+                    self.meta & META_ALL
                 } else if self.ancestors.is_empty() && self.meta & META_CHILD != 0 {
                     self.meta & !(META_STYLE | META_CHILD)
                 } else {
@@ -87503,7 +87496,12 @@ fn leaves_node_metadata_to_owned(stage: &Expr, rest: &[Expr]) -> bool {
     // The stage first: it is a single match, and almost every pipe's stage keeps nothing.
     let keeps = stage_keeps_node_metadata(stage);
     keeps & reads_node_metadata(rest) != 0
-        || (keeps & META_POS != 0 && rest.iter().any(stage_update_reads_exact_meta))
+        || (keeps & META_POS != 0
+            && rest.iter().any(|s| {
+                crate::jq::walk::any_subexpr(s, &mut |e| {
+                    matches!(e, Expr::Update { filter, .. } if expr_reads_value_meta_mask(filter, 0, true))
+                })
+            }))
         || ((is_rebuild_pos_stage(stage) || loses_child_positions(stage))
             && !update_pos::is_fresh_expr(stage)
             && reads_node_metadata(rest) & META_POS != 0
