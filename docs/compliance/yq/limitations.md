@@ -2858,7 +2858,7 @@ A bad pattern or flag is still reported first, as yq checks those before the inp
 `tag` and `type` report a verbatim tag as what it spells, a core one in its `!!` form (`!<tag:yaml.org,2002:binary>` is `!!binary`, `!<!foo>` is `!foo`), as yq does.
 The output writes it that way too (#7139): `a: !<tag:yaml.org,2002:str> x` prints `a: !!str x` and `-P` drops it as it does `!!str`; the tag is read in that spelling, so every route agrees.
 A verbatim tag whose rest holds a `!`, a flow indicator or a `%` (`!<!!str>`, `!<!e!foo>`, `!<tag:yaml.org,2002:str,x>`) is left as written, where yq rewrites it (`!!str`, `!e%21foo`, `!!str,x`), because the rewritten text would not read back as the same tag.
-An alias node keeps its target's value, where yq applies the builtin to the alias's name (`b: *x` with `upcase` is `X`).
+An alias node keeps its target's value, where yq applies the builtin to the alias's name (`b: *x` with `upcase` is `X`); in a write that is [a deliberate divergence](#a-string-builtin-does-not-write-an-aliass-anchor-name-over-its-value-8519).
 A metadata write's right side that lands on an alias node does read the name (`.b line_comment |= .`, [#9313](https://github.com/rust-works/succinctly/issues/9313)).
 A metadata write that goes through an alias or a foldable `<<: *x` merge lands on the anchor's node, keeping `<<: *x` folded and updating every alias and merging mapping under `-o json`, as in yq ([#9414](https://github.com/rust-works/succinctly/issues/9414), [#9464](https://github.com/rust-works/succinctly/issues/9464)): `.a.n line_comment = "c"` over `a: *x` and `.m.n line_comment = "c"` over `m: {<<: *x, z: 3}` both change `x.n`.
 A non-foldable merge (`<<: {k: 1}`, or a pre-merge shadow `n: 9` before `<<: *x` in default mode) still writes metadata onto the expanded mapping.
@@ -5292,7 +5292,8 @@ Every row of the issue is pinned against yq v4.53.3 in `tests/yq_cli/i5863.rs`, 
   Until comparisons read the alias node, a filter such as `.[] |= (select(. != "zz") | to_number)`, where yq raises for `t`, writes the number here, and `.c = (.u // (.b | pick([0])))` writes the picked items, where yq writes `null` for an alias `u` of a `null` and raises for a plain `null`.
   The other raising builtins (`keys`, `sort` and the rest) do raise behind such a condition, also where yq's `select` passes nothing on (`.c = (.t | select(. == "12") | keys)` leaves `c: null` in yq).
   Reading the alias node in comparisons is what would close both gaps ([#8519](https://github.com/rust-works/succinctly/issues/8519)).
-  Among the builtins that are not covered, yq answers from the anchor's name for `to_string`, `upcase`, `downcase`, `trim`, `split`, `sub`, `test` and `from_yaml` (`.c = (.b | upcase)` is `X` over `a: &x [3]` / `b: *x`), and `array_to_map` on the right side of `=` is `{}`.
+  Among the builtins that are not covered, yq answers from the anchor's name for `to_string` and `from_yaml`, and `array_to_map` on the right side of `=` is `{}`.
+  The string builtins (`upcase`, `trim`, `sub` and the like) read the anchor's name in yq too, and keep the anchor's value here on purpose: see [the section on them](#a-string-builtin-does-not-write-an-aliass-anchor-name-over-its-value-8519).
 - `+` and `-` refuse an alias node on their right since [#9511](https://github.com/rust-works/succinctly/issues/9511), as yq does (`.a + .b` over `b: *x` is ` () cannot be added to a !!int ()` here and ` (b) cannot be added to a !!int (a)` in yq), in a read, in `+=` and `-=`, in the right side of a write (`.c = .a + .b`, `(.a, .b) *= (.a + .b)`), in `|=` and `with` updates (`. |= (.a + .b)`, `.m |= (.l[1] += .k)`), and in read stages after top-level pipe writes (`.b as $v | .b = 9 | .a + $v`).
   A `null` on the left, a sequence on the left of `+`, and an alias on the left are accepted, as in yq.
   Elsewhere the alias still reads as its anchor's value, since yq accepts one that a write rebound (`.b = 1 | .a += .b` is `2`) or that `explode` or an encoder (`. | tojson`) replaced, and neither is told from the alias here.
@@ -8957,6 +8958,29 @@ These still read the anchored value here, where yq reads the alias node:
 - every other operator that reads the alias node's own content, which yq refuses or answers from the anchor's name: `first`, `sort`, `reverse`, `unique`, `flatten`, `to_entries`, `any`, `all`, `join`, `contains` and `pick` on an alias to a collection (`has` now answers `false` on a plain alias read too, #8519), and on an alias to a scalar `upcase`, `downcase`, `trim`, `test`, `split` and `sub` (`.t | upcase` is `"Z"` in yq when `t: *z` and `z: &z hello`: the anchor's name, not its value).
   In a filter that writes, `sort`, `reverse`, `unique`, `flatten`, `to_entries`, `any`, `all`, `join`, `contains` and `pick` of an alias raise as in yq, with the exceptions listed under the right side of `=` above (#8519).
 `with_entries` is refused since #8174, within the limits of the next section.
+
+## A string builtin does not write an alias's anchor name over its value ([#8519](https://github.com/rust-works/succinctly/issues/8519))
+
+This divergence is deliberate, under [ADR-0018](../../adrs/adr-0018.md) rule 4(b): matching yq would corrupt the document.
+yq applies `upcase`, `downcase`, `trim`, `split`, `sub`, `test`, `match` and `capture` to the text of the alias node itself, which is the anchor's name and not its value.
+In a write, the name or something made from it then replaces the data, with exit status 0 and also under `-i`.
+`succinctly yq` applies them to the anchor's value.
+Over `w: &w " ab"` / `t: *w` / `a: &x [1, 2]` / `b: *x` / `c: z`, both read with `-o=json`:
+
+| Filter                          | yq v4.53.3   | `succinctly yq`  |
+|---------------------------------|--------------|------------------|
+| `.t \|= trim`                   | `t`: `"w"`   | `t`: `"ab"`      |
+| `.t \|= sub("a"; "q")`          | `t`: `"w"`   | `t`: `" qb"`     |
+| `.t \|= split("a")`             | `t`: `["w"]` | `t`: `[" ","b"]` |
+| `.t \|= test("ab")`             | `t`: `false` | `t`: `true`      |
+| `.c = (.t \| trim)`             | `c`: `"w"`   | `c`: `"ab"`      |
+| `.c += (.t \| trim)`            | `c`: `"zw"`  | `c`: `"zab"`     |
+| `.t as $v \| .c = ($v \| trim)` | `c`: `"w"`   | `c`: `"ab"`      |
+| `.b \|= upcase`                 | `b`: `"X"`   | error, exit 1    |
+
+The builtin is an error on an alias of a sequence or mapping, so `-i` leaves the file alone where yq writes the name over it.
+A plain read (`.t | trim`) gives the same answer as the write does, so what a filter prints is what `-i` would write.
+`tests/yq_cli/i8519_string_builtins.rs` pins these rows.
 
 ## `with_entries` of an alias is refused in a program of navigation ([#8174](https://github.com/rust-works/succinctly/issues/8174))
 
