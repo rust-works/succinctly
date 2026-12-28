@@ -56,6 +56,11 @@ fn test_del_of_several_targets_fails_through_a_timestamp_slice_4569() -> Result<
         ("del(.a[0:2] | (.[0], .y))", FIELD_Y),
         ("del(.l.y, .a[0:2].x)", FIELD_Y),
         ("del(.i[0:2].y, .a[0:2].x)", FIELD_Y),
+        ("del(.zz[0:2].x, .a[0:2].x)", FIELD_X),
+        (r#"del(.a[0:2]."-1", .q)"#, INDEX),
+        (r#"del(.a[0:2]."-1"?, .q)"#, INDEX),
+        ("del((.a[0:2] | select(true) | .x), .b[0:2].x)", FIELD_X),
+        ("del(.a[0:2] | select(length == 0) | .x, .q)", FIELD_X),
     ])
 }
 
@@ -107,5 +112,45 @@ fn test_del_of_targets_that_cannot_fail_still_deletes_4569() -> Result<()> {
         ("del(.q[1+0:].x)", UNCHANGED),
         ("del(.a[1+0:][0])", UNCHANGED),
         ("del(.a[1+0:].x?)", UNCHANGED),
+        ("del(.a[0:2] | select(length == 1) | .x, .q)", WITHOUT_Q),
     ])
+}
+
+/// A name that spells an integer is an index into a sequence, which an empty one answers with
+/// nothing.
+#[test]
+fn test_del_of_an_integer_name_through_a_timestamp_slice_4569() -> Result<()> {
+    assert_prints(&[
+        ("del(.a[0:2].0, .q)", WITHOUT_Q),
+        (r#"del(.a[0:2]."0", .q)"#, WITHOUT_Q),
+        ("del(.a[1+0:].0, .q)", WITHOUT_Q),
+        (r#"del(.b[1+0:]."0", .q)"#, WITHOUT_Q),
+        ("del((.a, .q)[0:2].0)", UNCHANGED),
+        (r#"del(.l[] | select(. != "x") | .[0:2].0)"#, UNCHANGED),
+    ])
+}
+
+/// A bound yq refuses is reported as itself, not as the step after the slice. yq names the text
+/// it could not parse (`strconv.ParseInt: parsing "x"`) where this build keeps jq's wording.
+#[test]
+fn test_del_through_a_slice_with_a_bad_bound_keeps_its_error_4569() -> Result<()> {
+    let bounds = "Array/string slice indices must be integers";
+    assert_fails(&[
+        (
+            "del(.a[(1,2):].x, .q)",
+            "expected to find 1 number, got 2 instead",
+        ),
+        (r#"del(.a[("x"):].x, .q)"#, bounds),
+        ("del(.a[(null):].x, .q)", bounds),
+    ])
+}
+
+/// The only member is the timestamp, so nothing but the slice can fail.
+#[test]
+fn test_del_of_a_selected_timestamp_in_a_lone_member_fails_4569() -> Result<()> {
+    let filter = r#"del(.[] | select(tag == "!!timestamp") | .[0:2].x)"#;
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, "a: 2024-01-01\n", &[])?;
+    assert_eq!((stdout.as_str(), code), ("", 1), "{stderr}");
+    assert!(stderr.contains(FIELD_X), "{stderr}");
+    Ok(())
 }

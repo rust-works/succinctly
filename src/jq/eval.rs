@@ -64716,29 +64716,29 @@ enum YqDelSliceOutcome {
 
 /// One target of a `del()`, as [`yq_del_empty_slice_checks`] splits them.
 pub(crate) struct YqDelSliceCheck {
-    /// The target itself, for a read.
+    /// The target up to its first step that is not read ahead ([`is_plain_read_step`]).
     pub(crate) target: Expr,
-    /// The path of the node its first slice is taken from, and what yq raises if that slice is an
-    /// empty sequence. `None` when nothing can fail there.
-    pub(crate) raises: Option<(Expr, EvalError)>,
+    /// The path of the node `target`'s first slice is taken from, if a step follows that slice.
+    pub(crate) node: Option<Expr>,
 }
 
-/// The most targets [`yq_del_empty_slice_checks`] splits commas into; past it nothing is checked.
-const YQ_DEL_SLICE_CHECKS: usize = 256;
+/// The commas [`split_delete_commas`] takes in one path; each at least doubles the targets.
+const YQ_DEL_SLICE_COMMAS: usize = 8;
 
-/// The targets of `del(target)` that may raise because their first slice reads an empty sequence
-/// (#4569), with the ones yq reads before them, in its order.
+/// The most targets [`yq_del_empty_slice_checks`] splits commas into; past it nothing is checked.
+const YQ_DEL_SLICE_CHECKS: usize = 1 << YQ_DEL_SLICE_COMMAS;
+
+/// The targets of `del(target)` whose first slice may read an empty sequence that a later step
+/// fails on (#4569), with the ones yq reads before them, in its order.
 ///
 /// Only a cursor knows that yq slices a scalar to an empty sequence rather than cutting its
-/// text, so the caller decides that from the node at each returned path. The list ends at the
-/// first target with a step not modelled here, since reading that one could raise first.
+/// text, so the caller reads them. The list ends at the first target with a step that is not
+/// read ahead, since what that step raises would come first.
 #[cold]
 #[inline(never)]
 pub(crate) fn yq_del_empty_slice_checks(target: &Expr) -> Vec<YqDelSliceCheck> {
     let mut checks = Vec::new();
-    if !any_subexpr(target, &mut |e| {
-        matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
-    }) {
+    if !any_subexpr(target, &mut is_any_slice) {
         return checks;
     }
     let mut steps = Vec::new();
@@ -64748,15 +64748,20 @@ pub(crate) fn yq_del_empty_slice_checks(target: &Expr) -> Vec<YqDelSliceCheck> {
         return checks;
     }
     for leaf in &leaves {
+        let plain = leaf.iter().take_while(|s| is_plain_read_step(s)).count();
+        let read = &leaf[..plain];
+        let slice = read.iter().position(|s| is_any_slice(&s.component));
         checks.push(YqDelSliceCheck {
-            target: delete_steps_expr(leaf),
-            raises: yq_del_empty_slice_error(leaf),
+            target: delete_steps_expr(read),
+            node: slice
+                .filter(|at| at + 1 < plain)
+                .map(|at| delete_steps_expr(&read[..at])),
         });
-        if !leaf.iter().all(is_plain_read_step) {
+        if plain < leaf.len() {
             break;
         }
     }
-    let needed = checks.iter().rposition(|check| check.raises.is_some());
+    let needed = checks.iter().rposition(|check| check.node.is_some());
     checks.truncate(needed.map_or(0, |last| last + 1));
     checks
 }
@@ -64764,46 +64769,44 @@ pub(crate) fn yq_del_empty_slice_checks(target: &Expr) -> Vec<YqDelSliceCheck> {
 /// Spells `steps` once per combination of their commas' branches. `false` when there are more
 /// than [`YQ_DEL_SLICE_CHECKS`].
 fn split_delete_commas(steps: &[DeleteStep], out: &mut Vec<Vec<DeleteStep>>) -> bool {
-    let comma = steps
+    let mut commas = steps
         .iter()
         .enumerate()
-        .find_map(|(at, step)| match &step.component {
+        .filter_map(|(at, step)| match &step.component {
             Expr::Comma(branches) => Some((at, branches, step.optional)),
             _ => None,
         });
-    let Some((at, branches, optional)) = comma else {
+    let Some((at, branches, optional)) = commas.next() else {
         out.push(steps.to_vec());
         return out.len() <= YQ_DEL_SLICE_CHECKS;
     };
-    branches.iter().all(|branch| {
-        let mut one = steps[..at].to_vec();
-        flatten_delete_path(branch, optional, &mut one);
-        one.extend_from_slice(&steps[at + 1..]);
-        split_delete_commas(&one, out)
-    })
+    commas.count() < YQ_DEL_SLICE_COMMAS
+        && branches.iter().all(|branch| {
+            let mut one = steps[..at].to_vec();
+            flatten_delete_path(branch, optional, &mut one);
+            one.extend_from_slice(&steps[at + 1..]);
+            split_delete_commas(&one, out)
+        })
 }
 
-/// Whether `expr` is a slice whose bounds do not depend on the node it slices: a literal one, or
-/// a computed one over constants and variables (`.[1+0:]`).
-fn is_fixed_slice(expr: &Expr) -> bool {
-    match expr {
-        Expr::Slice { .. } => true,
-        Expr::SliceExpr { target, start, end } => {
-            matches!(**target, Expr::Identity)
-                && [start, end]
-                    .into_iter()
-                    .all(|bound| bound.as_deref().is_none_or(super::path_mode::is_input_free))
-        }
-        _ => false,
-    }
+/// Whether `expr` is a slice, with literal bounds or computed ones.
+fn is_any_slice(expr: &Expr) -> bool {
+    matches!(expr, Expr::Slice { .. } | Expr::SliceExpr { .. })
 }
 
 /// Whether `step` can be read ahead of the `del()` it belongs to without an effect of its own.
 fn is_plain_read_step(step: &DeleteStep) -> bool {
     match &step.component {
-        Expr::Field(_) | Expr::Index { .. } | Expr::Iterate | Expr::RecursiveDescent => true,
+        Expr::Field(_)
+        | Expr::Index { .. }
+        | Expr::Iterate
+        | Expr::RecursiveDescent
+        | Expr::Slice { .. } => true,
         Expr::Builtin(Builtin::Select(cond)) => !yq_del_target_has_side_effect(cond),
-        other => is_fixed_slice(other),
+        slice @ Expr::SliceExpr { target, .. } => {
+            matches!(**target, Expr::Identity) && !yq_del_target_has_side_effect(slice)
+        }
+        _ => false,
     }
 }
 
@@ -64815,31 +64818,6 @@ fn delete_steps_expr(steps: &[DeleteStep]) -> Expr {
     } else {
         Expr::pipe(steps.iter().map(delete_step_expr).collect())
     }
-}
-
-/// What one comma-free `del()` target raises if its first slice reads an empty sequence, with
-/// the path of the node that slice is taken from. `None` when nothing after the slice can fail,
-/// or a step before it is not one [`is_plain_read_step`] admits.
-fn yq_del_empty_slice_error(steps: &[DeleteStep]) -> Option<(Expr, EvalError)> {
-    let at = steps.iter().position(|s| is_fixed_slice(&s.component))?;
-    let (prefix, rest) = steps.split_at(at);
-    if !prefix.iter().all(is_plain_read_step) {
-        return None;
-    }
-    // Whatever its bounds, a slice of an empty sequence (or of a `null`) is empty.
-    let rest: Vec<DeleteStep> = rest
-        .iter()
-        .map(|step| DeleteStep {
-            component: if is_fixed_slice(&step.component) {
-                Expr::slice(None, None)
-            } else {
-                step.component.clone()
-            },
-            optional: step.optional,
-        })
-        .collect();
-    let error = yq_del_walk_error(&OwnedValue::array(), &rest)?;
-    Some((delete_steps_expr(prefix), error))
 }
 
 /// Classifies a resolved `del()` path against real yq's chained-slice rules

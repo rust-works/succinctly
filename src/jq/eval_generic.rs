@@ -12526,10 +12526,6 @@ fn yq_del_passes_its_node<S: EvalSemantics, C: DocumentCursor>(
 }
 
 /// yq's `del(target)` of a live node, which first asks the cursor what only it knows (#4569).
-///
-/// yq slices every scalar but a plain string to an empty sequence, so `del(.a[0:2].x)` over an
-/// unquoted timestamp or a `!!binary` fails on `.x`. The value `del` runs over holds only the
-/// text, which it reads as a string and leaves alone.
 #[inline(never)]
 fn yq_del_on_node<S: EvalSemantics, V: DocumentValue>(
     expr: &Expr,
@@ -12539,40 +12535,59 @@ fn yq_del_on_node<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     cursor: Option<V::Cursor>,
 ) -> GenericResult<V> {
+    if let Some(error) = yq_del_empty_slice_error::<S, V>(target, &value, cursor) {
+        // `optional` is never set for a builtin: a `?` after `del()` is an `Expr::Optional`.
+        return GenericResult::Error(error);
+    }
+    eval_builtin_in::<S, _>(Some(expr), builtin, value, optional, cursor, false)
+}
+
+/// What yq raises for `del(target)` where the value `del` runs over cannot tell (#4569).
+///
+/// yq slices every scalar but a plain string to an empty sequence, so `del(.a[0:2].x)` over an
+/// unquoted timestamp or a `!!binary` fails on `.x`. The value holds only the text, which `del`
+/// takes for a string and leaves alone, so a target through such a node is read here, and the
+/// read's error is the answer.
+#[inline(never)]
+fn yq_del_empty_slice_error<S: EvalSemantics, V: DocumentValue>(
+    target: &Expr,
+    value: &V,
+    cursor: Option<V::Cursor>,
+) -> Option<EvalError> {
     let mut checks = crate::jq::eval::yq_del_empty_slice_checks(target)
         .into_iter()
         .peekable();
+    // A missing key matches nothing in a `del()` target, as in an `as` source.
+    let _scope = checks
+        .peek()
+        .and_then(|_| super::eval::yq_as_source_scope::<S>());
+    // A JSON cursor is a re-indexed copy under `--eval-all`, which has lost the quotes, so only an
+    // alias of the source is read from it.
+    let empties = |c: &V::Cursor| {
+        (!c.materializes_members_one_to_one() || yq_unexploded_alias(c))
+            && yq_scalar_is_not_a_string::<S, V>(c, &DocumentCursor::value(c))
+    };
     while let Some(check) = checks.next() {
-        // A JSON cursor is a re-indexed copy under `--eval-all`, which has lost the quotes, so
-        // only an alias of the source is read from it.
-        let empties = |c: &V::Cursor| {
-            (!c.materializes_members_one_to_one() || yq_unexploded_alias(c))
-                && yq_scalar_is_not_a_string::<S, V>(c, &DocumentCursor::value(c))
-        };
-        if let Some((node, error)) = check.raises {
-            let raises = match eval_single::<S, V>(&node, value.clone(), false, cursor) {
+        let slices_to_empty = check.node.is_some_and(|node| {
+            match eval_single::<S, V>(&node, value.clone(), false, cursor) {
                 GenericResult::OneCursor(c) => empties(&c),
                 GenericResult::ManyCursor(cs) => cs.iter().any(empties),
                 _ => false,
-            };
-            if raises {
-                // `optional` is never set for a builtin: a `?` after `del()` is an
-                // `Expr::Optional`.
-                return GenericResult::Error(error);
             }
+        });
+        if !slices_to_empty && checks.peek().is_none() {
+            return None;
         }
-        // yq reads its targets in order, so one that raises for another reason is reported ahead
-        // of those after it: `del` finds that error itself.
-        if checks.peek().is_some()
-            && matches!(
-                eval_single::<S, V>(&check.target, value.clone(), false, cursor),
-                GenericResult::Error(_) | GenericResult::Partial(..)
-            )
-        {
-            break;
+        match eval_single::<S, V>(&check.target, value.clone(), false, cursor) {
+            // yq reads its targets in order, so one that raises for another reason is reported
+            // ahead of those after it: `del` finds that error itself.
+            GenericResult::Error(e) | GenericResult::Partial(_, Control::Error(e)) => {
+                return slices_to_empty.then_some(e);
+            }
+            _ => {}
         }
     }
-    eval_builtin_in::<S, _>(Some(expr), builtin, value, optional, cursor, false)
+    None
 }
 
 /// Tell a lone yq `del` stage about to cross to the owned evaluator that its input node has a
