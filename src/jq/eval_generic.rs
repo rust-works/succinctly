@@ -30334,10 +30334,12 @@ fn split_shadowed_root_yaml_pipe(exprs: &[Expr]) -> Option<ShadowedRootYamlPipe>
                 matches_root(h, t, shadowed, false, d + 1)
             });
         }
-        let step_inner = |s: &Expr| match unwrap_paren(s) {
-            Expr::Optional(inner) => unwrap_paren(inner),
-            other => other,
-        };
+        fn step_inner(s: &Expr) -> &Expr {
+            match unwrap_paren(s) {
+                Expr::Optional(inner) => unwrap_paren(inner),
+                other => other,
+            }
+        }
         let is_lit = |e: &ObjectEntry, w: &str| matches!(&e.key, ObjectKey::Literal(k) if k == w);
         match (head, rest) {
             (Expr::Identity, []) => shadowed && !non_first,
