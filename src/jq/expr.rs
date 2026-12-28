@@ -5226,7 +5226,9 @@ impl Expr {
 
     /// `PATH` of a metadata-write target spelled `(PATH | key)`: the mapping-key node of the member
     /// `PATH` names, which is where yq keeps the comments above and below an entry (#2796).
-    /// `None` for any other target.
+    /// The path may be spelled in parts (`(.a | (.b | key))` names the key of `.a.b`), as a `with` body
+    /// under its path is (#7069), where no step can read a position
+    /// (`Self::steps_without_position`). `None` for any other target.
     #[must_use]
     pub fn key_node_prefix(&self) -> Option<Self> {
         let mut target = self;
@@ -5243,16 +5245,64 @@ impl Expr {
                 })
             }
             Self::Pipe(stages) => {
-                let (last, prefix) = stages.split_last()?;
-                if !matches!(last, Self::Builtin(Builtin::Key)) || prefix.is_empty() {
+                let (mut last, prefix) = stages.split_last()?;
+                if prefix.is_empty() {
                     return None;
                 }
-                Some(match prefix {
-                    [only] => only.clone(),
-                    _ => Self::pipe(prefix.to_vec()),
-                })
+                let in_parts = !matches!(last, Self::Builtin(Builtin::Key));
+                while let Self::Paren(inner) = last {
+                    last = inner;
+                }
+                let below = match last {
+                    Self::Builtin(Builtin::Key) => Self::Identity,
+                    Self::Pipe(_) => last.key_node_prefix()?,
+                    _ => return None,
+                };
+                let mut steps = prefix.to_vec();
+                match below {
+                    Self::Identity => {}
+                    Self::Pipe(inner) if inner.len() > 1 => steps.extend(inner),
+                    step => steps.push(step),
+                }
+                if in_parts && !steps.iter().all(Self::steps_without_position) {
+                    return None;
+                }
+                Some(Self::pipe(steps))
             }
             _ => None,
+        }
+    }
+
+    /// Whether this step of a path names its nodes by their names, indexes and values alone, whatever
+    /// comes before it (#7069): fields, plain indexes, `.[]`, pipes and commas of those, and a
+    /// `select` of [`Self::tests_values_alone`]. A `path`, `parent` or `key` in a step reads as
+    /// nothing where the paths of a target are resolved, and would select other nodes than yq does.
+    fn steps_without_position(&self) -> bool {
+        match self {
+            Self::Identity | Self::Iterate | Self::Index { key: None, .. } => true,
+            Self::Field(name) => !name.contains(['*', '?']),
+            Self::Paren(inner) | Self::Optional(inner) => inner.steps_without_position(),
+            Self::Comma(items) => items.iter().all(Self::steps_without_position),
+            // A pipe of one stage marks a dotless bracket.
+            Self::Pipe(stages) => {
+                stages.len() > 1 && stages.iter().all(Self::steps_without_position)
+            }
+            Self::Builtin(Builtin::Select(cond)) => cond.tests_values_alone(),
+            _ => false,
+        }
+    }
+
+    /// Whether this condition is made of literals, fields and comparisons of them (#7069).
+    fn tests_values_alone(&self) -> bool {
+        match self {
+            Self::Identity | Self::Literal(_) | Self::Not => true,
+            Self::Field(name) => !name.contains(['*', '?']),
+            Self::Paren(inner) => inner.tests_values_alone(),
+            Self::Pipe(stages) => stages.len() > 1 && stages.iter().all(Self::tests_values_alone),
+            Self::Compare { left, right, .. } | Self::And(left, right) | Self::Or(left, right) => {
+                left.tests_values_alone() && right.tests_values_alone()
+            }
+            _ => false,
         }
     }
 }
