@@ -237,6 +237,18 @@ pub(super) fn static_path_steps(expr: &Expr, out: &mut Vec<PathStep>) -> bool {
 
 /// [`static_path_steps`], reading `.[]` as a [`PathStep::Each`] when `each` is set (#7236).
 pub(super) fn static_path_steps_each(expr: &Expr, each: bool, out: &mut Vec<PathStep>) -> bool {
+    static_path_steps_each_spelled(expr, each, out, None)
+}
+
+/// [`static_path_steps_each`], optionally recording step indices of spelled-null bracket keys
+/// (`.m[~]`, `.m[Null]`, #8107, #4136) so [`mark_written_keys`] leaves them bare while quoting
+/// string-literal `.m["~"]`/`.m["Null"]`.
+fn static_path_steps_each_spelled(
+    expr: &Expr,
+    each: bool,
+    out: &mut Vec<PathStep>,
+    mut spelled: Option<&mut Vec<usize>>,
+) -> bool {
     match expr {
         Expr::Identity => true,
         Expr::Iterate if each => {
@@ -258,7 +270,15 @@ pub(super) fn static_path_steps_each(expr: &Expr, each: bool, out: &mut Vec<Path
             let Some(step) = static_comma_key_step(key) else {
                 return false;
             };
-            static_path_steps_each(target, each, out) && {
+            let is_spelled_null = matches!(
+                strip_parens(key),
+                Expr::Literal(Literal::String(s))
+                    if s.time_mark() != jq::TimeMark::Text && key_reads_as_non_string(s)
+            );
+            static_path_steps_each_spelled(target, each, out, spelled.as_deref_mut()) && {
+                if let Some(spelled) = spelled.filter(|_| is_spelled_null) {
+                    spelled.push(out.len());
+                }
                 out.push(step);
                 true
             }
@@ -276,8 +296,12 @@ pub(super) fn static_path_steps_each(expr: &Expr, each: bool, out: &mut Vec<Path
             out.push(PathStep::Index(0));
             true
         }
-        Expr::Paren(inner) | Expr::Optional(inner) => static_path_steps_each(inner, each, out),
-        Expr::Pipe(stages) => stages.iter().all(|s| static_path_steps_each(s, each, out)),
+        Expr::Paren(inner) | Expr::Optional(inner) => {
+            static_path_steps_each_spelled(inner, each, out, spelled)
+        }
+        Expr::Pipe(stages) => stages
+            .iter()
+            .all(|s| static_path_steps_each_spelled(s, each, out, spelled.as_deref_mut())),
         _ => false,
     }
 }
@@ -681,11 +705,10 @@ fn plain_index(text: &str) -> Option<i64> {
     text.parse::<i64>().ok().filter(|n| n.to_string() == text)
 }
 
-/// Whether a path step naming `key` names it as a string [`mark_string_keys`] has to mark. Not `~`:
-/// the parser folds yq's `.m[~]`, the key `~` that yq types as a null (#8107), into the same step as
-/// `.m["~"]`, so the step cannot say which it was, and `~` stays as it was written before.
+/// Whether a path step naming `key` names it as a string [`mark_string_keys`] has to mark
+/// (#8137, #4136). Spelled-null brackets (`.m[~]`, `.m[Null]`) are tracked in `spelled_keys`.
 fn path_key_needs_mark(key: &str) -> bool {
-    key != "~" && key_reads_as_non_string(key)
+    key_reads_as_non_string(key)
 }
 
 impl WriteTarget {
@@ -1273,10 +1296,11 @@ pub(super) fn collect_write_targets_with_aliases_and_int_keys(
             }
             _ => {
                 let mut path = Vec::new();
+                let mut spelled_keys = Vec::new();
                 // #7236: a write of a closed literal or exact sequence reshape reaches every
                 // member `.[]` yields. Nothing else is read through `.[]` here.
                 let each = kind == WriteKind::Set && (fresh || array_shape.is_reshape());
-                if !static_path_steps_each(lhs, each, &mut path) {
+                if !static_path_steps_each_spelled(lhs, each, &mut path, Some(&mut spelled_keys)) {
                     // #8139: a write stepping below a slice either stays in the copy or redirects
                     // through an alias/merge member onto its anchor, without renumbering container
                     // slots; when an earlier static target (such as `del(.s[0])`) is already in
@@ -1295,7 +1319,7 @@ pub(super) fn collect_write_targets_with_aliases_and_int_keys(
                     stage,
                     array_shape,
                     literal_keys: None,
-                    spelled_keys: Vec::new(),
+                    spelled_keys,
                 });
                 true
             }

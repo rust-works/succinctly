@@ -1873,11 +1873,26 @@ fn yaml_scalar_in_one_resolve<S: EvalSemantics, W: AsRef<[u64]> + Clone>(
             // `None` skips a second resolve.
             if let Some(tag) = cursor.explicit_tag_at(None) {
                 if let Some(resolved) = crate::yaml::resolve_tagged(&text, tag) {
-                    return Some(resolved_scalar_to_owned::<S>(resolved, text));
+                    let mut owned = resolved_scalar_to_owned::<S>(resolved, text);
+                    if S::TAG == EvalTag::Yq
+                        && matches!(
+                            tag,
+                            "!!str" | "tag:yaml.org,2002:str" | "!<tag:yaml.org,2002:str>"
+                        )
+                    {
+                        if let OwnedValue::String(s) = &mut owned {
+                            *s = yq_mark_text_string(core::mem::take(s));
+                        }
+                    }
+                    return Some(owned);
                 }
             }
             if !s.is_unquoted() {
-                return Some(OwnedValue::String(text.into()));
+                let mut out: SharableString = text.into();
+                if S::TAG == EvalTag::Yq {
+                    out = yq_mark_text_string(out);
+                }
+                return Some(OwnedValue::String(out));
             }
             Some(match s.resolve_plain_scalar(&text) {
                 // ADR-0028: as the accessor chain does, keeping the spelling.
@@ -2316,6 +2331,9 @@ fn key_note_of_cursor<C: DocumentCursor>(
 /// [`computed_key_note`] says, and any other scalar is what a plain key of that text is.
 pub(crate) fn key_note_of_value(key: &str, value: &OwnedValue) -> Option<KeyNote> {
     match value {
+        OwnedValue::String(s) if s.time_mark() == super::value::TimeMark::Text => {
+            string_key_note(key)
+        }
         OwnedValue::String(_) => computed_key_note(key),
         // A list or mapping is a collection key, whose text is `""` (step 5 of ADR-0034).
         OwnedValue::Array(_) | OwnedValue::Object(_) => {
@@ -2580,6 +2598,46 @@ pub(crate) fn is_integer_key_text(key: &str) -> bool {
 #[doc(hidden)]
 pub fn string_key_note(key: &str) -> Option<KeyNote> {
     key_text_may_mislead(key).then_some(KeyNote::Str)
+}
+
+/// Marks `s` as a genuine YAML string (`TimeMark::Text`) when its text reads as another YAML
+/// type, so computed keys, `from_entries`/`with_entries`, and dynamic writes distinguish it from
+/// plain YAML timestamps and untyped `to_entries` keys (#4136).
+#[inline]
+pub(crate) fn yq_mark_text_string(s: SharableString) -> SharableString {
+    if key_text_may_mislead(&s) {
+        yq_mark_text_string_cold(s)
+    } else {
+        s
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn yq_mark_text_string_cold(s: SharableString) -> SharableString {
+    s.with_time_mark(super::value::TimeMark::Text)
+}
+
+/// Whether `cursor` is a genuine `!!str` scalar (quoted YAML, JSON, or `!!str`-tagged), never a
+/// plain YAML timestamp (single-line or multiline folded) (#4136).
+#[cold]
+#[inline(never)]
+fn cursor_string_is_explicit_str<C: DocumentCursor>(cursor: &C, text: &str) -> bool {
+    if cursor.bridged_key_note("").is_some() {
+        return !matches!(
+            crate::yaml::resolve_plain_yq(text),
+            crate::yaml::ResolvedScalar::Str
+        );
+    }
+    if C::HAS_DELIMITER_CHECKS || cursor.canonicalize_numbers() {
+        return true;
+    }
+    let target = cursor.alias_target_cursor().unwrap_or(*cursor);
+    match target.explicit_tag() {
+        Some("!!str" | "tag:yaml.org,2002:str" | "!<tag:yaml.org,2002:str>") => true,
+        Some(_) => false,
+        None => !target.style().is_empty(),
+    }
 }
 
 /// Whether a plain key spelled `key` is something other than a string, so that the text alone does
@@ -3282,7 +3340,7 @@ fn to_owned_cursor_at_depth_holed<
         // An applicable explicit tag resolves from the raw text and so can
         // succeed where a plain decode would not; only the untagged fallback
         // can raise.
-        match cursor
+        let mut owned = match cursor
             .explicit_tag()
             .and_then(|tag| tagged_scalar_to_owned::<S, _>(tag, &value))
             .or_else(|| {
@@ -3306,7 +3364,7 @@ fn to_owned_cursor_at_depth_holed<
                     None
                 }
             }) {
-            Some(owned) => Ok(B::scalar(owned)),
+            Some(owned) => owned,
             // #2358: `None` is correct here regardless of a real cursor
             // being in scope -- `value` is already proven scalar by this
             // point (the caller's own container arms above return before
@@ -3316,8 +3374,16 @@ fn to_owned_cursor_at_depth_holed<
             // ceiling counts containers. `scalar_to_owned` is what follows
             // it there, and a walk that keeps nothing (#3478) asks it not to
             // build what it would drop.
-            None => scalar_to_owned::<S, _>(&value, B::KEEPS_MEMBERS).map(B::scalar),
+            None => scalar_to_owned::<S, _>(&value, B::KEEPS_MEMBERS)?,
+        };
+        if S::TAG == EvalTag::Yq && B::KEEPS_MEMBERS {
+            if let OwnedValue::String(s) = &mut owned {
+                if key_text_may_mislead(s) && cursor_string_is_explicit_str(cursor, s) {
+                    *s = yq_mark_text_string_cold(core::mem::take(s));
+                }
+            }
         }
+        Ok(B::scalar(owned))
     }
 }
 
@@ -7982,13 +8048,20 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
         // shared `tagged_scalar_to_owned`, falling back to
         // `to_owned_at_depth` when no tag applies (untagged, or a tag
         // `resolve_tagged` doesn't recognize).
-        let owned = match cursor
+        let mut owned = match cursor
             .and_then(|c| c.explicit_tag())
             .and_then(|tag| tagged_scalar_to_owned::<S, _>(tag, value))
         {
             Some(owned) => owned,
             None => to_owned_at_depth::<S, _>(value, cursor, depth)?,
         };
+        if S::TAG == EvalTag::Yq {
+            if let (Some(cursor), OwnedValue::String(s)) = (cursor, &mut owned) {
+                if key_text_may_mislead(s) && cursor_string_is_explicit_str(cursor, s) {
+                    *s = yq_mark_text_string_cold(core::mem::take(s));
+                }
+            }
+        }
         let own_meta = match cursor {
             Some(cursor)
                 if !child_under_alias || (!under_alias && cursor.document_may_hold_bad_int()) =>
@@ -8305,13 +8378,29 @@ pub(crate) fn key_owned_value<V: DocumentValue, C: DocumentCursor, S: EvalSemant
         }
     }
     if is_fallback || !key_spelling_may_retype(&display) || key_cursor.explicit_tag().is_some() {
-        return Ok(Some(OwnedValue::String(display.into())));
+        let mut s: SharableString = display.into();
+        if S::TAG == EvalTag::Yq
+            && !is_fallback
+            && key_text_may_mislead(&s)
+            && key_cursor.bridged_key_note(&s).map_or_else(
+                || cursor_string_is_explicit_str(key_cursor, &s),
+                |n| n == Some(&KeyNote::Str),
+            )
+        {
+            s = yq_mark_text_string_cold(s);
+        }
+        return Ok(Some(OwnedValue::String(s)));
     }
     if let Some(note) = key_cursor.bridged_key_note(&display) {
         let value = noted_key_value(&display, note);
-        return Ok(Some(
-            value.unwrap_or_else(|| OwnedValue::String(display.into())),
-        ));
+        return Ok(Some(value.unwrap_or_else(|| {
+            let s: SharableString = display.into();
+            OwnedValue::String(if S::TAG == EvalTag::Yq && note == Some(&KeyNote::Str) {
+                yq_mark_text_string(s)
+            } else {
+                s
+            })
+        })));
     }
     let owned = to_owned_cursor::<S, _>(key_cursor)?;
     Ok(Some(
@@ -52275,7 +52364,7 @@ fn collect_string_interpolation_generic<S: EvalSemantics, V: DocumentValue>(
 ) -> GenericResult<V> {
     if S::TAG == EvalTag::Yq {
         return match yq_interpolation_text::<S, V>(parts, value, optional, cursor) {
-            Ok(text) => GenericResult::Owned(OwnedValue::String(text.into())),
+            Ok(text) => GenericResult::Owned(OwnedValue::String(yq_mark_text_string(text.into()))),
             Err(control) => partial_generic(Vec::new(), control),
         };
     }
@@ -67933,7 +68022,7 @@ fn yq_lazy_object_generic<V: DocumentValue>(
             .any(|(_, e)| matches!(e, LazyElem::Cursor(c) if keep(c)));
     }
     let obj = LazyObject { entries: members };
-    if keep_lazy {
+    if keep_lazy && !has_expr_misleading {
         return Some(GenericResult::LazyObject(Box::new(obj)));
     }
     if has_dup || has_expr_misleading {
@@ -79068,24 +79157,26 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                     if text.ends_with('\n') {
                         text.pop();
                     }
-                    let mut s = super::value::SharableString::from(text);
+                    let mut s = yq_mark_text_string(super::value::SharableString::from(text));
                     super::tostring_style::mark(&mut s);
                     GenericResult::Owned(OwnedValue::String(s))
                 }
                 None => {
-                    if let Some(mut s) = cursor
+                    if let Some(s) = cursor
                         .as_ref()
                         .and_then(|c| tag_forced_text::<S, _>(c, &value, &owned))
                     {
+                        let mut s = yq_mark_text_string(s);
                         super::tostring_style::mark(&mut s);
                         return GenericResult::Owned(OwnedValue::String(s));
                     }
-                    if let OwnedValue::String(mut s) = owned {
+                    if let OwnedValue::String(s) = owned {
                         if S::TAG == EvalTag::Yq
                             && cursor
                                 .as_ref()
                                 .is_some_and(|c| yq_string_cursor_is_non_str(c, &value))
                         {
+                            let mut s = yq_mark_text_string(s);
                             super::tostring_style::mark(&mut s);
                             return GenericResult::Owned(OwnedValue::String(s));
                         }

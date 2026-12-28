@@ -5336,6 +5336,15 @@ impl Expr {
         }
     }
 
+    /// Target of a static bracket step: either a literal string key ([`Self::literal_bracket_key`])
+    /// or a spelled integer key ([`Self::spelled_int_bracket`]).
+    #[must_use]
+    pub fn static_bracket_target(&self) -> Option<&Self> {
+        self.literal_bracket_key()
+            .map(|(target, _)| target)
+            .or_else(|| self.spelled_int_bracket().map(|(target, ..)| target))
+    }
+
     /// For a bracket on an integer literal whose text is not its decimal value (`E[0x1]`, `E[01]`,
     /// `E[(-0)]`), the indexed target `E`, the value and the text (#7999). Only the yq parser
     /// keeps such a key unfolded: yq names a mapping's key by the text and a sequence's slot by

@@ -551,8 +551,8 @@ fn is_single_node_read_shape(expr: &Expr) -> bool {
         Expr::Paren(inner) => is_single_node_read_shape(inner),
         Expr::Field(_) | Expr::Index { .. } | Expr::Identity => true,
         Expr::IndexExpr { .. } => expr
-            .spelled_int_bracket()
-            .is_some_and(|(t, ..)| is_single_node_read_shape(t)),
+            .static_bracket_target()
+            .is_some_and(is_single_node_read_shape),
         Expr::Alternative(left, right) => {
             is_single_node_read_shape(left)
                 && (matches!(right.as_ref(), Expr::Literal(_)) || is_single_node_read_shape(right))

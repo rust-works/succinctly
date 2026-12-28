@@ -42,10 +42,8 @@ pub(super) fn supported(expr: &Expr) -> bool {
     }
     match expr {
         Expr::Identity | Expr::Field(_) | Expr::Index { .. } => true,
-        // A spelled integer key (`.m[0x1]`, #7999) is a field or an index by the node.
-        Expr::IndexExpr { .. } => expr
-            .spelled_int_bracket()
-            .is_some_and(|(target, ..)| supported(target)),
+        // A spelled integer key (`.m[0x1]`, #7999) or literal bracket key (`.m[~]`, #4136).
+        Expr::IndexExpr { .. } => expr.static_bracket_target().is_some_and(supported),
         Expr::Paren(inner) => supported(inner),
         // #8140: the value writes of a split comma target may go past a slice.
         Expr::Pipe(parts) => {
@@ -589,8 +587,8 @@ fn pure_select_condition(expr: &Expr) -> bool {
         }
         Expr::Identity | Expr::Field(_) | Expr::Index { .. } => true,
         Expr::IndexExpr { .. } => expr
-            .spelled_int_bracket()
-            .is_some_and(|(target, ..)| pure_select_condition(target)),
+            .static_bracket_target()
+            .is_some_and(pure_select_condition),
         _ => is_closed_literal(expr),
     }
 }
@@ -607,9 +605,7 @@ fn pure_condition(expr: &Expr) -> bool {
         Expr::Pipe(parts) => parts.iter().all(pure_condition),
         // Reads of the item and closed literals; a write or a rebuilding builtin is not a test.
         Expr::Identity | Expr::Field(_) | Expr::Index { .. } => true,
-        Expr::IndexExpr { .. } => expr
-            .spelled_int_bracket()
-            .is_some_and(|(target, ..)| pure_condition(target)),
+        Expr::IndexExpr { .. } => expr.static_bracket_target().is_some_and(pure_condition),
         _ => is_closed_literal(expr),
     }
 }
@@ -990,10 +986,8 @@ fn before_slice(expr: &Expr) -> Option<Expr> {
 fn static_path(expr: &Expr) -> bool {
     match expr {
         Expr::Identity | Expr::Field(_) | Expr::Index { .. } => true,
-        // A spelled integer key (#7999): [`land`] and [`trace_at_depth`] resolve it by the node.
-        Expr::IndexExpr { .. } => expr
-            .spelled_int_bracket()
-            .is_some_and(|(target, ..)| static_path(target)),
+        // A spelled integer key (#7999) or literal bracket key (#4136).
+        Expr::IndexExpr { .. } => expr.static_bracket_target().is_some_and(static_path),
         Expr::Pipe(parts) => parts.iter().all(static_path),
         Expr::Paren(inner) => static_path(inner),
         _ => false,
@@ -1579,9 +1573,13 @@ fn land<C: DocumentCursor>(expr: &Expr, from: Landed<C>) -> Option<Landed<C>> {
                 element: true,
             })
         }
-        // #7999: a spelled integer key is the field of its text on a mapping, the index of its
-        // value on a sequence.
+        // #7999/#4136: a literal bracket key is a field; a spelled integer key is the field of
+        // its text on a mapping, the index of its value on a sequence.
         Expr::IndexExpr { .. } => {
+            if let Some((target, text)) = expr.literal_bracket_key() {
+                let at = land(target, from)?;
+                return land(&Expr::Field(text.to_string()), at);
+            }
             let (target, idx, text) = expr.spelled_int_bracket()?;
             let at = land(target, from)?;
             let is_mapping = at
@@ -4267,9 +4265,13 @@ fn trace_at_depth(
                 .map_or_else(CommentTree::empty, |i| tree.at_index(i).clone());
             Some((evaluated(expr, value)?, meta))
         }
-        // #7999: a spelled integer key is the field of its text on a mapping, the index of its
-        // value on a sequence.
+        // #7999/#4136: a literal bracket key is a field; a spelled integer key is the field of
+        // its text on a mapping, the index of its value on a sequence.
         Expr::IndexExpr { .. } => {
+            if let Some((target, text)) = expr.literal_bracket_key() {
+                let at = next(target, input)?;
+                return next(&Expr::Field(text.to_string()), &at);
+            }
             let (target, idx, text) = expr.spelled_int_bracket()?;
             let at = next(target, input)?;
             let step = match &at.0 {

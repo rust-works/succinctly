@@ -1786,11 +1786,17 @@ pub(super) fn resolve_spelled_brackets(
                 Some((Expr::pipe(out), at))
             }
             Expr::IndexExpr { .. } => {
-                let (target, idx, text) = expr.spelled_int_bracket()?;
-                let (target, at) = walk(target, node, for_copy)?;
-                let step = match at {
-                    Some(OwnedValue::Object(_)) => Expr::Field(text.to_string()),
-                    _ => Expr::index(idx),
+                let (target, step, at) = if let Some((target, text)) = expr.literal_bracket_key() {
+                    let (target, at) = walk(target, node, for_copy)?;
+                    (target, Expr::Field(text.to_string()), at)
+                } else {
+                    let (target, idx, text) = expr.spelled_int_bracket()?;
+                    let (target, at) = walk(target, node, for_copy)?;
+                    let step = match at {
+                        Some(OwnedValue::Object(_)) => Expr::Field(text.to_string()),
+                        _ => Expr::index(idx),
+                    };
+                    (target, step, at)
                 };
                 let next = child(&step, at);
                 let resolved = if matches!(target, Expr::Identity) {
@@ -1829,7 +1835,7 @@ pub(super) fn resolve_spelled_brackets(
     }
     fn has_spelled(expr: &Expr, for_copy: bool) -> bool {
         jq::walk::any_subexpr(expr, &mut |e| {
-            e.spelled_int_bracket().is_some()
+            e.static_bracket_target().is_some()
                 || (for_copy && matches!(e, Expr::Index { idx, key: None } if *idx >= 0))
         })
     }

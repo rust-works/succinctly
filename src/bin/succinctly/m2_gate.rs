@@ -348,10 +348,8 @@ pub fn is_array_of_nodes(expr: &Expr) -> bool {
 fn is_navigation(stage: &Expr) -> bool {
     match stage {
         Expr::Identity | Expr::Field(_) | Expr::Index { .. } => true,
-        // A spelled integer key (`.m[0x1]`, #7999) is one field or one index.
-        Expr::IndexExpr { .. } => stage
-            .spelled_int_bracket()
-            .is_some_and(|(target, ..)| is_navigation(target)),
+        // A spelled integer key (`.m[0x1]`, #7999) or literal bracket key (`.m[~]`, #4136).
+        Expr::IndexExpr { .. } => stage.static_bracket_target().is_some_and(is_navigation),
         Expr::Optional(inner) | Expr::Paren(inner) => is_navigation(inner),
         Expr::Pipe(stages) => stages.iter().all(is_navigation),
         _ => false,
@@ -785,9 +783,7 @@ fn is_rename_pipe_write_companion(stage: &Expr) -> bool {
 fn is_static_path(expr: &Expr) -> bool {
     match expr {
         Expr::Identity | Expr::Field(_) | Expr::Index { .. } => true,
-        Expr::IndexExpr { .. } => expr
-            .spelled_int_bracket()
-            .is_some_and(|(target, ..)| is_static_path(target)),
+        Expr::IndexExpr { .. } => expr.static_bracket_target().is_some_and(is_static_path),
         Expr::Paren(inner) => is_static_path(inner),
         Expr::Pipe(stages) => stages.iter().all(is_static_path),
         _ => false,

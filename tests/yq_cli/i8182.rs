@@ -125,6 +125,7 @@ const ROWS: &[(&[&str], &str, &str, &str)] = &[
     ),
     (&[], "Null | .a", "a: 1\n", "null\n"),
     (&[], "{(Null): 1, \"Null\": 2}", "a: 1\n", "\"Null\": 2\n"),
+    (&["-n"], ".m[Null] = 7", "", "m:\n  Null: 7\n"),
 ];
 
 /// `(args, filter, input, succinctly's output)` where yq answers otherwise: the value prints as
@@ -155,8 +156,6 @@ const RECORDED_ROWS: &[(&[&str], &str, &str, &str)] = &[
         "m:\n  Null: 1\n  NULL: 3\n",
         "null\nnull\n",
     ),
-    // yq: "m:\n  Null: 7\n"
-    (&["-n"], ".m[Null] = 7", "", "m:\n  \"Null\": 7\n"),
 ];
 
 fn assert_prints(rows: &[(&[&str], &str, &str, &str)]) -> Result<()> {

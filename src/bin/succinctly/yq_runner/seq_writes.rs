@@ -74,7 +74,7 @@ fn is_seq_presentation_prefix(stages: &[&Expr], prefix: &Expr) -> bool {
                             | Expr::Index { .. }
                             | Expr::Slice { .. }
                             | Expr::SliceExpr { .. }
-                    ) || s.spelled_int_bracket().is_some()
+                    ) || s.static_bracket_target().is_some()
                 })
         }
         // Sum of array/slice constructions (`[.a[1]] + [.a[2]]`).

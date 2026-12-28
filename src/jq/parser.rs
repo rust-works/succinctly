@@ -8323,7 +8323,13 @@ impl<'a> Parser<'a> {
 
         // If no interpolations, return a simple string literal
         if parts.is_empty() {
-            return Ok(Expr::Literal(Literal::String(current_literal.into())));
+            let s = crate::jq::SharableString::from(current_literal);
+            let s = if self.mode == ParserMode::Yq {
+                crate::jq::eval_generic::yq_mark_text_string(s)
+            } else {
+                s
+            };
+            return Ok(Expr::Literal(Literal::String(s)));
         }
 
         // Add final literal if any
@@ -8762,16 +8768,19 @@ impl<'a> Parser<'a> {
         match self.peek() {
             Some(']') => {
                 // #8107: yq names a mapping's member by the key's text, and `~` spells the key `~`,
-                // not the `null` the literal resolves to, so `.m[~]` is the bracket `.m["~"]`, and
-                // `.m[Null]` is `.m["Null"]` (#8182).
-                let key = match self.spelled_nulls.get(spelled_before) {
-                    Some(&spelling)
-                        if self.mode == ParserMode::Yq && Self::is_null_literal_key(&key) =>
-                    {
-                        Expr::Literal(Literal::String(spelling.into()))
+                // not the `null` the literal resolves to, so `.m[~]` names `"~"`, and `.m[Null]`
+                // names `"Null"` (#8182). Keep spelled-null brackets as unmarked `Bracket::Dynamic`
+                // so writes tell `.m[~]`/`.m[Null]` (bare) apart from `.m["~"]`/`.m["Null"]`
+                // (quoted) (#4136).
+                if let Some(&spelling) = self.spelled_nulls.get(spelled_before) {
+                    if self.mode == ParserMode::Yq && Self::is_null_literal_key(&key) {
+                        self.next();
+                        return Ok(Bracket::Dynamic {
+                            key: Expr::Literal(Literal::String(spelling.into())),
+                            optional: false,
+                        });
                     }
-                    _ => key,
-                };
+                }
                 self.next();
                 // #7999: yq indexes a mapping by a number key's text, so `.m[0x1]` and `.m[01]`
                 // name the keys `0x1` and `01`. Folded to `Expr::Index`, the key would be `1`;
