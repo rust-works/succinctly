@@ -9476,6 +9476,31 @@ pub mod alias_identity {
         Some(homes.into_iter().map(onto).collect())
     }
 
+    /// Where the node at `def`, the position its group names an anchor by, really lives (#9879).
+    ///
+    /// `def` is in a merging mapping when an alias follows it in the document (`l.a` for
+    /// `l: {<<: [*b, *c]}` and `b: &b {a: &i {..}}`). It holds the node its value is copied from, `b.a`,
+    /// where a path that names the member itself writes the last source's, `c.a`. A member whose
+    /// source is gone (`del(.b)`) is its own home, and is still written as that member.
+    fn anchored_node<'d>(
+        table: &AliasTable,
+        doc: &OwnedValue,
+        def: &'d [OwnedValue],
+    ) -> Cow<'d, [OwnedValue]> {
+        let mut home = Cow::Borrowed(def);
+        for _ in 0..table.merged.len() {
+            let next = (1..=home.len()).find_map(|cut| {
+                let from = &table.merged_at(doc, &home[..cut])?.render_home;
+                (from[..] != home[..cut]).then(|| [from.as_slice(), &home[cut..]].concat())
+            });
+            match next {
+                Some(node) => home = Cow::Owned(node),
+                None => break,
+            }
+        }
+        home
+    }
+
     fn redirect_components(
         components: Vec<Expr>,
         doc: &OwnedValue,
@@ -9628,8 +9653,9 @@ pub mod alias_identity {
             {
                 if let Some(def) = table.anchor_for(&prefix) {
                     if same_node(doc, &prefix, def) {
+                        let node = anchored_node(table, doc, def);
                         if let Some(mut redirected) =
-                            def.iter().map(step_to_expr).collect::<Option<Vec<Expr>>>()
+                            node.iter().map(step_to_expr).collect::<Option<Vec<Expr>>>()
                         {
                             redirected.extend(components[i..].iter().cloned());
                             redirect_components(
@@ -12868,7 +12894,10 @@ pub mod alias_identity {
         for step in path {
             cur.push(step.clone());
             for _ in 0..table.hop_bound() {
-                cur = through_aliases(table, doc, &cur);
+                let node = through_aliases(table, doc, &cur);
+                if node != cur {
+                    cur = anchored_node(table, doc, &node).into_owned();
+                }
                 let Some(member) = table.merged_at(doc, &cur) else {
                     break;
                 };
