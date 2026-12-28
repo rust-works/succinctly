@@ -54,6 +54,7 @@ pub(super) fn supported(expr: &Expr) -> bool {
                         || (entry_selection(part) && after_entry_list(parts, i))
                         || (key_listing_seq_op(part)
                             && (after_key_listing(parts, i) || after_entry_list(parts, i)))
+                        || (maps_into_builds(part) && after_entry_list(parts, i))
                 })
         }
         Expr::Arithmetic {
@@ -67,6 +68,7 @@ pub(super) fn supported(expr: &Expr) -> bool {
             supported(f)
                 || select_prefix(f).is_some()
                 || is_key_expr(f)
+                || builds_around_key(f)
                 || (pure_condition(f) && super::builds_bool(f))
         }
         Expr::Array(_) => key_array_nav_parts(expr).is_some(),
@@ -192,6 +194,66 @@ fn after_entry_list(parts: &[Expr], i: usize) -> bool {
 /// Whether `expr` is `key` (possibly parenthesized) (#5450).
 fn is_key_expr(expr: &Expr) -> bool {
     matches!(unwrap_paren_expr(expr), Expr::Builtin(Builtin::Key))
+}
+
+/// `f`, a list or mapping built from `key` and static reads of a member (`{"k": key, "v": .}`), as
+/// the same build over that member's `to_entries` entry (`{"k": .key, "v": .value}`); `None` for
+/// any other body (#5450).
+#[cold]
+#[inline(never)]
+fn build_over_entry(f: &Expr) -> Option<Expr> {
+    fn operand(e: &Expr) -> Option<Expr> {
+        let e = unwrap_paren_expr(e);
+        if is_key_expr(e) {
+            Some(Expr::Field("key".to_string()))
+        } else if is_closed_literal(e) {
+            Some(e.clone())
+        } else if static_path(e) {
+            Some(Expr::pipe(vec![
+                Expr::Field("value".to_string()),
+                e.clone(),
+            ]))
+        } else {
+            build_over_entry(e)
+        }
+    }
+    match unwrap_paren_expr(f) {
+        Expr::Array(inner) => array_operands(inner)
+            .into_iter()
+            .map(operand)
+            .collect::<Option<Vec<_>>>()
+            .map(|operands| Expr::array(Expr::Comma(operands))),
+        Expr::Object(entries) => entries
+            .iter()
+            .map(|entry| match &entry.key {
+                ObjectKey::Literal(_) => Some(ObjectEntry {
+                    key: entry.key.clone(),
+                    value: operand(&entry.value)?,
+                }),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(Expr::Object),
+        _ => None,
+    }
+}
+
+fn reads_key(expr: &Expr) -> bool {
+    succinctly::jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::Key))
+}
+
+/// Whether `f` is a [`build_over_entry`] body that reads `key` (#5450).
+fn builds_around_key(f: &Expr) -> bool {
+    matches!(unwrap_paren_expr(f), Expr::Array(_) | Expr::Object(_))
+        && reads_key(f)
+        && build_over_entry(f).is_some()
+}
+
+/// Whether `expr` is a `map` that builds a list or mapping from static reads of each item, such as
+/// `map({"name": .key})` over the entries `to_entries` lists (#5450).
+fn maps_into_builds(expr: &Expr) -> bool {
+    matches!(unwrap_paren_expr(expr), Expr::Builtin(Builtin::Map(f))
+        if !is_closed_literal(f) && !reads_key(f) && build_over_entry(f).is_some())
 }
 
 /// If `expr` is `[NAV | .[] | key]` for an optional static navigation `NAV`, return `NAV` (#5450).
@@ -408,16 +470,7 @@ fn key_nodes_pair(input: &ResultWithComments, is_map: bool) -> Option<ResultWith
         trees.push(CommentTree::leaf(key_meta));
     }
     let meta = if is_map {
-        let m = NodeMeta::from_comment_and_style(None, tree.style());
-        if tree
-            .meta()
-            .tag()
-            .is_some_and(|t| !succinctly::yaml::is_non_specific_tag(t))
-        {
-            m.with_tag(Some("!!seq".to_string()))
-        } else {
-            m
-        }
+        mapped_mapping_meta(tree)
     } else {
         NodeMeta::empty()
     };
@@ -425,6 +478,46 @@ fn key_nodes_pair(input: &ResultWithComments, is_map: bool) -> Option<ResultWith
         OwnedValue::Array(values.into()),
         CommentTree::array(meta, trees),
     ))
+}
+
+/// What the sequence a `map` builds takes from the mapping it reads: its style, and `!!seq` for a
+/// tagged one.
+fn mapped_mapping_meta(tree: &CommentTree) -> NodeMeta {
+    let meta = NodeMeta::from_comment_and_style(None, tree.style());
+    if tree
+        .meta()
+        .tag()
+        .is_some_and(|t| !succinctly::yaml::is_non_specific_tag(t))
+    {
+        meta.with_tag(Some("!!seq".to_string()))
+    } else {
+        meta
+    }
+}
+
+/// `map(f)` over a mapping for a body that [`builds_around_key`]: the same build over the mapping's
+/// entries, whose `key` is the key's own node (#5450). Declines a repeated key, which `map` lists
+/// once and `to_entries` each time, and merge keys, whose members `map` lists in place of `<<`.
+#[cold]
+#[inline(never)]
+fn key_builds_pair(
+    f: &Expr,
+    input: &ResultWithComments,
+    depth: usize,
+) -> Option<ResultWithComments> {
+    let (OwnedValue::Object(members), tree) = input else {
+        return None;
+    };
+    if members.is_empty() || members.has_shadows() || members.has_copied_merge() {
+        return None;
+    }
+    let entries = trace_at_depth(&Expr::Builtin(Builtin::ToEntries), input, &[], depth + 1)?;
+    let (value, mut built) = trace_map_seq(&build_over_entry(f)?, &entries, depth, true)?;
+    if super::holds_merge_record(&built) {
+        return None;
+    }
+    *built.meta_mut() = mapped_mapping_meta(tree);
+    Some((value, built))
 }
 
 /// The list [`entry_selection`] `expr` leaves of `input`, each item keeping the node it had (#6674).
@@ -4326,6 +4419,10 @@ fn trace_at_depth(
                     Some(selected) => selected,
                     None => trace_at_depth(part, &pair, groups, depth + 1)?,
                 };
+                // yq spells a merge key inside a built node its own way (`"<<": *a`).
+                if listed && maps_into_builds(part) && super::holds_merge_record(&pair.1) {
+                    return None;
+                }
                 if has_more
                     && !matches!(
                         unwrap_paren_expr(part),
@@ -4517,7 +4614,11 @@ fn trace_at_depth(
                 // #9489: the entry's key node carries the rebuilt mapping key's head, foot and
                 // line comments; any head comment on the synthetic `"value"` key is dropped.
                 let key_head = key_tree.meta().value_head().to_vec();
-                let key_foot = key_tree.meta().foot_comment().to_vec();
+                // An entry a `map` built (`{"key": key, "value": .}`) holds that foot as its value's.
+                let key_foot = match key_tree.meta().foot_comment() {
+                    [] => key_tree.meta().value_foot().to_vec(),
+                    foot => foot.to_vec(),
+                };
                 if !key_head.is_empty()
                     || !key_foot.is_empty()
                     || !field_tree.meta().head_comment().is_empty()
@@ -4698,6 +4799,7 @@ fn trace_at_depth(
         // anchor and tag, and pads a short row with an empty node, which yq prints as nothing.
         Expr::Builtin(Builtin::Pivot) => pivot_pair(expr, input),
         Expr::Builtin(Builtin::Map(f)) if is_key_expr(f) => key_nodes_pair(input, true),
+        Expr::Builtin(Builtin::Map(f)) if builds_around_key(f) => key_builds_pair(f, input, depth),
         Expr::Builtin(Builtin::Map(f)) => trace_map_seq(f, input, depth, true),
         Expr::Slice { start, end, .. } if tree.alias_name().is_none() => {
             let OwnedValue::Array(items) = value else {
