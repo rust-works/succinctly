@@ -186,10 +186,29 @@ pub(super) fn tail_encodes_yaml(expr: &Expr) -> bool {
     })
 }
 
+/// Whether `expr` only navigates, binds, or wraps nodes without computing on scalar values.
+fn is_structural_tail(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identity
+        | Expr::Field(_)
+        | Expr::Index { .. }
+        | Expr::Var(_)
+        | Expr::Builtin(Builtin::Parent | Builtin::ParentN(_)) => true,
+        Expr::Paren(inner) | Expr::Array(inner) => is_structural_tail(inner),
+        Expr::Pipe(stages) => stages.iter().all(is_structural_tail),
+        Expr::Comma(items) => items.iter().all(is_structural_tail),
+        Expr::Object(entries) => entries
+            .iter()
+            .all(|e| matches!(e.key, ObjectKey::Literal(_)) && is_structural_tail(&e.value)),
+        Expr::As { expr, body, .. } => is_structural_tail(expr) && is_structural_tail(body),
+        _ => false,
+    }
+}
+
 /// Split `WRITE_PREFIX | ... | [...] | ...`, `[WRITE_PREFIX | ...] | ...`, or (when
 /// `encodes_yaml` is true) `WRITE_PREFIX | TAIL_ENCODING_YAML` into its write prefix and tail
 /// (#9463, #6933).
-fn split_write_then_collect(expr: &Expr, encodes_yaml: bool) -> Option<(Expr, Expr)> {
+fn split_write_then_collect(expr: &Expr, encodes_yaml: bool, strip: bool) -> Option<(Expr, Expr)> {
     if is_alias_sensitive_assign(expr) {
         return None;
     }
@@ -212,7 +231,12 @@ fn split_write_then_collect(expr: &Expr, encodes_yaml: bool) -> Option<(Expr, Ex
                         | MetaSlot::Comments,
                     ..
                 }
-            )
+            ) || (is_structural_tail(&tail)
+                && matches!(
+                    strip_parens(stage),
+                    Expr::MetaAssign { slot, .. }
+                        if *slot == MetaSlot::Anchor || (*slot == MetaSlot::Style && !strip)
+                ))
         });
         if !(rest.iter().any(|stage| is_array_collect_stage(stage))
             || (encodes_yaml && (tail_encodes_yaml(&tail) || expr_has_descent(&tail)))
@@ -287,11 +311,12 @@ pub(super) fn evaluate_write_then_collect<W: AsRef<[u64]> + Clone>(
         && split_yaml_encoder(expr).is_none()
         && tail_encodes_yaml(expr))
         || (cursor.index().has_aliases() && expr_has_descent(expr));
-    let Some((prefix, tail)) = split_write_then_collect(expr, encodes_yaml).or_else(|| {
+    let strip = flags.strip_style;
+    let Some((prefix, tail)) = split_write_then_collect(expr, encodes_yaml, strip).or_else(|| {
         encodes_yaml
             .then(|| {
                 move_nav_writes_for_yaml(expr, cursor)
-                    .and_then(|moved| split_write_then_collect(&moved, true))
+                    .and_then(|moved| split_write_then_collect(&moved, true, strip))
             })
             .flatten()
     }) else {

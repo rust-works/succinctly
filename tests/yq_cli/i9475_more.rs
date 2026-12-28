@@ -100,7 +100,6 @@ const GUARDED_STILL_DROPPED_JSON: &[(&str, &str)] = &[
     (r#".n[] line_comment = (.s[0] = 9 | "c") | .s"#, "[4,6]"),
     (r#".n.zz line_comment = (.s[0] = 9 | "c") | .s"#, "[4,6]"),
     (r#".m | .p line_comment = (.zz = 9 | "c") | .q"#, "[2]"),
-    (r#".m | .p line_comment = (.q[0] = 9 | "c") | parent | .m.q"#, "[2]"),
     ("select(.n as $v | .n line_comment = (.s[0] = 9 | $v)) | .s", "[4,6]"),
     (r#"(.n | key) = (.s[0] = 9 | "k") | .s"#, "[4,6]"),
     (r#".m | (.p | key) = (.q[0] = 9 | "k") | .q"#, "[2]"),

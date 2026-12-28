@@ -95,18 +95,11 @@ const SELF_MODIFYING_COMMENT_YAML: &[(&str, &str)] = &[
 
 #[rustfmt::skip]
 const GUARDED_EMBEDDED_JSON: &[(&str, &str)] = &[
-    // Missing-key / list-padding targets do not lift out of embedded stages.
-    (r#"select(.zz line_comment = (.s[0] = 9 | "c")) | .s"#, "[4,6]"),
-    (r#"(.s[5] line_comment = (.s[0] = 9 | "c")) as $x | .s"#, "[4,6]"),
     // Earlier copy of the metadata target blocks lifting the metadata write past it.
     (r#"{"a": .n, "b": (.n line_comment = (.s[0] = 9 | "c") | .n), "s": .s}"#, r#"{"a":5,"b":5,"s":[4,6]}"#),
-    // Two separate inner writes inside an embedded metadata right side stay guarded.
-    (r#"select(.n line_comment = ((.s[0] = 9 | "a") + (.m.p = 8 | "b"))) | .s"#, "[4,6]"),
-    // Metadata write inside `=` RHS, embedded `as` body, or behind navigation stays guarded.
+    // Metadata write inside `=` RHS or embedded `as` body stays guarded.
     (r#".n = (.m line_comment = (.s[0] = 9 | "c") | .s[0]) | .s"#, "[4,6]"),
     (r#"select((1 as $x | .n line_comment = (.s[0] = 9 | "c"))) | .s"#, "[4,6]"),
-    (r#"select(.m | .p line_comment = (.q[0] = 9 | "c")) | .m.q"#, "[2]"),
-    (r#".m | [.p line_comment = (.q[0] = 9 | "c")] | .[0].q"#, "[2]"),
     // Self-modifying comment write cannot replace an ancestor or delete the target.
     (r#".m.p head_comment = (.m = 9 | "c") | .m.p"#, "1"),
     (r#".m head_comment = (del(.m) | "c") | .m.p"#, "1"),

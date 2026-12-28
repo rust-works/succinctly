@@ -132,7 +132,7 @@ impl Place {
     }
 
     /// Whether a write here pads a list first.
-    fn pads(&self, doc: &OwnedValue) -> bool {
+    pub(super) fn pads(&self, doc: &OwnedValue) -> bool {
         let mut node = Some(doc);
         for step in &self.steps {
             node = match (step, node) {
@@ -162,6 +162,12 @@ impl Place {
     /// Whether one of the two places may be the other, or hold it.
     pub(super) fn overlaps(&self, other: &Self) -> bool {
         meet(&self.steps, &other.steps)
+    }
+
+    /// Whether `self`'s parent container may hold or overlap `other` (e.g. `.s[3]` vs `.s[-1]`).
+    pub(super) fn same_container(&self, other: &Self) -> bool {
+        let parent = self.steps.split_last().map_or(&self.steps[..], |(_, p)| p);
+        meet(parent, &other.steps)
     }
 }
 
