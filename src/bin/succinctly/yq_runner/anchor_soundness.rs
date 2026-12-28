@@ -1829,6 +1829,7 @@ fn compute_validated_folded_keys<'v, 'c>(
         }
     }
 
+    let mut check_order = locals_moved;
     // Under `!sort_keys`, if `obj` was reordered (e.g. `sort_keys(.)`) so a folded key now
     // appears before a surviving local key that precedes the first `<<` slot, decline folding so
     // emitting that local key before `<<` does not undo the key order (#9545).
@@ -1850,9 +1851,25 @@ fn compute_validated_folded_keys<'v, 'c>(
                 return MergeVerdict::Decline;
             }
         }
+        // Default mode: verify order if a post-`<<` local precedes a folded key (#6838).
+        if !record.spec_mode && !check_order {
+            let i = record
+                .slots
+                .iter()
+                .rposition(|s| matches!(s, MergeSlotRecord::Merge(_)))
+                .unwrap_or(0);
+            let mut seen_post = false;
+            check_order = obj.keys().any(|k| {
+                let p = record.slots[i + 1..]
+                    .iter()
+                    .any(|s| matches!(s, MergeSlotRecord::Local(l) if l.as_str() == k));
+                seen_post |= p;
+                !p && seen_post && folded_keys.iter().any(|f| f == k)
+            });
+        }
     }
 
-    if locals_moved
+    if check_order
         && !merge_reader_keeps_order(obj, record, &folded_keys, declared, earlier_slot_declared)
     {
         return MergeVerdict::Decline;

@@ -11601,8 +11601,6 @@ pub mod alias_identity {
         .unwrap_or(false)
     }
 
-    /// Whether `mapping` (following nested merge sources in `all` up to `MAX_VALUE_TREE_DEPTH`)
-    /// introduces any key twice across its own keys and merge sources (#6838).
     #[cold]
     #[inline(never)]
     fn mapping_hides_a_key<'a>(
@@ -11616,18 +11614,18 @@ pub mod alias_identity {
         }
         mapping.slots.iter().any(|slot| match slot {
             MergedSlot::Own(key) => !seen.insert(key.as_str()),
-            MergedSlot::Merge(sources) => sources.iter().any(|source| {
-                if source.keys.iter().any(|k| k == "<<") {
-                    match source
+            MergedSlot::Merge(sources) => sources.iter().any(|src| {
+                if src.keys.iter().any(|k| k == "<<") {
+                    match src
                         .path
                         .as_deref()
                         .and_then(|p| all.iter().find(|m| m.mapping == p))
                     {
-                        Some(src_mm) => mapping_hides_a_key(src_mm, all, seen, depth + 1),
+                        Some(m) => mapping_hides_a_key(m, all, seen, depth + 1),
                         None => true,
                     }
                 } else {
-                    source.keys.iter().any(|key| !seen.insert(key.as_str()))
+                    src.keys.iter().any(|key| !seen.insert(key.as_str()))
                 }
             }),
         })
@@ -144388,11 +144386,12 @@ fn source_keys_in_doc(
         return None;
     };
     if depth < crate::jq::value::MAX_VALUE_TREE_DEPTH && src.keys.iter().any(|k| k == "<<") {
-        if let Some(src_mm) = mappings.iter().find(|m| {
+        let live = |m: &&MergedMapping| {
             !m.spec_mode && m.mapping == p_pre && !ops.is_some_and(|o| o.cleared_merge(&m.mapping))
-        }) {
+        };
+        if let Some(m) = mappings.iter().find(live) {
             return Some(source_raw_keys_nested(
-                src_mm, &src_obj, pre, doc, mappings, ops, depth,
+                m, &src_obj, pre, doc, mappings, ops, depth,
             ));
         }
     }
@@ -144411,14 +144410,13 @@ fn source_raw_keys_nested(
     depth: usize,
 ) -> Vec<String> {
     let mut inherited = alloc::collections::BTreeSet::new();
-    for inner in src_mm.slots.iter().flat_map(|s| match s {
-        MergedSlot::Merge(vs) => vs.as_slice(),
-        MergedSlot::Own(_) => &[],
-    }) {
-        inherited.extend(
-            source_keys_in_doc(inner, pre, doc, mappings, ops, depth + 1)
-                .unwrap_or_else(|| inner.keys.clone()),
-        );
+    for slot in &src_mm.slots {
+        if let MergedSlot::Merge(vs) = slot {
+            for inner in vs {
+                let ks = source_keys_in_doc(inner, pre, doc, mappings, ops, depth + 1);
+                inherited.extend(ks.unwrap_or_else(|| inner.keys.clone()));
+            }
+        }
     }
     let (mut keys, mut seen) = (Vec::new(), alloc::collections::BTreeSet::new());
     for slot in &src_mm.slots {
@@ -144442,12 +144440,10 @@ fn source_raw_keys_nested(
             _ => {}
         }
     }
-    keys.extend(
-        src_obj
-            .keys()
-            .filter(|k| *k != "<<" && !seen.contains(*k) && !inherited.contains(*k))
-            .map(str::to_owned),
-    );
+    let extra = src_obj
+        .keys()
+        .filter(|k| *k != "<<" && !seen.contains(*k) && !inherited.contains(*k));
+    keys.extend(extra.map(str::to_owned));
     keys
 }
 
@@ -144903,21 +144899,20 @@ fn refresh_merged_members(
                     .and_then(|v| match v {
                         OwnedValue::Object(obj) => {
                             let mut ks: Vec<String> = obj.keys().map(str::to_owned).collect();
-                            let extra = (nested && obj.contains_key("<<"))
-                                .then(|| {
-                                    src.path
-                                        .as_deref()
-                                        .and_then(alias_identity::position_key)
-                                        .and_then(|pk| unlisted_by_mapping.get(&pk))
-                                })
-                                .flatten();
-                            if let Some(extra) = extra {
-                                ks.extend(
-                                    extra
-                                        .iter()
-                                        .filter(|k| !obj.contains_key(k.as_str()))
-                                        .cloned(),
-                                );
+                            if nested && obj.contains_key("<<") {
+                                if let Some(extra) = src
+                                    .path
+                                    .as_deref()
+                                    .and_then(alias_identity::position_key)
+                                    .and_then(|pk| unlisted_by_mapping.get(&pk))
+                                {
+                                    ks.extend(
+                                        extra
+                                            .iter()
+                                            .filter(|k| !obj.contains_key(k.as_str()))
+                                            .cloned(),
+                                    );
+                                }
                             }
                             Some(ks)
                         }
