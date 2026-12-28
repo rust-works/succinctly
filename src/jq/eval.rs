@@ -69073,7 +69073,9 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let reads_pos_meta = is_yq
         && (super::eval_generic::expr_reads_value_pos_builtin(filter_expr)
             || (super::eval_generic::update_pos_active()
-                && crate::jq::walk::uses_position_builtins(filter_expr)));
+                && crate::jq::walk::uses_position_builtins(filter_expr))
+            || (super::eval_generic::update_pos_has_meta()
+                && super::eval_generic::expr_reads_value_non_pos_meta(filter_expr)));
     let can_place = is_yq
         && (reads_position || reads_pos_meta)
         && super::eval_generic::update_body_can_be_placed(filter_expr)
@@ -86046,7 +86048,14 @@ impl PlacedFilter<'_> {
         if !super::eval_generic::path_context_at_resolvable_past_writes(&written) {
             return None;
         }
-        let positioned = position_filter_at::<YqSemantics>(&written, pos).ok()?;
+        let positioned = if super::eval_generic::update_pos_has_meta()
+            && super::eval_generic::expr_reads_value_non_pos_meta(&written)
+        {
+            super::eval_generic::resolve_placed_update_meta(&written, self.input, self.ancestors)
+                .ok()?
+        } else {
+            position_filter_at::<YqSemantics>(&written, pos).ok()?
+        };
         let positioned = reroot_positioned_filter::<YqSemantics>(positioned, self.input, reentry);
         let _scope = yq_rhs_reemit::enter_positioned(&positioned, &written);
         Some(super::eval_generic::with_absolute_update_base(
@@ -86066,7 +86075,12 @@ impl PlacedFilter<'_> {
     /// `expr`, which stands at the target, with each pipe in it that reads a position other than
     /// the target's replaced by its answers.
     fn settle(&self, expr: &Expr) -> Option<Expr> {
-        if super::eval_generic::path_context_at_resolvable_past_writes(expr) {
+        if super::eval_generic::path_context_at_resolvable_past_writes(expr)
+            && !(super::eval_generic::update_pos_has_meta()
+                && any_subexpr(expr, &mut |e| {
+                    matches!(e, Expr::Pipe(_)) && Self::reads_pos(e)
+                }))
+        {
             return Some(expr.clone());
         }
         match expr {
@@ -86128,7 +86142,10 @@ impl PlacedFilter<'_> {
     }
 
     fn reads_pos(e: &Expr) -> bool {
-        needs_path_context(e) || crate::jq::walk::uses_position_builtins(e)
+        needs_path_context(e)
+            || crate::jq::walk::uses_position_builtins(e)
+            || (super::eval_generic::update_pos_has_meta()
+                && super::eval_generic::expr_reads_value_non_pos_meta(e))
     }
 
     /// What `pipe` answers at the target, yq's empty-stage rule included, as an expression that
