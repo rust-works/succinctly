@@ -4235,7 +4235,8 @@ yq's JSON rendering leaves an *inline-mapping* source out (`<<: {q: 1}` renders 
 `succinctly yq` matches that since [#4987](https://github.com/rust-works/succinctly/issues/4987): the yq runner sets `YamlIndex::render_merges_through_aliases_only` on every index it builds.
 The library view `succinctly jq` over YAML reads keeps the inline source's keys in the rendering, because no reference tool drops them there.
 The rule applies to the direct JSON writers (`-o json` of a document node, `.`, `.item`, a nested value) and, since [#5521](https://github.com/rust-works/succinctly/issues/5521), to materialized values as well (`[.item]`, `{"a": .item}`, `.item | tojson`, `to_json`, `@json`, `. * {}`, `. + {}`, `sort_keys`, `pick`, `omit`, parent-level `with_entries` and `to_entries | from_entries`, `--eval-all`, and writes such as `.item.k = 1` or `del(.item.k)`), while direct `.item | to_entries` / `.item | with_entries(.)`, YAML output, read-after-build lookups (`.a.q`), and `--yaml-fix-merge-anchor-to-spec` keep the inline source's keys intact.
-Non-JSON encoders (`-o=props`, `-o=shell`, `-o=ini`, `-o=lua`) still expand inline `<<` keys, as noted under `-o=props` below.
+Every other encoder but YAML's leaves the same keys out, as yq does, since [#5521](https://github.com/rust-works/succinctly/issues/5521): `-o=props`, `shell`, `ini`, `lua`, `xml`, `toml`, `kyaml`, `csv` and `tsv`, and `to_props`, `to_csv`, `to_tsv`, `to_xml` and their `@` forms, with the comments of the keys left out.
+Those encoders still differ from yq in two shapes, noted under `-o=props` below.
 `..` walks a mapping's own entries (the `<<` key and its aliases among them) and does not descend into the merged members, as yq does, since [#5000](https://github.com/rust-works/succinctly/issues/5000) over a live node, in a read and in `path(..)`.
 A write through `..` behind a path step (`.item | (.. | select(tag == "!!int")) |= 7`) and a mapping a write or construction materialized first still walk the merged members (yq changes only `k` there; [#6718](https://github.com/rust-works/succinctly/issues/6718)).
 `path`, `key` and `parent` of a merged member name its anchor's location, as yq does, since [#6723](https://github.com/rust-works/succinctly/issues/6723): `.item.x | path` is `["a","x"]` where it was `["item","x"]`, and a step taken from it carries on from there (`.item.x.p | path` is `["a","x","p"]`).
@@ -9287,7 +9288,7 @@ The `@props` / `to_props` and `@csv` / `to_csv` operators read the same flags, a
 `-o=kyaml` is read as well (#6924); where it differs from yq is in its own section below.
 `-o=xml` is read as well (#6924), with `--xml-attribute-prefix`, `--xml-content-name`, `--xml-proc-inst-prefix` and `--xml-directive-name`; where it differs from yq is in its own section below.
 The other formats yq lists (`hcl`; `-p hcl` is a recorded refusal under ADR-0018 rule 4(d) above, [#7247](https://github.com/rust-works/succinctly/issues/7247), to be revisited with `-o hcl` in [#7245](https://github.com/rust-works/succinctly/issues/7245)) and every input format but YAML, JSON, `kyaml`, `props`, `csv`, `tsv`, `ini`, `xml`, `toml`, `base64` and `uri` (see the `-p kyaml`, `-p base64|uri`, `-p props`, `-p csv|tsv`, `-p ini`, `-p xml` and `-p toml` sections) are still refused at the flag.
-Six rows differ from yq v4.53.3, each pinned out of `tests/yq_cli/i6850.rs`:
+Seven rows differ from yq v4.53.3, each pinned out of `tests/yq_cli/i6850.rs`:
 
 - `@props` and `to_props` write the comments of the nodes a copied or constructed value was made from (`{"z": .a} | @props`, `[.a] | to_props`), as yq does, except as follows (#6933).
   An object `+` of constructed or document-read mappings writes them too (`{"z": .a} + {"y": .b} | @props`, `.m + {"y": .b} | @props`), and so does the YAML of such a sum on the routes that print a built value (`.m as $v | $v + {"y": .b}`, including flow mapping style from a non-empty flow left operand).
@@ -9317,8 +9318,9 @@ Six rows differ from yq v4.53.3, each pinned out of `tests/yq_cli/i6850.rs`:
   The results are kept on the plain, `--eval-all` and `-n` routes; the other input routes were not checked.
   An error the program itself raises still prints nothing, in both tools.
 - The NFKD table behind a `shell` key is Unicode 15.0.0's, the version of yq v4.53.3's `golang.org/x/text`: a character added by a later Unicode release with an ASCII decomposition loses its letters here where a newer yq keeps them.
-- A `<<` whose value is a literal mapping, not an alias, is merged into its mapping by the encoders, where yq leaves it a plain key that props, shell, ini and lua skip: `printf 'a: 1\n<<: {b: 2, a: 5}\n' | yq -o=props .` is `a = 1` in yq and `a = 5`, `b = 2` here.
-  An alias (`<<: *anchor`) is merged by both, and `-o=json` agrees (the owned route; see #5521 for the same family).
+- A merged source's own `<<` is written as a key by the encoders where yq expands it: over `a: &a {<<: {z: 1}, x: 1}` / `item: {<<: *a, k: 0}`, `-o=props .` writes `item.<<.z = 1` beside `item.x = 1`, which yq does not ([#5521](https://github.com/rust-works/succinctly/issues/5521)).
+  `-o=json .` agrees with yq there, and so does `-o=props .item`, where both write `<<.z = 1`.
+- A quoted `"<<"` key is written as an ordinary key by the encoders, where yq merges or drops it by its text: `"<<": {q: 1}` beside `k: 0` is `k = 0` in yq's `-o=props` and also `<<.q = 1` here ([#5521](https://github.com/rust-works/succinctly/issues/5521)).
 - `-o=csv` and `-o=tsv` with `-0` write each result's row here and a bare NUL in yq: yq's CSV writer is not flushed before the NUL, so the row is lost.
   Writing it matches nothing yq can be asked to read back (rule 4(b)).
 
