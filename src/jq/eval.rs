@@ -611,6 +611,8 @@ mod changed_ancestor;
 mod rhs_reread;
 
 mod alias_operand;
+#[cfg(feature = "std")]
+pub(crate) use alias_operand::raises_in_doubt as alias_raises_in_doubt;
 pub use alias_operand::stage_may_read_after_write as alias_stage_may_read_after_write;
 #[cfg(feature = "std")]
 pub use alias_operand::stage_may_refuse_after_write as alias_stage_may_refuse_after_write;

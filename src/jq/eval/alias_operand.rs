@@ -28,6 +28,8 @@ pub(crate) fn alias_operand_error(op: ArithOp, left: &OwnedValue) -> Option<Eval
     }))
 }
 
+#[cfg(feature = "std")]
+pub(crate) use write::raises_in_doubt;
 pub use write::stage_may_read_after_write;
 #[cfg(feature = "std")]
 pub use write::stage_may_refuse_after_write;
@@ -90,7 +92,7 @@ mod write {
         YqBindStep, YqSemantics,
     };
     use super::alias_operand_error;
-    use crate::jq::eval_generic::{yq_alias_operands, AliasOperands};
+    use crate::jq::eval_generic::{yq_alias_operands, yq_alias_raises_in_doubt, AliasOperands};
     use crate::jq::expr::BoundAlias;
     use crate::jq::walk::{any_subexpr, map_subexprs};
     use alloc::boxed::Box;
@@ -122,11 +124,32 @@ mod write {
         Has(&'a Expr),
         Raise(&'static str),
         Reorder(&'static str),
+        /// As `Reorder`, but kept as the anchor's value where [`raises_in_doubt`].
+        Refuse(&'static str),
         Join(&'a Expr),
         Contains(&'a Expr),
+        Pick(&'a Expr),
     }
 
     impl AliasRead<'_> {
+        /// Whether yq raises for this read rather than answering it.
+        fn raises(&self) -> bool {
+            !matches!(
+                self,
+                Self::Slice | Self::Length | Self::Str(_) | Self::Has(_)
+            )
+        }
+
+        /// Whether this read keeps the anchor's value in a program that [`raises_in_doubt`].
+        fn yields_to_doubt(&self) -> bool {
+            matches!(self, Self::Refuse(_) | Self::Pick(_))
+        }
+
+        /// Whether the running program is sure to reach this read where yq does.
+        fn is_reached(&self) -> bool {
+            !(self.yields_to_doubt() && yq_alias_raises_in_doubt())
+        }
+
         fn into_expr(self, at: &[Expr], doc: &OwnedValue) -> Expr {
             let err =
                 |m: &str| Expr::Error(Some(Box::new(Expr::Literal(Literal::String(m.into())))));
@@ -143,11 +166,12 @@ mod write {
                 Self::Length => Expr::Literal(Literal::Int(0)),
                 Self::Str(s) => Expr::Literal(Literal::String(s.into())),
                 Self::Has(arg) => eval_then(arg, Expr::Literal(Literal::Bool(false))),
-                Self::Raise(msg) | Self::Reorder(msg) => err(msg),
+                Self::Raise(msg) | Self::Reorder(msg) | Self::Refuse(msg) => err(msg),
                 Self::Join(sep) => eval_then(
                     sep,
                     err("cannot join with , can only join arrays of scalars"),
                 ),
+                Self::Pick(keys) => eval_then(keys, err("cannot pick indices from type  ()")),
                 Self::Contains(arg) => Expr::pipe(vec![
                     Expr::Array(Box::new(
                         with_alias_reads(arg, at, doc).unwrap_or_else(|| arg.clone()),
@@ -178,6 +202,11 @@ mod write {
                 }
                 B::Sort | B::SortBy(_) => o("node at path [] is not an array or map (it's a )"),
                 B::Reverse => o("node at path [] is not an array (it's a )"),
+                B::Shuffle => R::Refuse("node at path [] is not an array (it's a )"),
+                B::Pivot => R::Refuse("cannot pivot node of type "),
+                B::Pick(keys) => R::Pick(keys),
+                B::ToNumber => R::Refuse("cannot convert node at path  of tag  to number"),
+                B::FromUnix => R::Refuse("from_unix only works on numbers, found  instead"),
                 B::Unique | B::UniqueBy(_) => o("only arrays are supported for unique"),
                 B::Join(s) => R::Join(s),
                 B::Any | B::AnyC(..) => r("any only supports arrays, was"),
@@ -198,18 +227,85 @@ mod write {
     }
 
     pub(crate) fn is_reordering_alias_builtin(expr: &Expr) -> bool {
-        matches!(alias_read_of(expr), Some(AliasRead::Reorder(_)))
+        matches!(
+            alias_read_of(expr),
+            Some(AliasRead::Reorder(_) | AliasRead::Refuse(_) | AliasRead::Pick(_))
+        )
     }
 
     pub(in super::super) fn is_built_alias_read(expr: &Expr) -> bool {
-        alias_read_of(expr).is_some_and(|r| !matches!(r, AliasRead::Reorder(_)))
+        alias_read_of(expr).is_some() && !is_reordering_alias_builtin(expr)
     }
 
     /// Whether `expr` holds a slice or builtin that yq reads from an alias node itself (#8519).
     #[cold]
     #[inline(never)]
     pub(crate) fn may_read_alias(expr: &Expr) -> bool {
-        any_subexpr(expr, &mut is_alias_read_expr)
+        any_subexpr(expr, &mut |e| {
+            alias_read_of(e).is_some_and(|r| r.is_reached())
+        })
+    }
+
+    /// Whether `program` holds a [`AliasRead::Refuse`] or `pick` and something that may let a node
+    /// through to a raising read that yq does not: a condition that compares an alias, which yq reads
+    /// as the anchor's name, or a `select` in a write's path. Those reads then keep the anchor's
+    /// value, and every other one does what it does in a program that holds an unknown builtin.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn raises_in_doubt(program: &Expr) -> bool {
+        fn raises(expr: &Expr) -> bool {
+            any_subexpr(expr, &mut |e| alias_read_of(e).is_some_and(|r| r.raises()))
+        }
+        fn selects(expr: &Expr) -> bool {
+            any_subexpr(expr, &mut |e| {
+                matches!(e, Expr::Builtin(Builtin::Select(_)))
+            })
+        }
+        any_subexpr(program, &mut |e| {
+            alias_read_of(e).is_some_and(|r| r.yields_to_doubt())
+        }) && any_subexpr(program, &mut |e| match e {
+            Expr::Builtin(Builtin::Select(cond)) | Expr::If { cond, .. } => {
+                !is_settled(cond, false)
+            }
+            Expr::Assign { path, .. }
+            | Expr::CompoundAssign { path, .. }
+            | Expr::Update { path, .. } => selects(path),
+            Expr::And(left, right) | Expr::Or(left, right) | Expr::Alternative(left, right) => {
+                raises(right) && !is_settled(left, false)
+            }
+            _ => false,
+        })
+    }
+
+    /// Whether `expr` answers as in yq whichever nodes it reads are aliases: it is made of literals
+    /// and of what [`with_alias_reads`] replaces. `fresh` is whether its input is such an answer.
+    fn is_settled(expr: &Expr, mut fresh: bool) -> bool {
+        match unwrap_paren(expr) {
+            Expr::Literal(_)
+            | Expr::Builtin(Builtin::Length | Builtin::Tag | Builtin::Type | Builtin::Kind) => true,
+            Expr::Builtin(Builtin::Has(key)) => is_settled(key, fresh),
+            Expr::Identity | Expr::Not | Expr::Field(_) | Expr::Index { .. } => fresh,
+            Expr::Compare { left, right, .. }
+            | Expr::Arithmetic { left, right, .. }
+            | Expr::And(left, right)
+            | Expr::Or(left, right) => is_settled(left, fresh) && is_settled(right, fresh),
+            Expr::Pipe(stages) => {
+                for stage in stages {
+                    if is_settled(stage, fresh) {
+                        fresh = true;
+                        continue;
+                    }
+                    match unwrap_paren(stage) {
+                        Expr::Identity | Expr::Field(_) | Expr::Index { .. } => {}
+                        Expr::Var(_) | Expr::TrackedVar(_) => fresh = false,
+                        stage if is_alias_read_expr(stage) => fresh = false,
+                        _ => return false,
+                    }
+                }
+                fresh
+            }
+            _ => false,
+        }
     }
 
     /// Whether `expr` reads or refuses an alias node directly (#8519, #9511).
@@ -331,13 +427,14 @@ mod write {
     /// where it has none.
     fn with_alias_reads(expr: &Expr, at: &[Expr], doc: &OwnedValue) -> Option<Expr> {
         if let Some(read) = alias_read_of(expr) {
-            return if is_alias_at(at, doc) {
+            return if read.is_reached() && is_alias_at(at, doc) {
                 Some(read.into_expr(at, doc))
             } else {
                 let (arg, wrap): (&Expr, fn(Box<Expr>) -> Builtin) = match read {
                     AliasRead::Has(a) => (a, Builtin::Has),
                     AliasRead::Join(a) => (a, Builtin::Join),
                     AliasRead::Contains(a) => (a, Builtin::Contains),
+                    AliasRead::Pick(a) => (a, Builtin::Pick),
                     _ => return None,
                 };
                 with_alias_reads(arg, at, doc).map(|a| Expr::Builtin(wrap(Box::new(a))))
