@@ -597,3 +597,70 @@ fn find_string_special_matches_scalar_all_bytes_and_lanes() {
         }
     }
 }
+
+/// #9856: vectorized `WaitingForRs` scan matches byte-by-byte scanning across single-line,
+/// multi-line, RS offsets, BOM/malformed BOM, NUL, and non-ASCII inputs.
+#[test]
+fn waiting_for_rs_fast_scan_matches_bytewise_9856() {
+    let long_a = vec![b'a'; 200];
+    let cases: [Vec<u8>; 14] = [
+        vec![],
+        b"\x1e1\n".to_vec(),
+        b"abc\x1e1\n".to_vec(),
+        b"\n\x1e1\n".to_vec(),
+        b"a\nb\x1e1\n".to_vec(),
+        b"\xef".to_vec(),
+        b"\xef\xbb".to_vec(),
+        long_a.clone(),
+        b"abc\ndef\n".repeat(30),
+        [b"xy\n".repeat(40), b"\x1e1\n".to_vec()].concat(),
+        [vec![b'x'; 140], b"\x1e{\"ok\":true}\n".to_vec()].concat(),
+        [b"\xef\xbb\xbf".as_slice(), &long_a].concat(),
+        [b"\xef\x00".as_slice(), &long_a].concat(),
+        [b"a\0\xff\x80\xc3(".repeat(30), b"\x1e42\n".to_vec()].concat(),
+    ];
+    for input in &cases {
+        for cut in [input.len().max(1), 1, 2, 17, 64, 130] {
+            let pieces: Vec<&[u8]> = if input.is_empty() {
+                vec![&[]]
+            } else {
+                input.chunks(cut).collect()
+            };
+            let run = |off| {
+                RUNS_OFF.with(|f| f.set(off));
+                let res = (
+                    transcript::<Values>(&pieces, true, |_| String::new()),
+                    transcript::<Events>(&pieces, true, |_| String::new()),
+                );
+                RUNS_OFF.with(|f| f.set(false));
+                res
+            };
+            assert_eq!(run(false), run(true), "len={} cut={cut}", input.len());
+        }
+    }
+    for len in [0usize, 1, 15, 16, 17, 63, 64, 65, 128, 145] {
+        let mut buf = vec![b'a'; len];
+        assert_eq!(
+            (
+                find_byte(ASCII_RS, &buf),
+                rfind_byte(b'\n', &buf),
+                count_newlines(&buf)
+            ),
+            (None, None, 0)
+        );
+        for pos in (len > 0)
+            .then(|| [0, len / 2, len - 1])
+            .into_iter()
+            .flatten()
+        {
+            buf[pos] = ASCII_RS;
+            assert_eq!(find_byte(ASCII_RS, &buf), Some(pos));
+            buf[pos] = b'\n';
+            assert_eq!(
+                (rfind_byte(b'\n', &buf), count_newlines(&buf)),
+                (Some(pos), 1)
+            );
+            buf[pos] = b'a';
+        }
+    }
+}

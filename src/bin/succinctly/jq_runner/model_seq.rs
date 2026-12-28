@@ -111,6 +111,21 @@ impl SeqRegion {
         self.session.state()
     }
 
+    /// The reader's state when this region has yielded nothing (no values, no faults, not ended)
+    /// and stands at a sync point inside an open file waiting for the stream's first RS with the
+    /// byte-order mark already decided.
+    pub(super) fn clean_waiting_for_rs(&self) -> Option<ReaderState> {
+        if self.ended || !self.values.is_empty() || !self.faults.is_empty() {
+            return None;
+        }
+        let state = self.session.state()?;
+        let waiting = state.parser.waiting_for_rs
+            && state.parser.bom == succinctly::jq::jv_parse::BOM_DONE
+            && !state.parser.eof
+            && state.input.is_some_and(|file| !file.eof);
+        waiting.then_some(state)
+    }
+
     /// Where the reader stands: the open file and how far it has read it, or the next file's front.
     pub(super) fn stands(&self) -> (usize, usize) {
         self.session.stands()

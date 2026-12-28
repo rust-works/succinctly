@@ -1223,3 +1223,72 @@ fn a_stream_of_many_shapes_agrees_at_every_block() {
         }
     }
 }
+
+/// #9856: `--seq` streams with long `WaitingForRs` stretches drop them in O(1) memory without
+/// growing `buf` to the file size and match `walked_shown` exactly.
+#[test]
+fn seq_waiting_for_rs_drops_in_bounded_memory_9856() {
+    let block = 16 << 10;
+    let a = |n| vec![b'a'; n];
+    let cases: [(&str, Vec<u8>); 6] = [
+        ("single_no_rs", a(200_000)),
+        ("multi_no_rs", b"{\"id\":1}\n".repeat(25_000)),
+        (
+            "bom_no_rs",
+            [b"\xef\xbb\xbf".as_slice(), &a(200_000)].concat(),
+        ),
+        (
+            "single_late_rs",
+            [a(36 * 4095 + 1234), b"\x1e{\"a\":1}\n".to_vec()].concat(),
+        ),
+        (
+            "multi_late_rs",
+            [b"skip\n".repeat(40_000), b"tail\x1e[1,2]\n".to_vec()].concat(),
+        ),
+        (
+            "fgets_boundary",
+            [a(36 * 4095 + 4080), b"\x1e{\"a\":1}          \n".to_vec()].concat(),
+        ),
+    ];
+    for (name, stream) in &cases {
+        let want = walked_shown(stream);
+        for probe in [0usize, 3 * block] {
+            let mut file = tempfile::tempfile().expect("temp file");
+            file.write_all(&stream[probe..]).expect("write");
+            file.rewind().expect("rewind");
+            let slot = SeqTailSlot::default();
+            let mut reader = WindowedFile::from_seq_pipe(
+                Rc::new(file),
+                stream[..probe].to_vec(),
+                block,
+                Rc::clone(&slot),
+            );
+            let (mut shown, mut max_cap) = (Vec::new(), 0usize);
+            while let Some(w) = reader.next_window().expect("reads") {
+                let mut counter = LineCounter::new(w.raw);
+                counter.set_lines_before(w.lines_before);
+                let mut met = w.notes.iter().peekable();
+                for &(s, e) in &w.values {
+                    while let Some((_, l)) = met.next_if(|&&(at, _)| at < s) {
+                        shown.push(l.clone());
+                    }
+                    shown.push(format!(
+                        "{} at {}",
+                        String::from_utf8_lossy(&w.raw[s..e]),
+                        counter.read_end_line(e)
+                    ));
+                }
+                shown.extend(met.map(|(_, l)| l.clone()));
+                assert_eq!(w.split_error, None, "{name} probe={probe}");
+                max_cap = max_cap.max(reader.buf.capacity());
+            }
+            assert!(slot.borrow().is_none(), "{name} probe={probe}");
+            assert_eq!(shown, want, "{name} probe={probe}");
+            let limit = probe.max(block) * 3;
+            assert!(
+                max_cap.max(reader.buf.capacity()) <= limit,
+                "{name} probe={probe}"
+            );
+        }
+    }
+}

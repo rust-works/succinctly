@@ -521,6 +521,9 @@ pub(super) struct WindowedFile {
     /// [`MAX_QUEUED_NOTES`] warnings were waiting (#7341): the window it makes is not the last, even
     /// once the stream is read to its end.
     gate_cut: bool,
+    /// The `--seq` reader model dropped pure abandoned `WaitingForRs` bytes straight from the front
+    /// of `buf` (#9856), so the next read keeps `grow = self.block` instead of doubling.
+    seq_dropped: bool,
     /// Where the bytes a pipe's probe read end in `buf` (0 once they are dropped, and for every other
     /// source): while they hold a block past `validated`, a window is made of them and nothing is read
     /// onto them (#7266). Reading a block onto the probe's 4 MiB grew its buffer to 8 MiB, and made a
@@ -638,6 +641,7 @@ impl WindowedFile {
             lone_seq: false,
             notes: Vec::new(),
             gate_cut: false,
+            seq_dropped: false,
             front_end: 0,
             probe_reach: 0,
             pre_read: std::collections::VecDeque::new(),
@@ -706,6 +710,13 @@ impl WindowedFile {
             self.validate_lines(
                 from_front.then(|| (self.validated + self.block).min(self.front_end)),
             );
+            if self.seq_dropped {
+                if from_front {
+                    in_front = false;
+                }
+                grow = self.block;
+                continue;
+            }
             // A `--seq` pipe's gate that handed the stream on ended it (#7277): what is validated is
             // the last window, as after a read.
             if from_front && self.validated == before && !self.eof {
@@ -1351,6 +1362,7 @@ impl WindowedFile {
     /// line break before it when there is one (a window made of a pipe's probe, #7266).
     fn validate_lines(&mut self, near: Option<usize>) {
         self.gate_cut = false;
+        self.seq_dropped = false;
         let end = if self.seq_gate.is_some() {
             loop {
                 let gate = self
@@ -1374,6 +1386,10 @@ impl WindowedFile {
                     }
                     GateStep::Model(at) => match self.read_seq_by_model(at) {
                         SeqModelStep::Back => {}
+                        SeqModelStep::Dropped => {
+                            self.seq_dropped = true;
+                            return;
+                        }
                         SeqModelStep::Wait(end) => {
                             // #7341: warnings wait for a window with a value, or for this many.
                             if self.notes.len() >= MAX_QUEUED_NOTES {
@@ -1959,6 +1975,9 @@ impl SeqModel {
 enum SeqModelStep {
     /// The model handed back at `checked`, which opens a plain record.
     Back,
+    /// Pure abandoned `WaitingForRs` bytes were dropped from the front of `buf`; read the next
+    /// block without growing the buffer (#9856).
+    Dropped,
     /// The text is certified to this end, and the model needs more of the stream.
     Wait(usize),
     /// The model declined from this offset, which the stream is handed on from as before.
@@ -2168,8 +2187,8 @@ impl WindowedFile {
     #[cold]
     #[inline(never)]
     fn read_seq_by_model(&mut self, at: usize) -> SeqModelStep {
-        let base = self.as_read(self.validated);
-        let to_buf = |off: usize, validated: usize| validated + (off - base);
+        let mut base = self.as_read(self.validated);
+        let to_buf = |off: usize, validated: usize, base: usize| validated + (off - base);
         let gate = self
             .seq_gate
             .as_mut()
@@ -2209,6 +2228,94 @@ impl WindowedFile {
         // The last sync point at a line start the reading passed and has not handed out up to.
         let mut line_sync: Option<(usize, Option<ReaderState>)> = None;
         loop {
+            // #9856: while the parser waits for the stream's first RS (BOM already decided,
+            // nothing yielded or queued), drop abandoned bytes straight from `self.buf` in O(1)
+            // memory up to the last exact `fgets` boundary before the first RS (or EOF).
+            let clean_state = if self.validated == 0
+                && self.skip == 0
+                && self.consumed == 0
+                && self.seam.base == 0
+                && self.seam.lead == 0
+                && self.edits.is_empty()
+                && self.notes.is_empty()
+                && region.from() == base
+            {
+                region
+                    .clean_waiting_for_rs()
+                    .filter(|st| st.next_file - 1 == file)
+            } else {
+                None
+            };
+            if let Some(mut st) = clean_state {
+                let ahead = to_buf(region.stands().1, 0, base);
+                let rest = &self.buf[ahead..];
+                let limit = crate::cli::jq_seq_reader::find_byte(RS, rest).unwrap_or(rest.len());
+                let last_nl = last_line_break(&rest[..limit]);
+                let no_rs = limit == rest.len();
+                let skip_extra = if self.eof && no_rs {
+                    limit
+                } else {
+                    let line_start = last_nl.map_or(0, |p| p + 1);
+                    super::reader_model::JQ_LINE_READS.start_before(line_start, limit)
+                };
+                let drop_n = ahead + skip_extra;
+                if drop_n > 0 {
+                    let nl_extra = match last_nl {
+                        Some(last) => {
+                            let nl = count_newlines(&rest[..=last]);
+                            st.current_line += nl;
+                            st.parser.line += nl;
+                            st.parser.column = skip_extra - last - 1;
+                            nl
+                        }
+                        None => {
+                            st.parser.column += skip_extra;
+                            0
+                        }
+                    };
+                    let open = st.input.as_mut().expect("clean waiting_for_rs open file");
+                    open.offset += skip_extra;
+                    let nl_ahead = if ahead == 0 {
+                        0
+                    } else {
+                        count_newlines(&self.buf[..ahead])
+                    };
+                    self.offset += drop_n;
+                    self.lines_before += nl_ahead + nl_extra;
+                    debug_assert_eq!(self.lines_before, st.current_line);
+                    self.origin = match last_nl {
+                        Some(last) => (self.origin.0 + nl_ahead + nl_extra, skip_extra - last - 1),
+                        None => {
+                            let (line, col) = if ahead == 0 {
+                                self.origin
+                            } else {
+                                advance_position(self.origin, &self.buf[..ahead])
+                            };
+                            (line, col + skip_extra)
+                        }
+                    };
+                    self.front_end = self.front_end.saturating_sub(drop_n);
+                    self.no_break_from = 0;
+                    (gate.checked, gate.search_from, gate.lines_at, gate.lines) = (0, 0, 0, 0);
+                    line_sync = None;
+                    self.buf.drain(..drop_n);
+                    base = self.as_read(0);
+                    debug_assert_eq!(base, st.input.expect("open file").offset);
+                    let empty = HeldBytes {
+                        bytes: &[],
+                        file,
+                        base,
+                        to_end: false,
+                        files,
+                    };
+                    region = SeqRegion::enter(st, base, &empty);
+                    if !self.eof && no_rs {
+                        model.region = Some(region);
+                        model.at_checked = Some(st);
+                        return SeqModelStep::Dropped;
+                    }
+                }
+            }
             let stop = region.step(&mut HeldBytes {
                 bytes: &self.buf[self.validated..],
                 file,
@@ -2216,7 +2323,7 @@ impl WindowedFile {
                 to_end: self.eof,
                 files,
             });
-            let start = to_buf(region.from(), self.validated);
+            let start = to_buf(region.from(), self.validated, base);
             // How far to hand out, and the reader's state there; then what to do after.
             let (end, state, next) = match stop {
                 // Within the file: the next read waits for more of it, after what is decided.
@@ -2237,7 +2344,7 @@ impl WindowedFile {
                 },
                 RegionStop::End => (self.buf.len(), None, Then::Wait(self.buf.len())),
                 RegionStop::Synced(off) => {
-                    let h = to_buf(off, self.validated);
+                    let h = to_buf(off, self.validated, base);
                     if h == start {
                         continue;
                     }
@@ -2287,7 +2394,8 @@ impl WindowedFile {
             // The semi-index finds each of the model's values as one, as jq's parser reads it (a
             // check, made before the text is changed, so a decline hands on the bytes as read).
             if region.values_before(to).any(|(value_start, value_end)| {
-                let value = to_buf(value_start, self.validated)..to_buf(value_end, self.validated);
+                let value = to_buf(value_start, self.validated, base)
+                    ..to_buf(value_end, self.validated, base);
                 let len = value.len();
                 split_json_values(&self.buf[value]) != (vec![(0, len)], None)
             }) {
