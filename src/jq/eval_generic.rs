@@ -4619,7 +4619,7 @@ pub fn yq_comment_tree_json_int_error(
                     .as_deref()
                     .or_else(|| hf.alias_target.as_ref()?.tag.as_deref())
             })
-            .filter(|t| !y::is_non_specific_tag(t));
+            .filter(|t| t.starts_with("!!") || t.starts_with("!<tag:yaml.org,2002:"));
         let skip = matches!(tag, Some("!!null" | "!<tag:yaml.org,2002:null>"))
             || depth >= MAX_PATH_WALK_DEPTH;
         match val {
@@ -49592,10 +49592,10 @@ fn eval_yq_stamped_write_one<V: DocumentValue>(
     };
     let pexpr = |pt: &[OwnedValue]| Expr::pipe(pt.iter().filter_map(pstep).collect());
     let read_at = |pt: &[OwnedValue], it: &YqContextItem<V>| -> Result<_, Control> {
-        let nl = || YqContextItem::new(YqContextNode::Owned(OwnedValue::Null), it.tag);
         if pt.is_empty() {
             return Ok(it.clone());
         }
+        let nl = || YqContextItem::new(YqContextNode::Owned(OwnedValue::Null), it.tag);
         Ok(yq_step((&pexpr(pt), it, false), opt, cur)?
             .pop()
             .unwrap_or_else(nl))
@@ -49703,11 +49703,10 @@ fn eval_yq_stamped_write_one<V: DocumentValue>(
             ..
         } = stage
         {
-            let fl = tgt.cursor().and_then(|nd| {
+            if let Some(fl) = tgt.cursor().and_then(|nd| {
                 let tg = nd.alias_target_cursor().unwrap_or(nd);
                 yq_cursor_int_failure(&tg.value(), Some(&tg))
-            });
-            if let Some(fl) = fl {
+            }) {
                 let _ro = yq_read_only_context::enter();
                 let it = if *is_update { &tgt } else { &base };
                 let ot = yq_step((value, it, false), opt, cur).ok();
