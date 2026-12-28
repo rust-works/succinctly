@@ -2088,10 +2088,16 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// `  e: 3` is `.a.b`'s key's foot) -- or to the key itself when it is
     /// the mapping's first (`- a:` / `    - 1` / ` # c` / blank / `-` /
     /// `  k: v` is `.[1].k`'s).
+    ///
+    /// Input that does not end in a line break leaves the blocks at or left of its last column open
+    /// ([`Self::open_column_at_end`]): the innermost of those claims the comment.
     fn positional_foot_target(&self, next: Option<(usize, usize)>) -> Option<usize> {
         let frames = &self.pending_block.frames;
         let column = self.pending_block.column;
-        let next_column = next.map(|(_, c)| c);
+        let next_column = match next {
+            Some((_, c)) => Some(c),
+            None => self.open_column_at_end(),
+        };
         let closing = |frame: &CommentFrame| next_column.is_none_or(|c| frame.indent > c);
         let start = frames
             .iter()
@@ -2103,6 +2109,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             if claimed.is_some() {
                 return claimed;
             }
+        }
+        if let (None, Some(end)) = (next, next_column) {
+            return Self::last_mapping_key(frames.iter().rev().skip_while(|f| f.indent > end));
         }
         let (next_bp, _) = next?;
         if self.current_type == Some(NodeType::SequenceItem) {
@@ -2116,6 +2125,34 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             Some(&bp) if bp != usize::MAX => Some(bp),
             _ => Some(next_bp),
         }
+    }
+
+    /// The column the input ends at, when it does not end in a line break, only blanks and line breaks
+    /// follow the pending block, and that block is the first of its run (#5053). go-yaml compares the
+    /// open blocks with the column it stopped at, in characters, before it sees the end of the input,
+    /// so only the ones deeper than that close ahead of the comment (`s:` / `  i: d` / `# c` with no
+    /// final line break is `.s.i`'s key's foot, and `.s`'s with one). A later block of a run is left
+    /// to the rules for an input that ends in a line break.
+    #[cold]
+    #[inline(never)]
+    fn open_column_at_end(&self) -> Option<usize> {
+        if self.pending_block.after_split || self.pending_block.follows_foot_at.is_some() {
+            return None;
+        }
+        let end = self.pending_head_lines.last()?.1 as usize;
+        if !self.input[end..]
+            .iter()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+        {
+            return None;
+        }
+        let last_line = self
+            .input
+            .rsplit(|b| matches!(b, b'\n' | b'\r'))
+            .next()
+            .unwrap_or_default();
+        let column = last_line.iter().filter(|&&b| b & 0xC0 != 0x80).count();
+        (column > 0).then_some(column)
     }
 
     /// Where a block sitting flush against a `---`/`...` marker (no blank
