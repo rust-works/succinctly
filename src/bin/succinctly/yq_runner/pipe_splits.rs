@@ -197,7 +197,8 @@ fn is_structural_tail(expr: &Expr) -> bool {
         | Expr::Var(_)
         | Expr::Builtin(Builtin::Parent | Builtin::ParentN(_)) => true,
         Expr::Paren(inner) | Expr::Array(inner) => is_structural_tail(inner),
-        Expr::Pipe(items) | Expr::Comma(items) => items.iter().all(is_structural_tail),
+        Expr::Pipe(stages) => stages.iter().all(is_structural_tail),
+        Expr::Comma(items) => items.iter().all(is_structural_tail),
         Expr::Object(entries) => entries
             .iter()
             .all(|e| matches!(e.key, ObjectKey::Literal(_)) && is_structural_tail(&e.value)),
