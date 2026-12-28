@@ -8048,13 +8048,20 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
         // shared `tagged_scalar_to_owned`, falling back to
         // `to_owned_at_depth` when no tag applies (untagged, or a tag
         // `resolve_tagged` doesn't recognize).
-        let owned = match cursor
+        let mut owned = match cursor
             .and_then(|c| c.explicit_tag())
             .and_then(|tag| tagged_scalar_to_owned::<S, _>(tag, value))
         {
             Some(owned) => owned,
             None => to_owned_at_depth::<S, _>(value, cursor, depth)?,
         };
+        if S::TAG == EvalTag::Yq {
+            if let (Some(cursor), OwnedValue::String(s)) = (cursor, &mut owned) {
+                if key_text_may_mislead(s) && cursor_string_is_explicit_str(cursor, s) {
+                    *s = yq_mark_text_string_cold(core::mem::take(s));
+                }
+            }
+        }
         let own_meta = match cursor {
             Some(cursor)
                 if !child_under_alias || (!under_alias && cursor.document_may_hold_bad_int()) =>
