@@ -419,8 +419,8 @@ fn is_navigation_stage(stage: &Expr) -> bool {
         | Expr::Iterate
         | Expr::RecursiveDescent
         | Expr::RecursiveDescentWithKeys => true,
-        // A spelled integer key (`.[0x1]`, #7999) is a field or an index.
-        Expr::IndexExpr { .. } => stage.spelled_int_bracket().is_some(),
+        // A spelled integer key (`.[0x1]`, #7999) or literal bracket key (`.[~]`, #4136).
+        Expr::IndexExpr { .. } => stage.static_bracket_target().is_some(),
         // `Paren`, `Optional` and `Pipe` never reach here: `flatten_pipe_stages` has already
         // looked through them.
         _ => false,

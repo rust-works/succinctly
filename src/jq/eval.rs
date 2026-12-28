@@ -2531,6 +2531,17 @@ fn enter_static_field_keys<S: EvalSemantics>(path_expr: &Expr) -> yq_static_fiel
     yq_static_field_keys::enter(S::TAG == EvalTag::Yq && path_has_only_static_fields(path_expr))
 }
 
+/// Marks a `SharableString` with `TimeMark::Text` in yq mode when its text reads as another YAML
+/// type (#4136).
+#[inline]
+fn mark_yq_string<S: EvalSemantics>(s: SharableString) -> SharableString {
+    if S::TAG == EvalTag::Yq {
+        super::eval_generic::yq_mark_text_string(s)
+    } else {
+        s
+    }
+}
+
 /// Suppresses `yq_assign_targets_from`'s Pass 2 re-read when `--eval-all`
 /// (`eval_yq_index_keys_stage`) has already performed Pass 1 + Pass 2 across the document list
 /// (#8466), preventing a third pass when `pass2_path` still contains an unresolved dynamic
@@ -20990,6 +21001,7 @@ impl LitKey {
     pub(crate) fn of_entry(key: &ObjectKey, text: SharableString) -> Self {
         match key {
             ObjectKey::Literal(_) => Self::from(text),
+            _ if text.time_mark() == super::value::TimeMark::Text => Self::from(text),
             ObjectKey::Expr(expr) if expr_produces_string(expr) => Self::from(text),
             _ => Self::of_string(text),
         }
@@ -35495,8 +35507,14 @@ fn owned_to_entries(input: &OwnedValue) -> Option<OwnedValue> {
                 .enumerate()
                 .map(|(at, (key, value))| {
                     let note = notes.get(at).copied().flatten();
-                    let key = super::eval_generic::noted_key_value(key, note)
-                        .unwrap_or_else(|| OwnedValue::String(key.into()));
+                    let key =
+                        super::eval_generic::noted_key_value(key, note).unwrap_or_else(|| {
+                            let mut s: SharableString = key.into();
+                            if note == Some(&KeyNote::Str) {
+                                s = super::eval_generic::yq_mark_text_string(s);
+                            }
+                            OwnedValue::String(s)
+                        });
                     entry(at, key, value)
                 })
                 .collect()
@@ -37498,7 +37516,7 @@ fn owned_state_interpolation_direct<S: EvalSemantics>(
             )),
         }
     }
-    Some(OwnedValue::String(text.into()))
+    Some(OwnedValue::String(mark_yq_string::<S>(text.into())))
 }
 
 /// `length`, or `READ | length` with `READ` a pure read ([`eval_owned_pure`]), of a container, a
@@ -39437,6 +39455,9 @@ pub(crate) fn arith_add<S: EvalSemantics>(
         (OwnedValue::String(mut a), OwnedValue::String(b)) => {
             let marked = S::TAG == EvalTag::Yq && super::tostring_style::take_unique_mark(&a);
             a.push_str(&b);
+            if S::TAG == EvalTag::Yq {
+                a = super::eval_generic::yq_mark_text_string(a);
+            }
             if marked {
                 super::tostring_style::mark(&mut a);
             }
@@ -48122,7 +48143,18 @@ fn builtin_to_entries<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
                 let (val, src) = presented_at::<S, _>(&field.value_cursor, val);
                 let key = super::eval_generic::bridged_key_value(&key, &field.key_cursor)
-                    .unwrap_or_else(|| OwnedValue::String(key.into()));
+                    .unwrap_or_else(|| {
+                        let mut s: SharableString = key.into();
+                        if S::TAG == EvalTag::Yq
+                            && field
+                                .key_cursor
+                                .bridged_key_note(&s)
+                                .is_none_or(|n| n == Some(&KeyNote::Str))
+                        {
+                            s = super::eval_generic::yq_mark_text_string(s);
+                        }
+                        OwnedValue::String(s)
+                    });
                 let entry = OwnedValue::entry(key, val);
                 entries.push(entry_with_value_src(entry, src));
             }
@@ -48755,7 +48787,7 @@ fn eval_string_interpolation_single_value<'a, W: Clone + AsRef<[u64]>, S: EvalSe
         }
     }
 
-    QueryResult::Owned(OwnedValue::String(result.into()))
+    QueryResult::Owned(OwnedValue::String(mark_yq_string::<S>(result.into())))
 }
 
 /// Render a numeric value the way the non-JSON text formats want it.
@@ -52272,11 +52304,13 @@ pub(crate) fn tostring_owned<S: EvalSemantics>(owned: OwnedValue) -> OwnedValue 
 #[inline(never)]
 fn yq_tostring_of_string(s: &SharableString) -> Option<OwnedValue> {
     if super::tostring_style::is_non_str_source(s) {
-        let mut out = SharableString::from(s.as_str());
+        let mut out = super::eval_generic::yq_mark_text_string(SharableString::from(s.as_str()));
         super::tostring_style::mark(&mut out);
         Some(OwnedValue::String(out))
     } else if super::tostring_style::is_marked(s) {
-        Some(OwnedValue::String(SharableString::from(s.as_str())))
+        Some(OwnedValue::String(
+            super::eval_generic::yq_mark_text_string(SharableString::from(s.as_str())),
+        ))
     } else {
         None
     }
@@ -52293,9 +52327,9 @@ pub(crate) fn tostring_owned_styled<S: EvalSemantics>(owned: OwnedValue, flow: b
                 return out;
             }
         }
-        return OwnedValue::String(s);
+        return OwnedValue::String(mark_yq_string::<S>(s));
     }
-    let mut s = SharableString::from(tostring_text::<S>(&owned, flow));
+    let mut s = mark_yq_string::<S>(SharableString::from(tostring_text::<S>(&owned, flow)));
     if S::TAG == EvalTag::Yq {
         super::tostring_style::mark(&mut s);
     }
@@ -52310,9 +52344,9 @@ fn tostring_owned_borrowed<S: EvalSemantics>(input: &OwnedValue) -> OwnedValue {
                 return out;
             }
         }
-        return input.clone();
+        return OwnedValue::String(mark_yq_string::<S>(s.clone()));
     }
-    let mut s = SharableString::from(tostring_text::<S>(input, false));
+    let mut s = mark_yq_string::<S>(SharableString::from(tostring_text::<S>(input, false)));
     if S::TAG == EvalTag::Yq {
         super::tostring_style::mark(&mut s);
     }
@@ -79011,7 +79045,7 @@ fn set_field<S: EvalSemantics>(
 fn insert_field<S: EvalSemantics>(map: &mut ObjectMap, name: String, value: OwnedValue) {
     let note = match S::TAG {
         EvalTag::Yq => {
-            if yq_static_field_keys::active() && !matches!(name.as_str(), "~" | "Null" | "NULL") {
+            if yq_static_field_keys::active() {
                 super::eval_generic::string_key_note(&name)
             } else {
                 super::eval_generic::path_key_note(&name)
@@ -132869,7 +132903,7 @@ fn eval_owned_string_interpolation_door<S: EvalSemantics>(
             }
         }
     }
-    Some(OwnedValue::String(out.into()))
+    Some(OwnedValue::String(mark_yq_string::<S>(out.into())))
 }
 
 enum OwnedByKeyOp {

@@ -34,6 +34,9 @@ pub(super) fn comma_alternatives<'e>(stages: &[&'e Expr]) -> Option<Vec<Vec<&'e 
 pub(super) fn is_key_or_index(stage: &Expr) -> bool {
     match strip_parens(stage) {
         Expr::Field(_) | Expr::Index { .. } => true,
+        e @ Expr::IndexExpr { target, .. } if e.literal_bracket_key().is_some() => {
+            matches!(target.as_ref(), Expr::Identity)
+        }
         Expr::Optional(inner) => is_key_or_index(inner),
         _ => false,
     }
@@ -210,6 +213,9 @@ pub(super) fn answers_without_selecting(stage: &Expr, is_reader: &dyn Fn(&Expr) 
         | Expr::RecursiveDescent
         | Expr::RecursiveDescentWithKeys
         | Expr::Literal(_) => true,
+        e @ Expr::IndexExpr { target, .. } if e.literal_bracket_key().is_some() => {
+            answers_without_selecting(target, is_reader)
+        }
         Expr::Optional(inner)
         | Expr::FirstExpr(inner)
         | Expr::LastExpr(inner)
@@ -239,6 +245,9 @@ pub(super) fn is_pure_navigation(stage: &Expr) -> bool {
         | Expr::Iterate
         | Expr::RecursiveDescent
         | Expr::RecursiveDescentWithKeys => true,
+        e @ Expr::IndexExpr { target, .. } if e.literal_bracket_key().is_some() => {
+            is_pure_navigation(target)
+        }
         Expr::Optional(inner) => is_pure_navigation(inner),
         Expr::Pipe(stages) => stages.iter().all(is_pure_navigation),
         Expr::Comma(items) => items.iter().all(is_pure_navigation),
@@ -268,8 +277,10 @@ pub(super) fn navigates_and_filters_only(target: &Expr) -> bool {
         | Expr::RecursiveDescentWithKeys
         | Expr::Builtin(Builtin::Select(_) | Builtin::Parent) => true,
         Expr::Builtin(Builtin::ParentN(n)) => is_numeric_parent_arg(n),
-        // A wildcard key (`.x.*`, `.a*`) names the members of its target (#9330).
-        Expr::IndexExpr { target, key } if key.is_yq_wildcard_key() => {
+        // A wildcard key (`.x.*`, `.a*`) or literal bracket key (`.m[~]`) names target members (#9330, #4136).
+        e @ Expr::IndexExpr { target, key }
+            if key.is_yq_wildcard_key() || e.literal_bracket_key().is_some() =>
+        {
             navigates_and_filters_only(target)
         }
         // yq's `first(f)`/`last(f)` pick a child of the context (`first(.[]? | select(f))`).
@@ -494,6 +505,9 @@ fn keeps_restyled_keys(stages: &[&Expr], reached: &mut u8) -> bool {
     fn names_a_key(path: &Expr) -> bool {
         match path {
             Expr::Field(_) => true,
+            Expr::IndexExpr { target, .. } => {
+                path.literal_bracket_key().is_some() && lands_on_a_node(target)
+            }
             Expr::Paren(inner) => names_a_key(inner),
             Expr::Pipe(steps) => lands_on_a_node(path) && steps.last().is_some_and(names_a_key),
             _ => false,
@@ -1867,6 +1881,9 @@ impl<'a> AliasRead<'a> {
 fn lands_on_a_node(expr: &Expr) -> bool {
     match expr {
         Expr::Identity | Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
+        Expr::IndexExpr { .. } => expr
+            .literal_bracket_key()
+            .is_some_and(|(t, _)| lands_on_a_node(t)),
         Expr::Paren(inner) | Expr::Optional(inner) => lands_on_a_node(inner),
         Expr::Pipe(stages) => stages.iter().all(lands_on_a_node),
         _ => false,
