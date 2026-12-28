@@ -551,9 +551,10 @@ fn resolve_rhs_member(expr: &Expr, root: &OwnedValue, tree: &CommentTree) -> Opt
 /// lacks, which yq leaves out, is dropped. The passes then place each node's alias as they do for
 /// the construction written that way.
 ///
-/// `None` when nothing needs spelling out, when a slot is none of those shapes, when `path` is not
-/// static (each target would read what the last one wrote), or when the spelled-out construction
-/// does not build the value the evaluator does. Only for a document with an alias to carry.
+/// Computed reads of one node (`[(.b // 0)]`) are resolved on the way, as [`resolve_rhs_member`]
+/// does. `None` when nothing needs spelling out, when a slot is none of those shapes, when `path`
+/// is not static (each target would read what the last one wrote), or when the spelled-out
+/// construction does not build the value the evaluator does. Only for a document with an alias.
 #[cold]
 #[inline(never)]
 fn resolve_open_construction(
@@ -572,7 +573,8 @@ fn resolve_open_construction(
     let mut opened = false;
     let spelled = spell_out_construction(value, root, tree, &mut opened)?;
     if !opened {
-        return None;
+        // Only computed reads of one node were resolved, each checked as it was.
+        return (spelled != *value).then_some(spelled);
     }
     let built = evaluate_input_quiet(root, value)?;
     (built.as_slice() == [eval_static_rhs_owned(root, &spelled)?]).then_some(spelled)
@@ -587,6 +589,10 @@ fn spell_out_construction(
 ) -> Option<Expr> {
     match expr {
         Expr::Array(inner) => {
+            // `[(.a, .b)]` fills two slots, which the passes do not look for under parentheses.
+            *opened |= array_literal_items(inner)
+                .iter()
+                .any(|item| matches!(strip_parens(item), Expr::Comma(_)));
             let mut slots = Vec::new();
             for item in comma_items(inner) {
                 slots.extend(spell_out_member(item, root, tree, opened)?);
@@ -603,6 +609,10 @@ fn spell_out_construction(
                         let [OwnedValue::String(key)] = keys.as_slice() else {
                             return None;
                         };
+                        // A literal key is a string's: a date's would be quoted.
+                        if key.time_mark() != jq::TimeMark::Text && key_reads_as_non_string(key) {
+                            return None;
+                        }
                         *opened = true;
                         key.to_string()
                     }
@@ -643,12 +653,13 @@ fn spell_out_member(
     if static_nav_steps(item).is_some_and(|steps| holds(&meta_path_of(&steps))) {
         return Some(vec![item.clone()]);
     }
-    // yq compares an alias node itself in a `select`, not the value it stands for.
+    // yq compares an alias node itself in a `select`, not the value it stands for. A comma with a
+    // literal branch is declined too: the literal is a result, but no path.
     let selects = jq::walk::any_subexpr(item, &mut |e| {
         matches!(e, Expr::Builtin(Builtin::Select(_)))
     });
     let paths = (!selects)
-        .then(|| expand_iterated_targets(item, root, Some(tree), true))
+        .then(|| expand_iterated_targets(item, root, Some(tree), false))
         .flatten();
     let Some(paths) = paths else {
         return resolve_rhs_member(item, root, tree).map(|read| vec![read]);
@@ -657,8 +668,15 @@ fn spell_out_member(
     let mut reads = Vec::with_capacity(paths.len());
     for path in &paths {
         let steps = meta_path_of_path_steps(path)?;
-        if holds(&steps) {
+        let held = (1..=steps.len())
+            .take_while(|&n| holds(&steps[..n]))
+            .count();
+        let missing = &steps[held..];
+        if missing.is_empty() {
             reads.push(nav_expr_of(&steps)?);
+        } else if missing.iter().any(|s| matches!(s, MetaPathStep::Index(_))) {
+            // yq leaves out an absent key, but reads an index past the end as a `null`.
+            return None;
         }
     }
     Some(reads)

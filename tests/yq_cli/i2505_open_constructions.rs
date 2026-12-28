@@ -64,6 +64,12 @@ fn test_open_constructions_keep_their_aliases_2505() -> Result<()> {
             (".c = [.o[]]", "a: &x [1, 2]\no: *x\nl: [*x, *x]\nc:\n  - 1\n  - 2\n", "{\"a\":[1,2],\"o\":[1,2],\"l\":[[1,2],[1,2]],\"c\":[1,2]}"),
         ]),
         ("a: &x 1\nb: *x\nl: [*x, 2]\nm: {p: *x, q: 2}\n", &[
+            (".c = {\"z\": (.b, 1)}", "a: &x 1\nb: *x\nl: [*x, 2]\nm: {p: *x, q: 2}\nc:\n  z: 1\n", "{\"a\":1,\"b\":1,\"l\":[1,2],\"m\":{\"p\":1,\"q\":2},\"c\":{\"z\":1}}"),
+            (".c = {\"z\": (.m | (.p, 1))}", "a: &x 1\nb: *x\nl: [*x, 2]\nm: {p: *x, q: 2}\nc:\n  z: 1\n", "{\"a\":1,\"b\":1,\"l\":[1,2],\"m\":{\"p\":1,\"q\":2},\"c\":{\"z\":1}}"),
+            (".c = {\"z\": (.b, .zz)}", "a: &x 1\nb: *x\nl: [*x, 2]\nm: {p: *x, q: 2}\nc:\n  z: *x\n", "{\"a\":1,\"b\":1,\"l\":[1,2],\"m\":{\"p\":1,\"q\":2},\"c\":{\"z\":1}}"),
+            (".c = [(.b, 1)]", "a: &x 1\nb: *x\nl: [*x, 2]\nm: {p: *x, q: 2}\nc:\n  - *x\n  - 1\n", "{\"a\":1,\"b\":1,\"l\":[1,2],\"m\":{\"p\":1,\"q\":2},\"c\":[1,1]}"),
+            (".c = [(.b, .l)]", "a: &x 1\nb: *x\nl: [*x, 2]\nm: {p: *x, q: 2}\nc:\n  - *x\n  - [*x, 2]\n", "{\"a\":1,\"b\":1,\"l\":[1,2],\"m\":{\"p\":1,\"q\":2},\"c\":[1,[1,2]]}"),
+            (".c = [3, (.b, .l[0])]", "a: &x 1\nb: *x\nl: [*x, 2]\nm: {p: *x, q: 2}\nc:\n  - 3\n  - *x\n  - *x\n", "{\"a\":1,\"b\":1,\"l\":[1,2],\"m\":{\"p\":1,\"q\":2},\"c\":[3,1,1]}"),
             (".c = {\"z\": .l[]}", "a: &x 1\nb: *x\nl: [*x, 2]\nm: {p: *x, q: 2}\nc:\n  z: 2\n", "{\"a\":1,\"b\":1,\"l\":[1,2],\"m\":{\"p\":1,\"q\":2},\"c\":{\"z\":2}}"),
             (".c = [(.b // 0), .l[]]", "a: &x 1\nb: *x\nl: [*x, 2]\nm: {p: *x, q: 2}\nc:\n  - *x\n  - *x\n  - 2\n", "{\"a\":1,\"b\":1,\"l\":[1,2],\"m\":{\"p\":1,\"q\":2},\"c\":[1,1,2]}"),
             (".c = [.l[], []]", "a: &x 1\nb: *x\nl: [*x, 2]\nm: {p: *x, q: 2}\nc:\n  - *x\n  - 2\n  - []\n", "{\"a\":1,\"b\":1,\"l\":[1,2],\"m\":{\"p\":1,\"q\":2},\"c\":[1,2,[]]}"),
@@ -93,7 +99,7 @@ fn test_open_constructions_keep_their_aliases_2505() -> Result<()> {
 }
 
 /// Where yq writes a `*x` with no `&x` above it (which it cannot read back), or the construction is
-/// not spelled out, the value is written plain.
+/// not spelled out, the value is written plain. An anchor is not copied either (`[(.a, .b)]`).
 #[test]
 fn test_open_constructions_that_stay_plain_2505() -> Result<()> {
     #[rustfmt::skip]
@@ -102,6 +108,10 @@ fn test_open_constructions_that_stay_plain_2505() -> Result<()> {
         ("a: &x 1\nb: *x\nl: [*x, 2]\n", ".c = [.l[]] | del(.a)", "b: 1\nl: [1, 2]\nc:\n  - 1\n  - 2\n"),
         ("a: &x 1\nb: *x\nl: [*x, 2]\nm: {p: *x, q: 2}\n", ".l[] = [.m[]]", "a: &x 1\nb: *x\nl: [[1, 2], [1, 2]]\nm: {p: *x, q: 2}\n"),
         ("a: &x 1\nb: *x\nl: [*x, 2]\nm: {p: *x, q: 2}\n", ".c = {(.b): .b}", "a: &x 1\nb: *x\nl: [*x, 2]\nm: {p: *x, q: 2}\nc:\n  1: 1\n"),
+        ("a: &x 1\nb: *x\nl: [*x, 2]\nm: {p: *x, q: 2}\n", ".c = {\"z\": (1, .b)}", "a: &x 1\nb: *x\nl: [*x, 2]\nm: {p: *x, q: 2}\nc:\n  z: 1\n"),
+        ("a: &x 1\nb: *x\nl: [*x, 2]\nm: {p: *x, q: 2}\n", ".c = [(.a, .b)]", "a: &x 1\nb: *x\nl: [*x, 2]\nm: {p: *x, q: 2}\nc:\n  - 1\n  - *x\n"),
+        ("a: &x null\nb: *x\nl: [2]\n", ".c = {\"z\": (.b, .l[5])}", "a: &x null\nb: *x\nl: [2]\nc:\n  z: null\n"),
+        ("a: &x 1\nb: *x\nt: 2020-01-01\n", ".c = {(.t): .b}", "a: &x 1\nb: *x\nt: 2020-01-01\nc:\n  2020-01-01: 1\n"),
     ];
     for (input, filter, yaml) in rows {
         let got = run_yq_stdin(filter, input, &[])?;
