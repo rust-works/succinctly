@@ -5228,7 +5228,7 @@ impl Expr {
     /// `PATH` names, which is where yq keeps the comments above and below an entry (#2796).
     /// The path may be spelled in parts (`(.a | (.b | key))` names the key of `.a.b`), as a `with` body
     /// under its path is (#7069), where no step can read a position
-    /// ([`Self::steps_without_position`]). `None` for any other target.
+    /// (`Self::steps_without_position`). `None` for any other target.
     #[must_use]
     pub fn key_node_prefix(&self) -> Option<Self> {
         let mut target = self;

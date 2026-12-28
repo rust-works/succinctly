@@ -6753,8 +6753,9 @@ ruled out), even though real yq supports every one of them:
   A key node among value targets (`((.a | key), .b) head_comment = "x"`) is refused: a value's head is the next key's, and the order go-yaml's emitter resolves the two in is not modelled.
   Before #6792 that key target was dropped without a word, as was a `(PATH | key)` branch of any union.
   The same key named twice among the targets (`((.[] | key), (.a | key))`) is written as yq writes it.
-  A key target spelled in parts, `(.c | (.d | key))`, or in a `with` or `|=` body, `with(.c; (.d | key) line_comment = "x")`, is read as `(.c.d | key)` where its path holds only fields, plain indexes, `.[]`, commas, and a `select` that compares fields and literals ([#7069](https://github.com/rust-works/succinctly/issues/7069), `tests/yq_cli/i7069_nested_key.rs`).
-  Its comments are written, and so is a rename with `=` or `|=` of one spelled in parts whose path holds no comma; both were dropped without a word.
+  A key target spelled in parts, `(.c | (.d | key))`, or in a `with` or `|=` body, `with(.c; (.d | key) line_comment = "x")`, is read as `(.c.d | key)` where its path holds only fields, plain indexes, `.[]`, commas, and a `select` that only compares fields and literals ([#7069](https://github.com/rust-works/succinctly/issues/7069), `tests/yq_cli/i7069_nested_key.rs`).
+  Its comments are written, and so is a rename with `=` or `|=` of one spelled in parts; both were dropped without a word.
+  A rename through a comma behaves as `(.c | (.d, .e) | key)` does: `=` can be refused for a duplicate key, and `|=` loses the key's quotes.
   With any other step in the path (`parent`, `..`, a `select` that reads `key`, `path` or `parent`) every write to such a target is still dropped, where yq writes it: `(.c[] | (select(key != "d") | key)) line_comment = "x"`.
   An operator assignment to one (`+=`), and a write to its `style`, `tag` or `anchor`, were dropped too and are refused now, as to `(.c.d | key)`, though yq writes them.
   A rename in a `with` body (`with(.c; (.d | key) = "z")`) is still dropped, and one in a `|=` body (`.c |= ((.d | key) = "z")`) loses the quotes of the key, which yq keeps.
