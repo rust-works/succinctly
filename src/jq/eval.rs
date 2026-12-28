@@ -11593,13 +11593,33 @@ pub mod alias_identity {
         .unwrap_or(false)
     }
 
+    /// The keys that `steps` name below each item of a list, or `None` where one is no plain key.
+    fn item_fields(steps: &[Expr]) -> Option<Vec<OwnedValue>> {
+        let name = |step: &Expr| match unwrap_path_component(step).0 {
+            Expr::Field(name) if name != "<<" => Some(OwnedValue::String(name.clone().into())),
+            _ => None,
+        };
+        steps.iter().map(name).collect()
+    }
+
+    /// Whether the positions `a` and `b` are one, or one lies in the other, where a `Null` step
+    /// stands for every item of a list.
+    fn positions_meet(a: &[OwnedValue], b: &[OwnedValue]) -> bool {
+        a.iter()
+            .zip(b)
+            .all(|(a, b)| a == b || matches!(a, OwnedValue::Null) || matches!(b, OwnedValue::Null))
+    }
+
     /// Whether a write of an update body reaches a member that a `<<` merge brought in (#6838): `writes`
     /// are its paths, read from each of `targets`, with whether it is a `del`. `false` also where a
-    /// target is no mapping or sequence, or where a write names no one slot or deletes a list item.
+    /// target is no mapping or sequence, or where a write deletes a list item or names no one slot,
+    /// unless it goes through the items of a list (`.t[]`, `.t[].p` where each item is a mapping).
     ///
     /// Also `false` where the writes change what a later one lands on, which could then put a wrong
-    /// value in the source: one above another, unless it is a `del` that comes first, and one that
-    /// adds or deletes a key when a merge source is itself one of several targets.
+    /// value in the source: one above another, unless it is a `del` that comes first, any that
+    /// meets one through a list, one that adds or deletes a key when a merge source is itself one of
+    /// several targets, and one through a list where a target could lie in that list: only targets
+    /// of one container surely do not.
     pub(crate) fn writes_merged_members(
         doc: &OwnedValue,
         targets: &[(Expr, Option<Expr>)],
@@ -11608,6 +11628,16 @@ pub mod alias_identity {
         with_table(|table| {
             let (mut reaches, mut reshapes, mut at_source) = (false, false, false);
             let sources = table.merge_sources();
+            let container = |target: &Expr| {
+                let mut steps = Vec::new();
+                push_path_components(&mut steps, target);
+                steps.pop();
+                steps
+            };
+            let lists = targets.len() <= super::MAX_MERGED_BODY_COPIES
+                && targets
+                    .windows(2)
+                    .all(|pair| container(&pair[0].0) == container(&pair[1].0));
             for (target, _) in targets {
                 let mut above = Vec::new();
                 push_path_components(&mut above, target);
@@ -11616,11 +11646,39 @@ pub mod alias_identity {
                     let mut components = above.clone();
                     push_path_components(&mut components, path);
                     let (mut node, mut position) = (Some(doc), Vec::new());
+                    let mut through_list = false;
                     for (at, component) in components.iter().enumerate() {
                         if at == above.len()
                             && !matches!(node, Some(OwnedValue::Object(_) | OwnedValue::Array(_)))
                         {
                             return false;
+                        }
+                        if at >= above.len()
+                            && matches!(unwrap_path_component(component).0, Expr::Iterate)
+                        {
+                            let (true, Some(OwnedValue::Array(items)), Some(fields)) =
+                                (lists, node, item_fields(&components[at + 1..]))
+                            else {
+                                return false;
+                            };
+                            for (slot, item) in items.iter().enumerate() {
+                                let mut node = Some(item);
+                                position.push(OwnedValue::Int(slot as i64));
+                                for field in &fields {
+                                    if !matches!(node, Some(OwnedValue::Object(_))) {
+                                        return false;
+                                    }
+                                    node = child(node, field);
+                                    position.push(field.clone());
+                                    reaches = reaches || table.merged_at(doc, &position).is_some();
+                                }
+                                reshapes |= node.is_none();
+                                position.truncate(at);
+                            }
+                            position.push(OwnedValue::Null);
+                            position.extend(fields);
+                            through_list = true;
+                            break;
                         }
                         let Some(step) = resolve_step_for_container(component, node, true) else {
                             return false;
@@ -11633,9 +11691,11 @@ pub mod alias_identity {
                         return false;
                     }
                     if earlier.iter().any(|(other, deleted)| {
-                        other.len() != position.len()
-                            && (other.starts_with(&position)
-                                || (!deleted && position.starts_with(other)))
+                        positions_meet(other, &position)
+                            && (through_list
+                                || other.contains(&OwnedValue::Null)
+                                || (other.len() != position.len()
+                                    && (other.len() > position.len() || !deleted)))
                     }) {
                         return false;
                     }
@@ -71232,7 +71292,16 @@ fn collect_merged_body(expr: &Expr, plan: &mut MergedBodyPlan) -> bool {
             for path in paths {
                 let mut steps = Vec::new();
                 push_path_components(&mut steps, &path);
-                plan.sees_hidden_key |= is_del && steps.len() > 1;
+                let through_list = steps
+                    .iter()
+                    .any(|step| matches!(unwrap_path_component(step).0, Expr::Iterate));
+                // A `del` there, or in the body of a `.t[] |= ..`, stays with the run over the copy.
+                if through_list
+                    && any_subexpr(stage, &mut |e| matches!(e, Expr::Builtin(Builtin::Del(_))))
+                {
+                    return false;
+                }
+                plan.sees_hidden_key |= through_list || (is_del && steps.len() > 1);
                 plan.writes.push((path, is_del));
             }
             true
