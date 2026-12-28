@@ -9041,6 +9041,8 @@ pub fn holds_spelled_scalars<W: AsRef<[u64]> + Clone>(
 /// keys (#8503) and `uncons_resolved_cursor()` for bare-dash deferred sequence items (#835).
 /// Tracks each declaration separately so a redeclared anchor name (`b: &a 1 / c: *a / e: &a 2 /
 /// f: *a`) pairs each alias with its own preceding declaration.
+/// The pairing is by the node an alias names, not by the name: a merged mapping's copy of an anchored
+/// member spells its `&name` again after a later node has taken it (#9879).
 #[allow(clippy::type_complexity)] // STYLE-0004: matches AliasTable::from_groups's established pair shape
 pub fn collect_alias_groups<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
@@ -9050,15 +9052,15 @@ pub fn collect_alias_groups<W: AsRef<[u64]> + Clone>(
     fn walk<W: AsRef<[u64]> + Clone>(
         cursor: YamlCursor<'_, W>,
         path: &mut Vec<OwnedValue>,
-        current_def: &mut BTreeMap<String, usize>,
+        current_def: &mut BTreeMap<usize, usize>,
         groups: &mut Vec<(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)>,
     ) {
         // `anchor()` returns `None` for alias nodes, so an alias is never mistaken for its own
         // definition here.
-        if let Some(name) = cursor.anchor() {
+        if cursor.anchor().is_some() {
             let idx = groups.len();
             groups.push((path.clone(), Vec::new()));
-            current_def.insert(name.to_string(), idx);
+            current_def.insert(cursor.bp_pos, idx);
         }
         match cursor.value() {
             val @ YamlValue::Mapping(_) => {
@@ -9087,8 +9089,11 @@ pub fn collect_alias_groups<W: AsRef<[u64]> + Clone>(
                     rest = next_rest;
                 }
             }
-            YamlValue::Alias { anchor_name, .. } => {
-                if let Some(&group_idx) = current_def.get(anchor_name) {
+            YamlValue::Alias {
+                target: Some(target),
+                ..
+            } => {
+                if let Some(&group_idx) = current_def.get(&target.bp_pos) {
                     groups[group_idx].1.push(path.clone());
                 }
             }
@@ -9096,7 +9101,7 @@ pub fn collect_alias_groups<W: AsRef<[u64]> + Clone>(
         }
     }
 
-    let mut current_def: BTreeMap<String, usize> = BTreeMap::new();
+    let mut current_def: BTreeMap<usize, usize> = BTreeMap::new();
     let mut groups: Vec<(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)> = Vec::new();
     let mut path = Vec::new();
     walk(cursor, &mut path, &mut current_def, &mut groups);
