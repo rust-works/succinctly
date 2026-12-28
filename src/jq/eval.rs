@@ -64844,7 +64844,7 @@ pub(crate) fn yq_del_empty_slice_checks(target: &Expr) -> Vec<YqDelSliceCheck> {
         return checks;
     }
     let mut steps = Vec::new();
-    flatten_delete_path(target, false, &mut steps);
+    flatten_delete_read(target, false, &mut steps);
     let mut leaves = Vec::new();
     if !split_delete_commas(&steps, &mut leaves) {
         return checks;
@@ -64868,6 +64868,26 @@ pub(crate) fn yq_del_empty_slice_checks(target: &Expr) -> Vec<YqDelSliceCheck> {
     checks
 }
 
+/// [`flatten_delete_path`] for a target that is read ahead: a literal bracket key, which a `del()`
+/// argument keeps (#2126), reads as the field it names, so `E["k"]` is the steps of `E` and then
+/// `.k`. A `?` after the bracket covers that step alone.
+fn flatten_delete_read(expr: &Expr, optional: bool, out: &mut Vec<DeleteStep>) {
+    let mut steps = Vec::new();
+    flatten_delete_path(expr, optional, &mut steps);
+    for step in steps {
+        match step.component.literal_bracket_key() {
+            Some((target, name)) => {
+                flatten_delete_read(target, false, out);
+                out.push(DeleteStep {
+                    component: Expr::Field(name.into()),
+                    optional: step.optional,
+                });
+            }
+            None => out.push(step),
+        }
+    }
+}
+
 /// Spells `steps` once per combination of their commas' branches. `false` when there are more
 /// than [`YQ_DEL_SLICE_CHECKS`].
 fn split_delete_commas(steps: &[DeleteStep], out: &mut Vec<Vec<DeleteStep>>) -> bool {
@@ -64885,7 +64905,7 @@ fn split_delete_commas(steps: &[DeleteStep], out: &mut Vec<Vec<DeleteStep>>) -> 
     commas.count() < YQ_DEL_SLICE_COMMAS
         && branches.iter().all(|branch| {
             let mut one = steps[..at].to_vec();
-            flatten_delete_path(branch, optional, &mut one);
+            flatten_delete_read(branch, optional, &mut one);
             one.extend_from_slice(&steps[at + 1..]);
             split_delete_commas(&one, out)
         })
@@ -64907,6 +64927,16 @@ fn is_plain_read_step(step: &DeleteStep) -> bool {
         Expr::Builtin(Builtin::Select(cond)) => !yq_del_target_has_side_effect(cond),
         slice @ Expr::SliceExpr { target, .. } => {
             matches!(**target, Expr::Identity) && !yq_del_target_has_side_effect(slice)
+        }
+        // `E[K]` reads `K` from its own input, not from `E`, so it stays one step. A slice in `E`
+        // would be hidden in it.
+        index @ Expr::IndexExpr { target, .. } => {
+            let mut steps = Vec::new();
+            flatten_delete_read(target, false, &mut steps);
+            steps
+                .iter()
+                .all(|s| !is_any_slice(&s.component) && is_plain_read_step(s))
+                && !yq_del_target_has_side_effect(index)
         }
         _ => false,
     }
