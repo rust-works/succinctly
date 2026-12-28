@@ -272,6 +272,83 @@ fn find_string_special(bytes: &[u8]) -> usize {
     bytes.len()
 }
 
+/// Block size for branchless byte scans (auto-vectorizes to 64-byte SIMD chunks).
+const SCAN_BLOCK: usize = 64;
+
+/// Offset of the first `needle` in `bytes`.
+#[inline]
+fn find_byte(needle: u8, bytes: &[u8]) -> Option<usize> {
+    let head = bytes.len().min(16);
+    if let Some(at) = bytes[..head].iter().position(|&b| b == needle) {
+        return Some(at);
+    }
+    let mut start = head;
+    for block in bytes[head..].chunks(SCAN_BLOCK) {
+        if block.iter().fold(0u8, |s, &b| s | u8::from(b == needle)) != 0 {
+            return block.iter().position(|&b| b == needle).map(|at| start + at);
+        }
+        start += block.len();
+    }
+    None
+}
+
+/// Offset of the last `needle` in `bytes`.
+#[inline]
+fn rfind_byte(needle: u8, bytes: &[u8]) -> Option<usize> {
+    let body = bytes.len() - bytes.len() % SCAN_BLOCK;
+    if let Some(at) = bytes[body..].iter().rposition(|&b| b == needle) {
+        return Some(body + at);
+    }
+    let mut end = body;
+    while end >= SCAN_BLOCK {
+        let block = &bytes[end - SCAN_BLOCK..end];
+        if block.iter().fold(0u8, |s, &b| s | u8::from(b == needle)) != 0 {
+            return block
+                .iter()
+                .rposition(|&b| b == needle)
+                .map(|at| end - SCAN_BLOCK + at);
+        }
+        end -= SCAN_BLOCK;
+    }
+    None
+}
+
+/// Count occurrences of `b'\n'` in `bytes` using 64-byte wrapping accumulation.
+#[inline]
+fn count_newlines(bytes: &[u8]) -> usize {
+    let mut chunks = bytes.chunks_exact(SCAN_BLOCK);
+    let mut total = 0usize;
+    for chunk in &mut chunks {
+        total += usize::from(
+            chunk
+                .iter()
+                .fold(0u8, |n, &b| n.wrapping_add(u8::from(b == b'\n'))),
+        );
+    }
+    total + chunks.remainder().iter().filter(|&&b| b == b'\n').count()
+}
+
+/// Scan `rest` while `St::WaitingForRs` with `bom == BOM_DONE`, advancing `line`/`column`
+/// to the first `ASCII_RS` (inclusive) or the end of `rest`. Returns `(consumed, found_rs)`.
+///
+/// Kept out of generic [`JvParser::next`] so the vectorized scan is compiled once rather than
+/// once per `Tokens` implementation and does not grow the hot loop.
+#[inline(never)]
+fn scan_waiting_for_rs(rest: &[u8], line: &mut usize, column: &mut usize) -> (usize, bool) {
+    let (take, found) = match find_byte(ASCII_RS, rest) {
+        Some(rs) => (&rest[..=rs], true),
+        None => (rest, false),
+    };
+    match rfind_byte(b'\n', take) {
+        Some(last_nl) => {
+            *line += count_newlines(take);
+            *column = take.len() - last_nl - 1;
+        }
+        None => *column += take.len(),
+    }
+    (take.len(), found)
+}
+
 /// White space to `scan` (`classify`'s `WHITESPACE`).
 #[inline(always)]
 fn is_white(b: u8) -> bool {
@@ -1461,6 +1538,15 @@ impl<'a, T: Tokens> JvParser<'a, T> {
                     }
                     continue;
                 }
+            }
+            if self.st == St::WaitingForRs && self.bom == BOM_DONE && runs_on() {
+                let (taken, found) =
+                    scan_waiting_for_rs(&buf[self.pos..], &mut self.line, &mut self.column);
+                self.pos += taken;
+                if found {
+                    self.st = St::Normal;
+                }
+                continue;
             }
             ch = buf[self.pos];
             at = self.buf_base + self.pos;
