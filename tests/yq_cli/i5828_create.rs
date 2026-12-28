@@ -47,7 +47,7 @@ fn every_reader_creates_the_path_it_reads_through_5828() -> Result<()> {
         "\"k\"",
     ] {
         for write in ["= 5", "|= 5", "= \"x\"", "|= null", "+= 5", "+= \"x\""] {
-            // yq raises for a boolean plus a number or a string.
+            // yq raises for a boolean plus a number.
             if write.starts_with('+') && matches!(reader, "is_key" | "not") {
                 continue;
             }
@@ -134,7 +134,7 @@ fn what_still_creates_nothing_5828() -> Result<()> {
     Ok(())
 }
 
-/// Both routes: `= 5` after `line` is a literal write, and `= .b` after `tag` the one of #8199.
+/// Both routes: `|= 5` after `line` is a literal write, and `= .b` after `tag` the one of #8199.
 const OVER_MERGE: &[&str] = &["| line) |= 5", "| tag) = 5", "| 1) += 5", "| tag) = .b"];
 
 /// A `<<` step reaches a merge, which is no missing key: the write leaves it, as in yq.
