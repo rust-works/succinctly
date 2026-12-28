@@ -97,9 +97,6 @@ const SELF_MODIFYING_COMMENT_YAML: &[(&str, &str)] = &[
 const GUARDED_EMBEDDED_JSON: &[(&str, &str)] = &[
     // Earlier copy of the metadata target blocks lifting the metadata write past it.
     (r#"{"a": .n, "b": (.n line_comment = (.s[0] = 9 | "c") | .n), "s": .s}"#, r#"{"a":5,"b":5,"s":[4,6]}"#),
-    // Metadata write inside `=` RHS or embedded `as` body stays guarded.
-    (r#".n = (.m line_comment = (.s[0] = 9 | "c") | .s[0]) | .s"#, "[4,6]"),
-    (r#"select((1 as $x | .n line_comment = (.s[0] = 9 | "c"))) | .s"#, "[4,6]"),
     // Self-modifying comment write cannot replace an ancestor or delete the target.
     (r#".m.p head_comment = (.m = 9 | "c") | .m.p"#, "1"),
     (r#".m head_comment = (del(.m) | "c") | .m.p"#, "1"),
