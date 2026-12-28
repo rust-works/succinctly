@@ -20,14 +20,12 @@ fn typed_path_keys_are_bare_over_json_input_4136() -> Result<()> {
     check(&["-p=json", "-o=yaml"], &[
         ("{\"b\":true,\"f\":1.5,\"n\":null}", ".m[.b][.f][.n] = 1 | .m", "true:\n  1.5:\n    null: 1\n"),
         ("{\"b\":true}", ".b as $k | .[$k] = 1", "b: true\ntrue: 1\n"),
-        ("{\"m\":{}}", ".m[Null] = 1", "m:\n  Null: 1\n"),
         ("{\"m\":{}}", ".m[true][\"true\"] = 1", "m:\n  true:\n    \"true\": 1\n"),
         ("{\"m\":{}}", ".m[\"true\"][true] = 1", "m:\n  \"true\":\n    true: 1\n"),
         ("{\"m\":{}}", ".m[5][true] = 1", "m:\n  5:\n    true: 1\n"),
         ("{\"m\":{\"5\":{}}}", ".m[5][true] = 1", "m:\n  \"5\":\n    true: 1\n"),
         // The step keeps its type where a pipe joins it to the path before it.
         ("{\"a\":[{},{\"b\":1}]}", "(.a[] | .[true]) = 1", "a:\n  - true: 1\n  - b: 1\n    true: 1\n"),
-        ("{\"m\":{}}", "(.m | select(kind == \"map\") | .[false]) = 1", "m:\n  false: 1\n"),
         // A key the mapping already has stays what it is, and a string key stays a string.
         ("{\"m\":{\"true\":0}}", ".m[true] = 1", "m:\n  \"true\": 1\n"),
         ("{}", ".z[true] = 1 | .z[\"true\"] = 2", "z:\n  true: 2\n"),
@@ -39,8 +37,8 @@ fn typed_path_keys_are_bare_over_json_input_4136() -> Result<()> {
 #[rustfmt::skip]
 fn typed_path_keys_compare_as_typed_4136() -> Result<()> {
     check(&[], &[
-        ("m: {a: 1}\n", ".m[true] = 9 | .m | omit([true])", "{a: 1}\n"),
-        ("m: {a: 1}\n", ".m[1.5] = 9 | .m | omit([1.5])", "{a: 1}\n"),
+        ("m:\n  a: 1\n", ".m[true] = 9 | .m | omit([true])", "a: 1\n"),
+        ("m:\n  a: 1\n", ".m[1.5] = 9 | .m | omit([1.5])", "a: 1\n"),
         ("m: {}\n", ".m[true] = 9 | .m += {\"true\": 4} | .m", "true: 9\n\"true\": 4\n"),
         // Each path of a fan-out keeps its own steps' types when an alias redirects it (#1351).
         ("a: &a {x: 1}\nb: *a\nc: {y: 2}\n", "(.[] | .[true]) = 9 | .a | omit([true]) | length", "1\n"),

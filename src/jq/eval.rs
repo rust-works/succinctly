@@ -79195,7 +79195,10 @@ fn redirect_paths_with_plain(
     doc: &OwnedValue,
     opts: alias_identity::Redirect,
 ) {
-    if !alias_identity::active() || plains.iter().all(|plain| plain.is_empty()) {
+    if !alias_identity::active() {
+        return;
+    }
+    if plains.iter().all(|plain| plain.is_empty()) {
         alias_identity::redirect_paths(paths, doc, opts);
         plains.clear();
         return;
