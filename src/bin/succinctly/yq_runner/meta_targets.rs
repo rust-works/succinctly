@@ -763,8 +763,9 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
 /// `NAV | min | REST` (or `max`) with the sequence item it picks named by its index (#4476), so that
 /// every presentation pass sees an ordinary `del()` and each comment stays with its item.
 ///
-/// `None` for any other target, for one that picks from anything but a sequence of the document, and
-/// where an alias may be among the items, which the evaluator answers.
+/// `None` for any other target, and for one that picks from anything but a sequence of the document
+/// with no alias among its items: yq compares an alias by its own node, which the evaluator answers.
+/// An alias elsewhere, or one the navigation goes through, does not change what is picked.
 #[cold]
 #[inline(never)]
 fn picked_item_target<W: AsRef<[u64]> + Clone>(
@@ -782,19 +783,26 @@ fn picked_item_target<W: AsRef<[u64]> + Clone>(
     let (nav, rest) = (&stages[..at], &stages[at + 1..]);
     let steps =
         |stage: &&Expr| is_key_or_index(stage) || matches!(strip_parens(stage), Expr::Identity);
-    if cursor.index().has_aliases() || !nav.iter().all(steps) {
+    if !nav.iter().all(steps) {
         return None;
     }
     let mut named: Vec<Expr> = nav.iter().map(|stage| (*stage).clone()).collect();
     if named.is_empty() {
         named.push(Expr::Identity);
     }
-    let in_sequence = matches!(
-        eval_with_cursor_using::<YqSemantics, _>(&Expr::pipe(named.clone()), cursor),
-        GenericResult::OneCursor(node) if matches!(node.value(), YamlValue::Sequence(_))
-    );
-    if !in_sequence {
+    let GenericResult::OneCursor(node) =
+        eval_with_cursor_using::<YqSemantics, _>(&Expr::pipe(named.clone()), cursor)
+    else {
         return None;
+    };
+    let YamlValue::Sequence(mut items) = node.resolve_alias_target_cursor()?.value() else {
+        return None;
+    };
+    while let Some((item, rest)) = items.uncons_resolved_cursor() {
+        if item.is_alias() {
+            return None;
+        }
+        items = rest;
     }
     let keys = cursor_answers(cursor, &stages[..=at], Builtin::Key)?;
     let [OwnedValue::Int(index)] = keys.as_slice() else {

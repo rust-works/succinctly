@@ -159,6 +159,17 @@ fn test_4476_del_min_max_keeps_the_yaml_presentation() -> Result<()> {
             "del(. | max)",
             "- 1 # d\n- 2 # e\n",
         ),
+        // An alias elsewhere, or the one the navigation goes through, leaves the comments in place.
+        (
+            "x: &x 1\na:\n  - 3 # three\n  - 1 # one\n  - 2 # two\nb: *x\n",
+            "del(.a | min)",
+            "x: &x 1\na:\n  - 3 # three\n  - 2 # two\nb: *x\n",
+        ),
+        (
+            "x: &x\n  - 3 # three\n  - 1 # one\n  - 2 # two\nb: *x\n",
+            "del(.b | min)",
+            "x: &x\n  - 3 # three\n  - 2 # two\nb: *x\n",
+        ),
         (
             "a: 1\nb: 0\n---\na: 3\nb: 7\n",
             "del(min)",
