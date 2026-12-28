@@ -85967,6 +85967,7 @@ fn may_end_in_bare_iterate(expr: &Expr) -> bool {
 /// arm, i.e. `|=`'s own update-filter evaluation — uses
 /// [`eval_owned_multi_first`] instead; see that function's doc comment for
 /// why.
+#[inline(never)]
 fn eval_owned_multi<S: EvalSemantics>(
     expr: &Expr,
     input: &OwnedValue,
