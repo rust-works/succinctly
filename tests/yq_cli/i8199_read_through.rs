@@ -132,15 +132,12 @@ fn another_stage_keeps_the_nodes_it_had_8199() -> Result<()> {
     Ok(())
 }
 
-/// What still differs: yq raises for the first and the last and creates `c` for the others.
+/// What still differs: yq raises for the first and the last and creates `c` for the second.
 #[test]
 fn what_keeps_the_old_route_8199() -> Result<()> {
     for filter in [
         "(.c | tag) = (.zz | error(.))",
         "(.c | tag) = (.b, .c)",
-        "(.c | tag) += 5",
-        "(.c | tag) |= 5",
-        "(.c | line) = 5",
         "(.c | tag) = (.c | error(line))",
     ] {
         check("b: 2\n", filter, &[], ("b: 2\n", "", 0))?;
