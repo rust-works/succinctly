@@ -12539,21 +12539,37 @@ fn yq_del_on_node<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     cursor: Option<V::Cursor>,
 ) -> GenericResult<V> {
-    if let Some((prefix, error)) = crate::jq::eval::yq_del_empty_slice_error(target) {
+    let mut checks = crate::jq::eval::yq_del_empty_slice_checks(target)
+        .into_iter()
+        .peekable();
+    while let Some(check) = checks.next() {
         // A JSON cursor is a re-indexed copy under `--eval-all`, which has lost the quotes, so
         // only an alias of the source is read from it.
         let empties = |c: &V::Cursor| {
             (!c.materializes_members_one_to_one() || yq_unexploded_alias(c))
                 && yq_scalar_is_not_a_string::<S, V>(c, &DocumentCursor::value(c))
         };
-        let raises = match eval_single::<S, V>(&prefix, value.clone(), false, cursor) {
-            GenericResult::OneCursor(c) => empties(&c),
-            GenericResult::ManyCursor(cs) => cs.iter().any(empties),
-            _ => false,
-        };
-        if raises {
-            // `optional` is never set for a builtin: a `?` after `del()` is an `Expr::Optional`.
-            return GenericResult::Error(error);
+        if let Some((node, error)) = check.raises {
+            let raises = match eval_single::<S, V>(&node, value.clone(), false, cursor) {
+                GenericResult::OneCursor(c) => empties(&c),
+                GenericResult::ManyCursor(cs) => cs.iter().any(empties),
+                _ => false,
+            };
+            if raises {
+                // `optional` is never set for a builtin: a `?` after `del()` is an
+                // `Expr::Optional`.
+                return GenericResult::Error(error);
+            }
+        }
+        // yq reads its targets in order, so one that raises for another reason is reported ahead
+        // of those after it: `del` finds that error itself.
+        if checks.peek().is_some()
+            && matches!(
+                eval_single::<S, V>(&check.target, value.clone(), false, cursor),
+                GenericResult::Error(_) | GenericResult::Partial(..)
+            )
+        {
+            break;
         }
     }
     eval_builtin_in::<S, _>(Some(expr), builtin, value, optional, cursor, false)
