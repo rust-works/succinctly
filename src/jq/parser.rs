@@ -2770,7 +2770,12 @@ fn yq_mixed_key_comma(target: &Expr, value: &Expr) -> Option<(Vec<Expr>, Vec<Exp
 /// A metadata write's own right side is read at `PATH` ([`meta_value_at`]). `PATH` has to be
 /// navigation with no comma, and may hold a `select`. `None` for any other body (it keeps the update), and for one with no
 /// metadata assignment in it.
-fn with_meta_stages(path: &Expr, body: &Expr, in_with: bool, by_select: bool) -> Option<Expr> {
+pub(crate) fn with_meta_stages(
+    path: &Expr,
+    body: &Expr,
+    in_with: bool,
+    by_select: bool,
+) -> Option<Expr> {
     fn names_one_node_or_many(expr: &Expr) -> bool {
         match expr {
             Expr::Comma(_) => false,

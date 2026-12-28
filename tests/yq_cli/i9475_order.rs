@@ -35,6 +35,7 @@ const KEPT: &[Case] = &[
         (r#".zz = (.m.p line_comment = (.s[0] = 9 | "c") | 7)"#, "n: 5\ns:\n  - 9\n  - 6\nm:\n  p: 1 # c\n  q: [2]\nzz: 7"),
         (r#".m | .p = (.q line_comment = (.q[0] = 9 | "c") | 7)"#, "p: 7\nq: [9] # c"),
         (r#".m |= (.p = (.q line_comment = (.q[0] = 9 | "c") | 7))"#, "n: 5\ns:\n  - 4\n  - 6\nm:\n  p: 7\n  q: [9] # c"),
+        (r#".m |= (.p += (.q line_comment = (.q[0] = 9 | "c") | 7))"#, "n: 5\ns:\n  - 4\n  - 6\nm:\n  p: 8\n  q: [9] # c"),
     ]),
     (FLOW, &[], &[
         (r#"select((1 as $x | .n line_comment = (.s[0] = 9 | "c")))"#, "n: 5 # c\ns: [9, 6]\nm: {p: 1, q: [2]}"),
@@ -79,17 +80,28 @@ const STILL_DROPPED: Rows = &[
 ];
 
 fn check(doc: &str, args: &[&str], rows: Rows) -> anyhow::Result<()> {
+    let mut wrong = Vec::new();
     for (filter, out) in rows {
         let (stdout, code) = run_yq_stdin(filter, doc, args)?;
-        assert_eq!((stdout.trim_end(), code), (*out, 0), "{filter}");
+        if (stdout.trim_end(), code) != (*out, 0) {
+            wrong.push(format!(
+                "{filter}: exit {code}, {stdout:?}, expected {out:?}"
+            ));
+        }
     }
+    anyhow::ensure!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
 
 #[test]
 fn metadata_right_side_writes_follow_the_order_yq_finds_the_target_in() -> anyhow::Result<()> {
-    KEPT.iter()
-        .try_for_each(|&(doc, args, rows)| check(doc, args, rows))
+    let wrong: Vec<String> = KEPT
+        .iter()
+        .filter_map(|&(doc, args, rows)| check(doc, args, rows).err())
+        .map(|error| error.to_string())
+        .collect();
+    anyhow::ensure!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
 }
 
 #[test]

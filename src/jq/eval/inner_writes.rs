@@ -16,6 +16,7 @@ use super::{
     Expr, ObjectKey, OwnedValue, StringPart, YqSemantics,
 };
 use crate::jq::expr::{ArithOp, CompareOp, FormatType, Literal, MetaSlot};
+use crate::jq::parser::with_meta_stages;
 
 /// Writes to make first, and the expression that is left.
 type Lifted = (Vec<Expr>, Expr);
@@ -242,7 +243,15 @@ impl Scope<'_> {
             }
             Expr::Update { path, filter } if is_path(path) => {
                 let at = path_below(&self.at, path);
-                **filter = run::<S>(filter, &at, self.doc, true)?;
+                let body = run::<S>(filter, &at, self.doc, true)?;
+                // A metadata write works only as a stage of the filter. The parser has made one of
+                // each that was a stage of this body, but not of one out of an assignment in it.
+                if !has_meta_stage(filter) {
+                    if let Some(stages) = with_meta_stages(path, &body, false, false) {
+                        return Some((Vec::new(), stages));
+                    }
+                }
+                **filter = body;
                 Vec::new()
             }
             Expr::MetaAssign {
@@ -887,6 +896,12 @@ fn is_meta_assign(expr: &Expr) -> bool {
             ..
         } if is_meta_slot(*slot)
     )
+}
+
+fn has_meta_stage(body: &Expr) -> bool {
+    let mut stages = Vec::new();
+    flatten_stages(body, &mut stages);
+    stages.into_iter().any(is_meta_assign)
 }
 
 const fn from_the_end(expr: &Expr) -> bool {
