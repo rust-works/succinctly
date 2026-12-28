@@ -17954,10 +17954,11 @@ mod update_pos {
         NodePos as PosNode, NodePosChildren as PosChildren, OwnedValue, Reentry, YqSemantics,
         MAX_NESTING_DEPTH,
     };
+    use super::{BindOrigin, KeyNode, ObjectKey, Tracked};
     use alloc::borrow::Cow;
     use alloc::boxed::Box;
     use alloc::collections::BTreeMap;
-    use alloc::rc::Rc;
+    use alloc::rc::{Rc, Weak};
     use alloc::string::{String, ToString};
     use alloc::vec::Vec;
     use std::cell::{Cell, RefCell};
@@ -18118,47 +18119,177 @@ mod update_pos {
         }
     }
 
+    fn blank(tok: usize) -> PosNode {
+        let mut b = PosNode::new((0, 0), PosChildren::None);
+        b.meta.0 = tok;
+        b
+    }
+
+    /// yq merges the second and later pairs of an object literal into the first, which leaves their
+    /// mappings and scalars, but not the items of their sequences, without a position.
+    fn merged(n: &mut PosNode) {
+        n.pos = if n.pos == LOST_POS { n.pos } else { (0, 0) };
+        if let PosChildren::Map(es) = &mut n.children {
+            for (_, kp, c) in es {
+                (*kp, c.meta.2) = ((0, 0), None);
+                merged(c);
+            }
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn resolve_rhs(e: &Expr, inp: &OwnedValue, src: &PosNode, tok: usize) -> Option<PosNode> {
-        resolve_rhs_at(e, inp, src, tok, 0)
+        if super::has_an_effect(e) {
+            return None;
+        }
+        resolve_rhs_at(e, inp, src, tok, 0).map(Cow::into_owned)
     }
 
-    fn resolve_rhs_at(
-        e: &Expr,
+    /// The node that `e`, a right-hand side read over `inp` (whose own node is `src`), hands on.
+    /// `None` where that is not known: several outputs, or a stage not listed here (#4712).
+    fn resolve_rhs_at<'a>(
+        e: &'a Expr,
         inp: &OwnedValue,
-        src: &PosNode,
+        src: &'a PosNode,
         tok: usize,
         depth: usize,
-    ) -> Option<PosNode> {
-        fn nav(e: &Expr) -> bool {
-            match strip_parens(e) {
-                Expr::Pipe(ss) => !ss.is_empty() && ss.iter().all(nav),
-                e => matches!(e, Expr::Identity | Expr::Field(_) | Expr::Index { .. }),
-            }
-        }
+    ) -> Option<Cow<'a, PosNode>> {
         let e = strip_parens(e);
         if tok == 0 || src.meta.0 != tok || depth >= 32 {
             return None;
         }
-        if let Expr::Arithmetic {
-            op: ArithOp::Add,
-            left,
-            ..
-        } = e
-        {
-            let out = eval_unique(e, inp)?;
-            if matches!(out, OwnedValue::Object(_) | OwnedValue::Array(_)) {
-                let mut node = resolve_rhs_at(left, inp, src, tok, depth + 1)?;
-                transform_node(e, (inp, &out), &mut node, (Some(src), tok, 0));
-                return Some(node);
+        let at = |x: &'a Expr| resolve_rhs_at(x, inp, src, tok, depth + 1);
+        let member = |x: &'a Expr| {
+            let mut c = if is_fresh_expr(x) && !matches!(x, Expr::Array(_) | Expr::Object(_)) {
+                blank(tok)
+            } else {
+                at(x).map_or_else(
+                    || PosNode::new(LOST_POS, PosChildren::Lost),
+                    Cow::into_owned,
+                )
+            };
+            c.meta.2 = None;
+            c
+        };
+        let made = |children| {
+            let mut n = blank(tok);
+            n.children = children;
+            Some(Cow::Owned(n))
+        };
+        match e {
+            Expr::Identity => Some(Cow::Borrowed(src)),
+            Expr::Field(_) | Expr::Index { .. } => {
+                let p = eval_unique(&Expr::Builtin(Builtin::Path(Box::new(e.clone()))), inp)?;
+                let n = p.as_array()?.iter().try_fold(src, PosNode::step)?;
+                Some(Cow::Borrowed(n))
             }
+            Expr::Pipe(ss) => {
+                let (mut v, mut n) = (Cow::Borrowed(inp), Cow::Borrowed(src));
+                for s in ss {
+                    n = match n {
+                        Cow::Borrowed(b) => resolve_rhs_at(s, &v, b, tok, depth + 1)?,
+                        Cow::Owned(o) => {
+                            Cow::Owned(resolve_rhs_at(s, &v, &o, tok, depth + 1)?.into_owned())
+                        }
+                    };
+                    v = Cow::Owned(eval_unique(s, &v)?);
+                }
+                Some(n)
+            }
+            Expr::TrackedVar(var) => match &var.node {
+                Some(BindOrigin::Owned {
+                    pos_tree: Some(t),
+                    chain,
+                    key_node: KeyNode::None,
+                    unplaced: false,
+                    ..
+                }) if t.meta.0 == tok => {
+                    let n = chain.iter().try_fold(&**t, |n, (_, s)| n.step(s))?;
+                    Some(Cow::Borrowed(n))
+                }
+                _ => None,
+            },
+            Expr::Object(es) => {
+                eval_unique(e, inp)?;
+                let mut out = Vec::new();
+                for entry in es {
+                    let ObjectKey::Literal(k) = &entry.key else {
+                        return None;
+                    };
+                    let mut c = member(&entry.value);
+                    if !out.is_empty() {
+                        merged(&mut c);
+                    }
+                    out.push((k.clone(), (0, 0), c));
+                }
+                made(PosChildren::Map(out))
+            }
+            Expr::Array(items) => {
+                let len = eval_unique(e, inp)?.as_array()?.len();
+                let items = match strip_parens(items) {
+                    _ if len == 0 => &[],
+                    Expr::Comma(items) => items.as_slice(),
+                    item => core::slice::from_ref(item),
+                };
+                (items.len() == len && items.iter().all(|x| eval_unique(x, inp).is_some()))
+                    .then(|| made(PosChildren::Seq(items.iter().map(member).collect())))
+                    .flatten()
+            }
+            Expr::Alternative(l, r) => at(if eval_unique(l, inp)?.is_truthy() {
+                l
+            } else {
+                r
+            }),
+            Expr::Arithmetic {
+                op, left, right, ..
+            } => {
+                let (out, lv) = (eval_unique(e, inp)?, eval_unique(left, inp)?);
+                if matches!((op, &lv), (ArithOp::Add, owned_null!())) {
+                    return at(right);
+                }
+                let mut n = member(left);
+                if !matches!(out, OwnedValue::Object(_) | OwnedValue::Array(_)) {
+                    n.children = PosChildren::None;
+                    write_meta(&mut n, (Some(&lv), Some(&out)), 0);
+                } else if matches!(op, ArithOp::Add | ArithOp::Mul(_)) {
+                    transform_node(e, (inp, &out), &mut n, (Some(src), tok, 0));
+                } else {
+                    return None;
+                }
+                (n.pos != LOST_POS).then_some(Cow::Owned(n))
+            }
+            _ if is_fresh_expr(e) => made(PosChildren::None),
+            _ if stage_passes_input_through(e) => Some(Cow::Borrowed(src)),
+            Expr::Assign { .. }
+            | Expr::Update { .. }
+            | Expr::CompoundAssign { .. }
+            | Expr::Builtin(
+                Builtin::Del(_)
+                | Builtin::SortKeys(_)
+                | Builtin::SortKeysOneLevel
+                | Builtin::Pick(_)
+                | Builtin::Omit(_),
+            ) => {
+                let (out, mut n) = (eval_unique(e, inp)?, src.clone());
+                transform_node(e, (inp, &out), &mut n, (None, tok, 4));
+                Some(Cow::Owned(n))
+            }
+            _ => None,
         }
-        if !nav(e) {
-            return None;
-        }
-        let p = eval_unique(&Expr::Builtin(Builtin::Path(Box::new(e.clone()))), inp)?;
-        p.as_array()?.iter().try_fold(src, PosNode::step).cloned()
+    }
+
+    /// `null += x` puts a copy of `x` where the target stands.
+    #[cold]
+    #[inline(never)]
+    fn fill_null(node: &mut PosNode, p: &[OwnedValue], r: Option<PosNode>, tok: usize) -> bool {
+        let Some((mut r, n)) = r.and_then(|r| Some((r, node.ensure_at_mut(p, tok)?))) else {
+            return false;
+        };
+        mark_copied(&mut r);
+        (r.pos, r.meta.2) = (n.pos, n.meta.2);
+        *n = r;
+        true
     }
     fn map_key(step: &OwnedValue) -> Option<Cow<'_, str>> {
         step.as_str()
@@ -18425,6 +18556,21 @@ mod update_pos {
         }
     }
 
+    /// yq gives a value it appends to a sequence the style of that sequence's first item.
+    fn style_like(n: &mut PosNode, first: &PosNode) {
+        let Some((_, m)) = n.meta.1 else { return };
+        let af = n.ovr.as_deref().map_or(m, |(_, af)| *af);
+        let slots = [
+            slot_nid(first, 0, super::META_STYLE),
+            slot_nid(n, 1, super::META_ANCHOR),
+            slot_nid(n, 2, super::META_LINE_COMMENT),
+            slot_nid(n, 3, super::META_HEAD_FOOT),
+            slot_nid(n, 4, super::META_HEAD_FOOT),
+        ];
+        n.flags = (n.flags & !HAS_STYLE) | (first.flags & HAS_STYLE);
+        n.ovr = Some(Box::new((slots, af & (POS_NODE_EXACT | POS_NODE_REPLACED))));
+    }
+
     #[cold]
     #[inline(never)]
     fn append_seq_add(
@@ -18441,11 +18587,23 @@ mod update_pos {
         if need == 0 || is_fresh_expr(rhs) {
             return pad_seq(it, len, false);
         }
-        match src.and_then(|s| resolve_rhs(rhs, inp, s, tok)) {
-            Some(PosNode {
-                children: PosChildren::Seq(mut r),
-                ..
-            }) if r.len() == need => {
+        let items = src
+            .and_then(|s| resolve_rhs(rhs, inp, s, tok))
+            .and_then(|mut n| match eval_unique(rhs, inp)? {
+                OwnedValue::Array(_) => match n.children {
+                    PosChildren::Seq(r) => Some(r),
+                    _ => None,
+                },
+                _ => {
+                    n.meta.2 = None;
+                    if let Some(first) = it.first() {
+                        style_like(&mut n, first);
+                    }
+                    Some(alloc::vec![n])
+                }
+            });
+        match items {
+            Some(mut r) if r.len() == need => {
                 r.iter_mut().for_each(mark_copied);
                 it.extend(r);
                 true
@@ -18479,7 +18637,7 @@ mod update_pos {
             }
             _ => &[],
         };
-        let rhs_map = (!fresh && es.is_empty())
+        let rhs_map = (!fresh)
             .then(|| src.and_then(|s| resolve_rhs(value, inp, s, tok)))
             .flatten();
         let rhs_es = match &rhs_map {
@@ -18663,6 +18821,13 @@ mod update_pos {
                 let rctx = (src.or(snap.as_ref()), tok);
                 for p in tp(path, true) {
                     clear_filled(node, io, &p);
+                    if let (Some(src), None | Some(owned_null!())) = (rctx.0, owned_at(inp, &p)) {
+                        let add = !fresh && matches!(op, AssignOp::Add);
+                        let r = add.then(|| resolve_rhs(value, inp, src, tok)).flatten();
+                        if fill_null(node, &p, r, tok) {
+                            continue;
+                        }
+                    }
                     if let (Some(si), Some(so), Some(sn)) =
                         (owned_at(inp, &p), owned_at(out, &p), node.at_mut(&p))
                     {
@@ -18946,10 +19111,14 @@ mod update_pos {
         static THROWAWAY: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
         static POS_STACK: RefCell<Vec<PosStackEntry>> = const { RefCell::new(Vec::new()) };
         static WRITE_POS_CHECK: Cell<u32> = const { Cell::new(0) };
+        static BIND_POS: Cell<u32> = const { Cell::new(0) };
+        static VAR_TREES: RefCell<Vec<(Weak<Tracked>, Rc<PosNode>)>> =
+            const { RefCell::new(Vec::new()) };
         static DOC_POS_STACK: RefCell<Vec<Rc<PosNode>>> = const { RefCell::new(Vec::new()) };
     }
 
-    /// Bit 0: `THROWAWAY`; bit 1: `POS_STACK`; bit 2: `WRITE_POS_CHECK`; bit 3: `DOC_POS_STACK`.
+    /// Bit 0: `THROWAWAY`; bit 1: `POS_STACK`; bit 2: `WRITE_POS_CHECK`; bit 3: `DOC_POS_STACK`;
+    /// bit 4: `BIND_POS`.
     pub(crate) struct Guard(u8);
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -18965,7 +19134,41 @@ mod update_pos {
             if self.0 & 8 != 0 {
                 DOC_POS_STACK.with(|s| s.borrow_mut().pop());
             }
+            if self.0 & 16 != 0 {
+                BIND_POS.with(|w| w.set(w.get().saturating_sub(1)));
+            }
         }
+    }
+
+    /// Runs an `as` source whose variable's node metadata is read (#4712).
+    pub(super) fn enter_bind_pos(reads: bool) -> Guard {
+        BIND_POS.with(|w| w.set(w.get().saturating_add(u32::from(reads))));
+        Guard(u8::from(reads) * 16)
+    }
+
+    pub(super) fn bind_wants_pos() -> bool {
+        BIND_POS.with(Cell::get) > 0
+    }
+
+    /// The tree of the node that `var` was bound from, built once for each binding.
+    pub(super) fn var_tree(
+        var: &Rc<Tracked>,
+        build: &mut dyn FnMut() -> Option<PosNode>,
+    ) -> Option<Rc<PosNode>> {
+        let hit = |(w, t): &(Weak<Tracked>, Rc<PosNode>)| {
+            core::ptr::eq(w.as_ptr(), Rc::as_ptr(var)).then(|| Rc::clone(t))
+        };
+        if let Some(t) = VAR_TREES.with(|c| c.borrow().iter().find_map(hit)) {
+            return Some(t);
+        }
+        let tree = Rc::new(build()?);
+        VAR_TREES.with(|c| {
+            let mut c = c.borrow_mut();
+            c.retain(|(w, _)| w.strong_count() > 0);
+            c.truncate(7);
+            c.push((Rc::downgrade(var), Rc::clone(&tree)));
+        });
+        Some(tree)
     }
 
     pub(super) fn enter_doc_pos(tree: Rc<PosNode>) -> Guard {
@@ -19418,6 +19621,18 @@ mod update_pos {
     }
     pub(super) fn enter_doc_pos(_: Rc<NodePos>) -> Guard {
         Guard
+    }
+    pub(super) fn enter_bind_pos(_: bool) -> Guard {
+        Guard
+    }
+    pub(super) fn bind_wants_pos() -> bool {
+        false
+    }
+    pub(super) fn var_tree(
+        _: &Rc<super::Tracked>,
+        _: &mut dyn FnMut() -> Option<NodePos>,
+    ) -> Option<Rc<NodePos>> {
+        None
     }
     pub(super) fn doc_pos_at(_: &[OwnedValue]) -> (Option<Rc<NodePos>>, Option<Rc<NodePos>>) {
         (None, None)
@@ -37000,6 +37215,63 @@ fn wrap_pos_at_chain(chain: &AncestorChain, mut cur: NodePos) -> NodePos {
     cur
 }
 
+/// `stage` with each variable that stands at a node of the document carrying that node's positions,
+/// for [`update_pos::transform_at`], which has no cursor to read them from (#4712).
+#[cold]
+#[inline(never)]
+fn stage_with_var_trees<'a, C: DocumentCursor>(
+    stage: &'a Expr,
+    anchor: Option<&C>,
+) -> Cow<'a, Expr> {
+    fn walk(e: &Expr, place: &mut dyn FnMut(&Rc<Tracked>) -> Option<Expr>) -> Expr {
+        match e {
+            Expr::TrackedVar(var) => place(var).unwrap_or_else(|| e.clone()),
+            _ => crate::jq::walk::map_subexprs(e, &mut |c| walk(c, place)),
+        }
+    }
+    let is_var = &mut |e: &Expr| matches!(e, Expr::TrackedVar(_));
+    let Some(anchor) = anchor.filter(|_| crate::jq::walk::any_subexpr(stage, is_var)) else {
+        return Cow::Borrowed(stage);
+    };
+    Cow::Owned(walk(stage, &mut |var| {
+        let ((node, document), chain) = match var.node.as_ref()? {
+            BindOrigin::Node { node, document } => ((*node, *document), Vec::new()),
+            BindOrigin::Owned {
+                base: Some(base),
+                chain,
+                key_node: KeyNode::None,
+                exact: true,
+                unplaced: false,
+                slice_members: None,
+                pos_tree: None,
+                ..
+            } => (*base, chain.clone()),
+            _ => return None,
+        };
+        if document != anchor.document_token() {
+            return None;
+        }
+        let tree = update_pos::var_tree(var, &mut || {
+            update_pos::build_if_sourced(&anchor.at_node_id(node)?)
+        })?;
+        let mut placed = (**var).clone();
+        placed.node = Some(BindOrigin::Owned {
+            base: None,
+            chain,
+            key_node: KeyNode::None,
+            exact: false,
+            root: fresh_owned_root(),
+            navigated: false,
+            unplaced: false,
+            meta: META_ALL,
+            slice_members: None,
+            meta_node: None,
+            pos_tree: Some(tree),
+        });
+        Some(Expr::TrackedVar(Rc::new(placed)))
+    }))
+}
+
 fn cursor_origin_to_owned<C: DocumentCursor>(
     origin: &BindOrigin,
     anchor: &C,
@@ -38166,6 +38438,12 @@ fn yq_bind_source_computes(source: &Expr) -> bool {
     }
 }
 
+/// `(.a | del(.b) | .c) as $x` ends in a step, and its node is of the written tree (#4712).
+fn yq_bind_source_makes(source: &Expr) -> bool {
+    yq_bind_source_computes(source)
+        || matches!(strip_parens(source), Expr::Pipe(s) if s.iter().any(stage_may_write_pos))
+}
+
 /// [`each_as_generic`] in yq mode for a computed source whose value the body reads for where it
 /// stands (#9443): `(.b + 1) as $v | $v | path` is `["b"]`. After a stage of its own pipe such an
 /// `as` runs on the owned identity route, which knows the position. One at the start of a
@@ -38186,7 +38464,8 @@ fn yq_each_as_computed<S: EvalSemantics, V: DocumentValue>(
     root: V::Cursor,
     sink: &mut dyn Sink<V>,
 ) -> Option<Flow> {
-    if !yq_bind_source_computes(source)
+    if !(yq_bind_source_computes(source)
+        || (yq_bind_source_makes(source) && expr_reads_any_node_metadata(body)))
         || !(needs_path_context(body) || expr_reads_any_yq_node_getter(body))
         || !super::eval::as_body_reads_var_for::<S>(body, var).reads
         || !owned_identity_pipe_supported_in::<S>(owned_identity_body_stages(source))
@@ -38200,9 +38479,11 @@ fn yq_each_as_computed<S: EvalSemantics, V: DocumentValue>(
     // STYLE-0012: a document that does not decode is left to the cursor route, which raises it.
     let input = to_owned_with_cursor::<_, S>(value, Some(root)).ok()?;
     let id = OwnedIdentity::<V>::kept(root);
+    let bind_pos = update_pos::enter_bind_pos(expr_reads_any_node_metadata(body));
     let ((bound, control), from_empty) = yq_empty_reemit::track(|| {
         owned_identity_bind_values::<S, V>(source, &input, &id, optional)
     });
+    drop(bind_pos);
     drop(source_scope);
     if from_empty || (bound.is_empty() && control.is_none()) {
         return None;
@@ -84659,10 +84940,11 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
                         .or(src_owned.as_ref())
                         .map(|pt| (pt, id.ancestors.as_slice()));
                     let fl = u8::from(r) | (u8::from(fresh_tree) * 4);
+                    let anchor = id.anchor.or(id.base).or(out_id.base);
                     out_id.pos_tree = Some(update_pos::transform_at(
                         t,
                         (a, src),
-                        stage,
+                        &stage_with_var_trees(stage, anchor.as_ref()),
                         (value, output),
                         fl,
                         settled,
@@ -84856,6 +85138,11 @@ fn is_add_pos_stage(stage: &Expr, output: &OwnedValue, placed_exact: bool) -> bo
         match strip_parens(expr) {
             Expr::Identity | Expr::Field(_) | Expr::Index { .. } => true,
             Expr::Pipe(stages) => stages.iter().all(|s| left_ok(s, false)),
+            // A variable that is a node of the document as it was read.
+            Expr::TrackedVar(var) => matches!(
+                var.node,
+                Some(BindOrigin::Node { .. } | BindOrigin::Owned { exact: true, .. })
+            ),
             Expr::Arithmetic {
                 op: ArithOp::Add,
                 left,
@@ -85707,6 +85994,9 @@ fn eval_owned_identity_as<S: EvalSemantics, V: DocumentValue>(
     // #2650: the source alone reads under the read-only absent-key rule; see
     // `eval::yq_as_source_scope`.
     let source_scope = super::eval::yq_as_source_scope::<S>();
+    let bind_pos = (S::TAG == EvalTag::Yq && yq_bind_source_makes(bind))
+        .then(|| expr_reads_any_node_metadata(body) || reads_any_node_metadata(rest))
+        .map(update_pos::enter_bind_pos);
     let ((mut bound_values, mut control), mut from_empty_reemit) =
         yq_empty_reemit::track(|| owned_identity_bind_values::<S, V>(bind, value, id, optional));
     // #5261: a source that bound nothing still runs its context-free stages
@@ -85723,6 +86013,7 @@ fn eval_owned_identity_as<S: EvalSemantics, V: DocumentValue>(
             from_empty_reemit = true;
         }
     }
+    drop(bind_pos);
     drop(source_scope);
     // yq's `as` runs its body once, with the variable unset (or restored to the
     // enclosing binding, #8963), when the source has no output (#4139); see
@@ -89302,7 +89593,8 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 let track = S::TAG == EvalTag::Yq && node_origin::tracking_active();
                 let live_detached = track && ambient_origin_detached();
                 let live_at_root = track && crate::jq::eval::yq_owned_at_doc_root::active();
-                let want_pos = S::TAG == EvalTag::Yq && reads_any_node_metadata(rest);
+                let want_pos = S::TAG == EvalTag::Yq
+                    && (reads_any_node_metadata(rest) || update_pos::bind_wants_pos());
                 let flow = match owned_identity_after_stage::<S, V>(
                     stage, rule, &value, &id, &output, optional, want_pos,
                 ) {
@@ -92197,7 +92489,7 @@ fn owned_identity_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
                     Some(update_pos::transform_at(
                         tree,
                         (&[], None),
-                        stage,
+                        &stage_with_var_trees(stage, Some(&cursor)),
                         (&inp, output),
                         u8::from(r) | 4,
                         Some(oid.root),
