@@ -7704,6 +7704,16 @@ fn merge_key_field<'a, W: AsRef<[u64]>>(
     true
 }
 
+/// Whether any mapping read so far gave a [`JsonMergeView`](crate::jq::JsonMergeView).
+static MERGE_VIEW_RECORDED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a value can hold a [`JsonMergeView`](crate::jq::JsonMergeView) at all: `false` until a
+/// mapping gives the first one, so an encoder walks no value for one in a run that reads none (#5521).
+#[inline]
+pub(crate) fn merge_view_recorded() -> bool {
+    MERGE_VIEW_RECORDED.load(Ordering::Relaxed)
+}
+
 #[cold]
 #[inline(never)]
 fn yaml_json_merge_view_cold<'a, W: AsRef<[u64]> + Clone>(
@@ -7752,7 +7762,11 @@ fn yaml_json_merge_view_cold<'a, W: AsRef<[u64]> + Clone>(
             Some(_) => {}
         }
     }
-    (!diff.is_empty()).then_some(crate::jq::JsonMergeView(diff))
+    if diff.is_empty() {
+        return None;
+    }
+    MERGE_VIEW_RECORDED.store(true, Ordering::Relaxed);
+    Some(crate::jq::JsonMergeView(diff))
 }
 
 /// Whether `field` is a `<<` that [`resolve_source_merges`] can replace by its members: it names

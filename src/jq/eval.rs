@@ -49069,6 +49069,19 @@ fn yq_json_refusal<S: EvalSemantics>(value: &OwnedValue) -> Option<EvalError> {
     value.yq_non_finite_json_error(false).map(EvalError::new)
 }
 
+/// `value` as every yq encoder but YAML's reads it, `None` when that is `value` itself (#5521).
+///
+/// yq expands the merges of a node before it hands it to such an encoder, which leaves out a `<<`
+/// source written in place (`<<: {q: 1}`) and a `<<` that names nothing to merge (`<<: 5`), as
+/// `-o=json` does.
+#[inline]
+fn resolved_for_yq_encoder<S: EvalSemantics>(value: &OwnedValue) -> Option<OwnedValue> {
+    if S::TAG != EvalTag::Yq || !crate::yaml::merge_view_recorded() {
+        return None;
+    }
+    value.resolved_for_yq_json()
+}
+
 /// `to_json_yq()` in yq mode, `to_json()` in jq mode (#1030) -- the single
 /// definition every "stringify a whole value as JSON" call site routes
 /// through, instead of each one re-deriving the fork (#106's "duplicated
@@ -49219,6 +49232,13 @@ pub(crate) fn format_owned<S: EvalSemantics>(
             return Ok(alloc::format!("{text}\n"));
         }
     }
+    let resolved = match format_type {
+        FormatType::Csv | FormatType::Tsv | FormatType::YqOutput(_) => {
+            resolved_for_yq_encoder::<S>(owned)
+        }
+        _ => None,
+    };
+    let owned = resolved.as_ref().unwrap_or(owned);
     match format_type {
         FormatType::Text => format_text::<S>(owned),
         FormatType::Json => format_json::<S>(owned),
@@ -49237,9 +49257,10 @@ pub(crate) fn format_owned<S: EvalSemantics>(
             owned,
         )
         .unwrap_or_else(|| {
+            let resolved = resolved_for_yq_encoder::<S>(owned);
             yq_encoder_prefs::with(|prefs| {
                 format_props_with(
-                    owned,
+                    resolved.as_ref().unwrap_or(owned),
                     &prefs.properties_separator,
                     prefs.properties_array_brackets,
                     !prefs.unwrap_scalar,
@@ -50456,6 +50477,8 @@ pub(crate) fn format_yq_props_commented(
     comments: &BTreeMap<String, String>,
     leading: &str,
 ) -> String {
+    let resolved = resolved_for_yq_encoder::<YqSemantics>(value);
+    let value = resolved.as_ref().unwrap_or(value);
     let mut text = String::from(leading);
     text.push_str(&format_props_styled(
         value,
@@ -50488,6 +50511,8 @@ pub fn format_yq_props_from_tree(
     let value = respelled.as_ref().unwrap_or(value);
     let mut map = BTreeMap::new();
     props_comments_of(value, &comments, "", array_brackets, &mut map, 0);
+    let resolved = resolved_for_yq_encoder::<YqSemantics>(value);
+    let value = resolved.as_ref().unwrap_or(value);
     format_props_styled(value, &separator, array_brackets, quote_spaces, Some(&map))
 }
 
@@ -50615,6 +50640,14 @@ pub(crate) fn format_yq_commented(
     comments: &super::encoder_comments::EncoderComments,
     leading: &str,
 ) -> Result<String, EvalError> {
+    let resolved = resolved_for_yq_encoder::<YqSemantics>(value).map(|resolved| {
+        let comments = super::encoder_comments::without_hidden_entries(comments, value);
+        (resolved, comments)
+    });
+    let (value, comments) = match &resolved {
+        Some((value, comments)) => (value, comments),
+        None => (value, comments),
+    };
     let text = match encoder {
         YqOutputEncoder::Xml(options) => {
             super::yq_xml::format_xml_commented(value, options, comments, leading)
@@ -50870,6 +50903,7 @@ fn builtin_text_codec<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
     if let TextCodec::ToXml(indent) = codec {
         let owned = to_owned_lossy::<S, _>(&value);
+        let owned = resolved_for_yq_encoder::<S>(&owned).unwrap_or(owned);
         let formatted = yq_encoder_prefs::with(|prefs| {
             let options = XmlOptions {
                 indent,

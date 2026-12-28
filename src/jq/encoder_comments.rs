@@ -6,6 +6,8 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use super::value::OwnedValue;
+
 /// The head, line and foot comment of one node as yq's node holds it: `#` and all, the lines of a
 /// block joined with a line break (go-yaml's `HeadComment`, `LineComment`, `FootComment`).
 #[derive(Debug, Clone, Default)]
@@ -67,6 +69,48 @@ impl EncoderComments {
             EncoderMembers::Seq(items) => items.get(index).unwrap_or(&NO_COMMENTS),
             _ => &NO_COMMENTS,
         }
+    }
+}
+
+/// `comments` of `value` without the entries its mappings hide from an encoder
+/// ([`JsonMergeView`](super::value::JsonMergeView), #5521), so that the entries left keep the position
+/// [`EncoderComments::entry`] finds them by.
+pub(crate) fn without_hidden_entries(
+    comments: &EncoderComments,
+    value: &OwnedValue,
+) -> EncoderComments {
+    let below = |comments: &EncoderComments, value: Option<&OwnedValue>| match value {
+        Some(value) => without_hidden_entries(comments, value),
+        None => comments.clone(),
+    };
+    let members = match (&comments.members, value) {
+        (EncoderMembers::Map(entries), OwnedValue::Object(map)) => {
+            let view = map.json_merge_view();
+            let is_hidden = |key: &str| view.and_then(|v| v.get(key)) == Some(None);
+            EncoderMembers::Map(
+                entries
+                    .iter()
+                    .filter(|entry| !is_hidden(&entry.key))
+                    .map(|entry| EncoderEntry {
+                        key: entry.key.clone(),
+                        key_comments: entry.key_comments.clone(),
+                        value: below(&entry.value, map.get(entry.key.as_str())),
+                    })
+                    .collect(),
+            )
+        }
+        (EncoderMembers::Seq(items), OwnedValue::Array(values)) => EncoderMembers::Seq(
+            items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| below(item, values.get(index)))
+                .collect(),
+        ),
+        (members, _) => members.clone(),
+    };
+    EncoderComments {
+        own: comments.own.clone(),
+        members,
     }
 }
 
