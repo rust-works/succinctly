@@ -1410,30 +1410,70 @@ pub(super) fn navigation_construction(expr: &Expr) -> bool {
     }
 }
 
-/// Expand arithmetic with a comma on one side (`(a, b) + r` or `l + (c, d)`) (#9171).
+/// The single computations a comma stream in the operands of arithmetic makes (#9171), in yq's
+/// order (the left operand's branches outermost): `(a, b) + (c, d)`, `((a, b) + c) * d`, and the
+/// literal stages of `(a, b) | . + 1`. `None` where no comma reaches an operand, for a stage that
+/// is not one, and for a product too large to replay.
 fn comma_arith_branches(expr: &Expr) -> Option<Vec<Expr>> {
-    let Expr::Arithmetic {
-        op, left, right, ..
-    } = unwrap_paren_expr(expr)
-    else {
-        return None;
-    };
-    if !plain_op(op) {
-        return None;
+    /// The most results of a two-sided product that are replayed, each on its own.
+    const MAX_PRODUCT: usize = 256;
+
+    fn fans_out(expr: &Expr) -> bool {
+        match unwrap_paren_expr(expr) {
+            Expr::Comma(_) => true,
+            Expr::Arithmetic { left, right, .. } => fans_out(left) || fans_out(right),
+            Expr::Pipe(stages) => stages.first().is_some_and(fans_out),
+            _ => false,
+        }
     }
-    match (unwrap_paren_expr(left), unwrap_paren_expr(right)) {
-        (Expr::Comma(ls), r) if !matches!(r, Expr::Comma(_)) => Some(
-            ls.iter()
-                .map(|l| Expr::arithmetic(*op, l.clone(), (**right).clone()))
-                .collect(),
-        ),
-        (l, Expr::Comma(rs)) if !matches!(l, Expr::Comma(_)) => Some(
-            rs.iter()
-                .map(|r| Expr::arithmetic(*op, (**left).clone(), r.clone()))
-                .collect(),
-        ),
-        _ => None,
+    fn expand(expr: &Expr) -> Option<Vec<Expr>> {
+        match unwrap_paren_expr(expr) {
+            Expr::Comma(parts) => {
+                let mut branches = Vec::with_capacity(parts.len());
+                for part in parts {
+                    branches.extend(expand(part)?);
+                }
+                Some(branches)
+            }
+            Expr::Arithmetic {
+                op, left, right, ..
+            } if plain_op(op) => {
+                let (ls, rs) = (expand(left)?, expand(right)?);
+                if ls.len() > 1 && rs.len() > 1 && ls.len() * rs.len() > MAX_PRODUCT {
+                    return None;
+                }
+                let pairs = ls.iter().flat_map(|l| rs.iter().map(move |r| (l, r)));
+                Some(
+                    pairs
+                        .map(|(l, r)| Expr::arithmetic(*op, l.clone(), r.clone()))
+                        .collect(),
+                )
+            }
+            Expr::Pipe(stages) if fans_out(expr) => {
+                let (first, rest) = stages.split_first()?;
+                let mut branches = expand(first)?;
+                for stage in rest {
+                    let Expr::Arithmetic { op, right, .. } = unwrap_paren_expr(stage) else {
+                        return None;
+                    };
+                    if !literal_arithmetic_stage(stage) {
+                        return None;
+                    }
+                    branches = branches
+                        .into_iter()
+                        .map(|branch| Expr::arithmetic(*op, branch, (**right).clone()))
+                        .collect();
+                }
+                Some(branches)
+            }
+            _ => Some(vec![expr.clone()]),
+        }
     }
+    let computed = matches!(
+        unwrap_paren_expr(expr),
+        Expr::Arithmetic { .. } | Expr::Pipe(_)
+    );
+    (computed && fans_out(expr)).then(|| expand(expr)).flatten()
 }
 
 /// Classify a static read or literal-slice path (#9171): `Some(true)` ends in a slice,
