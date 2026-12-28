@@ -2484,6 +2484,15 @@ fn peel_id_pipe(mut expr: &Expr) -> &Expr {
     expr
 }
 
+/// The stages of `expr`, out of their parentheses and nested pipes, without the `.` among them.
+fn pipe_parts<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match peel_id_pipe(expr) {
+        Expr::Identity => {}
+        Expr::Pipe(stages) => stages.iter().for_each(|stage| pipe_parts(stage, out)),
+        part => out.push(part),
+    }
+}
+
 fn nonneg_steps(expr: &Expr) -> Option<Vec<TreeStep<'_>>> {
     let expr = peel_id_pipe(expr);
     matches!(expr, Expr::Identity)
@@ -2500,7 +2509,8 @@ fn arith_parts(expr: &Expr) -> Option<(ArithOp, &Expr, &Expr)> {
     }
 }
 
-fn classify_seq_op(op: &Expr, is_upd: bool) -> Option<SeqRebuildOp<'_>> {
+/// One step of a sequence rebuild whose input, `.`, is the sequence itself.
+fn classify_seq_op(op: &Expr) -> Option<SeqRebuildOp<'_>> {
     use {Builtin as B, Expr as E, SeqRebuildOp as Op};
     let op = peel_id_pipe(op);
     let pure =
@@ -2524,7 +2534,7 @@ fn classify_seq_op(op: &Expr, is_upd: bool) -> Option<SeqRebuildOp<'_>> {
         },
         _ => match arith_parts(op) {
             Some((ArithOp::Sub, left, right))
-                if is_upd && matches!(peel_id_pipe(left), E::Identity) && pure(right) =>
+                if matches!(peel_id_pipe(left), E::Identity) && pure(right) =>
             {
                 Some(Op::Sub(right, false))
             }
@@ -2535,38 +2545,57 @@ fn classify_seq_op(op: &Expr, is_upd: bool) -> Option<SeqRebuildOp<'_>> {
     }
 }
 
-fn classify_seq_stage(
-    stage: &Expr,
-) -> Option<(Vec<TreeStep<'_>>, Vec<TreeStep<'_>>, SeqRebuildOp<'_>)> {
+/// `parts` as steps that each rebuild the sequence the one before made (`sort | reverse`). An
+/// in-place `map` is followed only on its own.
+fn classify_seq_ops<'e>(parts: &[&'e Expr]) -> Option<Vec<SeqRebuildOp<'e>>> {
+    let ops: Vec<_> = parts
+        .iter()
+        .map(|&part| classify_seq_op(part))
+        .collect::<Option<_>>()?;
+    let followed = match ops.as_slice() {
+        [] => false,
+        [_] => true,
+        many => !many
+            .iter()
+            .any(|op| matches!(op, SeqRebuildOp::MapWrite(_))),
+    };
+    followed.then_some(ops)
+}
+
+/// The path a sequence rebuild writes, the path it reads, and its steps in turn.
+type SeqStage<'e> = (Vec<TreeStep<'e>>, Vec<TreeStep<'e>>, Vec<SeqRebuildOp<'e>>);
+
+fn classify_seq_stage(stage: &Expr) -> Option<SeqStage<'_>> {
     use {Expr as E, SeqRebuildOp as Op};
     let safe_rhs = |ex: &Expr| !holds_a_write(ex) && !rereads_differently(ex);
     match strip_parens(stage) {
         E::CompoundAssign { path, op, value } if *op == AssignOp::Sub && safe_rhs(value) => {
             let dst = nonneg_steps(path)?;
-            Some((dst.clone(), dst, Op::Sub(value, true)))
+            Some((dst.clone(), dst, vec![Op::Sub(value, true)]))
         }
         E::Update { path, filter } => {
             let dst = nonneg_steps(path)?;
-            Some((dst.clone(), dst, classify_seq_op(filter, true)?))
+            let mut parts = Vec::new();
+            pipe_parts(filter, &mut parts);
+            Some((dst.clone(), dst, classify_seq_ops(&parts)?))
         }
         E::Assign { path, value } => {
             let dst = nonneg_steps(path)?;
             match strip_parens(value) {
-                E::Pipe(parts) => {
-                    let (last, pre) = parts.split_last()?;
-                    let mut src = Vec::new();
-                    for pt in pre.iter().map(peel_id_pipe) {
-                        (matches!(pt, E::Identity) || push_static_nav_steps(pt, None, &mut src))
-                            .then_some(())?;
-                    }
-                    Some((dst, src, classify_seq_op(last, false)?))
+                E::Pipe(_) => {
+                    let (mut parts, mut src) = (Vec::new(), Vec::new());
+                    pipe_parts(value, &mut parts);
+                    let first = parts
+                        .iter()
+                        .position(|&part| !push_static_nav_steps(part, None, &mut src))?;
+                    Some((dst, src, classify_seq_ops(&parts[first..])?))
                 }
                 E::Array(_) => Some(ArrayWriteShape::of_self_reshape(path, value))
                     .filter(ArrayWriteShape::is_reshape)
-                    .map(|sh| (dst.clone(), dst, Op::Shape(sh))),
+                    .map(|sh| (dst.clone(), dst, vec![Op::Shape(sh)])),
                 _ => match arith_parts(value) {
                     Some((ArithOp::Sub, left, right)) if safe_rhs(right) => {
-                        Some((dst, nonneg_steps(left)?, Op::Sub(right, true)))
+                        Some((dst, nonneg_steps(left)?, vec![Op::Sub(right, true)]))
                     }
                     _ => None,
                 },
@@ -2607,7 +2636,7 @@ fn reconcile_seq_at(
     cur_tree: &mut CommentTree,
     live_int_keys: &[Vec<OwnedValue>],
 ) -> Option<()> {
-    let (dst, src, op) = classify_seq_stage(stage)?;
+    let (dst, src, ops) = classify_seq_stage(stage)?;
     let (src_meta, dst_meta) = (meta_path_of(&src), meta_path_of(&dst));
     let pre = owned_value_at(cur_val, &src_meta)?.as_array()?;
     let res = owned_value_at(next_val, &dst_meta)?.as_array()?;
@@ -2624,88 +2653,108 @@ fn reconcile_seq_at(
             })
     });
     (anc_ok && !int_hit).then_some(())?;
-    let src_node = comment_tree_at_path(cur_tree, &src)?.clone();
+    let src_node = comment_tree_at_path(cur_tree, &src)?;
+    let src_own = src_node.meta().clone();
+    let mut items: Vec<CommentTree> = (0..pre.len())
+        .map(|ix| src_node.at_index(ix).clone())
+        .collect();
+    let mut vals = std::borrow::Cow::Borrowed(pre);
     let eval_one = |val: &OwnedValue, expr: &Expr| {
         <[OwnedValue; 1]>::try_from(evaluate_input_quiet(val, expr)?)
             .ok()
             .map(|[out]| out)
     };
-    let indexed = |ids: &[usize]| -> Option<Vec<CommentTree>> {
-        let eq = |(&ix, rv): (&usize, &OwnedValue)| values_align_eq(&pre[ix], rv);
-        let at = |&ix: &usize| src_node.at_index(ix).clone();
-        (ids.len() == res.len() && ids.iter().zip(res).all(eq))
-            .then(|| ids.iter().map(at).collect())
-    };
-    let mut src_flow = true;
-    let items: Vec<CommentTree> = match op {
-        SeqRebuildOp::Sub(rhs, on_root) => {
-            let inp = on_root
-                .then_some(cur_val)
-                .or_else(|| owned_value_at(cur_val, &src_meta))?;
-            let rhs_v = eval_one(inp, rhs)?;
-            indexed(&jq::yq_array_sub_indices(pre, rhs_v.as_array()?))?
-        }
-        SeqRebuildOp::Sort(kf) => {
-            let mut trees = indexed(&jq::yq_sort_permutation(pre, kf)?)?;
-            let has_null = |item: &&OwnedValue| match kf {
-                None => item.is_null(),
-                Some(ex) => evaluate_input_quiet(item, ex)
-                    .is_some_and(|ks| ks.iter().any(OwnedValue::is_null)),
-            };
-            let (untagged_null, explicit_null) = tree_null_spellings(&src_node);
-            if (untagged_null || explicit_null) && pre.iter().filter(has_null).count() >= 2 {
-                if untagged_null {
-                    return None;
+    let each = |ids: Vec<usize>| ids.into_iter().map(Some).collect::<Vec<_>>();
+    let lone_op = ops.len() == 1;
+    let mut src_flow = src_own.style == "flow";
+    for op in ops {
+        // The item each one of the rebuilt sequence was, `None` for the `null` of a missing index.
+        let picks: Vec<Option<usize>> = match op {
+            SeqRebuildOp::Sub(rhs, on_root) => {
+                let rhs_v = if on_root {
+                    eval_one(cur_val, rhs)?
+                } else {
+                    eval_one(&OwnedValue::Array(vals.to_vec().into()), rhs)?
+                };
+                each(jq::yq_array_sub_indices(&vals, rhs_v.as_array()?))
+            }
+            SeqRebuildOp::Sort(kf) => {
+                let order = jq::yq_sort_permutation(&vals, kf)?;
+                let has_null = |item: &&OwnedValue| match kf {
+                    None => item.is_null(),
+                    Some(ex) => evaluate_input_quiet(item, ex)
+                        .is_some_and(|ks| ks.iter().any(OwnedValue::is_null)),
+                };
+                let (untagged_null, explicit_null) = items
+                    .iter()
+                    .map(tree_null_spellings)
+                    .fold((false, false), |acc, it| (acc.0 || it.0, acc.1 || it.1));
+                if (untagged_null || explicit_null) && vals.iter().filter(has_null).count() >= 2 {
+                    if untagged_null {
+                        return None;
+                    }
+                    items.iter_mut().for_each(drop_tagged_text);
                 }
-                trees.iter_mut().for_each(drop_tagged_text);
+                each(order)
             }
-            trees
-        }
-        SeqRebuildOp::Unique(kf) => indexed(&jq::yq_unique_indices(pre, kf)?)?,
-        SeqRebuildOp::Filter(cond) => {
-            let mut keep = Vec::with_capacity(pre.len());
-            for (ix, item) in pre.iter().enumerate() {
-                if eval_one(item, cond)?.is_truthy() {
-                    keep.push(ix);
+            SeqRebuildOp::Unique(kf) => each(jq::yq_unique_indices(&vals, kf)?),
+            SeqRebuildOp::Filter(cond) => {
+                let mut keep = Vec::with_capacity(vals.len());
+                for (ix, item) in vals.iter().enumerate() {
+                    if eval_one(item, cond)?.is_truthy() {
+                        keep.push(Some(ix));
+                    }
                 }
+                keep
             }
-            indexed(&keep)?
-        }
-        SeqRebuildOp::Shape(shape) => {
-            src_flow = matches!(shape, ArrayWriteShape::Reverses);
-            let srcs = shape
-                .sources(pre.len())
-                .filter(|ss| ss.len() == res.len())?;
-            let one = |(sr, rv): (Option<usize>, &OwnedValue)| match sr {
-                Some(ix) if values_align_eq(&pre[ix], rv) => Some(src_node.at_index(ix).clone()),
-                None if rv.is_null() => Some(CommentTree::empty()),
-                _ => None,
-            };
-            srcs.into_iter().zip(res).map(one).collect::<Option<_>>()?
-        }
-        SeqRebuildOp::MapWrite(body) => {
-            (pre.len() == res.len()).then_some(())?;
-            let mut built = Vec::with_capacity(pre.len());
-            for (ix, (pv, rv)) in pre.iter().zip(res).enumerate() {
-                values_align_eq(&eval_one(pv, body)?, rv).then_some(())?;
-                let pt = src_node.at_index(ix);
-                let mut el =
-                    reconcile_presentation(pv, pt, rv, &collect_write_targets(body, Some(pv))?);
-                propagate_assign_copied_presentation(body, rv, pv, pt, &mut el);
-                drop_replaced_tagged_text(body, body, Some(pv), &mut el);
-                propagate_assign_spellings(body, body, rv, pv, pt, &mut el);
-                built.push(el);
+            SeqRebuildOp::Shape(shape) => {
+                src_flow &= matches!(shape, ArrayWriteShape::Reverses);
+                shape.sources(vals.len())?
             }
-            built
-        }
-    };
+            SeqRebuildOp::MapWrite(body) => {
+                (vals.len() == res.len()).then_some(())?;
+                let mut built = Vec::with_capacity(vals.len());
+                for ((pv, pt), rv) in vals.iter().zip(&items).zip(res) {
+                    values_align_eq(&eval_one(pv, body)?, rv).then_some(())?;
+                    let mut el =
+                        reconcile_presentation(pv, pt, rv, &collect_write_targets(body, Some(pv))?);
+                    propagate_assign_copied_presentation(body, rv, pv, pt, &mut el);
+                    drop_replaced_tagged_text(body, body, Some(pv), &mut el);
+                    propagate_assign_spellings(body, body, rv, pv, pt, &mut el);
+                    built.push(el);
+                }
+                items = built;
+                vals = std::borrow::Cow::Borrowed(res);
+                continue;
+            }
+        };
+        let next: Vec<OwnedValue> = picks
+            .iter()
+            .map(|pick| pick.map_or(OwnedValue::Null, |ix| vals[ix].clone()))
+            .collect();
+        items = picks
+            .iter()
+            .map(|pick| pick.map_or_else(CommentTree::empty, |ix| items[ix].clone()))
+            .collect();
+        vals = std::borrow::Cow::Owned(next);
+    }
+    let aligned = |(held, now): (&OwnedValue, &OwnedValue)| values_align_eq(held, now);
+    (vals.len() == res.len() && vals.iter().zip(res).all(aligned)).then_some(())?;
     let own_meta = if dst == src {
-        grown_container_meta(src_node.meta(), pre.is_empty() && !res.is_empty())
+        grown_container_meta(&src_own, pre.is_empty() && !res.is_empty())
     } else {
-        let dst_flow = comment_tree_at_path(cur_tree, &dst).is_some_and(|nd| nd.style() == "flow")
-            && matches!(owned_value_at(cur_val, &dst_meta), Some(OwnedValue::Array(ar)) if !ar.is_empty());
-        let flow = dst_flow || (src_flow && src_node.style() == "flow");
-        NodeMeta::empty().with_style(if flow { "flow" } else { "" })
+        let held = comment_tree_at_path(cur_tree, &dst);
+        let was_array = matches!(owned_value_at(cur_val, &dst_meta), Some(OwnedValue::Array(ar)) if !ar.is_empty());
+        let dst_flow = was_array && held.is_some_and(|nd| nd.style() == "flow");
+        let flow = dst_flow || src_flow;
+        // A sequence written over keeps its own comments and tag, as in yq. Over anything else that
+        // says something, a rebuild of several steps is left to the whole-document reconcile.
+        let base = match held {
+            Some(nd) if was_array && flow == dst_flow => nd.meta().clone(),
+            _ if lone_op || (!was_array && held.is_none_or(is_silent_tree)) => NodeMeta::empty(),
+            _ => return None,
+        };
+        base.with_style(if flow { "flow" } else { "" })
     };
     *comment_tree_at_path_or_create_mut(cur_tree, &dst)? = CommentTree::array(own_meta, items);
     rederive_key_entry(cur_tree, &dst, false);
