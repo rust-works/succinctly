@@ -194,6 +194,136 @@ fn is_key_expr(expr: &Expr) -> bool {
     matches!(unwrap_paren_expr(expr), Expr::Builtin(Builtin::Key))
 }
 
+/// `f`, a list or mapping built from `key` and static reads of a member (`{"k": key, "v": .}`), as
+/// the same build over that member's `to_entries` entry (`{"k": .key, "v": .value}`); `None` for
+/// any other body (#5450).
+#[cold]
+#[inline(never)]
+fn build_over_entry(f: &Expr) -> Option<Expr> {
+    fn operand(e: &Expr) -> Option<Expr> {
+        let e = unwrap_paren_expr(e);
+        if is_key_expr(e) {
+            Some(Expr::Field("key".to_string()))
+        } else if is_closed_literal(e) {
+            Some(e.clone())
+        } else if static_path(e) {
+            Some(Expr::pipe(vec![
+                Expr::Field("value".to_string()),
+                e.clone(),
+            ]))
+        } else {
+            build_over_entry(e)
+        }
+    }
+    match unwrap_paren_expr(f) {
+        Expr::Array(inner) => array_operands(inner)
+            .into_iter()
+            .map(operand)
+            .collect::<Option<Vec<_>>>()
+            .map(|operands| Expr::array(Expr::Comma(operands))),
+        Expr::Object(entries) => entries
+            .iter()
+            .map(|entry| match &entry.key {
+                ObjectKey::Literal(_) => Some(ObjectEntry {
+                    key: entry.key.clone(),
+                    value: operand(&entry.value)?,
+                }),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(Expr::Object),
+        _ => None,
+    }
+}
+
+fn reads_key(expr: &Expr) -> bool {
+    succinctly::jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::Key))
+}
+
+/// Whether `f` is a [`build_over_entry`] body that reads `key` (#5450).
+fn builds_around_key(f: &Expr) -> bool {
+    matches!(unwrap_paren_expr(f), Expr::Array(_) | Expr::Object(_))
+        && reads_key(f)
+        && build_over_entry(f).is_some()
+}
+
+/// If `expr` builds a list or mapping around each key of a mapping (#5450), the static path to that
+/// mapping, and whether the body reads `key` itself: `NAV | map({"k": key})` and
+/// `NAV |= map({"k": key})` do, `NAV | to_entries | map({"k": .key})` does not. Static reads may
+/// follow the two reading forms. [`supported`] admits none of these, so its callers (the encoders and
+/// the sequence writes among them) keep the routes they had.
+fn key_build_target(expr: &Expr) -> Option<(Vec<&Expr>, bool)> {
+    let mut stages = Vec::new();
+    if let Expr::Update { path, filter } = unwrap_paren_expr(expr) {
+        flatten_pipe(path, &mut stages);
+        let builds = matches!(unwrap_paren_expr(filter), Expr::Builtin(Builtin::Map(f))
+            if builds_around_key(f));
+        // The paths the replay of a `|= map(f)` writes to.
+        let written =
+            matches!(unwrap_paren_expr(path), Expr::Identity) || field_chain(path).is_some();
+        return (builds && written).then_some((stages, true));
+    }
+    flatten_pipe(expr, &mut stages);
+    let at = stages.iter().position(|stage| !static_path(stage))?;
+    let tail = stages.split_off(at);
+    let (around_key, rest) = match tail.as_slice() {
+        [Expr::Builtin(Builtin::Map(f)), rest @ ..] if builds_around_key(f) => (true, rest),
+        [Expr::Builtin(Builtin::ToEntries), Expr::Builtin(Builtin::Map(f)), rest @ ..]
+            if !is_closed_literal(f) && !reads_key(f) && build_over_entry(f).is_some() =>
+        {
+            (false, rest)
+        }
+        _ => return None,
+    };
+    rest.iter()
+        .copied()
+        .all(static_path)
+        .then_some((stages, around_key))
+}
+
+/// Whether `expr` is a build around each key of a mapping ([`key_build_target`]).
+pub(super) fn is_key_build(expr: &Expr) -> bool {
+    key_build_target(expr).is_some()
+}
+
+/// Whether the replay can follow the key build `expr` over the document `root` (#5450), read off
+/// the document's keys so that a build it would decline never converts the document. It follows one
+/// over a non-empty mapping whose keys are all strings. A build that reads `key` also needs each
+/// key once (`map` lists a repeated one once, `to_entries` each time) and no merge key, whose
+/// members `map` lists in place of `<<`.
+#[cold]
+#[inline(never)]
+pub(super) fn replays_key_build<C: DocumentCursor>(expr: &Expr, root: &C) -> bool {
+    let Some((nav, around_key)) = key_build_target(expr) else {
+        return false;
+    };
+    let from = Landed {
+        node: Some(*root),
+        element: false,
+    };
+    let Some(node) = nav
+        .into_iter()
+        .try_fold(from, |at, step| land(step, at))
+        .and_then(|at| at.node)
+    else {
+        return false;
+    };
+    if node.is_alias() || (around_key && node.mapping_merge_record().is_some()) {
+        return false;
+    }
+    let Some(fields) = node.value().as_object() else {
+        return false;
+    };
+    let mut keys = 0;
+    for (key, _) in DistinctKeyCursors::new(&fields, false) {
+        if key.type_name() != "string" {
+            return false;
+        }
+        keys += 1;
+    }
+    keys > 0 && (!around_key || DistinctKeyCursors::new(&fields, true).count() == keys)
+}
+
 /// If `expr` is `[NAV | .[] | key]` for an optional static navigation `NAV`, return `NAV` (#5450).
 fn key_array_nav_parts(expr: &Expr) -> Option<Vec<&Expr>> {
     let Expr::Array(inner) = unwrap_paren_expr(expr) else {
@@ -408,16 +538,7 @@ fn key_nodes_pair(input: &ResultWithComments, is_map: bool) -> Option<ResultWith
         trees.push(CommentTree::leaf(key_meta));
     }
     let meta = if is_map {
-        let m = NodeMeta::from_comment_and_style(None, tree.style());
-        if tree
-            .meta()
-            .tag()
-            .is_some_and(|t| !succinctly::yaml::is_non_specific_tag(t))
-        {
-            m.with_tag(Some("!!seq".to_string()))
-        } else {
-            m
-        }
+        mapped_mapping_meta(tree)
     } else {
         NodeMeta::empty()
     };
@@ -425,6 +546,37 @@ fn key_nodes_pair(input: &ResultWithComments, is_map: bool) -> Option<ResultWith
         OwnedValue::Array(values.into()),
         CommentTree::array(meta, trees),
     ))
+}
+
+/// What the sequence a `map` builds takes from the mapping it reads: its style, and `!!seq` for a
+/// tagged one.
+fn mapped_mapping_meta(tree: &CommentTree) -> NodeMeta {
+    let meta = NodeMeta::from_comment_and_style(None, tree.style());
+    if tree
+        .meta()
+        .tag()
+        .is_some_and(|t| !succinctly::yaml::is_non_specific_tag(t))
+    {
+        meta.with_tag(Some("!!seq".to_string()))
+    } else {
+        meta
+    }
+}
+
+/// `map(f)` over a mapping for a body that [`builds_around_key`]: the same build over the mapping's
+/// entries, whose `key` is the key's own node (#5450). [`replays_key_build`] says which mappings
+/// this is asked of.
+#[cold]
+#[inline(never)]
+fn key_builds_pair(
+    f: &Expr,
+    input: &ResultWithComments,
+    depth: usize,
+) -> Option<ResultWithComments> {
+    let entries = trace_at_depth(&Expr::Builtin(Builtin::ToEntries), input, &[], depth + 1)?;
+    let (value, mut built) = trace_map_seq(&build_over_entry(f)?, &entries, depth, true)?;
+    *built.meta_mut() = mapped_mapping_meta(&input.1);
+    Some((value, built))
 }
 
 /// The list [`entry_selection`] `expr` leaves of `input`, each item keeping the node it had (#6674).
@@ -4698,6 +4850,7 @@ fn trace_at_depth(
         // anchor and tag, and pads a short row with an empty node, which yq prints as nothing.
         Expr::Builtin(Builtin::Pivot) => pivot_pair(expr, input),
         Expr::Builtin(Builtin::Map(f)) if is_key_expr(f) => key_nodes_pair(input, true),
+        Expr::Builtin(Builtin::Map(f)) if builds_around_key(f) => key_builds_pair(f, input, depth),
         Expr::Builtin(Builtin::Map(f)) => trace_map_seq(f, input, depth, true),
         Expr::Slice { start, end, .. } if tree.alias_name().is_none() => {
             let OwnedValue::Array(items) = value else {

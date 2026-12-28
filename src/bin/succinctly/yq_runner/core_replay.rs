@@ -8,6 +8,8 @@ use super::*;
 /// picked: on a 10 MB document that was 2.7x the time and 3x the memory for the same output. Past
 /// this size they print their result without the comments and styles of the nodes they kept, as
 /// they did before.
+///
+/// A `map` that builds around a key (`map({"k": key})`, #5450) is bounded the same way.
 const PICK_REPLAY_MAX_BYTES: usize = 1 << 20;
 
 /// What [`replay_presentation`] reads besides the results and the document.
@@ -100,7 +102,10 @@ pub(super) fn replay_presentation<W: AsRef<[u64]> + Clone>(
             }
         }
     } else if ((need_comments && reshape_presentation::needed(expr))
-        || (!need_comments && keep_merge_tree && reshape_presentation::needed_for_merge_tree(expr)))
+        || (!need_comments && keep_merge_tree && reshape_presentation::needed_for_merge_tree(expr))
+        || (need_comments
+            && cursor.text().len() <= PICK_REPLAY_MAX_BYTES
+            && reshape_presentation::replays_key_build(expr, &cursor)))
         && (cursor.text().len() <= PICK_REPLAY_MAX_BYTES
             || !reshape_presentation::contains_pick(expr))
         && docs.len() == 1
@@ -110,7 +115,11 @@ pub(super) fn replay_presentation<W: AsRef<[u64]> + Clone>(
         let _trace_alias_guard = alias_ctx.map(|ctx| alias_identity::enter(ctx.table()));
         let reshaped = input
             .as_ref()
-            .and_then(|input| reshape_presentation::trace_with_aliases(expr, input, alias_groups));
+            .and_then(|input| reshape_presentation::trace_with_aliases(expr, input, alias_groups))
+            // #5450: yq spells a merge key inside a built node its own way (`"<<": *a`).
+            .filter(|(_, tree)| {
+                !reshape_presentation::is_key_build(expr) || !holds_merge_record(tree)
+            });
         drop(_trace_alias_guard);
         if let Some((traced, tree)) = reshaped {
             if docs[0].0 == traced
