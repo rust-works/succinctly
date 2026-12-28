@@ -90661,7 +90661,7 @@ pub fn yq_update_selects_by_position(update: &Expr, input: &OwnedValue) -> bool 
 /// `0`: `del(.a[0]) | del(.a[] | select(line < 2))` would delete each element.
 ///
 /// `None`, to run as written, unless writing those paths is the same write: the positions of the
-/// whole document are known, it has no anchor, the target only steps down by fields, `[]` and a
+/// whole document are known, it has no alias, the target only steps down by fields, `[]` and a
 /// last `..` (the comment passes follow no index after an earlier write) and selects on a node's
 /// own position, with at most one field after that, and each selected node is there,
 /// below the input, under a name that can be spelled as a literal. A node below another selected one is left out:
@@ -90696,9 +90696,10 @@ fn resolve_yq_selected_target<V: DocumentValue>(
         }
     }
     let has_lost = id.pos_tree.as_deref().is_some_and(update_pos::has_lost);
-    let no_anchors = id.base.is_some_and(|c| !c.document_has_anchors());
+    // An anchor that no alias names is an ordinary node (#9854).
+    let no_aliases = id.base.is_some_and(|c| !c.document_has_aliases());
     let known =
-        has_lost || (id.pos_tree.as_deref().is_some_and(update_pos::is_whole) && no_anchors);
+        has_lost || (id.pos_tree.as_deref().is_some_and(update_pos::is_whole) && no_aliases);
     if !known {
         return None;
     }
@@ -90791,7 +90792,7 @@ fn resolve_yq_selected_target<V: DocumentValue>(
         }
         return None;
     }
-    if !exact || (has_lost && (!no_anchors || non_strict)) {
+    if !exact || (has_lost && (!no_aliases || non_strict)) {
         return None;
     }
     if selected.is_empty() {
