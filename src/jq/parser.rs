@@ -8323,7 +8323,7 @@ impl<'a> Parser<'a> {
 
         // If no interpolations, return a simple string literal
         if parts.is_empty() {
-            let s = SharableString::from(current_literal);
+            let s = crate::jq::SharableString::from(current_literal);
             let s = if self.mode == ParserMode::Yq {
                 crate::jq::eval_generic::yq_mark_text_string(s)
             } else {
