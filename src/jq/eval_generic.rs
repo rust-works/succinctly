@@ -18849,10 +18849,11 @@ mod update_pos {
         tree.is_whole()
     }
 
+    type PosStackEntry = Option<(PosNode, Option<Rc<NodeMetaMap>>)>;
+
     thread_local! {
         static THROWAWAY: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
-        static POS_STACK: RefCell<Vec<Option<(PosNode, Option<Rc<NodeMetaMap>>)>>> =
-            const { RefCell::new(Vec::new()) };
+        static POS_STACK: RefCell<Vec<PosStackEntry>> = const { RefCell::new(Vec::new()) };
         static WRITE_POS_CHECK: Cell<u32> = const { Cell::new(0) };
         static DOC_POS_STACK: RefCell<Vec<Rc<PosNode>>> = const { RefCell::new(Vec::new()) };
     }
