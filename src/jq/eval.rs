@@ -77706,7 +77706,7 @@ enum AssignKind {
 }
 
 /// A compound-assignment operator's arithmetic operator.
-fn compound_arith_op(op: AssignOp) -> ArithOp {
+pub(super) fn compound_arith_op(op: AssignOp) -> ArithOp {
     match op {
         AssignOp::Add => ArithOp::Add,
         AssignOp::Sub => ArithOp::Sub,

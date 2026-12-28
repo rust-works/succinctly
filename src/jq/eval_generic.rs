@@ -4685,7 +4685,7 @@ pub fn yq_comment_tree_json_int_error(
                     .as_deref()
                     .or_else(|| hf.alias_target.as_ref()?.tag.as_deref())
             })
-            .filter(|t| !y::is_non_specific_tag(t));
+            .filter(|t| t.starts_with("!!") || t.starts_with("!<tag:yaml.org,2002:"));
         let skip = matches!(tag, Some("!!null" | "!<tag:yaml.org,2002:null>"))
             || depth >= MAX_PATH_WALK_DEPTH;
         match val {
@@ -5036,6 +5036,13 @@ fn yq_int_fanout_push<V: DocumentValue, S: EvalSemantics>(
     match res {
         Ok(v) => {
             let _left = left_snap.enter_with(result_detached, result_at_root);
+            if let (EmptyOperandOp::Arith(ArithOp::Add), OwnedValue::Array(orig), true) =
+                (op, outer_val, ri.is_some())
+            {
+                let mut refs = elem_sources(orig);
+                refs.push(rc.as_ref().and_then(stamp_cursor));
+                return sink.push(GenericItem::Owned(with_elem_sources(v, refs)));
+            }
             sink.push(if mul_alias_right || li.is_some() {
                 GenericItem::Owned(v)
             } else {
@@ -41975,6 +41982,8 @@ struct YqContextCursor<'a, C: DocumentCursor> {
     /// position/path across chained binary and union stages (#6973).
     item_id: core::cell::RefCell<Option<OwnedIdentity<C::Value>>>,
     out_var_copy: core::cell::Cell<u16>,
+    skip_stamp: core::cell::Cell<bool>,
+    pre_rhs: core::cell::RefCell<Option<(Option<OwnedValue>, Option<SrcRef>)>>,
 }
 
 impl<'a, C: DocumentCursor> YqContextCursor<'a, C> {
@@ -41986,6 +41995,8 @@ impl<'a, C: DocumentCursor> YqContextCursor<'a, C> {
             reads_pos: false,
             item_id: core::cell::RefCell::new(None),
             out_var_copy: core::cell::Cell::new(0),
+            skip_stamp: core::cell::Cell::new(false),
+            pre_rhs: core::cell::RefCell::new(None),
         }
     }
 }
@@ -47840,6 +47851,8 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
     // whose left side the creation walk could not take: its own run raises its left side's error,
     // which yq raises before it evaluates the right side (`.r.x = (.b | error(.))` over `r: [1]` /
     // `b: 2` raises `cannot index array with 'x'`).
+    let has_bi = S::TAG == EvalTag::Yq && has_bad_int(cur);
+    let rhs_ref;
     let (outputs, list_error): (Option<Vec<OwnedValue>>, Option<Control>) = {
         // `assignUpdateOperator` evaluates its right side through `ReadOnlyClone` (#2470).
         let _read_only = yq_read_only_context::enter();
@@ -47854,6 +47867,8 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
             validate_yq_meta_style_first::<S, V>(items).map_err(Flow::Escaped)?;
         }
         let list_error = over_list.as_ref().err().cloned();
+        let ok = over_list.as_ref().ok().filter(|_| has_bi);
+        rhs_ref = ok.and_then(|it| it.last().and_then(item_bad_ref));
         let outputs = over_list
             .ok()
             .and_then(|items| {
@@ -47862,7 +47877,7 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
                     // Only the last output is applied (`normalize_rhs_values_for_fork`).
                     // STYLE-0012: an output that cannot be read is a decode failure, which an
                     // ambient `?` never silences (#1620, #1902): that one is raised per document.
-                    .map(|item| generic_item_into_owned::<_, S>(item.to_generic_item()))
+                    .map(|item| yq_item_into_owned::<S, V>(&item))
                     .collect::<Result<Vec<_>, _>>()
                     .ok()
             })
@@ -47920,6 +47935,9 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
         .as_ref()
         .filter(|_| !has_an_effect(path))
         .map(|_| assignment_of_identity(stage));
+    let pre_rhs = (has_bi && list_error.is_none())
+        .then(|| outputs.as_deref().map(|out| (out.last().cloned(), rhs_ref)))
+        .flatten();
     for (item, took) in context.iter().zip(created) {
         let alone = alone_of(item);
         let without_target = |paths: Option<bool>| {
@@ -47959,12 +47977,18 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
             .is_some()
             .then(super::eval::enter_unread_rhs_scope);
         let _reread_done = reread_done.then(|| super::eval::yq_assign_reread_done::enter(true));
+        let ps = cur
+            .skip_stamp
+            .replace(cur.skip_stamp.get() || list_error.is_some());
+        let prev_pre = cur.pre_rhs.replace(pre_rhs.clone());
         let walked = collect_yq_context::<S, V>(
             core::slice::from_ref(stage),
             core::slice::from_ref(&alone),
             optional,
             cur,
         );
+        cur.skip_stamp.set(ps);
+        cur.pre_rhs.replace(prev_pre);
         drop(_reread_done);
         drop(_unread);
         let walked = match (&outputs, &list_error) {
@@ -48301,6 +48325,11 @@ fn update_together<S: EvalSemantics, V: DocumentValue>(
     // Through the per-value pipe, as the entries ran before: the split would find this very stage
     // at its head again (`built_once`).
     let run = |stage: &Expr, item: &YqContextItem<V>| -> Result<Vec<YqContextItem<V>>, Control> {
+        if S::TAG == EvalTag::Yq && !cur.skip_stamp.get() && has_bad_int(cur) {
+            if let Some(res) = eval_yq_stamped_write_one::<V>(stage, item, optional, cur)? {
+                return Ok(res);
+            }
+        }
         cur.set(item.tag);
         let preserved_id = if cur.track_pos {
             let mut base_cache = None;
@@ -48861,6 +48890,13 @@ fn collect_together<S: EvalSemantics, V: DocumentValue>(
     } else {
         None
     };
+    let tracked_var_inner = tracked_var_inner.or_else(|| match unwrap_paren(stage) {
+        Expr::Array(in_) if S::TAG == EvalTag::Yq && has_bad_int(cur) => context
+            .iter()
+            .any(|it| item_owned(&it.node).is_some())
+            .then(|| yq_flat(in_)),
+        _ => None,
+    });
     let mut merged: Vec<OwnedValue> = Vec::new();
     // ADR-0030 P2 (#5429): under the `--eval-all` presentation gate, the handle of each element
     // collected, so that the array of every document's elements names their nodes as each
@@ -50223,6 +50259,381 @@ fn owned_has_src(val: &OwnedValue, depth: usize) -> bool {
             })
 }
 
+fn yq_flat(ex: &Expr) -> Vec<Expr> {
+    let mut flat = Vec::new();
+    yq_flatten_pipe_stages(core::slice::from_ref(ex), &mut flat);
+    flat
+}
+
+fn has_bad_int<C: DocumentCursor>(cur: &YqContextCursor<'_, C>) -> bool {
+    let has = |(nd, _): &(C, _)| nd.document_may_hold_bad_int();
+    super::presentation_src::is_open_for_documents() && cur.anchors.iter().any(has)
+}
+
+fn res_anc<C: DocumentCursor>(src: SrcRef, anc: &[(C, Option<NodeOrigin>)]) -> Option<(usize, C)> {
+    let (fl, id) = super::presentation_src::resolve_document(src)?;
+    let at = |(rt, og): &(C, Option<NodeOrigin>)| {
+        og.is_some_and(|ox| ox.file == fl)
+            .then(|| rt.at_node_id(id))?
+    };
+    Some((fl, anc.iter().find_map(at)?))
+}
+
+fn bad_ref<C: DocumentCursor>(cur: &C) -> Option<SrcRef> {
+    (cur.document_may_hold_bad_int() && yq_cursor_json_int_error(&cur.value(), Some(cur)).is_some())
+        .then(|| stamp_cursor(cur))?
+}
+
+fn item_bad_ref<V: DocumentValue>(it: &YqContextItem<V>) -> Option<SrcRef> {
+    let open = super::presentation_src::is_open_for_documents();
+    let cur = it.cursor().filter(|_| open).and_then(|cn| bad_ref(&cn));
+    cur.or_else(|| item_owned(&it.node)?.source()?.node)
+}
+
+fn set_elem_refs(val: &mut OwnedValue, rs: Vec<Option<SrcRef>>) {
+    if rs.iter().any(Option::is_some) {
+        val.set_source(Rc::new(NodeSource::origin(0, 0).with_elems(rs.into())));
+    } else {
+        val.clear_source();
+    }
+}
+
+type ElemRefsFn<'a> = &'a dyn Fn(&OwnedValue, Option<SrcRef>) -> Vec<Option<SrcRef>>;
+
+#[cold]
+#[inline(never)]
+fn cursor_elem_refs<C: DocumentCursor>(
+    val: &OwnedValue,
+    src: Option<SrcRef>,
+    anc: &[(C, Option<NodeOrigin>)],
+) -> Vec<Option<SrcRef>> {
+    let len = match val {
+        OwnedValue::Array(arr) => arr.len(),
+        OwnedValue::Object(mp) if !mp.has_shadows() => mp.len(),
+        _ => return Vec::new(),
+    };
+    if let Some(rs) = val.source().and_then(|ns| ns.elem_refs(len)) {
+        return rs.to_vec();
+    }
+    let mut out = alloc::vec![None; len];
+    let sr = src.or_else(|| val.source()?.node);
+    let Some((_, nd)) = sr.and_then(|sr| res_anc(sr, anc)) else {
+        return out;
+    };
+    let tgt = nd.alias_target_cursor().unwrap_or(nd).value();
+    if let (OwnedValue::Array(_), Some(es)) = (val, tgt.as_array()) {
+        return es.collect_cursors().iter().map(bad_ref).collect();
+    }
+    if let (OwnedValue::Object(mp), Some(mut fs)) = (val, tgt.as_object()) {
+        while let Some((ky, vc, nx)) = fs.uncons_cursors() {
+            if let Some(ps) = key_display_string(&ky.value()).and_then(|nm| mp.get_index_of(&*nm)) {
+                out[ps] = bad_ref(&vc);
+            }
+            fs = nx;
+        }
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+fn carry_bad_refs<'a>(
+    ctx: &mut (bool, ElemRefsFn<'_>, Vec<SrcRef>),
+    (bef, bs): (&OwnedValue, Option<SrcRef>),
+    aft: &mut OwnedValue,
+    ws: &[(&'a [OwnedValue], Option<SrcRef>)],
+) -> Option<SrcRef> {
+    let bsrc = bs.or_else(|| bef.source()?.node);
+    let hit = ws.iter().rev().find(|(pt, _)| pt.is_empty());
+    if ws.is_empty() || hit.is_some() {
+        if matches!(hit, Some((_, None))) {
+            ctx.2.extend(bsrc);
+        }
+        let nr = hit.map_or(bsrc, |(_, rf)| *rf);
+        if let Some(sr) = nr {
+            aft.set_source(Rc::new(NodeSource::origin(0, 0).with_node(sr)));
+        }
+        return nr;
+    }
+    let (br, null, del) = ((ctx.1)(bef, bsrc), &OwnedValue::Null, ctx.0);
+    let mut step = |ky, bi: Option<usize>, bc: &OwnedValue, ac: &mut OwnedValue| {
+        let flt = |&(pt, rf): &(&'a [OwnedValue], Option<SrcRef>)| {
+            let (hd, tl) = pt.split_first()?;
+            (*hd == ky && (!del || !tl.is_empty())).then_some((tl, rf))
+        };
+        let sw: Vec<_> = ws.iter().filter_map(flt).collect();
+        let bcs = bi.and_then(|ix| br.get(ix).copied().flatten());
+        carry_bad_refs(ctx, (bc, bcs), ac, &sw)
+    };
+    let ar = match aft {
+        OwnedValue::Object(am) if !am.has_shadows() => {
+            let no_sh = !matches!(bef, OwnedValue::Object(mp) if mp.has_shadows());
+            let bm = bef.as_object().filter(|_| no_sh);
+            let at = |(ky, ac): (&str, &mut OwnedValue)| {
+                let bp = bm.and_then(|mp| mp.get_index_of(ky));
+                let bc = bp.and_then(|ps| bm?.get_index(ps)).map_or(null, |en| en.1);
+                step(OwnedValue::String(ky.into()), bp, bc, ac)
+            };
+            am.iter_mut().map(at).collect()
+        }
+        OwnedValue::Array(aa) => {
+            let ba = bef.as_array().unwrap_or(&[]);
+            let has_w = |ix| ws.iter().any(|(pt, _)| *pt == [OwnedValue::Int(ix as i64)]);
+            let kept: Vec<_> = (0..ba.len()).filter(|&ix| !del || !has_w(ix)).collect();
+            let at = |(ai, ac)| {
+                let bi = kept.get(ai).copied();
+                let bc = bi.and_then(|ix| ba.get(ix)).unwrap_or(null);
+                step(OwnedValue::Int(bi.unwrap_or(ai) as i64), bi, bc, ac)
+            };
+            aa.iter_mut().enumerate().map(at).collect()
+        }
+        _ => return None,
+    };
+    set_elem_refs(aft, ar);
+    None
+}
+
+fn yq_write_paths(path: &Expr, before: &OwnedValue) -> Option<Vec<Vec<OwnedValue>>> {
+    let mut ps = Vec::new();
+    let is_k = |el: &OwnedValue| matches!(el, OwnedValue::String(_) | OwnedValue::Int(_));
+    let pf = each_path_on_owned::<YqSemantics>(path, before, false, &mut |pt| match pt {
+        OwnedValue::Array(arr) if arr.iter().all(is_k) => {
+            ps.push(arr.to_vec());
+            Demand::Continue
+        }
+        _ => Demand::Stop,
+    });
+    (!ps.is_empty() && matches!(pf, Flow::Exhausted)).then_some(ps)
+}
+
+fn yq_step<V: DocumentValue>(
+    (st, it, raw): (&Expr, &YqContextItem<V>, bool),
+    opt: bool,
+    cur: &YqContextCursor<'_, V::Cursor>,
+) -> Result<Vec<YqContextItem<V>>, Control> {
+    let prev = cur.skip_stamp.replace(raw || cur.skip_stamp.get());
+    let flat = (!raw).then(|| yq_flat(st));
+    let ss = flat.as_deref().unwrap_or_else(|| core::slice::from_ref(st));
+    let out = collect_yq_context::<YqSemantics, V>(ss, core::slice::from_ref(it), opt, cur);
+    cur.skip_stamp.set(prev);
+    out
+}
+
+type NodeInfoFn<'a> = &'a dyn Fn(SrcRef) -> Option<(usize, usize, bool)>;
+
+#[cold]
+#[inline(never)]
+fn clear_alias_refs(
+    val: &mut OwnedValue,
+    ns: Option<SrcRef>,
+    in_al: bool,
+    ctx: &(&[(usize, usize)], ElemRefsFn<'_>, NodeInfoFn<'_>),
+) -> bool {
+    let node = ns.or_else(|| val.source().and_then(|sr| sr.node));
+    let ni = node.and_then(ctx.2);
+    let al = in_al || ni.is_some_and(|nx| nx.2);
+    if al && ni.is_some_and(|(fl, id, _)| ctx.0.contains(&(fl, id))) {
+        val.clear_source();
+        return true;
+    }
+    if node.is_none() && !owned_has_src(val, 0) {
+        return false;
+    }
+    let (orig, mut ar, mut ch) = (val.source_rc().cloned(), (ctx.1)(val, node), false);
+    let (ai, oi) = match val {
+        OwnedValue::Array(arr) => (Some(arr.iter_mut()), None),
+        OwnedValue::Object(mp) if !mp.has_shadows() => (None, Some(mp.values_mut())),
+        _ => return false,
+    };
+    let it = ai.into_iter().flatten().chain(oi.into_iter().flatten());
+    for (el, sl) in it.zip(&mut ar) {
+        if clear_alias_refs(el, *sl, al, ctx) {
+            (*sl, ch) = (None, true);
+        }
+    }
+    if ch {
+        set_elem_refs(val, ar);
+    } else if let Some(sr) = orig {
+        val.set_source(sr);
+    }
+    ch
+}
+
+#[cold]
+#[inline(never)]
+fn eval_yq_stamped_write_one<V: DocumentValue>(
+    stage: &Expr,
+    item: &YqContextItem<V>,
+    opt: bool,
+    cur: &YqContextCursor<'_, V::Cursor>,
+) -> Result<Option<Vec<YqContextItem<V>>>, Control> {
+    let stage = unwrap_paren(stage);
+    let (bsrc, pre) = (item_bad_ref(item), cur.pre_rhs.take());
+    let has_s = |vl: &OwnedValue| owned_has_src(vl, 0);
+    let bbad = bsrc.is_some() || item_owned(&item.node).is_some_and(has_s);
+    let pb = matches!(&pre, Some((vl, rf)) if rf.is_some() || vl.as_ref().is_some_and(has_s));
+    let ok = |vl| bbad || pb || (pre.is_none() && !matches!(unwrap_paren(vl), Expr::Literal(_)));
+    let path = match stage {
+        Expr::MetaAssign { target, .. } if bbad => super::eval::meta_write_value_target(target),
+        Expr::Builtin(Builtin::Del(pt)) if bbad => Cow::Borrowed(pt.as_ref()),
+        Expr::Update { path: pt, .. } if bbad => Cow::Borrowed(pt.as_ref()),
+        Expr::Assign { path, value } if ok(value) => Cow::Borrowed(path.as_ref()),
+        Expr::CompoundAssign { path, value, .. } if ok(value) => Cow::Borrowed(path.as_ref()),
+        _ => return Ok(None),
+    };
+    let own =
+        |it: &YqContextItem<V>| generic_item_into_owned::<_, YqSemantics>(it.to_generic_item());
+    let yown = yq_item_into_owned::<YqSemantics, V>;
+    let (before, mut base) = (own(item)?, item.clone());
+    let Some(paths) = yq_write_paths(&path, &before) else {
+        return Ok(None);
+    };
+    base.tag.together = false;
+    let pstep = |sg: &OwnedValue| match sg {
+        OwnedValue::String(ky) => Some(Expr::Field(String::from(ky.as_str()))),
+        OwnedValue::Int(ix) => Some(Expr::index(*ix)),
+        _ => None,
+    };
+    let pexpr = |pt: &[OwnedValue]| Expr::pipe(pt.iter().filter_map(pstep).collect());
+    let read_at = |pt: &[OwnedValue], it: &YqContextItem<V>| -> Result<_, Control> {
+        if pt.is_empty() {
+            return Ok(it.clone());
+        }
+        let nl = || YqContextItem::new(YqContextNode::Owned(OwnedValue::Null), it.tag);
+        Ok(yq_step((&pexpr(pt), it, false), opt, cur)?
+            .pop()
+            .unwrap_or_else(nl))
+    };
+    let (mut rhs_ref, mut empty_rhs, mut upd, mut _g) = (None, false, None, None);
+    if let Expr::Assign { value, .. } | Expr::CompoundAssign { value, .. } = stage {
+        let (opt_v, rr, hp) = if let Some((vl, rf)) = pre {
+            (vl, rf, true)
+        } else {
+            let _ro = yq_read_only_context::enter();
+            let _wr = super::eval::yq_write_rhs::enter();
+            match yq_step((value, &base, false), opt, cur)?.pop() {
+                Some(it) => (Some(yown(&it)?), item_bad_ref(&it), false),
+                None => (None, None, false),
+            }
+        };
+        if !bbad && rr.is_none() && !opt_v.as_ref().is_some_and(has_s) {
+            return Ok(None);
+        }
+        rhs_ref = rr;
+        if let (Expr::CompoundAssign { op, .. }, Some(rv)) = (stage, &opt_v) {
+            let mut tv = Tracked::snapshot(rv.clone());
+            if let Some((_, nd)) = rr.and_then(|sr| res_anc(sr, cur.anchors)) {
+                let (node, document) = (nd.node_id(), nd.document_token());
+                Rc::make_mut(&mut tv).node = Some(BindOrigin::Node { node, document });
+            }
+            let aop = super::eval::compound_arith_op(*op);
+            upd = Some(Expr::arithmetic(aop, Expr::Identity, Expr::TrackedVar(tv)));
+        } else {
+            empty_rhs = opt_v.is_none();
+            _g = (!hp).then(|| yq_together_rhs::enter(opt_v.into_iter().collect(), false));
+        }
+    } else if let Expr::Update { filter, .. } = stage {
+        upd = Some((**filter).clone());
+    }
+    if upd.is_none() && !empty_rhs && paths.len() == 1 && paths[0].is_empty() {
+        if let Some((_, nd)) = rhs_ref.and_then(|sr| res_anc(sr, cur.anchors)) {
+            let it = YqContextItem::new(YqContextNode::Cursor(nd), item.tag);
+            return Ok(Some(alloc::vec![it]));
+        }
+    }
+    #[cfg(feature = "std")]
+    use super::eval::alias_identity::LoadedTable::Table;
+    #[cfg(feature = "std")]
+    let has_al = item.cursor().is_some() || matches!(item.alias_table, Table(_));
+    #[cfg(not(feature = "std"))]
+    let has_al = item.cursor().is_some();
+    let del = matches!(stage, Expr::Builtin(Builtin::Del(_)));
+    let ro = |vl: &OwnedValue, sr: Option<SrcRef>| cursor_elem_refs(vl, sr, cur.anchors);
+    let info = |sr| {
+        let (fl, nd) = res_anc(sr, cur.anchors)?;
+        let al = nd.alias_target_cursor();
+        Some((fl, al.unwrap_or(nd).node_id(), al.is_some()))
+    };
+    let apply = |pb: &OwnedValue, pbs, res: &mut YqContextItem<V>, ws: &[(&[OwnedValue], _)]| {
+        let after = match &mut res.node {
+            YqContextNode::Owned(vl) => vl,
+            YqContextNode::OwnedWithId(bx) => &mut bx.0,
+            _ => return,
+        };
+        let mut ctx = (del, &ro as ElemRefsFn<'_>, Vec::new());
+        carry_bad_refs(&mut ctx, (pb, pbs), after, ws);
+        let anc = |&sr| info(sr).and_then(|(fl, id, al)| (!al).then_some((fl, id)));
+        let ts: Vec<_> = ctx.2.iter().filter(|_| has_al).filter_map(anc).collect();
+        if !ts.is_empty() {
+            clear_alias_refs(after, None, false, &(&ts, &ro, &info));
+        }
+    };
+    if let Some(flt) = &upd {
+        let mut cur_it = base;
+        for pt in paths.iter().rev() {
+            let tgt = read_at(pt, &cur_it)?;
+            let out = yq_step((flt, &tgt, false), opt, cur)?.into_iter().next();
+            if pt.is_empty() {
+                cur_it = out.unwrap_or(cur_it);
+                continue;
+            }
+            let (rv, re, nr) = if let Some(ft) = out {
+                let (vl, rf) = (yown(&ft)?, item_bad_ref(&ft));
+                (alloc::vec![vl.clone()], Expr::tracked_value(vl), rf)
+            } else {
+                let nr = item_bad_ref(&tgt);
+                (Vec::new(), Expr::Builtin(Builtin::Empty), nr)
+            };
+            let (path, value) = (pexpr(pt).into(), re.into());
+            let ex = Expr::Assign { path, value };
+            let _ug = yq_together_rhs::enter(rv, false);
+            if let Some(mut nx) = yq_step((&ex, &cur_it, true), opt, cur)?.pop() {
+                let (pb, pbs) = (own(&cur_it)?, item_bad_ref(&cur_it));
+                apply(&pb, pbs, &mut nx, &[(pt.as_slice(), nr)]);
+                cur_it = nx;
+            }
+        }
+        cur_it.tag.together = item.tag.together;
+        return Ok(Some(alloc::vec![cur_it]));
+    }
+    let mut results = yq_step((stage, &base, true), opt, cur)?;
+    let keep = |pt: &[OwnedValue]| {
+        let tgt = read_at(pt, &base).ok()?;
+        let br = item_bad_ref(&tgt);
+        if let Expr::MetaAssign {
+            slot: MetaSlot::Tag,
+            value,
+            is_update,
+            ..
+        } = stage
+        {
+            if let Some(fl) = tgt.cursor().and_then(|nd| {
+                let tg = nd.alias_target_cursor().unwrap_or(nd);
+                yq_cursor_int_failure(&tg.value(), Some(&tg))
+            }) {
+                let _ro = yq_read_only_context::enter();
+                let it = if *is_update { &tgt } else { &base };
+                let ot = yq_step((value, it, false), opt, cur).ok();
+                let vl = ot.and_then(|xs| own(xs.first()?).ok());
+                let sv = vl.as_ref().and_then(OwnedValue::as_str);
+                let ok_t = |st: &str| !st.starts_with("!!") || st == fl.tag();
+                return sv.is_none_or(ok_t).then_some(br)?;
+            }
+        }
+        br
+    };
+    let km = empty_rhs || matches!(stage, Expr::MetaAssign { .. });
+    let ws: Vec<_> = paths
+        .iter()
+        .map(|pt| (pt.as_slice(), if km { keep(pt) } else { rhs_ref }))
+        .collect();
+    for res in &mut results {
+        res.tag.together = item.tag.together;
+        apply(&before, bsrc, res, &ws);
+    }
+    Ok(Some(results))
+}
+
 #[cold]
 #[inline(never)]
 fn step_stamped_owned<V: DocumentValue>(
@@ -50308,36 +50719,69 @@ fn eval_yq_stamped_step<V: DocumentValue>(
         .anchors
         .iter()
         .any(|(a, _)| a.document_may_hold_bad_int())
-        || !inputs.iter().any(|i| item_owned(&i.node).is_some())
+        || cur.skip_stamp.get()
+        || inputs.is_empty()
     {
         return None;
     }
     let stage = unwrap_paren(&stages[0]);
     let one = core::slice::from_ref;
+    let any_o = inputs.iter().any(|it| item_owned(&it.node).is_some());
+    let is_s = |it: &YqContextItem<V>| item_owned(&it.node).is_some_and(|vl| owned_has_src(vl, 0));
+    let any_src = any_o && inputs.iter().any(is_s);
+    let is_arr = matches!(stage, Expr::Array(_));
+    let is_a = |it: &YqContextItem<V>| matches!(item_owned(&it.node), Some(OwnedValue::Array(_)));
+    let trk = matches!(stage, Expr::Arithmetic { right, .. } if matches!(&**right, Expr::TrackedVar(tv) if tv.node.is_some()));
     let next: Result<Vec<YqContextItem<V>>, Flow> = match stage {
-        Expr::Arithmetic { .. } | Expr::Compare { .. } => {
+        Expr::Assign { .. }
+        | Expr::CompoundAssign { .. }
+        | Expr::Update { .. }
+        | Expr::Builtin(Builtin::Del(_))
+        | Expr::MetaAssign { .. } => inputs
+            .iter()
+            .try_fold(Vec::new(), |mut acc, it| {
+                let res = eval_yq_stamped_write_one::<V>(stage, it, optional, cur)?
+                    .map_or_else(|| yq_step::<V>((stage, it, true), optional, cur), Ok)?;
+                acc.extend(res);
+                Ok(acc)
+            })
+            .map_err(Flow::Escaped),
+        Expr::Arithmetic { .. } | Expr::Compare { .. } if any_o || trk => {
             inputs.iter().try_fold(Vec::new(), |mut out, item| {
-                out.extend(cross_together::<YqSemantics, V>(stage, one(item), optional, cur)?);
+                out.extend(cross_together::<YqSemantics, V>(
+                    stage,
+                    one(item),
+                    optional,
+                    cur,
+                )?);
                 Ok(out)
             })
         }
-        Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => {
+        Expr::Field(_) | Expr::Index { .. } | Expr::Iterate if any_src => {
             let mut out = Vec::new();
             for item in inputs {
-                let ns = item_owned(&item.node).and_then(|v| step_stamped_owned::<V>(stage, v, cur.anchors))?;
-                out.extend(ns.into_iter().map(|n| YqContextItem::new(n, item.tag)));
+                match item_owned(&item.node)
+                    .and_then(|vl| step_stamped_owned::<V>(stage, vl, cur.anchors))
+                {
+                    Some(ns) => out.extend(ns.into_iter().map(|n| YqContextItem::new(n, item.tag))),
+                    None => match yq_step::<V>((stage, item, true), optional, cur) {
+                        Ok(vs) => out.extend(vs),
+                        Err(er) => return Some(Flow::Escaped(er)),
+                    },
+                }
             }
             Ok(out)
         }
-        Expr::Builtin(Builtin::Map(body))
-            if inputs.iter().all(|i| matches!(item_owned(&i.node), Some(OwnedValue::Array(a)) if a.source().is_some())) =>
+        Expr::Builtin(Builtin::Map(body)) | Expr::Array(body)
+            if any_src && (is_arr || inputs.iter().all(is_a)) =>
         {
-            let mut ms = alloc::vec![Expr::Iterate];
+            let mut ms: Vec<_> = (!is_arr).then_some(Expr::Iterate).into_iter().collect();
             yq_flatten_pipe_stages(core::slice::from_ref(body), &mut ms);
             inputs
                 .iter()
                 .map(|item| {
                     let (mut vals, mut refs) = (Vec::new(), Vec::new());
+                    let _ro = is_arr.then(yq_read_only_context::enter);
                     for it in collect_yq_context::<YqSemantics, V>(&ms, one(item), optional, cur)
                         .map_err(Flow::Escaped)?
                     {
@@ -50347,15 +50791,17 @@ fn eval_yq_stamped_step<V: DocumentValue>(
                                 .or_else(|| item_owned(&it.node)?.source()?.node),
                         );
                         vals.push(
-                            generic_item_into_owned::<_, YqSemantics>(it.to_generic_item())
-                                .map_err(Flow::Escaped)?,
+                            yq_item_into_owned::<YqSemantics, V>(&it).map_err(Flow::Escaped)?,
                         );
                     }
                     let mut arr = OwnedValue::array_from(vals);
                     if refs.iter().any(Option::is_some) {
                         arr = with_elem_sources(arr, refs);
                     }
-                    Ok(YqContextItem::new(YqContextNode::Owned(arr), YqContextTag::fresh()))
+                    Ok(YqContextItem::new(
+                        YqContextNode::Owned(arr),
+                        YqContextTag::fresh(),
+                    ))
                 })
                 .collect()
         }
