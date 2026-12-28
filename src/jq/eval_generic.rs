@@ -18772,9 +18772,11 @@ mod update_pos {
     ) -> Option<(usize, u8)> {
         for (p, s) in anc {
             c = match (&c.children, s) {
-                (PosChildren::Seq(it), OwnedValue::Int(i)) => {
-                    it.get(seq_idx(p.as_array()?.len(), *i)?)?
-                }
+                (PosChildren::Seq(it), OwnedValue::Int(i)) => it.get(
+                    usize::try_from(*i)
+                        .ok()
+                        .or_else(|| seq_idx(p.as_array()?.len(), *i))?,
+                )?,
                 (PosChildren::Map(_), _) => c.step(s)?,
                 _ => return None,
             };
@@ -40949,8 +40951,6 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                 && owned_identity_pipe_supported_in::<S>(rest)
         } else {
             ((tail_reads_any_node_metadata(&tail) && leaves_node_metadata_to_owned(first, rest))
-                || (stage_keeps_node_metadata(first) != 0
-                    && rest.iter().any(stage_update_reads_exact_meta))
                 || (needs_path && rest.iter().any(needs_path_context)))
                 && !path_context_is_navigational(first)
                 && !path_context_stage_preserves_node(first)
@@ -41169,9 +41169,7 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                             let id_stages = alias_rest
                                 .as_ref()
                                 .map_or_else(|| rest.stages(), core::slice::from_ref);
-                            let want = S::TAG == EvalTag::Yq
-                                && (reads_node_metadata(id_stages) != 0
-                                    || id_stages.iter().any(stage_update_reads_exact_meta));
+                            let want = S::TAG == EvalTag::Yq && reads_any_node_metadata(id_stages);
                             match owned_identity_leaving_cursor::<S, V>(
                                 first, c, &o, optional, want,
                             ) {
@@ -87434,6 +87432,9 @@ pub(crate) fn expr_reads_any_node_metadata(expr: &Expr) -> bool {
             Expr::Builtin(builtin) if node_getter_meta_bit(builtin) != 0 => {
                 crate::jq::walk::Visit::Found
             }
+            Expr::Update { filter, .. } if expr_reads_value_meta_mask(filter, 0, true) => {
+                crate::jq::walk::Visit::Found
+            }
             Expr::Pipe(stages) => {
                 if stages
                     .reads_node_metadata_or_init(|s| s.iter().any(expr_reads_any_node_metadata))
@@ -87501,9 +87502,8 @@ fn stage_may_write_pos(stage: &Expr) -> bool {
 fn leaves_node_metadata_to_owned(stage: &Expr, rest: &[Expr]) -> bool {
     // The stage first: it is a single match, and almost every pipe's stage keeps nothing.
     let keeps = stage_keeps_node_metadata(stage);
-    (keeps != 0
-        && (keeps & reads_node_metadata(rest) != 0
-            || rest.iter().any(stage_update_reads_exact_meta)))
+    keeps & reads_node_metadata(rest) != 0
+        || (keeps & META_POS != 0 && rest.iter().any(stage_update_reads_exact_meta))
         || ((is_rebuild_pos_stage(stage) || loses_child_positions(stage))
             && !update_pos::is_fresh_expr(stage)
             && reads_node_metadata(rest) & META_POS != 0
@@ -88979,9 +88979,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 let track = S::TAG == EvalTag::Yq && node_origin::tracking_active();
                 let live_detached = track && ambient_origin_detached();
                 let live_at_root = track && crate::jq::eval::yq_owned_at_doc_root::active();
-                let want_pos = S::TAG == EvalTag::Yq
-                    && (reads_node_metadata(rest) != 0
-                        || rest.iter().any(stage_update_reads_exact_meta));
+                let want_pos = S::TAG == EvalTag::Yq && reads_any_node_metadata(rest);
                 let flow = match owned_identity_after_stage::<S, V>(
                     stage, rule, &value, &id, &output, optional, want_pos,
                 ) {
