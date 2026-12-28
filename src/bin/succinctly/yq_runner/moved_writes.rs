@@ -56,7 +56,17 @@ pub(super) fn name_writes_beside_moves(
             filters_items(e) || is_map_drop_step(body) || splittable_map_body(e).is_some()
         }
         Expr::Builtin(Builtin::Filter(_)) => filters_items(e),
-        Expr::Arithmetic { left, .. } => matches!(strip_parens(left), Expr::Array(_)),
+        Expr::Arithmetic {
+            op: ArithOp::Sub,
+            right: items,
+            ..
+        }
+        | Expr::Arithmetic { left: items, .. }
+        | Expr::CompoundAssign {
+            op: AssignOp::Sub,
+            value: items,
+            ..
+        } => matches!(strip_parens(items), Expr::Array(_)),
         _ => false,
     };
     // A tree that says nothing has nothing to put on a wrong item.
@@ -223,6 +233,11 @@ impl FixedWrites<'_> {
             return Some(());
         }
         let path = written_path(stage)?;
+        // A node copied to several places is read once, not again after each of the writes.
+        if matches!(strip_parens(stage), Expr::Assign { value, .. } if static_path_steps(value, &mut Vec::new()))
+        {
+            return None;
+        }
         let mut steps = Vec::new();
         if static_path_steps_each(path, true, &mut steps) {
             // `with(P; A | B)` and `P |= (A | B)` run each part on the nodes at `P`.
