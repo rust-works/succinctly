@@ -2620,8 +2620,8 @@ fn yq_metadata_with_parens(expr: Expr) -> Expr {
 /// ([`with_update_effect`]). Out of line, like [`Parser::finish_update`], to keep the frame of
 /// `parse_with_expr`, which sits in the grammar's recursion, as it was.
 #[inline(never)]
-fn finish_with(path: Expr, update: &Expr) -> Expr {
-    if let Some(stages) = with_meta_stages(&path, update, true) {
+fn finish_with(path: Expr, update: &Expr, by_select: bool) -> Expr {
+    if let Some(stages) = with_meta_stages(&path, update, true, by_select) {
         return stages;
     }
     let filter = with_update_effect(update);
@@ -2761,14 +2761,16 @@ fn yq_mixed_key_comma(target: &Expr, value: &Expr) -> Option<(Vec<Expr>, Vec<Exp
 ///   neither, which a path may hold;
 /// - in a `with` alone, which discards what a stage answers: a navigation, which `PATH` goes on
 ///   by, and whatever follows the last metadata write;
+/// - in a `with` alone, a `select` before other writes too, and in either form a `select` in `PATH`
+///   itself ([`with_filtered_meta_stages`]);
 /// - in an update (`|=`), trailing stages that keep the node ([`answers_the_node`] with `select`
 ///   allowed, no recursive delete or bare `.` replacement of the node, no `setpath`/`delpaths`, no
 ///   cursor metadata or `tag` read, and after a `tag` or `explode` only a single `select`).
 ///
 /// A metadata write's own right side is read at `PATH` ([`meta_value_at`]). `PATH` has to be
-/// navigation with no comma. `None` for any other body (it keeps the update), and for one with no
+/// navigation with no comma, and may hold a `select`. `None` for any other body (it keeps the update), and for one with no
 /// metadata assignment in it.
-fn with_meta_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Expr> {
+fn with_meta_stages(path: &Expr, body: &Expr, in_with: bool, by_select: bool) -> Option<Expr> {
     fn names_one_node_or_many(expr: &Expr) -> bool {
         match expr {
             Expr::Comma(_) => false,
@@ -2785,7 +2787,7 @@ fn with_meta_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Expr> {
         }
     }
     let steps_on = |expr: &Expr| is_navigation_expr(expr) && names_one_node_or_many(expr);
-    if !steps_on(path) {
+    if !steps_on(path) && !by_select {
         return None;
     }
     let mut stages = Vec::new();
@@ -2803,6 +2805,15 @@ fn with_meta_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Expr> {
             stages.pop();
             stages.append(&mut in_turn);
         }
+    }
+    // A `select` in the path (`with(.m[] | select(.n == 1); ...)`) filters the body's nodes (#7069).
+    if !steps_on(path) {
+        let mut all = Vec::new();
+        stages_of(path, &mut all);
+        let from_path = all.len();
+        all.append(&mut stages);
+        return with_filtered_meta_stages(Expr::Identity, &all, from_path, in_with, false)
+            .map(Expr::pipe);
     }
     let last_metadata = stages
         .iter()
@@ -2943,6 +2954,12 @@ fn with_meta_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Expr> {
                 at = path_under(&at, stage);
                 filtered = true;
             }
+            Expr::Builtin(Builtin::Select(_)) if by_select && in_with && nth < last_metadata => {
+                let rest =
+                    with_filtered_meta_stages(at.clone(), &stages[nth..], 0, true, at != *path)?;
+                rewritten.extend(rest);
+                break;
+            }
             _ if nth > last_metadata
                 && !order_shows
                 && (in_with
@@ -2959,6 +2976,277 @@ fn with_meta_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Expr> {
         }
     }
     Some(Expr::pipe(rewritten))
+}
+
+/// The steps of a path, for telling two paths apart: a field by its name, any other step as `None`.
+type NodeSteps<'e> = Vec<Option<&'e str>>;
+
+/// The steps from a node to what `expr` names, `None` where `expr` is not navigation by steps.
+fn node_steps(expr: &Expr) -> Option<NodeSteps<'_>> {
+    match expr {
+        Expr::Identity => Some(Vec::new()),
+        Expr::Field(name) => Some(vec![(!name.contains(['*', '?'])).then_some(name.as_str())]),
+        Expr::Index { .. } | Expr::Iterate => Some(vec![None]),
+        Expr::Paren(inner) | Expr::Optional(inner) => node_steps(inner),
+        Expr::Pipe(stages) => {
+            let steps: Option<Vec<_>> = stages.iter().map(node_steps).collect();
+            Some(steps?.concat())
+        }
+        _ => None,
+    }
+}
+
+/// [`node_steps`] from the node that `base` steps to.
+fn steps_below<'e>(base: &[Option<&'e str>], expr: &'e Expr) -> Option<NodeSteps<'e>> {
+    Some([base, node_steps(expr)?.as_slice()].concat())
+}
+
+/// Whether the path `at` names only nodes that are there: it is `.`, or ends in `.[]` or a `select`.
+fn names_nodes_there(at: &Expr) -> bool {
+    match at {
+        Expr::Pipe(stages) => stages.last().is_some_and(names_nodes_there),
+        Expr::Builtin(Builtin::Select(_)) => true,
+        step => matches!(step, Expr::Identity | Expr::Iterate),
+    }
+}
+
+/// Whether one of the paths `a` and `b` may lie on the other.
+fn steps_meet(a: &[Option<&str>], b: &[Option<&str>]) -> bool {
+    a.iter()
+        .zip(b)
+        .all(|(a, b)| a.is_none() || b.is_none() || a == b)
+}
+
+/// The paths `expr` reads below the node at `base`: the node itself where its spelling does not say.
+fn push_node_reads<'e>(base: &[Option<&'e str>], expr: &'e Expr, out: &mut Vec<NodeSteps<'e>>) {
+    if let Some(steps) = steps_below(base, expr) {
+        out.push(steps);
+        return;
+    }
+    match expr {
+        Expr::Literal(_) | Expr::Builtin(Builtin::Key) => {}
+        Expr::Paren(inner) | Expr::Optional(inner) => push_node_reads(base, inner, out),
+        Expr::Compare { left, right, .. }
+        | Expr::Arithmetic { left, right, .. }
+        | Expr::And(left, right)
+        | Expr::Or(left, right) => {
+            push_node_reads(base, left, out);
+            push_node_reads(base, right, out);
+        }
+        // What follows the steps a pipe starts with reads only what they gave it.
+        Expr::Pipe(stages) => {
+            let steps: Vec<_> = stages.iter().map_while(node_steps).collect();
+            if steps.is_empty() {
+                push_node_reads(base, &stages[0], out);
+            } else {
+                out.push([base, steps.concat().as_slice()].concat());
+            }
+        }
+        Expr::Builtin(Builtin::Has(key)) => {
+            let mut read = base.to_vec();
+            if let Expr::Literal(Literal::String(name)) = super::eval::unwrap_paren(key) {
+                read.push(Some(name.as_str()));
+            }
+            out.push(read);
+        }
+        _ => out.push(base.to_vec()),
+    }
+}
+
+/// The target of the write `stage`, and the value it puts there where that is read from the node.
+fn write_target(stage: &Expr) -> Option<(&Expr, Option<&Expr>)> {
+    match stage {
+        Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. } => {
+            Some((path, Some(value)))
+        }
+        Expr::Update { path, .. } | Expr::Builtin(Builtin::Del(path)) => Some((path, None)),
+        _ => None,
+    }
+}
+
+/// Whether `stage` is a write to the node at `base` that neither replaces nor copies a node whose
+/// metadata was written (`marked`), which is placed once the filter has run, so a copy lacks it,
+/// nor puts a node below itself, a copy yq still changes.
+fn write_leaves_marks(
+    base: &[Option<&str>],
+    stage: &Expr,
+    marked: &[NodeSteps<'_>],
+) -> Option<bool> {
+    let (target, value) = write_target(stage)?;
+    let steps = steps_below(base, target)?;
+    let mut reads = Vec::new();
+    if let Some(value) = value {
+        push_node_reads(base, value, &mut reads);
+    }
+    let below_itself = value
+        .and_then(|value| steps_below(base, value))
+        .is_some_and(|read| read.len() < steps.len() && steps_meet(&read, &steps));
+    let touches = |mark: &NodeSteps<'_>| {
+        (steps.len() <= mark.len() && steps_meet(&steps, mark))
+            || reads.iter().any(|read| steps_meet(read, mark))
+    };
+    Some(!below_itself && !marked.iter().any(touches))
+}
+
+/// [`with_meta_stages`] from a `select` on, where writes stand between it and the last metadata
+/// write (#7069). The first `from_path` of `stages` are the path's own.
+/// yq asks the `select` once, before the writes, where each stage of the filter asks it again. So a
+/// write to a path no `select` reads is a stage with the `select` in its path, and at the first
+/// write that one does read, the metadata writes after it go first, as they change no value: they
+/// are of a literal, at the path written or above it, so they create no key out of turn. `None`
+/// where the order of the stages would show.
+#[inline(never)]
+fn with_filtered_meta_stages(
+    mut at: Expr,
+    stages: &[&Expr],
+    from_path: usize,
+    in_with: bool,
+    // Whether the body has stepped to several nodes at once.
+    mut fans_out: bool,
+) -> Option<Vec<Expr>> {
+    let last = stages
+        .iter()
+        .rposition(|stage| metadata_slot(stage).is_some())?;
+    let tail = &stages[last + 1..];
+    let only_selects = |stage: &&Expr| matches!(stage, Expr::Builtin(Builtin::Select(_)));
+    // Where that write is the only one, a `select` may read how a node is written, and its tag.
+    let shows = tail.is_empty()
+        && metadata_slot(stages[last]).is_some_and(shows_only)
+        && stages[from_path..last].iter().all(only_selects);
+    let reads_metadata = |stage: &&Expr| {
+        any_subexpr(stage, &mut |e| {
+            matches!(e, Expr::Builtin(b)
+                if super::walk::is_cursor_metadata_builtin(b) || matches!(b, Builtin::Tag))
+        })
+    };
+    if stages.iter().any(|stage| super::eval::reads_parent(stage))
+        || (!shows && stages.iter().any(reads_metadata))
+        || !(in_with || tail.is_empty() || update_meta_tail_keeps_paths(&stages[..=last], tail))
+    {
+        return None;
+    }
+    let (mut base, mut reads) = (NodeSteps::new(), Vec::new());
+    let (mut marked, mut deleted) = (Vec::<NodeSteps<'_>>::new(), Vec::<NodeSteps<'_>>::new());
+    let mut out = Vec::new();
+    let key = Expr::Builtin(Builtin::Key);
+    let meta_write = |at: &Expr, target: &Expr, slot, value, is_update| Expr::MetaAssign {
+        target: Box::new(path_under(at, target)),
+        slot,
+        value: Box::new(value),
+        is_update,
+    };
+    let update = |at: &Expr, writes: &Expr| Expr::Update {
+        path: Box::new(at.clone()),
+        filter: Box::new(with_update_effect(writes)),
+    };
+    // The write a `select` reads, which goes last, with the tail, and its path.
+    let mut hoisted: Option<(Expr, NodeSteps<'_>)> = None;
+    for (nth, &stage) in stages[..=last].iter().enumerate() {
+        if hoisted.is_some() && metadata_slot(stage).is_none() {
+            return None;
+        }
+        if let Expr::Builtin(Builtin::Select(cond)) = stage {
+            let there = names_nodes_there(&at);
+            if holds_a_write(cond) || (!there && reads_metadata(&stage)) {
+                return None;
+            }
+            // yq creates the node it asks a `select` about, whatever that answers.
+            if !there {
+                out.push(update(&at, &Expr::Identity));
+            }
+            push_node_reads(&base, cond, &mut reads);
+            at = path_under(&at, stage);
+            continue;
+        }
+        if let Some(steps) = node_steps(stage) {
+            if !in_with && nth >= from_path && !steps.is_empty() {
+                return None;
+            }
+            fans_out |= nth >= from_path && !names_one_node(stage);
+            base.extend(steps);
+            at = path_under(&at, stage);
+            continue;
+        }
+        let target = match stage {
+            Expr::MetaAssign { target, .. } => target.as_ref(),
+            stage => write_target(stage)?.0,
+        };
+        let steps = steps_below(&base, target)?;
+        let read_by_select = reads.iter().any(|read| steps_meet(read, &steps));
+        let gone = deleted.iter().any(|gone| steps_meet(gone, &steps));
+        if nth < from_path || (gone && hoisted.is_none()) {
+            return None;
+        }
+        if let Expr::MetaAssign {
+            slot,
+            value,
+            is_update,
+            ..
+        } = stage
+        {
+            if hoisted.as_ref().is_some_and(|(_, written)| {
+                steps.len() > written.len()
+                    || !steps_meet(&steps, written)
+                    || steps[base.len()..].contains(&None)
+                    || !(shows_only(*slot) && is_plain_literal(value))
+            }) {
+                return None;
+            }
+            // JSON output shows the type of each node written, so a tag is the one metadata write.
+            let retypes = *slot == MetaSlot::Tag
+                && !read_by_select
+                && nth + 1 == stages.len()
+                && marked.is_empty();
+            if !(shows_only(*slot) || retypes) {
+                return None;
+            }
+            let (value, is_update) = if *is_update || is_plain_literal(value) {
+                (value.as_ref().clone(), *is_update)
+            } else if names_one_node(&at) && (node_steps(value).is_some() || **value == key) {
+                (path_under(&at, value), false)
+            } else if !fans_out && **value == key {
+                meta_value_at(&at, target, value)?
+            } else {
+                // yq reads the first node's value for all of a body's, and none for a missing one.
+                return None;
+            };
+            out.push(meta_write(&at, target, *slot, value, is_update));
+            marked.push(steps);
+            continue;
+        }
+        write_leaves_marks(&base, stage, &marked).filter(|&fits| fits)?;
+        let deletes = matches!(stage, Expr::Builtin(Builtin::Del(_)));
+        if deletes && (read_by_select || steps == base) {
+            return None;
+        }
+        if !read_by_select {
+            out.push(update(&at, stage));
+            if deletes {
+                deleted.push(steps);
+            }
+            continue;
+        }
+        if matches!(stage, Expr::Assign { value, .. }
+            if !matches!(super::eval::unwrap_paren(value), Expr::Literal(_)))
+        {
+            return None;
+        }
+        hoisted = Some((stage.clone(), steps));
+    }
+    let (mut writes, _): (Vec<_>, Vec<_>) = hoisted.into_iter().unzip();
+    writes.extend(tail.iter().map(|&stage| stage.clone()));
+    if !writes.is_empty() {
+        out.push(update(&at, &Expr::pipe(writes)));
+    }
+    // yq creates the `[]` a `.[]` steps to behind a `select`, which a write here cannot.
+    let creates = out.iter().any(|write| {
+        matches!(write, Expr::MetaAssign { target, .. } if super::eval::iterates_after_select(target))
+    });
+    let tail_fits = tail.iter().all(|stage| {
+        matches!(stage, Expr::Identity | Expr::Builtin(Builtin::Select(_)))
+            || write_leaves_marks(&base, stage, &marked) == Some(true)
+    });
+    (!creates && tail_fits).then_some(out)
 }
 
 /// Whether the trailing stages `rest` of an update body (`|=`) leave every metadata target from
@@ -3032,7 +3320,7 @@ fn shows_only(slot: MetaSlot) -> bool {
 }
 
 /// `expr`, read from the nodes `at` names, as one flat pipe of steps, as the parser reads `.a.b.c`
-/// (`.a[0]` then `.x` is `.a[0].x`). `at` is navigation, so there is at least one step.
+/// (`.a[0]` then `.x` is `.a[0].x`). With no step at all it is `.`.
 fn path_under(at: &Expr, expr: &Expr) -> Expr {
     let mut steps = Vec::new();
     for part in [at, expr] {
@@ -3042,7 +3330,20 @@ fn path_under(at: &Expr, expr: &Expr) -> Expr {
             other => steps.push(other.clone()),
         }
     }
+    if steps.is_empty() {
+        return Expr::Identity;
+    }
     Expr::pipe(steps)
+}
+
+/// Whether `at` names at most one node: fixed steps, or `.`, with or without a `select`.
+fn names_one_node(at: &Expr) -> bool {
+    match at {
+        Expr::Identity | Expr::Builtin(Builtin::Select(_)) => true,
+        Expr::Paren(inner) | Expr::Optional(inner) => names_one_node(inner),
+        Expr::Pipe(stages) => stages.iter().all(names_one_node),
+        step => is_single_static_path(step),
+    }
 }
 
 /// The right side `value` of a metadata `=` to `target`, where the body it stands in runs on the
@@ -4787,6 +5088,9 @@ struct Parser<'a> {
     /// Whether a computed object key spelled `~` names the key `~` (#8125), which only
     /// [`parse_program_spelling_yq_tilde_keys`] asks for.
     spell_tilde_keys: bool,
+    /// Whether a metadata write behind a `select` is made as stages ([`with_filtered_meta_stages`]),
+    /// which only [`parse_yq_metadata_by_select`] asks for.
+    metadata_by_select: bool,
     /// How many `path(f)` arguments enclose the position being parsed. A `$name` stage there is
     /// resolved as a path, where #6821's once-over-the-list rewrite has no oracle (yq's `path` is
     /// nullary), so it is left as it was written.
@@ -5546,7 +5850,7 @@ fn yq_body_writes_past_its_value(body: &Expr) -> bool {
 /// metadata write, which the builtin's own evaluation, a new container of the body's answers, cannot.
 #[inline(never)]
 fn yq_map_values_update(body: &Expr) -> Expr {
-    if let Some(stages) = with_meta_stages(&Expr::Iterate, body, false) {
+    if let Some(stages) = with_meta_stages(&Expr::Iterate, body, false, false) {
         return stages;
     }
     Expr::Update {
@@ -7339,6 +7643,7 @@ impl<'a> Parser<'a> {
             expd_operand: false,
             spelled_nulls: Vec::new(),
             spell_tilde_keys: false,
+            metadata_by_select: false,
             in_path_arg: 0,
             last_primary_ended_generic_optional: false,
             yq_minus_owner: None,
@@ -12022,7 +12327,7 @@ impl<'a> Parser<'a> {
             return self.wrong_arity_or_expect(start_pos, ')', vec![path, update]);
         }
         self.next();
-        Ok(finish_with(path, &update))
+        Ok(finish_with(path, &update, self.metadata_by_select))
     }
 
     /// Parse `JOIN($idx; idx_expr)`, `JOIN($idx; stream; idx_expr)` or
@@ -18079,7 +18384,7 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     fn finish_update(&self, left: Expr, filter: Expr) -> Expr {
         let filter = if self.mode == ParserMode::Yq {
-            if let Some(stages) = with_meta_stages(&left, &filter, false) {
+            if let Some(stages) = with_meta_stages(&left, &filter, false, self.metadata_by_select) {
                 return stages;
             }
             let filter = settle_dels(&filter).body.unwrap_or(filter);
@@ -19627,6 +19932,15 @@ pub fn parse_program_spelling_yq_tilde_keys(
         &BTreeSet::new(),
     );
     parser.spell_tilde_keys = true;
+    finish_program(parser).map_err(first_error)
+}
+
+/// [`parse_program_with_mode_and_extensions`] in yq mode, with a metadata write behind a `select` as
+/// stages (#7069): right only over a document with no alias or merge key, evaluated by itself.
+#[doc(hidden)]
+pub fn parse_yq_metadata_by_select(input: &str, extensions: bool) -> Result<Program, ParseError> {
+    let mut parser = Parser::with_mode_and_extensions(input, ParserMode::Yq, extensions);
+    parser.metadata_by_select = true;
     finish_program(parser).map_err(first_error)
 }
 
