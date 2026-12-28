@@ -49433,11 +49433,11 @@ fn cursor_elem_refs<C: DocumentCursor>(
 
 #[cold]
 #[inline(never)]
-fn carry_bad_refs(
+fn carry_bad_refs<'a>(
     ctx: &mut (bool, ElemRefsFn<'_>, Vec<SrcRef>),
     (bef, bs): (&OwnedValue, Option<SrcRef>),
     aft: &mut OwnedValue,
-    ws: &[(&[OwnedValue], Option<SrcRef>)],
+    ws: &[(&'a [OwnedValue], Option<SrcRef>)],
 ) -> Option<SrcRef> {
     let bsrc = bs.or_else(|| bef.source()?.node);
     let hit = ws.iter().rev().find(|(pt, _)| pt.is_empty());
@@ -49451,11 +49451,11 @@ fn carry_bad_refs(
         }
         return nr;
     }
-    let (br, null) = ((ctx.1)(bef, bsrc), &OwnedValue::Null);
+    let (br, null, del) = ((ctx.1)(bef, bsrc), &OwnedValue::Null, ctx.0);
     let mut step = |ky, bi: Option<usize>, bc: &OwnedValue, ac: &mut OwnedValue| {
-        let flt = |(pt, rf): &(&[OwnedValue], Option<SrcRef>)| {
+        let flt = |&(pt, rf): &(&'a [OwnedValue], Option<SrcRef>)| {
             let (hd, tl) = pt.split_first()?;
-            (*hd == ky && (!ctx.0 || !tl.is_empty())).then_some((tl, *rf))
+            (*hd == ky && (!del || !tl.is_empty())).then_some((tl, rf))
         };
         let sw: Vec<_> = ws.iter().filter_map(flt).collect();
         let bcs = bi.and_then(|ix| br.get(ix).copied().flatten());
@@ -49475,7 +49475,7 @@ fn carry_bad_refs(
         OwnedValue::Array(aa) => {
             let ba = bef.as_array().unwrap_or(&[]);
             let has_w = |ix| ws.iter().any(|(pt, _)| *pt == [OwnedValue::Int(ix as i64)]);
-            let kept: Vec<_> = (0..ba.len()).filter(|&ix| !ctx.0 || !has_w(ix)).collect();
+            let kept: Vec<_> = (0..ba.len()).filter(|&ix| !del || !has_w(ix)).collect();
             let at = |(ai, ac)| {
                 let bi = kept.get(ai).copied();
                 let bc = bi.and_then(|ix| ba.get(ix)).unwrap_or(null);
@@ -49489,7 +49489,6 @@ fn carry_bad_refs(
     None
 }
 
-#[inline(never)]
 fn yq_write_paths(path: &Expr, before: &OwnedValue) -> Option<Vec<Vec<OwnedValue>>> {
     let mut ps = Vec::new();
     let is_k = |el: &OwnedValue| matches!(el, OwnedValue::String(_) | OwnedValue::Int(_));
@@ -49503,15 +49502,15 @@ fn yq_write_paths(path: &Expr, before: &OwnedValue) -> Option<Vec<Vec<OwnedValue
     (!ps.is_empty() && matches!(pf, Flow::Exhausted)).then_some(ps)
 }
 
-fn raw_step<V: DocumentValue>(
-    st: &Expr,
-    it: &YqContextItem<V>,
+fn yq_step<V: DocumentValue>(
+    (st, it, raw): (&Expr, &YqContextItem<V>, bool),
     opt: bool,
     cur: &YqContextCursor<'_, V::Cursor>,
 ) -> Result<Vec<YqContextItem<V>>, Control> {
-    let prev = cur.skip_stamp.replace(true);
-    let (ss, is) = (core::slice::from_ref(st), core::slice::from_ref(it));
-    let out = collect_yq_context::<YqSemantics, V>(ss, is, opt, cur);
+    let prev = cur.skip_stamp.replace(raw || cur.skip_stamp.get());
+    let flat = (!raw).then(|| yq_flat(st));
+    let ss = flat.as_deref().unwrap_or_else(|| core::slice::from_ref(st));
+    let out = collect_yq_context::<YqSemantics, V>(ss, core::slice::from_ref(it), opt, cur);
     cur.skip_stamp.set(prev);
     out
 }
@@ -49564,18 +49563,18 @@ fn eval_yq_stamped_write_one<V: DocumentValue>(
     opt: bool,
     cur: &YqContextCursor<'_, V::Cursor>,
 ) -> Result<Option<Vec<YqContextItem<V>>>, Control> {
-    let (stage, one) = (unwrap_paren(stage), core::slice::from_ref);
+    let stage = unwrap_paren(stage);
     let (bsrc, pre) = (item_bad_ref(item), cur.pre_rhs.take());
     let has_s = |vl: &OwnedValue| owned_has_src(vl, 0);
     let bbad = bsrc.is_some() || item_owned(&item.node).is_some_and(has_s);
     let pb = matches!(&pre, Some((vl, rf)) if rf.is_some() || vl.as_ref().is_some_and(has_s));
     let ok = |vl| bbad || pb || (pre.is_none() && !matches!(unwrap_paren(vl), Expr::Literal(_)));
-    let bw = |pt: &Expr| Cow::Borrowed(pt);
     let path = match stage {
         Expr::MetaAssign { target, .. } if bbad => super::eval::meta_write_value_target(target),
-        Expr::Builtin(Builtin::Del(pt)) | Expr::Update { path: pt, .. } if bbad => bw(pt),
-        Expr::Assign { path, value } if ok(value) => bw(path),
-        Expr::CompoundAssign { path, value, .. } if ok(value) => bw(path),
+        Expr::Builtin(Builtin::Del(pt)) if bbad => Cow::Borrowed(pt),
+        Expr::Update { path: pt, .. } if bbad => Cow::Borrowed(pt),
+        Expr::Assign { path, value } if ok(value) => Cow::Borrowed(path),
+        Expr::CompoundAssign { path, value, .. } if ok(value) => Cow::Borrowed(path),
         _ => return Ok(None),
     };
     let own =
@@ -49592,13 +49591,14 @@ fn eval_yq_stamped_write_one<V: DocumentValue>(
         _ => None,
     };
     let pexpr = |pt: &[OwnedValue]| Expr::pipe(pt.iter().filter_map(pstep).collect());
-    let eval_e = |ex, it| collect_yq_context::<YqSemantics, V>(&yq_flat(ex), one(it), opt, cur);
     let read_at = |pt: &[OwnedValue], it: &YqContextItem<V>| -> Result<_, Control> {
         let nl = || YqContextItem::new(YqContextNode::Owned(OwnedValue::Null), it.tag);
-        Ok(match pt {
-            [] => it.clone(),
-            _ => eval_e(&pexpr(pt), it)?.pop().unwrap_or_else(nl),
-        })
+        if pt.is_empty() {
+            return Ok(it.clone());
+        }
+        Ok(yq_step((&pexpr(pt), it, false), opt, cur)?
+            .pop()
+            .unwrap_or_else(nl))
     };
     let (mut rhs_ref, mut empty_rhs, mut upd, mut _g) = (None, false, None, None);
     if let Expr::Assign { value, .. } | Expr::CompoundAssign { value, .. } = stage {
@@ -49607,12 +49607,10 @@ fn eval_yq_stamped_write_one<V: DocumentValue>(
         } else {
             let _ro = yq_read_only_context::enter();
             let _wr = super::eval::yq_write_rhs::enter();
-            let pp = eval_e(value, &base)?.pop();
-            (
-                pp.as_ref().map(yown).transpose()?,
-                pp.as_ref().and_then(item_bad_ref),
-                false,
-            )
+            match yq_step((value, &base, false), opt, cur)?.pop() {
+                Some(it) => (Some(yown(&it)?), item_bad_ref(&it), false),
+                None => (None, None, false),
+            }
         };
         if !bbad && rr.is_none() && !opt_v.as_ref().is_some_and(has_s) {
             return Ok(None);
@@ -49660,19 +49658,17 @@ fn eval_yq_stamped_write_one<V: DocumentValue>(
         };
         let mut ctx = (del, &ro as ElemRefsFn<'_>, Vec::new());
         carry_bad_refs(&mut ctx, (pb, pbs), after, ws);
-        if has_al && !ctx.2.is_empty() {
-            let anc = |&sr| info(sr).and_then(|(fl, id, al)| (!al).then_some((fl, id)));
-            let ts: Vec<_> = ctx.2.iter().filter_map(anc).collect();
-            if !ts.is_empty() {
-                clear_alias_refs(after, None, false, &(&ts, &ro, &info));
-            }
+        let anc = |&sr| info(sr).and_then(|(fl, id, al)| (!al).then_some((fl, id)));
+        let ts: Vec<_> = ctx.2.iter().filter(|_| has_al).filter_map(anc).collect();
+        if !ts.is_empty() {
+            clear_alias_refs(after, None, false, &(&ts, &ro, &info));
         }
     };
     if let Some(flt) = &upd {
         let mut cur_it = base;
         for pt in paths.iter().rev() {
             let tgt = read_at(pt, &cur_it)?;
-            let out = eval_e(flt, &tgt)?.into_iter().next();
+            let out = yq_step((flt, &tgt, false), opt, cur)?.into_iter().next();
             if pt.is_empty() {
                 cur_it = out.unwrap_or(cur_it);
                 continue;
@@ -49687,7 +49683,7 @@ fn eval_yq_stamped_write_one<V: DocumentValue>(
             let (path, value) = (pexpr(pt).into(), re.into());
             let ex = Expr::Assign { path, value };
             let _ug = yq_together_rhs::enter(rv, false);
-            if let Some(mut nx) = raw_step(&ex, &cur_it, opt, cur)?.pop() {
+            if let Some(mut nx) = yq_step((&ex, &cur_it, true), opt, cur)?.pop() {
                 let (pb, pbs) = (own(&cur_it)?, item_bad_ref(&cur_it));
                 apply(&pb, pbs, &mut nx, &[(pt.as_slice(), nr)]);
                 cur_it = nx;
@@ -49696,7 +49692,7 @@ fn eval_yq_stamped_write_one<V: DocumentValue>(
         cur_it.tag.together = item.tag.together;
         return Ok(Some(alloc::vec![cur_it]));
     }
-    let mut results = raw_step(stage, &base, opt, cur)?;
+    let mut results = yq_step((stage, &base, true), opt, cur)?;
     let keep = |pt: &[OwnedValue]| {
         let tgt = read_at(pt, &base).ok()?;
         let br = item_bad_ref(&tgt);
@@ -49707,13 +49703,15 @@ fn eval_yq_stamped_write_one<V: DocumentValue>(
             ..
         } = stage
         {
-            let tg = tgt
-                .cursor()
-                .map(|nd| nd.alias_target_cursor().unwrap_or(nd));
-            if let Some(fl) = tg.and_then(|nd| yq_cursor_int_failure(&nd.value(), Some(&nd))) {
+            let fl = tgt.cursor().and_then(|nd| {
+                let tg = nd.alias_target_cursor().unwrap_or(nd);
+                yq_cursor_int_failure(&tg.value(), Some(&tg))
+            });
+            if let Some(fl) = fl {
                 let _ro = yq_read_only_context::enter();
-                let ot = eval_e(value, if *is_update { &tgt } else { &base }).ok();
-                let vl = ot.and_then(|it| own(it.first()?).ok());
+                let it = if *is_update { &tgt } else { &base };
+                let ot = yq_step((value, it, false), opt, cur).ok();
+                let vl = ot.and_then(|xs| own(xs.first()?).ok());
                 let sv = vl.as_ref().and_then(OwnedValue::as_str);
                 let ok_t = |st: &str| !st.starts_with("!!") || st == fl.tag();
                 return sv.is_none_or(ok_t).then_some(br)?;
@@ -49722,8 +49720,10 @@ fn eval_yq_stamped_write_one<V: DocumentValue>(
         br
     };
     let km = empty_rhs || matches!(stage, Expr::MetaAssign { .. });
-    let w_of = |pt: &Vec<OwnedValue>| (pt.as_slice(), if km { keep(pt) } else { rhs_ref });
-    let ws: Vec<_> = paths.iter().map(w_of).collect();
+    let ws: Vec<_> = paths
+        .iter()
+        .map(|pt| (pt.as_slice(), if km { keep(pt) } else { rhs_ref }))
+        .collect();
     for res in &mut results {
         res.tag.together = item.tag.together;
         apply(&before, bsrc, res, &ws);
@@ -49838,7 +49838,7 @@ fn eval_yq_stamped_step<V: DocumentValue>(
             .iter()
             .try_fold(Vec::new(), |mut acc, it| {
                 let res = eval_yq_stamped_write_one::<V>(stage, it, optional, cur)?
-                    .map_or_else(|| raw_step::<V>(stage, it, optional, cur), Ok)?;
+                    .map_or_else(|| yq_step::<V>((stage, it, true), optional, cur), Ok)?;
                 acc.extend(res);
                 Ok(acc)
             })
@@ -49861,7 +49861,7 @@ fn eval_yq_stamped_step<V: DocumentValue>(
                     .and_then(|vl| step_stamped_owned::<V>(stage, vl, cur.anchors))
                 {
                     Some(ns) => out.extend(ns.into_iter().map(|n| YqContextItem::new(n, item.tag))),
-                    None => match raw_step::<V>(stage, item, optional, cur) {
+                    None => match yq_step::<V>((stage, item, true), optional, cur) {
                         Ok(vs) => out.extend(vs),
                         Err(er) => return Some(Flow::Escaped(er)),
                     },
