@@ -89195,24 +89195,15 @@ fn yq_stage_builds(s: &Expr) -> bool {
     match unwrap_paren(s) {
         E::Array(inner) => !expr_has_recursive_descent(inner),
         E::Pipe(inner) => inner.iter().any(yq_stage_builds),
-        E::Builtin(b) => matches!(
-            b,
-            B::Reverse
-                | B::Sort
-                | B::SortBy(_)
-                | B::Unique
-                | B::UniqueBy(_)
-                | B::ToEntries
-                | B::Map(_)
-        ),
-        e => matches!(
-            e,
-            E::Object(_)
-                | E::Arithmetic {
-                    op: A::Add | A::Mul(_),
-                    ..
-                }
-        ),
+        E::Object(_) => true,
+        E::Arithmetic { op, .. } => matches!(op, A::Add | A::Mul(_)),
+        E::Builtin(b) => {
+            matches!(
+                b,
+                B::Reverse | B::Sort | B::SortBy(_) | B::Unique | B::UniqueBy(_)
+            ) || matches!(b, B::ToEntries | B::Map(_))
+        }
+        _ => false,
     }
 }
 
@@ -89570,13 +89561,20 @@ fn eval_yq_alias_reorder<V: DocumentValue>(
         }
         (first, _) => yq_dedup_key::<YqSemantics>(first, false),
     };
+    let sk = |v: &OwnedValue, s: &SliceSlot<V>| match s {
+        SliceSlot::Cursor(c) if c.is_alias() => {
+            let n = c.alias().unwrap_or_default();
+            resolved_scalar_to_owned::<YqSemantics>(crate::yaml::resolve_plain_yq(n), n.into())
+        }
+        _ => v.clone(),
+    };
     let ps = es.iter().cloned().zip(sls);
     let (vs, sls): (Vec<_>, Vec<_>) = match b {
         Builtin::Reverse => ps.rev().unzip(),
         Builtin::Sort => {
-            let mut ps: Vec<_> = ps.collect();
-            yq_sort_by(&mut ps, |(v, _)| core::slice::from_ref(v));
-            ps.into_iter().unzip()
+            let mut ps: Vec<_> = ps.map(|(v, s)| (sk(&v, &s), v, s)).collect();
+            yq_sort_by(&mut ps, |(k, _, _)| core::slice::from_ref(k));
+            ps.into_iter().map(|(_, v, s)| (v, s)).unzip()
         }
         Builtin::Unique => yq_first_of_each_key(ps.map(|p| (uniq(Some(&p.0), Some(&p.1)), p)))
             .into_iter()
@@ -89590,8 +89588,9 @@ fn eval_yq_alias_reorder<V: DocumentValue>(
                     Ok(ks) => ks,
                     Err(c) => return Some(Err(c)),
                 };
-                let (kv, slots): (Vec<_>, Vec<_>) = ks.into_iter().unzip();
-                keyed.push((kv, slots.into_iter().next(), e, s));
+                let k0 = ks.first().map(|(_, k)| k.clone());
+                let kv: Vec<_> = ks.into_iter().map(|(v, k)| sk(&v, &k)).collect();
+                keyed.push((kv, k0, e, s));
             }
             if matches!(b, Builtin::SortBy(_)) {
                 yq_sort_by(&mut keyed, |(k, _, _, _)| k.as_slice());
