@@ -18183,6 +18183,30 @@ mod update_pos {
         b
     }
 
+    /// The node yq makes for `reverse`, a case function or a string's slice: `src`'s style, and with
+    /// `comments` its comments, but neither its anchor nor its position (#4712).
+    fn remade(src: &PosNode, children: PosChildren, comments: bool) -> PosNode {
+        let (flags, bits) = if comments {
+            (
+                HAS_STYLE | HAS_LC | HAS_HC | HAS_FC,
+                super::META_STYLE | super::META_LINE_COMMENT | super::META_HEAD_FOOT,
+            )
+        } else {
+            (HAS_STYLE, super::META_STYLE)
+        };
+        let mut n = PosNode::new((0, 0), children);
+        n.meta.0 = src.meta.0;
+        if let Some((id, m)) = src.meta.1 {
+            n.meta.1 = Some((id, (m & bits) | POS_NODE_REPLACED));
+        }
+        n.flags = src.flags & flags;
+        n.ovr = src.ovr.as_deref().map(|(s, _)| {
+            let kept = |i: usize| s[i].filter(|_| comments);
+            Box::new(([s[0], None, kept(2), kept(3), kept(4)], 0))
+        });
+        n
+    }
+
     /// yq merges the second and later pairs of an object literal into the first, which leaves their
     /// mappings and scalars, but not the items of their sequences, without a position.
     fn merged(n: &mut PosNode) {
@@ -18308,7 +18332,9 @@ mod update_pos {
                 }
                 let mut n = member(left);
                 if !matches!(out, OwnedValue::Object(_) | OwnedValue::Array(_)) {
-                    n.children = PosChildren::None;
+                    if !matches!(n.children, PosChildren::Lost) {
+                        n.children = PosChildren::None;
+                    }
                     write_meta(&mut n, (Some(&lv), Some(&out)), 0);
                 } else if matches!(op, ArithOp::Add | ArithOp::Mul(_)) {
                     transform_node(e, (inp, &out), &mut n, (Some(src), tok, 0));
@@ -18316,6 +18342,39 @@ mod update_pos {
                     return None;
                 }
                 (n.pos != LOST_POS).then_some(Cow::Owned(n))
+            }
+            // `Lost` below a scalar keeps a later write that selects by position fail-closed (#9645).
+            Expr::Compare { .. }
+            | Expr::And(..)
+            | Expr::Or(..)
+            | Expr::Not
+            | Expr::Builtin(
+                Builtin::Has(_)
+                | Builtin::Contains(_)
+                | Builtin::Test(_)
+                | Builtin::Sub(..)
+                | Builtin::Join(_),
+            ) => made(PosChildren::Lost),
+            Expr::Builtin(Builtin::Upcase | Builtin::Downcase | Builtin::Trim)
+            | Expr::Slice { .. }
+                if inp.as_str().is_some() =>
+            {
+                (src.pos != LOST_POS).then(|| Cow::Owned(remade(src, PosChildren::Lost, false)))
+            }
+            Expr::Builtin(Builtin::Reverse) | Expr::Slice { .. } => {
+                let PosChildren::Seq(it) = &src.children else {
+                    return None;
+                };
+                if src.pos == LOST_POS || it.is_empty() || it.len() != inp.as_array()?.len() {
+                    return None;
+                }
+                let Expr::Slice { start, end, .. } = e else {
+                    let items = it.iter().rev().cloned().collect();
+                    return Some(Cow::Owned(remade(src, PosChildren::Seq(items), true)));
+                };
+                let range = crate::jq::slice::literal_slice_range(*start, *end, it.len());
+                let items = it.get(range).filter(|items| !items.is_empty())?;
+                made(PosChildren::Seq(items.to_vec()))
             }
             _ if is_fresh_expr(e) => made(PosChildren::None),
             _ if stage_passes_input_through(e) => Some(Cow::Borrowed(src)),
@@ -18616,8 +18675,8 @@ mod update_pos {
 
     /// yq gives a value it appends to a sequence the style of that sequence's first item.
     fn style_like(n: &mut PosNode, first: &PosNode) {
-        let Some((_, m)) = n.meta.1 else { return };
-        let af = n.ovr.as_deref().map_or(m, |(_, af)| *af);
+        let own = n.meta.1.map_or(0, |(_, m)| m);
+        let af = n.ovr.as_deref().map_or(own, |(_, af)| *af);
         let slots = [
             slot_nid(first, 0, super::META_STYLE),
             slot_nid(n, 1, super::META_ANCHOR),
