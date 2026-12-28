@@ -32,6 +32,7 @@ const YAML: &[(&str, &str)] = &[
     ("with(.m[]; .n line_comment = (parent | keys | .[1]))", "a: {n: 1, o: {p: 2}}\nl: [3, 4]\nm:\n  x: {n: 1, # y\n}\n  y: {n: 2, # y\n}\n"),
     ("with(.m[]; . style=\"\" | .k = key)", "a: {n: 1, o: {p: 2}}\nl: [3, 4]\nm:\n  x:\n    n: 1\n    k: x\n  y:\n    n: 2\n    k: y\n"),
     ("with(.a; .o | . line_comment=\"x\" | .q = key)", "a: {n: 1, o: {p: 2, q: o} # x\n}\nl: [3, 4]\nm:\n  x: {n: 1}\n  y: {n: 2}\n"),
+    ("with(.a; select(.n == 1) | .n = 2 | . style=\"\")", "a:\n  n: 2\n  o: {p: 2}\nl: [3, 4]\nm:\n  x: {n: 1}\n  y: {n: 2}\n"),
     ("with(.m[]; select(.n == 1) | .n line_comment=\"x\")", "a: {n: 1, o: {p: 2}}\nl: [3, 4]\nm:\n  x: {n: 1, # x\n}\n  y: {n: 2}\n"),
     ("with(.m[]; select(key == \"y\") | . style=\"\" | . line_comment = key)", "a: {n: 1, o: {p: 2}}\nl: [3, 4]\nm:\n  x: {n: 1}\n  y:\n    n: 2\n"),
     ("with(.a; . style=\"\" | select(key == \"a\") | .m = 1)", "a:\n  n: 1\n  o: {p: 2}\n  m: 1\nl: [3, 4]\nm:\n  x: {n: 1}\n  y: {n: 2}\n"),
@@ -82,7 +83,6 @@ fn a_position_read_after_a_metadata_write_is_answered_9337() -> Result<()> {
 fn a_body_that_is_no_chain_of_stages_stays_refused_9337() -> Result<()> {
     for filter in [
         "with(.a; . as $x | . style=\"\" | .m = $x.n)",
-        "with(.a; select(.n == 1) | .n = 2 | . style=\"\")",
         "with(.a; del(.) | . style=\"\")",
         "with(.a; select(parent | .a) | . line_comment=\"x\")",
         "with(.m[]; . style=\"\" | .k = (parent | keys))",

@@ -20,6 +20,8 @@ pub(super) fn evaluate_yaml_cursor<W: AsRef<[u64]> + Clone>(
     strip_style: bool,
     sort_keys: bool,
 ) -> Result<Vec<ResultWithComments>> {
+    let by_stages = select_bodies::for_document(cursor, expr);
+    let expr = by_stages.as_ref().unwrap_or(expr);
     let hoisted = hoist_inner_writes(cursor, expr);
     let expr = hoisted.as_ref().unwrap_or(expr);
     let _tostring_style = jq::tostring_style::enter();
@@ -140,16 +142,16 @@ pub(super) fn unshared_document_scope(
     unshared: impl FnOnce() -> bool,
 ) -> Option<jq::YqUnsharedDocumentScope> {
     jq::yq_dels_by_metadata(expr).then(|| {
-        let reads_another = jq::walk::contains_builtin(expr, |b| {
-            matches!(
-                b,
-                Builtin::Load(..)
-                    | Builtin::FromYaml
-                    | Builtin::EvalExpr(..)
-                    | Builtin::EnvObject(_)
-            )
-        });
+        let reads_another = reads_another_document(expr);
         jq::enter_yq_unshared_document_scope(!reads_another && unshared())
+    })
+}
+
+/// Whether `expr` reads or decodes a document of its own.
+pub(super) fn reads_another_document(expr: &Expr) -> bool {
+    use Builtin::{EnvObject, EvalExpr, FromYaml, Load};
+    jq::walk::contains_builtin(expr, |b| {
+        matches!(b, Load(..) | FromYaml | EvalExpr(..) | EnvObject(_))
     })
 }
 

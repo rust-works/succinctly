@@ -85,6 +85,7 @@ mod reshape_presentation;
 mod run_documents;
 mod run_eval_all;
 mod run_split;
+mod select_bodies;
 mod sort_alias_keys;
 mod source_positions;
 mod source_presentation;
@@ -1030,6 +1031,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         if let Some(folded) = fold_nav_into_key_array(&program.expr) {
             program.expr = folded;
         }
+        select_bodies::set(&filter_str, args.jq_extensions, &all_vars, &program.expr);
     }
 
     // #7036: `--split-exp` encodes each result after naming it, in `write_split_result`.

@@ -2787,7 +2787,7 @@ fn resolve_write_target<S: EvalSemantics>(
 /// Whether an iteration follows a `select` in the pipe `expr` (#6902): `(NAV | select(..)).x[]`.
 /// yq creates the `x: []` the iteration reaches under each node the select passed, which the
 /// resolver has no step for, so a write target like that keeps the raise.
-fn iterates_after_select(expr: &Expr) -> bool {
+pub(super) fn iterates_after_select(expr: &Expr) -> bool {
     fn walk(expr: &Expr, seen_select: &mut bool) -> bool {
         match expr {
             Expr::Builtin(Builtin::Select(_)) => {
