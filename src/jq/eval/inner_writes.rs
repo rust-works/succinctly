@@ -34,6 +34,8 @@ pub fn hoist<S: EvalSemantics>(program: &Expr, doc: &OwnedValue) -> Option<Expr>
 /// `expr`, evaluated at the node `at` of `doc`, with its inner writes in front. With no `doc`, as if
 /// every check on the document passed. `top`: whether `expr` is the filter itself, or a binding's
 /// body in it, rather than a part of a stage.
+#[cold]
+#[inline(never)]
 fn run<S: EvalSemantics>(
     expr: &Expr,
     at: &Expr,
@@ -72,16 +74,9 @@ fn run<S: EvalSemantics>(
         // The rest is looked at again only where it may have more.
         let more = any_subexpr(&rest, &mut |e| write_target_path(e).is_some());
         let advanced = match doc.as_deref() {
-            Some(now) if more && !writes.is_empty() => {
-                let write = Expr::Update {
-                    path: Box::new(at.clone()),
-                    filter: Box::new(Expr::Pipe(writes.clone().into())),
-                };
-                let next = eval_owned_multi::<S>(&write, now)
-                    .ok()
-                    .and_then(|mut out| out.pop());
-                next.map(|next| doc = Some(Cow::Owned(next))).is_some()
-            }
+            Some(now) if more && !writes.is_empty() => advance_doc::<S>(at, &writes, now)
+                .map(|next| doc = Some(Cow::Owned(next)))
+                .is_some(),
             _ => true,
         };
         done.extend(writes);
@@ -123,6 +118,8 @@ struct Scope<'d> {
 
 impl Scope<'_> {
     /// Takes the first write out of `expr`. `seen`: whether something reads the document after it.
+    #[cold]
+    #[inline(never)]
     fn lift<S: EvalSemantics>(&mut self, expr: &Expr, seen: bool) -> Option<Lifted> {
         let saved = self.no_auto_create;
         self.no_auto_create |= matches!(
@@ -277,6 +274,8 @@ impl Scope<'_> {
     }
 
     /// [`Self::lift`] of keys and indexes, then writes or a stage that has one inside.
+    #[cold]
+    #[inline(never)]
     fn lift_stages<S: EvalSemantics>(&mut self, expr: &Expr, seen: bool) -> Option<Lifted> {
         if let Some((nav, writes, rest)) = leading_writes(expr, is_step) {
             if !seen {
@@ -396,12 +395,7 @@ impl Scope<'_> {
                 }
                 let more = !top && any_subexpr(&rest, &mut |e| write_target_path(e).is_some());
                 if let Some(now) = more.then_some(cur_doc.as_deref()).flatten() {
-                    let upd = Expr::Update {
-                        path: Box::new(self.at.clone()),
-                        filter: Box::new(Expr::Pipe(writes.clone().into())),
-                    };
-                    let next = eval_owned_multi::<S>(&upd, now).ok()?.pop()?;
-                    cur_doc = Some(Cow::Owned(next));
+                    cur_doc = Some(Cow::Owned(advance_doc::<S>(&self.at, &writes, now)?));
                 }
                 all_writes.extend(writes);
                 cur_val = rest;
@@ -439,7 +433,9 @@ impl Scope<'_> {
             return None;
         }
         let place = Place::new(path, doc)?;
-        let length_sensitive = is_length_sensitive(target);
+        let length_sensitive = any_subexpr(target, &mut |e| {
+            matches!(e, Expr::Iterate) || from_the_end(e)
+        });
         let creates = !place.exists(doc);
         if creates && length_sensitive {
             return None;
@@ -502,6 +498,7 @@ impl Scope<'_> {
     }
 
     /// Notes what `expr`, evaluated before the write, reads. `None` where that cannot be told.
+    #[inline(never)]
     fn hold(&mut self, expr: &Expr, live: bool) -> Option<()> {
         match expr {
             _ if reads_no_input(expr) => Some(()),
@@ -539,7 +536,9 @@ impl Scope<'_> {
                     self.earlier.push(Earlier {
                         place,
                         live,
-                        length_sensitive: is_length_sensitive(expr),
+                        length_sensitive: any_subexpr(expr, &mut |e| {
+                            matches!(e, Expr::Iterate) || from_the_end(e)
+                        }),
                     });
                 }
                 Some(())
@@ -580,6 +579,7 @@ fn is_fixed_path(expr: &Expr) -> bool {
 
 /// Keeps leading navigation in front when lifting inside a metadata write behind it (#9475): the
 /// metadata pass refuses a write placed ahead of a navigation stage.
+#[inline(never)]
 fn lift_under_nav<S: EvalSemantics>(
     expr: &Expr,
     at: &Expr,
@@ -613,35 +613,52 @@ fn lift_under_nav<S: EvalSemantics>(
     Some(flatten_components(out))
 }
 
-fn is_length_sensitive(expr: &Expr) -> bool {
-    any_subexpr(expr, &mut |e| matches!(e, Expr::Iterate) || from_the_end(e))
+#[cold]
+#[inline(never)]
+fn advance_doc<S: EvalSemantics>(
+    at: &Expr,
+    writes: &[Expr],
+    now: &OwnedValue,
+) -> Option<OwnedValue> {
+    let write = Expr::Update {
+        path: Box::new(at.clone()),
+        filter: Box::new(Expr::Pipe(writes.to_vec().into())),
+    };
+    eval_owned_multi::<S>(&write, now)
+        .ok()
+        .and_then(|mut out| out.pop())
 }
 
+#[inline(never)]
 fn is_pure_no_op_meta_rhs(
     slot: MetaSlot,
     expr: &Expr,
     at: &Expr,
     doc: Option<&OwnedValue>,
 ) -> bool {
-    match unwrap_paren(expr) {
-        Expr::Identity => true,
-        Expr::Literal(Literal::String(s)) if slot == MetaSlot::Style => matches!(
+    let inner = unwrap_paren(expr);
+    if matches!(inner, Expr::Identity) {
+        return true;
+    }
+    if slot == MetaSlot::Style {
+        return matches!(inner, Expr::Literal(Literal::String(s)) if matches!(
             s.as_ref(),
             "" | "flow" | "double" | "single" | "literal" | "folded" | "tagged"
-        ),
-        Expr::Literal(_) if slot != MetaSlot::Style => true,
+        ));
+    }
+    match inner {
+        Expr::Literal(_) => true,
         Expr::Arithmetic {
             op: ArithOp::Add,
             left,
             right,
             ..
-        } if slot != MetaSlot::Style => {
+        } => {
             matches!(unwrap_paren(left), Expr::Literal(Literal::String(_)))
                 && matches!(unwrap_paren(right), Expr::Literal(Literal::String(_)))
         }
         other => {
-            slot != MetaSlot::Style
-                && is_fixed_path(other)
+            is_fixed_path(other)
                 && doc.is_some_and(|d| {
                     Place::new(path_below(at, other), d).is_some_and(|p| p.exists(d))
                 })
