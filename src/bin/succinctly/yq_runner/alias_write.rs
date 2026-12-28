@@ -445,8 +445,12 @@ pub(super) fn has_alias_write_remainder_shape(
         && (top_level_comma_branches(stages[0])
             .is_some_and(|branches| any_safe_comma_write(&branches, &defs, groups))
             || (0..stages.len() - 1).rev().any(|split| {
-                safe_alias_write_targets(&wrap_func_defs(&defs, pipe_of(&stages[..=split])), groups)
-                    .is_some()
+                let p = wrap_func_defs(&defs, pipe_of(&stages[..=split]));
+                let r = &stages[split + 1..];
+                safe_alias_write_targets(&p, groups).is_some()
+                    || (is_alias_sensitive_assign(&p)
+                        && r.iter().any(|s| expr_has_descent(s))
+                        && !r.iter().any(|s| tail_reads_stream_context(s)))
             }))
 }
 
@@ -1010,6 +1014,7 @@ fn eval_alias_object_construction<W: AsRef<[u64]> + Clone>(
     groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
     sink: &mut ErrorSink,
     flags: AliasEvalFlags,
+    any_assign: bool,
 ) -> Result<Option<Vec<ResultWithComments>>> {
     let Some(literal_entries): Option<Vec<(&str, &Expr)>> = entries
         .iter()
@@ -1025,6 +1030,7 @@ fn eval_alias_object_construction<W: AsRef<[u64]> + Clone>(
         let wrapped = wrap_func_defs(defs, value.clone());
         safe_alias_write_targets(&wrapped, groups).is_some()
             || has_alias_write_remainder_shape(&wrapped, groups)
+            || (any_assign && is_alias_sensitive_assign(&wrapped))
     }) {
         return Ok(None);
     }
@@ -1038,7 +1044,9 @@ fn eval_alias_object_construction<W: AsRef<[u64]> + Clone>(
     let reports_start = sink.report_count();
     for (key, value) in literal_entries {
         let wrapped = wrap_func_defs(defs, value.clone());
-        let res = if safe_alias_write_targets(&wrapped, groups).is_some() {
+        let res = if safe_alias_write_targets(&wrapped, groups).is_some()
+            || (any_assign && is_alias_sensitive_assign(&wrapped))
+        {
             let mut docs = eval_write_on_state(&state, cursor, &wrapped, sink)?;
             if docs.len() == 1 && sink.report_count() == reports_start {
                 let (val, tree) = docs.remove(0);
@@ -1299,7 +1307,9 @@ pub(super) fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
                 entry.value = moved;
             }
         }
-        return eval_alias_object_construction(cursor, &defs, &entries, &groups, sink, flags);
+        return eval_alias_object_construction(
+            cursor, &defs, &entries, &groups, sink, flags, false,
+        );
     }
 
     // 5. Pipe with a comma head (`(.y[0] = 9, .x) | length`) or a safe write prefix followed by
@@ -1328,6 +1338,17 @@ pub(super) fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
             }
             let tail = wrap_func_defs(&defs, pipe_of(&stages[1..]));
             return eval_tail_over_docs(head_docs, &tail, sink, flags, reports_start).map(Some);
+        }
+    }
+    if let Some(Expr::Object(es)) = has_aliases.then(|| strip_parens(stages[0])) {
+        let tail = wrap_func_defs(&defs, pipe_of(&stages[1..]));
+        if expr_has_descent(&tail) && !tail_reads_stream_context(&tail) {
+            let (start, inner) = (sink.report_count(), AliasEvalFlags::INNER);
+            if let Some(docs) =
+                eval_alias_object_construction(cursor, &defs, es, &groups, sink, inner, true)?
+            {
+                return eval_tail_over_docs(docs, &tail, sink, flags, start).map(Some);
+            }
         }
     }
     for split in (0..stages.len() - 1).rev() {

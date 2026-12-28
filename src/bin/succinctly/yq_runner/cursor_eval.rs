@@ -1132,8 +1132,14 @@ pub(super) fn navigated_write_may_share<W: AsRef<[u64]> + Clone>(
         .is_some_and(|nav| answers_hold_an_alias(nav, cursor, include_self))
 }
 
-fn expr_has_descent(expr: &Expr) -> bool {
+pub(super) fn expr_has_descent(expr: &Expr) -> bool {
     use Builtin as B;
+    if jq::walk::any_subexpr(
+        expr,
+        &mut |e| matches!(e, Expr::MetaAssign { target, .. } if expr_has_descent(target)),
+    ) {
+        return false;
+    }
     jq::walk::any_subexpr(expr, &mut |e| {
         matches!(
             e,
@@ -1374,6 +1380,9 @@ fn write_below_navigation(stage: &Expr, nav: &[Expr], may_del: &dyn Fn() -> bool
             path: target(path)?,
             value: right_side(value)?,
         },
+        Expr::Update { path, filter } if is_the_node(path) => {
+            write_below_navigation(filter, nav, may_del)?
+        }
         Expr::Update { path, filter } => Expr::Update {
             path: target(path)?,
             filter: filter.clone(),
