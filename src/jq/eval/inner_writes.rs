@@ -401,6 +401,9 @@ impl Scope<'_> {
             self.earlier = inner.earlier;
             let (writes, rest) = found?;
             if writes.is_empty()
+                || (top
+                    && matches!(slot, MetaSlot::Tag | MetaSlot::Style | MetaSlot::Anchor)
+                    && self.updates_shared(&writes, target))
                 || (check_create
                     && cur_doc.as_deref().is_some_and(|d| {
                         !writes
@@ -432,6 +435,22 @@ impl Scope<'_> {
         }
         *value = cur_val;
         Some((all_writes, !drop_missing))
+    }
+
+    /// Whether one of `writes` updates a node with more than one position that `target` may name too.
+    /// yq drops an `op=` on an alias and keeps the alias, where the write as a stage rebinds it.
+    fn updates_shared(&self, writes: &[Expr], target: &Expr) -> bool {
+        let Some(doc) = self.doc else {
+            return false;
+        };
+        let shared = |path: &Expr| touches_shared_node(&path_below(&self.at, path), doc);
+        (!is_path(target) || shared(target))
+            && writes.iter().any(|write| {
+                matches!(
+                    unwrap_paren(write),
+                    Expr::CompoundAssign { .. } | Expr::Update { .. }
+                ) && write_target_path(write).is_none_or(|path| shared(&path))
+            })
     }
 
     /// Notes the node at `target` that a metadata write of `slot` found, and returns whether

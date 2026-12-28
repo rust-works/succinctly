@@ -8,6 +8,7 @@ type Rows = &'static [(&'static str, &'static str)];
 type Case = (&'static str, &'static [&'static str], Rows);
 const FLOW: &str = "n: 5\ns: [4, 6]\nm: {p: 1, q: [2]}\n";
 const BLOCK: &str = "n: 5\ns:\n  - 4\n  - 6\nm:\n  p: 1\n  q: [2]\n";
+const ALIASED: &str = "x: &x 3\ns: [*x, 6]\nn: 5\n";
 const COMMENTED: &str = "n: 5 # n\ns:\n  # h\n  - 4 # c4\n  - 6 # c6\nm: 1\n";
 
 #[rustfmt::skip]
@@ -54,6 +55,11 @@ const KEPT: &[Case] = &[
         (r#"[1 as $x | .n tag = (.s[0] = 9 | "!!str") | .n]"#, "[\"5\"]"),
         (r#".s[5] line_comment = (.s[-1] = 0 | "c") | .s"#, "[4,6,null,null,null,0]"),
     ]),
+    (ALIASED, &[], &[
+        (r#".s[] style = (.s[0] += 1 | "")"#, "x: &x 3\ns: [*x, 6]\nn: 5"),
+        (r#".s[] style = (.s | .[0] += 1 | "")"#, "x: &x 3\ns: [*x, 6]\nn: 5"),
+        (r#".s[] style = (.s[0] = 9 | "double")"#, "x: &x 3\ns: [\"9\", \"6\"]\nn: 5"),
+    ]),
     (COMMENTED, &[], &[
         (r#".s[] line_comment = (.s[3] = 1 | "c")"#, "n: 5 # n\ns:\n  # h\n  - 4 # c\n  - 6 # c\n  - null\n  - 1\nm: 1"),
         (r#".s[] tag = (del(.s[0]) | "!!str")"#, "n: 5 # n\ns:\n  - \"6\" # c6\nm: 1"),
@@ -69,6 +75,7 @@ const STILL_DROPPED: Rows = &[
     (r#"[(1, 2) as $x | .n line_comment = (.s[0] = 9 | "c") | .s] | .[0]"#, "[4,6]"),
     (r#"[.n as $x | .n line_comment = (.s[0] = 9 | "c") | [$x, .s]] | .[0]"#, "[5,[4,6]]"),
     (r#".s[-1] line_comment = (del(.s[0]) | "c") | .s"#, "[4,6]"),
+    (r#".s[] line_comment = (.s[3] = .n | "c") | .s"#, "[4,6]"),
 ];
 
 fn check(doc: &str, args: &[&str], rows: Rows) -> anyhow::Result<()> {
