@@ -564,20 +564,28 @@ fn resolve_open_construction(
     tree: &CommentTree,
 ) -> Option<Expr> {
     let value = strip_parens(value);
-    if !matches!(value, Expr::Array(_) | Expr::Object(_))
-        || static_nav_targets(path, false).is_none()
-        || !contains_alias_mark(tree)
-    {
+    if !matches!(value, Expr::Array(_) | Expr::Object(_)) || !contains_alias_mark(tree) {
         return None;
     }
+    let targets = static_nav_targets(path, false)?;
     let mut opened = false;
     let spelled = spell_out_construction(value, root, tree, &mut opened)?;
     if !opened {
         // Only computed reads of one node were resolved, each checked as it was.
         return (spelled != *value).then_some(spelled);
     }
-    let built = evaluate_input_quiet(root, value)?;
-    (built.as_slice() == [eval_static_rhs_owned(root, &spelled)?]).then_some(spelled)
+    // Asked of the write: only as a right side does `[.zz, .b]` leave the absent key out. Read by
+    // itself it is `[null, 1]`, in yq too.
+    let write = Expr::Assign {
+        path: Box::new(path.clone()),
+        value: Box::new(value.clone()),
+    };
+    let [written] = <[OwnedValue; 1]>::try_from(evaluate_input_quiet(root, &write)?).ok()?;
+    let built = eval_static_rhs_owned(root, &spelled)?;
+    targets
+        .iter()
+        .all(|target| owned_value_at(&written, &meta_path_of(target)) == Some(&built))
+        .then_some(spelled)
 }
 
 /// [`resolve_open_construction`] for one construction, setting `opened` where a slot changed.
