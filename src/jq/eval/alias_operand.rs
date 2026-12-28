@@ -124,6 +124,8 @@ mod write {
         Has(&'a Expr),
         Raise(&'static str),
         Reorder(&'static str),
+        /// As `Reorder`, but kept as the anchor's value where [`raises_in_doubt`].
+        Refuse(&'static str),
         Join(&'a Expr),
         Contains(&'a Expr),
         Pick(&'a Expr),
@@ -138,9 +140,14 @@ mod write {
             )
         }
 
+        /// Whether this read keeps the anchor's value in a program that [`raises_in_doubt`].
+        fn yields_to_doubt(&self) -> bool {
+            matches!(self, Self::Refuse(_) | Self::Pick(_))
+        }
+
         /// Whether the running program is sure to reach this read where yq does.
         fn is_reached(&self) -> bool {
-            !(self.raises() && yq_alias_raises_in_doubt())
+            !(self.yields_to_doubt() && yq_alias_raises_in_doubt())
         }
 
         fn into_expr(self, at: &[Expr], doc: &OwnedValue) -> Expr {
@@ -159,7 +166,7 @@ mod write {
                 Self::Length => Expr::Literal(Literal::Int(0)),
                 Self::Str(s) => Expr::Literal(Literal::String(s.into())),
                 Self::Has(arg) => eval_then(arg, Expr::Literal(Literal::Bool(false))),
-                Self::Raise(msg) | Self::Reorder(msg) => err(msg),
+                Self::Raise(msg) | Self::Reorder(msg) | Self::Refuse(msg) => err(msg),
                 Self::Join(sep) => eval_then(
                     sep,
                     err("cannot join with , can only join arrays of scalars"),
@@ -194,12 +201,12 @@ mod write {
                     r("cannot get keys of , keys only works for maps and arrays")
                 }
                 B::Sort | B::SortBy(_) => o("node at path [] is not an array or map (it's a )"),
-                B::Reverse | B::Shuffle => o("node at path [] is not an array (it's a )"),
-                B::Pivot => o("cannot pivot node of type "),
-                // `Reorder`: what these answer for a node that is no alias is not tracked.
+                B::Reverse => o("node at path [] is not an array (it's a )"),
+                B::Shuffle => R::Refuse("node at path [] is not an array (it's a )"),
+                B::Pivot => R::Refuse("cannot pivot node of type "),
                 B::Pick(keys) => R::Pick(keys),
-                B::ToNumber => o("cannot convert node at path  of tag  to number"),
-                B::FromUnix => o("from_unix only works on numbers, found  instead"),
+                B::ToNumber => R::Refuse("cannot convert node at path  of tag  to number"),
+                B::FromUnix => R::Refuse("from_unix only works on numbers, found  instead"),
                 B::Unique | B::UniqueBy(_) => o("only arrays are supported for unique"),
                 B::Join(s) => R::Join(s),
                 B::Any | B::AnyC(..) => r("any only supports arrays, was"),
@@ -222,13 +229,12 @@ mod write {
     pub(crate) fn is_reordering_alias_builtin(expr: &Expr) -> bool {
         matches!(
             alias_read_of(expr),
-            Some(AliasRead::Reorder(_) | AliasRead::Pick(_))
+            Some(AliasRead::Reorder(_) | AliasRead::Refuse(_) | AliasRead::Pick(_))
         )
     }
 
     pub(in super::super) fn is_built_alias_read(expr: &Expr) -> bool {
-        alias_read_of(expr)
-            .is_some_and(|r| !matches!(r, AliasRead::Reorder(_) | AliasRead::Pick(_)))
+        alias_read_of(expr).is_some() && !is_reordering_alias_builtin(expr)
     }
 
     /// Whether `expr` holds a slice or builtin that yq reads from an alias node itself (#8519).
@@ -240,9 +246,10 @@ mod write {
         })
     }
 
-    /// Whether something in `program` may let a node through to a raising read that yq does not: a
-    /// condition that compares an alias, which yq reads as the anchor's name, or a `select` in a
-    /// write's path. Such a read keeps the anchor's value.
+    /// Whether `program` holds a [`AliasRead::Refuse`] or `pick` and something that may let a node
+    /// through to a raising read that yq does not: a condition that compares an alias, which yq reads
+    /// as the anchor's name, or a `select` in a write's path. Those reads then keep the anchor's
+    /// value, and every other one does what it does in a program that holds an unknown builtin.
     #[cold]
     #[inline(never)]
     pub(crate) fn raises_in_doubt(program: &Expr) -> bool {
@@ -254,19 +261,20 @@ mod write {
                 matches!(e, Expr::Builtin(Builtin::Select(_)))
             })
         }
-        raises(program)
-            && any_subexpr(program, &mut |e| match e {
-                Expr::Builtin(Builtin::Select(cond)) | Expr::If { cond, .. } => {
-                    !is_settled(cond, false)
-                }
-                Expr::Assign { path, .. }
-                | Expr::CompoundAssign { path, .. }
-                | Expr::Update { path, .. } => selects(path),
-                Expr::And(left, right) | Expr::Or(left, right) | Expr::Alternative(left, right) => {
-                    raises(right) && !is_settled(left, false)
-                }
-                _ => false,
-            })
+        any_subexpr(program, &mut |e| {
+            alias_read_of(e).is_some_and(|r| r.yields_to_doubt())
+        }) && any_subexpr(program, &mut |e| match e {
+            Expr::Builtin(Builtin::Select(cond)) | Expr::If { cond, .. } => {
+                !is_settled(cond, false)
+            }
+            Expr::Assign { path, .. }
+            | Expr::CompoundAssign { path, .. }
+            | Expr::Update { path, .. } => selects(path),
+            Expr::And(left, right) | Expr::Or(left, right) | Expr::Alternative(left, right) => {
+                raises(right) && !is_settled(left, false)
+            }
+            _ => false,
+        })
     }
 
     /// Whether `expr` answers as in yq whichever nodes it reads are aliases: it is made of literals

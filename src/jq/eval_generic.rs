@@ -17032,7 +17032,7 @@ pub(crate) type EveryDocumentReadGuard = every_document_read::Guard;
 /// yq's `with_entries` over an unexploded alias node is `has no keys` (#8174): whether the run's
 /// program may raise it. `std` only, like [`file_names`]; the CLI driver sets it, and without it
 /// `with_entries` reads the anchored value. Beside it, the program's [`AliasOperands`], and whether
-/// its other raising reads of an alias are in doubt (`alias_raises_in_doubt`, #8519).
+/// its `pick`, `to_number` and the like of an alias are in doubt (`alias_raises_in_doubt`, #8519).
 #[cfg(any(feature = "std", test))]
 mod alias_refusal {
     use super::AliasOperands;
@@ -17104,7 +17104,8 @@ pub(crate) enum AliasOperands {
 /// The running program's [`alias_operands`].
 pub(crate) use alias_refusal::operands as yq_alias_operands;
 
-/// Whether the running program's raising reads of an alias keep the anchor's value (#8519).
+/// Whether the running program's `pick`, `pivot`, `shuffle`, `to_number` and `from_unix` of an alias
+/// keep the anchor's value (#8519).
 #[cfg(feature = "std")]
 pub(crate) use alias_refusal::raises_in_doubt as yq_alias_raises_in_doubt;
 
@@ -17279,7 +17280,9 @@ pub(crate) fn enter_alias_refusal(program: Option<&Expr>) -> AliasRefusalGuard {
     let in_doubt = false;
     alias_refusal::enter(
         program.map_or_else(alias_refusal::get, alias_nodes_stay_as_read),
-        program.map_or(AliasOperands::Read, alias_operands),
+        program
+            .filter(|_| !in_doubt)
+            .map_or(AliasOperands::Read, alias_operands),
         in_doubt,
     )
 }

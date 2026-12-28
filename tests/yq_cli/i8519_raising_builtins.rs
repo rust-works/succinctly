@@ -194,6 +194,26 @@ fn a_select_on_the_alias_node_passes_it_on_8519() -> Result<()> {
     Ok(())
 }
 
+/// `keys` and `sort` raise behind any condition, as they did before `pick` and the others joined.
+#[test]
+fn keys_and_sort_raise_behind_a_comparison_8519() -> Result<()> {
+    for (filter, want) in [
+        (
+            ".c = (.b | select(.[0] == 1) | keys)",
+            "Error: cannot get keys of , keys only works for maps and arrays",
+        ),
+        (
+            ".c = (.b | select(.[0] == 1) | sort)",
+            "Error: node at path [] is not an array or map (it's a )",
+        ),
+    ] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, DOC, JSON)?;
+        let got = (out.as_str(), err.lines().next().unwrap_or(""), code);
+        assert_eq!(got, ("", want, 1), "{filter}");
+    }
+    Ok(())
+}
+
 /// Recorded in `limitations.md`: yq takes an alias of a `null` as true and writes `null`, and
 /// raises for the plain `null`.
 #[test]
