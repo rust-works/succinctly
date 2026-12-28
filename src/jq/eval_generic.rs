@@ -89419,7 +89419,7 @@ fn eval_yq_alias_arith<V: DocumentValue>(
     tail: &mut OwnedIdentityTail<'_, V>,
 ) -> Option<Flow> {
     use {AliasIntOut as I, ArithOp as A, DocumentCursor as D, OwnedValue as O, SliceSlot as S};
-    let ok = !matches!(op, A::Mul(f) if f != Default::default());
+    let ok = !matches!(op, A::Mul(f) if f != super::expr::MergeFlags::default());
     (ok && yq_ok(left) && yq_ok(right)).then_some(())?;
     let _ro = yq_read_only_context::enter();
     let get = |e| collect_yq_slots::<V>(e, val, id, opt);
