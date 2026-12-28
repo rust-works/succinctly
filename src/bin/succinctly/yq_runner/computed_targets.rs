@@ -64,13 +64,17 @@ fn is_plain_field(stage: &Expr) -> bool {
 }
 
 /// The path `.c` that the left side `(.c | tag)` reads its value through: fields and indexes from
-/// the start, then one stage, returned beside it, that `reads` takes.
+/// the start, then one stage, returned beside it, that `reads` takes. `None` for a path with a `<<`
+/// step: the value holds a merge as the members it brought in, so its `<<` looks missing, and
+/// creating one would replace the merge (`<<: *x`) with a `"<<": null`.
 fn read_through(target: &Expr, reads: fn(&Expr) -> bool) -> Option<(Vec<&Expr>, &Expr)> {
     let mut stages = Vec::new();
     flat_stages(target, &mut stages);
     let reader = stages.pop()?;
     let creatable = |stage: &&Expr| {
-        is_plain_field(stage) || matches!(stage, Expr::Index { idx, key: None } if *idx >= 0)
+        let merge = matches!(stage, Expr::Field(name) if name == "<<");
+        (is_plain_field(stage) && !merge)
+            || matches!(stage, Expr::Index { idx, key: None } if *idx >= 0)
     };
     (reads(reader) && !stages.is_empty() && stages.iter().all(creatable))
         .then_some((stages, reader))

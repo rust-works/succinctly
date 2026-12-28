@@ -133,3 +133,89 @@ fn what_still_creates_nothing_5828() -> Result<()> {
     }
     Ok(())
 }
+
+/// Both routes: `= 5` after `line` is a literal write, and `= .b` after `tag` the one of #8199.
+const OVER_MERGE: &[&str] = &["| line) |= 5", "| tag) = 5", "| 1) += 5", "| tag) = .b"];
+
+/// A `<<` step reaches a merge, which is no missing key: the write leaves it, as in yq.
+#[test]
+fn a_merge_is_not_replaced_5828() -> Result<()> {
+    const BLOCK: &str = "x: &x {p: 1}\nm:\n  !!merge <<: *x\n  c: 3\n";
+    const FLOW: &str = "x: &x {p: 1}\nm: {!!merge <<: *x, c: 3}\n";
+    const LIST: &str = "x: &x {p: 1}\ny: &y {q: 2}\nm:\n  !!merge <<: [*x, *y]\n  c: 3\n";
+    for write in OVER_MERGE {
+        for (output, path) in [
+            (BLOCK, ".m[\"<<\"]"),
+            (BLOCK, ".m.\"<<\""),
+            (BLOCK, ".m[\"<<\"].p"),
+            (FLOW, ".m[\"<<\"]"),
+            (LIST, ".m[\"<<\"]"),
+            (LIST, ".m[\"<<\"][0]"),
+        ] {
+            let input = output.replace("!!merge ", "");
+            check(&input, &format!("({path} {write}"), &[], output)?;
+        }
+        let filter = format!("(.m[\"<<\"] {write}");
+        let input = BLOCK.replace("!!merge ", "");
+        check(
+            &input,
+            &filter,
+            &["-P"],
+            "x: &x\n  p: 1\nm:\n  !!merge <<: *x\n  c: 3\n",
+        )?;
+        check(
+            &input,
+            &filter,
+            &["-o=json", "-I=0"],
+            "{\"x\":{\"p\":1},\"m\":{\"p\":1,\"c\":3}}\n",
+        )?;
+        let mut file = NamedTempFile::new()?;
+        write!(file, "{input}")?;
+        let (_stdout, stderr, code) = run_yq_files(&filter, &[file.path()], &["-i"])?;
+        assert_eq!((stderr.as_str(), code), ("", 0), "{filter}");
+        assert_eq!(std::fs::read_to_string(file.path())?, BLOCK, "{filter}");
+    }
+    Ok(())
+}
+
+/// A merge at the root, one written in place and `--eval-all` print the members a merge brings in,
+/// whatever is written, so these ask only that no `null` is created. yq creates none either.
+#[test]
+fn no_null_is_created_beside_an_expanded_merge_5828() -> Result<()> {
+    const ROOT: &str = "x: &x {p: 1}\n<<: *x\nc: 3\n";
+    const INLINE: &str = "m:\n  <<: {a: 1}\n  c: 3\n";
+    const BLOCK: &str = "x: &x {p: 1}\nm:\n  <<: *x\n  c: 3\n";
+    for write in OVER_MERGE {
+        for (input, path) in [
+            (ROOT, ".[\"<<\"]"),
+            (ROOT, ".\"<<\""),
+            (INLINE, ".m[\"<<\"]"),
+            (INLINE, ".m[\"<<\"].a"),
+            (BLOCK, ".m[\"<<\"]"),
+        ] {
+            let filter = format!("({path} {write}");
+            for args in [&[][..], &["--eval-all"][..]] {
+                let (stdout, stderr, code) = run_yq_stdin_with_stderr(&filter, input, args)?;
+                assert_eq!((stderr.as_str(), code), ("", 0), "{filter} {args:?}");
+                assert!(
+                    stdout.contains("c: 3") && !stdout.contains("null"),
+                    "{filter} {args:?}: {stdout}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What yq creates below or beside a merge is not created here: `q: null` in `x`, and a
+/// `"<<": null` where nothing is merged.
+#[test]
+fn a_missing_key_at_a_merge_step_is_not_created_5828() -> Result<()> {
+    const MERGED: &str = "x: &x {p: 1}\nm:\n  !!merge <<: *x\n  c: 3\n";
+    let input = MERGED.replace("!!merge ", "");
+    for write in OVER_MERGE {
+        check(&input, &format!("(.m[\"<<\"].q {write}"), &[], MERGED)?;
+        check("b: 2\n", &format!("(.[\"<<\"] {write}"), &[], "b: 2\n")?;
+    }
+    Ok(())
+}
