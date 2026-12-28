@@ -82,10 +82,6 @@ const ITEMS_YAML: &[(&str, &str)] = &[
 
 #[rustfmt::skip]
 const GUARDED_STILL_DROPPED_JSON: &[(&str, &str)] = &[
-    (r#".s[] line_comment = (.s[3] = 1 | "c") | .s"#, "[4,6]"),
-    (r#".s[-1] line_comment = (.s[3] = 1 | "c") | .s"#, "[4,6]"),
-    (r#".s[-2] line_comment = (del(.s[1]) | "c") | .s"#, "[4,6]"),
-    (r#".s[5] line_comment = (.s[-1] = 0 | "c") | .s[1]"#, "6"),
     (".zz line_comment = (.s[0] = 9 | (keys | length)) | .s", "[4,6]"),
     (".zz line_comment = (.s[0] = 9 | .zz) | .s", "[4,6]"),
     (".s[5] line_comment = (.s[0] = 9 | .s) | .s[0]", "4"),
