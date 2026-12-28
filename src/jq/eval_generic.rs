@@ -89433,7 +89433,7 @@ fn eval_yq_alias_arith<V: DocumentValue>(
     (any(&ls) || any(&rs)).then_some(())?;
     let (deep, mut out) = (matches!(op, A::Mul(_)), Vec::new());
     let al = |s: &S<V>| match s {
-        S::Cursor(c) if c.is_alias() => Some(c),
+        S::Cursor(c) if c.is_alias() => Some(*c),
         _ => None,
     };
     let cat = |a: &[O], l, b: &[O], rs: Vec<S<V>>| {
@@ -89445,10 +89445,13 @@ fn eval_yq_alias_arith<V: DocumentValue>(
         for (rv, r) in &rs {
             let (la, ra) = (al(l), al(r));
             let item = if la.is_some() || ra.is_some() {
-                let (ln, rn) = (la.and_then(D::alias), ra.and_then(D::alias));
+                let (ln, rn) = (
+                    la.as_ref().and_then(D::alias),
+                    ra.as_ref().and_then(D::alias),
+                );
                 match yq_alias_int_op(EmptyOperandOp::Arith(op), ln, rn, None, None, lv, rv) {
-                    Ok(I::Left) => Err((lv.clone(), *la?)),
-                    Ok(I::Right) => Err((rv.clone(), *ra?)),
+                    Ok(I::Left) => Err((lv.clone(), la?)),
+                    Ok(I::Right) => Err((rv.clone(), ra?)),
                     Ok(I::AppendRight) => {
                         let O::Array(a) = lv else { return None };
                         Ok(cat(a, l, core::slice::from_ref(rv), vec![r.clone()])?)
