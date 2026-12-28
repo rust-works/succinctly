@@ -22,6 +22,8 @@ const ROWS: &[(&str, &str)] = &[
     (r#"(.c | (.d | key)) |= "z""#, "\"a\": 1\nc:\n  \"z\": 2\n"),
     (r#"(.c | (.d | key)) |= . + "z""#, "\"a\": 1\nc:\n  \"dz\": 2\n"),
     (r#"((.c | (.d | key)), .a) = "z""#, "\"a\": z\nc:\n  \"z\": 2\n"),
+    (r#"(.c[] | (select(. == 2) | key)) line_comment = "x""#, "\"a\": 1\nc:\n  \"d\": 2 # x\n"),
+    (r#"(.c[] | (select(. == 3) | key)) line_comment = "x""#, "\"a\": 1\nc:\n  \"d\": 2\n"),
     (r#"(.c | (.zz | key)) = "z""#, "\"a\": 1\nc:\n  \"d\": 2\n  z: null\n"),
 ];
 
@@ -59,6 +61,28 @@ fn a_key_target_in_parts_is_refused_as_the_plain_one_is_7069() -> Result<()> {
         let (out, err, code) = run_yq_stdin_with_stderr(filter, DOC, &[])?;
         assert_eq!((out.as_str(), code), ("", 1), "{filter}: {err}");
         assert!(err.contains(needle), "{filter}: {err}");
+    }
+    Ok(())
+}
+
+/// A step that reads a position is not read as part of a key target: it would select keys yq does not.
+/// yq leaves the document as it is in every row but the seventh, which it writes on `e` and which is
+/// dropped here.
+#[test]
+fn a_key_target_in_parts_that_reads_a_position_writes_nothing_7069() -> Result<()> {
+    let doc = "a:\n  p:\n    n: 1\n  x: 1\nc:\n  d: 2\n  e: 3\n";
+    for filter in [
+        r#"(.a[] | (select((parent | .x) != 1) | key)) line_comment = "z""#,
+        r#"(.a[] | (select(path[0] != "a") | key)) line_comment = "z""#,
+        r#"with(.c[]; (select((parent | .d) != 2) | key) line_comment = "z")"#,
+        r#".c[] |= ((select((parent | .d) != 2) | key) line_comment = "z")"#,
+        r#"(.c[] | (select((parent | .d) != 2) | key)) |= . + "z""#,
+        r#"(.c[] | (select(path[0] != "c") | key)) |= . + "z""#,
+        r#"(.c[] | (select(key != "d") | key)) line_comment = "z""#,
+        r#"(.c[] | (select(key == "x") | key)) |= . + "z""#,
+    ] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
+        assert_eq!((out.as_str(), code), (doc, 0), "{filter}: {err}");
     }
     Ok(())
 }

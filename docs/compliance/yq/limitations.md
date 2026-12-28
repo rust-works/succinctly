@@ -6753,11 +6753,12 @@ ruled out), even though real yq supports every one of them:
   A key node among value targets (`((.a | key), .b) head_comment = "x"`) is refused: a value's head is the next key's, and the order go-yaml's emitter resolves the two in is not modelled.
   Before #6792 that key target was dropped without a word, as was a `(PATH | key)` branch of any union.
   The same key named twice among the targets (`((.[] | key), (.a | key))`) is written as yq writes it.
-  A key target spelled in parts, `(.c | (.d | key))`, or in a `with` or `|=` body, `with(.c; (.d | key) line_comment = "x")`, is read as `(.c.d | key)` ([#7069](https://github.com/rust-works/succinctly/issues/7069), `tests/yq_cli/i7069_nested_key.rs`).
-  Its comments are written, and so is a rename with `=` or `|=` of one spelled in parts; both were dropped without a word.
+  A key target spelled in parts, `(.c | (.d | key))`, or in a `with` or `|=` body, `with(.c; (.d | key) line_comment = "x")`, is read as `(.c.d | key)` where its path holds only fields, plain indexes, `.[]`, commas, and a `select` that compares fields and literals ([#7069](https://github.com/rust-works/succinctly/issues/7069), `tests/yq_cli/i7069_nested_key.rs`).
+  Its comments are written, and so is a rename with `=` or `|=` of one spelled in parts whose path holds no comma; both were dropped without a word.
+  With any other step in the path (`parent`, `..`, a `select` that reads `key`, `path` or `parent`) every write to such a target is still dropped, where yq writes it: `(.c[] | (select(key != "d") | key)) line_comment = "x"`.
   An operator assignment to one (`+=`), and a write to its `style`, `tag` or `anchor`, were dropped too and are refused now, as to `(.c.d | key)`, though yq writes them.
   A rename in a `with` body (`with(.c; (.d | key) = "z")`) is still dropped, and one in a `|=` body (`.c |= ((.d | key) = "z")`) loses the quotes of the key, which yq keeps.
-  `(PATH | key) style = "x"` is refused in every spelling, since a key has to be found as the node yq steps to, which the paths of a value do not say.
+  `(PATH | key) style = "x"` is refused in each spelling read as a key target, since a key has to be found as the node yq steps to, which the paths of a value do not say.
   Writing it needs the key nodes from the document's cursor, right in at least these cases: a `select` in `PATH` that reads `path`, `parent` or a node's metadata, an inline `<<` mapping, integer keys not written in decimal (`0x10`), an alias that a `select` picks or that an earlier stage replaced, and more than 64 targets.
   Checked by 11 `meta_assign_key_*_2796` goldens, 9 `meta_assign_keys_*_6792` ones (two of them the refused mixed shapes) and, for #2796, a differential fuzz of ~7,200 accepted writes over
   random documents with and without comments (none differed; ~2,000 more were refused, counting several key targets, which #6792 writes).
