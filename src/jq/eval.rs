@@ -34231,6 +34231,14 @@ fn owned_bridge<S: EvalSemantics>(
     // demoting rebuilds `expr` whenever it holds a marker at all.
     let expr = reentry.reroot::<S>(expr);
     let expr = expr.as_ref();
+    if S::TAG == EvalTag::Yq && !super::eval_generic::embed_table_active() {
+        if let Some(v) = eval_yq_owned_computed_object(expr, input) {
+            return match sink(v) {
+                Demand::Continue => Flow::Exhausted,
+                Demand::Stop => Flow::Stopped { pending: None },
+            };
+        }
+    }
     // #7946: a value whose text is long is asked whether it shares its parts, and one that does
     // runs on the call machine as it is held, where the program lets it.
     let doc = match reindexed_or_shared::<S>(expr, input, optional) {
@@ -133928,6 +133936,39 @@ pub(crate) fn owned_closed_slice_bounds<S: EvalSemantics>(
 /// object_by_name_and_index_array_by_position` does for #491's arms via its
 /// own `via_cursor`, but for arbitrary expressions rather than three hardcoded
 /// ones.
+/// Evaluates a yq computed-key object directly on `OwnedValue` so `TimeMark::Text` survives (#4136).
+#[cold]
+#[inline(never)]
+fn eval_yq_owned_computed_object(expr: &Expr, input: &OwnedValue) -> Option<OwnedValue> {
+    let Expr::Object(entries) = unwrap_paren(expr) else {
+        return None;
+    };
+    if !entries.iter().any(|e| matches!(e.key, ObjectKey::Expr(_))) {
+        return None;
+    }
+    let mut pairs: Vec<(LitKey, OwnedValue)> = vec_with_capacity(entries.len());
+    for entry in entries {
+        let key = match &entry.key {
+            ObjectKey::Literal(k) => LitKey::from(k.as_str()),
+            ObjectKey::Expr(ke) => match construct_operand::<YqSemantics>(ke, input).ok()? {
+                OwnedValue::String(s) if s.as_str() != "<<" => LitKey::of_entry(&entry.key, s),
+                v @ (OwnedValue::Int(_) | OwnedValue::Bool(_) | OwnedValue::Null) => {
+                    LitKey::of_non_string(yq_construction_key::<YqSemantics>(&v)?)
+                }
+                _ => return None,
+            },
+            ObjectKey::Bare => return None,
+        };
+        pairs.push((
+            key,
+            construct_operand::<YqSemantics>(&entry.value, input).ok()?,
+        ));
+    }
+    object_from_pairs::<YqSemantics, _>(pairs)
+        .ok()
+        .map(OwnedValue::Object)
+}
+
 fn eval_owned_input_bridge<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     expr: &Expr,
     input: &OwnedValue,
@@ -133939,6 +133980,11 @@ fn eval_owned_input_bridge<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     if owned_call::door_candidate(expr) {
         if let Some(answer) = owned_door_collect::<W, S>(expr, input, optional) {
             return answer;
+        }
+    }
+    if S::TAG == EvalTag::Yq && !super::eval_generic::embed_table_active() {
+        if let Some(value) = eval_yq_owned_computed_object(expr, input) {
+            return QueryResult::Owned(value);
         }
     }
     // Serialize and reparse to obtain a document the evaluator can index into, switching to the
