@@ -69607,6 +69607,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // #6902: `sort_keys(f)` (`skip_absent_paths`) never creates what it walks.
     let noop = yq_pathless_noop::enter(false);
     let mut alt_vivify_paths: Vec<YqVivifyPath> = Vec::new();
+    let mut plains: Vec<PlainSteps> = Vec::new();
     let mut pre_seq_noop_snapshot: Option<OwnedValue> = None;
     let used_sequential =
         S::TAG == EvalTag::Yq && !skip_absent_paths && yq_path_needs_sequential_carry(path_expr);
@@ -69638,14 +69639,32 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             !skip_absent_paths,
             false,
             (!skip_absent_paths).then_some(&mut alt_vivify_paths),
-            None,
+            (is_yq && !skip_absent_paths).then_some(&mut plains),
         );
         drop(noop);
         if let Some(FilteredCreation::Created(doc)) = created {
             return QueryResult::Owned(doc);
         }
         match resolved {
-            Ok(paths) => paths,
+            Ok(paths) => {
+                // #4136: the routes below know a step only by its text, so a key that is a bool, a
+                // null or a float is created here, as the sequential route creates every target.
+                if is_yq
+                    && (plains.iter().any(|plain| !plain.is_empty())
+                        || alt_vivify_paths.iter().any(|vp| !vp.plain.is_empty()))
+                {
+                    pre_seq_noop_snapshot =
+                        yq_may_have_noop_write_target(path_expr).then(|| result.clone());
+                    let alt = core::mem::take(&mut alt_vivify_paths);
+                    let noop = ScalarNoop::from(scalar_slice_noop);
+                    match create_typed_update_targets::<S>(&mut result, &paths, plains, alt, noop) {
+                        Ok(()) => {}
+                        Err(EvalEscape::Error(_)) if optional => return QueryResult::None,
+                        Err(escape) => return escape.into(),
+                    }
+                }
+                paths
+            }
             Err((_, escape)) => {
                 // #8199: `.zz[] | ..` raises over a missing `zz`, which yq creates.
                 if S::TAG == EvalTag::Yq && matches!(escape, EvalEscape::Error(_)) {
@@ -70351,6 +70370,32 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
 
     QueryResult::Owned(result)
+}
+
+/// Creates the targets `paths` of a yq `|=` and the `//` left sides `alt`, in source order, before
+/// its filter runs, noting the keys whose step was a bool, a null or a float (`plains`) as such
+/// (#4136). yq creates them all before it runs the filter, too.
+#[cold]
+#[inline(never)]
+fn create_typed_update_targets<S: EvalSemantics>(
+    doc: &mut OwnedValue,
+    paths: &[Expr],
+    mut plains: Vec<PlainSteps>,
+    mut alt: Vec<YqVivifyPath>,
+    scalar_slice_noop: ScalarNoop,
+) -> Result<(), EvalEscape> {
+    let cfg = YqSeqResolveCfg {
+        write_target: YqWriteTarget::Update,
+        scalar_slice_noop,
+        mode: YqSeqReread::Create,
+    };
+    // A copy: the caller redirects its own paths by its own rules.
+    let mut targets = paths.to_vec();
+    match yq_vivify_sequential_paths::<S>(doc, &mut targets, &mut plains, &mut alt, cfg) {
+        Err(YqSeqError::Escape(escape)) => Err(escape),
+        // `Create` never answers `Unreachable`.
+        Ok(()) | Err(YqSeqError::Unreachable) => Ok(()),
+    }
 }
 
 /// Whether two targets in `targeted` resolve to the same concrete path in `doc` (#9506).
@@ -75099,10 +75144,11 @@ fn expand_static_prefixes<S: EvalSemantics>(
 fn yq_vivify_sequential_paths<S: EvalSemantics>(
     doc: &mut OwnedValue,
     paths: &mut Vec<Expr>,
+    plains: &mut Vec<PlainSteps>,
     alt_vivify_paths: &mut Vec<YqVivifyPath>,
     cfg: YqSeqResolveCfg,
 ) -> Result<(), YqSeqError> {
-    alias_identity::redirect_paths(paths, doc, alias_identity::Redirect::THROUGH);
+    redirect_paths_with_plain(paths, plains, doc);
     redirect_yq_vivify_paths(alt_vivify_paths, doc);
     if matches!(cfg.mode, YqSeqReread::ReadOnlyCheck)
         && (!paths
@@ -75116,7 +75162,7 @@ fn yq_vivify_sequential_paths<S: EvalSemantics>(
     }
     if !paths.is_empty() || !alt_vivify_paths.is_empty() {
         let pre = alias_identity::active().then(|| doc.clone());
-        vivify_yq_assign_paths::<S>(doc, paths, &[], alt_vivify_paths, cfg.scalar_slice_noop)
+        vivify_yq_assign_paths::<S>(doc, paths, plains, alt_vivify_paths, cfg.scalar_slice_noop)
             .map_err(YqSeqError::Escape)?;
         if let Some(pre) = &pre {
             alias_identity::mirror_after_write(pre, doc);
@@ -75131,8 +75177,12 @@ fn yq_vivify_sequential_paths<S: EvalSemantics>(
 /// there and cannot tell where in the document the merge is.
 #[cold]
 #[inline(never)]
-fn drop_iterations_over_a_merge(paths: &mut Vec<Expr>, doc: &OwnedValue) {
-    paths.retain(|path| {
+fn drop_iterations_over_a_merge(
+    paths: &mut Vec<Expr>,
+    plains: &mut Vec<PlainSteps>,
+    doc: &OwnedValue,
+) {
+    retain_paths_with_plain(paths, plains, |path| {
         let mut steps = Vec::new();
         push_path_components(&mut steps, path);
         let iterates = steps
@@ -75156,12 +75206,14 @@ fn yq_resolve_sequential_leaf<S: EvalSemantics>(
             navigate_prefix_value::<S>(doc, &prefixes[0]).unwrap_or(NULL_VALUE)
         };
         let mut rel_alt: Vec<YqVivifyPath> = Vec::new();
-        let rel_paths = resolve_dynamic_indexes_with::<S>(
+        let mut rel_plains: Vec<PlainSteps> = Vec::new();
+        let rel_paths = resolve_dynamic_indexes_plain::<S>(
             expr,
             sub_doc,
             false,
             cfg.write_target,
             Some(&mut rel_alt),
+            Some(&mut rel_plains),
         )
         .map_err(|(_, esc)| YqSeqError::Escape(esc))?;
         for pfx in prefixes {
@@ -75169,6 +75221,7 @@ fn yq_resolve_sequential_leaf<S: EvalSemantics>(
                 .iter()
                 .map(|p| prepend_prefix_path(pfx, p.clone()))
                 .collect();
+            let mut plains = rel_plains.clone();
             let mut alt_vivify: Vec<YqVivifyPath> = rel_alt
                 .iter()
                 .map(|vp| YqVivifyPath {
@@ -75177,7 +75230,7 @@ fn yq_resolve_sequential_leaf<S: EvalSemantics>(
                     plain: vp.plain,
                 })
                 .collect();
-            yq_vivify_sequential_paths::<S>(doc, &mut paths, &mut alt_vivify, cfg)?;
+            yq_vivify_sequential_paths::<S>(doc, &mut paths, &mut plains, &mut alt_vivify, cfg)?;
             out_paths.extend(paths);
         }
         return Ok(());
@@ -75201,12 +75254,14 @@ fn yq_resolve_sequential_leaf<S: EvalSemantics>(
             )
         };
         let mut rel_alt: Vec<YqVivifyPath> = Vec::new();
-        let rel_paths = resolve_dynamic_indexes_with::<S>(
+        let mut plains: Vec<PlainSteps> = Vec::new();
+        let rel_paths = resolve_dynamic_indexes_plain::<S>(
             target_expr,
             sub_doc,
             false,
             cfg.write_target,
             Some(&mut rel_alt),
+            Some(&mut plains),
         )
         .map_err(|(_, esc)| YqSeqError::Escape(esc))?;
         if rel_paths.is_empty()
@@ -75215,14 +75270,16 @@ fn yq_resolve_sequential_leaf<S: EvalSemantics>(
         {
             if let Some(pre_select) = yq_pre_select_prefix(target_expr) {
                 let mut pre_alt: Vec<YqVivifyPath> = Vec::new();
+                let mut pre_plains: Vec<PlainSteps> = Vec::new();
                 // STYLE-0012: pre-select vivification is best-effort for a dropped branch; if
                 // resolving the prefix fails, the branch already resolved cleanly to zero targets.
-                if let Ok(pre_rel) = resolve_dynamic_indexes_with::<S>(
+                if let Ok(pre_rel) = resolve_dynamic_indexes_plain::<S>(
                     &pre_select,
                     sub_doc,
                     false,
                     cfg.write_target,
                     Some(&mut pre_alt),
+                    Some(&mut pre_plains),
                 ) {
                     let mut pre_paths: Vec<Expr> = pre_rel
                         .into_iter()
@@ -75235,15 +75292,15 @@ fn yq_resolve_sequential_leaf<S: EvalSemantics>(
                             vp
                         })
                         .collect();
-                    alias_identity::redirect_paths(
-                        &mut pre_paths,
-                        doc,
-                        alias_identity::Redirect::THROUGH,
-                    );
-                    pre_paths.retain(|p| !yq_creates_over_a_merge(p, doc));
+                    redirect_paths_with_plain(&mut pre_paths, &mut pre_plains, doc);
+                    retain_paths_with_plain(&mut pre_paths, &mut pre_plains, |p| {
+                        !yq_creates_over_a_merge(p, doc)
+                    });
                     redirect_yq_vivify_paths(&mut pre_vivify, doc);
                     if matches!(cfg.mode, YqSeqReread::ReadOnlyCheck) {
-                        pre_paths.retain(|p| yq_reread_path_reachable::<S>(doc, p));
+                        retain_paths_with_plain(&mut pre_paths, &mut pre_plains, |p| {
+                            yq_reread_path_reachable::<S>(doc, p)
+                        });
                         pre_vivify.retain(|vp| yq_reread_path_reachable::<S>(doc, &vp.path));
                     }
                     if !pre_paths.is_empty() || !pre_vivify.is_empty() {
@@ -75251,7 +75308,7 @@ fn yq_resolve_sequential_leaf<S: EvalSemantics>(
                         vivify_yq_assign_paths::<S>(
                             doc,
                             &pre_paths,
-                            &[],
+                            &pre_plains,
                             &pre_vivify,
                             cfg.scalar_slice_noop,
                         )
@@ -75269,7 +75326,7 @@ fn yq_resolve_sequential_leaf<S: EvalSemantics>(
             .map(|p| prepend_prefix_path(prepend_pfx, p))
             .collect();
         if !prepend_pfx.is_empty() && yq_pre_select_prefix(target_expr).is_some() {
-            drop_iterations_over_a_merge(&mut paths, doc);
+            drop_iterations_over_a_merge(&mut paths, &mut plains, doc);
         }
         let mut alt_vivify: Vec<YqVivifyPath> = rel_alt
             .into_iter()
@@ -75278,7 +75335,7 @@ fn yq_resolve_sequential_leaf<S: EvalSemantics>(
                 vp
             })
             .collect();
-        yq_vivify_sequential_paths::<S>(doc, &mut paths, &mut alt_vivify, cfg)?;
+        yq_vivify_sequential_paths::<S>(doc, &mut paths, &mut plains, &mut alt_vivify, cfg)?;
         out_paths.extend(paths);
     }
     Ok(())
@@ -79399,6 +79456,19 @@ fn redirect_paths_with_plain(
         plains.extend(core::iter::repeat_n(plain, redirected.len()));
         paths.append(&mut redirected);
     }
+}
+
+/// Keeps the paths `keep` accepts, and each one's entry of `plains` with it (#4136).
+fn retain_paths_with_plain(
+    paths: &mut Vec<Expr>,
+    plains: &mut Vec<PlainSteps>,
+    keep: impl FnMut(&Expr) -> bool,
+) {
+    let kept: Vec<bool> = paths.iter().map(keep).collect();
+    let mut keeps = kept.iter();
+    paths.retain(|_| keeps.next().copied().unwrap_or(true));
+    let mut keeps = kept.iter();
+    plains.retain(|_| keeps.next().copied().unwrap_or(true));
 }
 
 /// [`set_path`]'s one-field write: vivify a `null` root into an object and
