@@ -28,6 +28,8 @@ pub(crate) fn alias_operand_error(op: ArithOp, left: &OwnedValue) -> Option<Eval
     }))
 }
 
+#[cfg(feature = "std")]
+pub(crate) use write::raises_in_doubt;
 pub use write::stage_may_read_after_write;
 #[cfg(feature = "std")]
 pub use write::stage_may_refuse_after_write;
@@ -90,7 +92,7 @@ mod write {
         YqBindStep, YqSemantics,
     };
     use super::alias_operand_error;
-    use crate::jq::eval_generic::{yq_alias_operands, AliasOperands};
+    use crate::jq::eval_generic::{yq_alias_operands, yq_alias_raises_in_doubt, AliasOperands};
     use crate::jq::expr::BoundAlias;
     use crate::jq::walk::{any_subexpr, map_subexprs};
     use alloc::boxed::Box;
@@ -128,6 +130,19 @@ mod write {
     }
 
     impl AliasRead<'_> {
+        /// Whether yq raises for this read rather than answering it.
+        fn raises(&self) -> bool {
+            !matches!(
+                self,
+                Self::Slice | Self::Length | Self::Str(_) | Self::Has(_)
+            )
+        }
+
+        /// Whether the running program is sure to reach this read where yq does.
+        fn is_reached(&self) -> bool {
+            !(self.raises() && yq_alias_raises_in_doubt())
+        }
+
         fn into_expr(self, at: &[Expr], doc: &OwnedValue) -> Expr {
             let err =
                 |m: &str| Expr::Error(Some(Box::new(Expr::Literal(Literal::String(m.into())))));
@@ -220,7 +235,69 @@ mod write {
     #[cold]
     #[inline(never)]
     pub(crate) fn may_read_alias(expr: &Expr) -> bool {
-        any_subexpr(expr, &mut is_alias_read_expr)
+        any_subexpr(expr, &mut |e| {
+            alias_read_of(e).is_some_and(|r| r.is_reached())
+        })
+    }
+
+    /// Whether something in `program` may let a node through to a raising read that yq does not: a
+    /// condition that compares an alias, which yq reads as the anchor's name, or a `select` in a
+    /// write's path. Such a read keeps the anchor's value.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn raises_in_doubt(program: &Expr) -> bool {
+        fn raises(expr: &Expr) -> bool {
+            any_subexpr(expr, &mut |e| alias_read_of(e).is_some_and(|r| r.raises()))
+        }
+        fn selects(expr: &Expr) -> bool {
+            any_subexpr(expr, &mut |e| {
+                matches!(e, Expr::Builtin(Builtin::Select(_)))
+            })
+        }
+        raises(program)
+            && any_subexpr(program, &mut |e| match e {
+                Expr::Builtin(Builtin::Select(cond)) | Expr::If { cond, .. } => {
+                    !is_settled(cond, false)
+                }
+                Expr::Assign { path, .. }
+                | Expr::CompoundAssign { path, .. }
+                | Expr::Update { path, .. } => selects(path),
+                Expr::And(left, right) | Expr::Or(left, right) | Expr::Alternative(left, right) => {
+                    raises(right) && !is_settled(left, false)
+                }
+                _ => false,
+            })
+    }
+
+    /// Whether `expr` answers as in yq whichever nodes it reads are aliases: it is made of literals
+    /// and of what [`with_alias_reads`] replaces. `fresh` is whether its input is such an answer.
+    fn is_settled(expr: &Expr, mut fresh: bool) -> bool {
+        match unwrap_paren(expr) {
+            Expr::Literal(_)
+            | Expr::Builtin(Builtin::Length | Builtin::Tag | Builtin::Type | Builtin::Kind) => true,
+            Expr::Builtin(Builtin::Has(key)) => is_settled(key, fresh),
+            Expr::Identity | Expr::Not | Expr::Field(_) | Expr::Index { .. } => fresh,
+            Expr::Compare { left, right, .. }
+            | Expr::Arithmetic { left, right, .. }
+            | Expr::And(left, right)
+            | Expr::Or(left, right) => is_settled(left, fresh) && is_settled(right, fresh),
+            Expr::Pipe(stages) => {
+                for stage in stages {
+                    if is_settled(stage, fresh) {
+                        fresh = true;
+                        continue;
+                    }
+                    match unwrap_paren(stage) {
+                        Expr::Identity | Expr::Field(_) | Expr::Index { .. } => {}
+                        Expr::Var(_) | Expr::TrackedVar(_) => fresh = false,
+                        stage if is_alias_read_expr(stage) => fresh = false,
+                        _ => return false,
+                    }
+                }
+                fresh
+            }
+            _ => false,
+        }
     }
 
     /// Whether `expr` reads or refuses an alias node directly (#8519, #9511).
@@ -342,7 +419,7 @@ mod write {
     /// where it has none.
     fn with_alias_reads(expr: &Expr, at: &[Expr], doc: &OwnedValue) -> Option<Expr> {
         if let Some(read) = alias_read_of(expr) {
-            return if is_alias_at(at, doc) {
+            return if read.is_reached() && is_alias_at(at, doc) {
                 Some(read.into_expr(at, doc))
             } else {
                 let (arg, wrap): (&Expr, fn(Box<Expr>) -> Builtin) = match read {

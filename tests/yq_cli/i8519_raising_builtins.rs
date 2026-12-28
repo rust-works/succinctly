@@ -93,3 +93,117 @@ fn a_refused_write_leaves_the_file_8519() -> Result<()> {
     }
     Ok(())
 }
+
+const PORTS: &str = "web: {port: &p \"80\"}\napi: {port: *p}\n";
+const PAIR: &str = "w: &w \"12\"\nt: *w\n";
+
+/// yq's `select` compares the alias's name, so it does not pass the alias on to `to_number`.
+#[test]
+fn a_select_that_yq_does_not_pass_does_not_raise_8519() -> Result<()> {
+    for (doc, filter, want) in [
+        (
+            PORTS,
+            r#".[].port |= (select(. == "80") | to_number)"#,
+            r#"{"web":{"port":80},"api":{"port":80}}"#,
+        ),
+        (
+            PORTS,
+            r#".. |= (select(. == "80") | to_number)"#,
+            r#"{"web":{"port":80},"api":{"port":80}}"#,
+        ),
+        (
+            PORTS,
+            r#"with(.[]; .port |= (select(. == "80") | to_number))"#,
+            r#"{"web":{"port":80},"api":{"port":80}}"#,
+        ),
+        (
+            PORTS,
+            r#"(.[].port | select(. == "80")) |= to_number"#,
+            r#"{"web":{"port":80},"api":{"port":80}}"#,
+        ),
+        (
+            PORTS,
+            r#"(.. | select(tag == "!!str")) |= to_number"#,
+            r#"{"web":{"port":80},"api":{"port":80}}"#,
+        ),
+        (
+            PAIR,
+            r#".[] |= (select(. == "12") | to_number)"#,
+            r#"{"w":12,"t":12}"#,
+        ),
+        (
+            PAIR,
+            r#"(.w, .t) |= (select(. == "12") | to_number)"#,
+            r#"{"w":12,"t":12}"#,
+        ),
+        (
+            PAIR,
+            r#".[] |= (select(. == "1*") | to_number)"#,
+            r#"{"w":12,"t":12}"#,
+        ),
+        (
+            PAIR,
+            r#".[] |= (select(. == 12 or . == "12") | to_number)"#,
+            r#"{"w":12,"t":12}"#,
+        ),
+        (
+            PAIR,
+            r#".[] |= (select(test("^[0-9]+$")) | to_number)"#,
+            r#"{"w":12,"t":12}"#,
+        ),
+        (
+            PAIR,
+            r#"with(.[]; select(. == "12") | . = to_number)"#,
+            r#"{"w":12,"t":12}"#,
+        ),
+        (
+            PAIR,
+            r#".[] |= (select(tag == "!!str") | to_number)"#,
+            r#"{"w":12,"t":12}"#,
+        ),
+        (
+            PAIR,
+            r#".[] |= (select(kind == "scalar") | to_number)"#,
+            r#"{"w":12,"t":12}"#,
+        ),
+        (
+            PAIR,
+            ".[] |= (select(length == 2) | to_number)",
+            r#"{"w":12,"t":12}"#,
+        ),
+    ] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, doc, JSON)?;
+        let got = (out.trim_end(), err.as_str(), code);
+        assert_eq!(got, (want, "", 0), "{filter}");
+    }
+    Ok(())
+}
+
+/// A condition on what an alias node itself answers passes it on, and `to_number` raises.
+#[test]
+fn a_select_on_the_alias_node_passes_it_on_8519() -> Result<()> {
+    for filter in [
+        r#".t |= (select(kind == "alias") | to_number)"#,
+        ".t |= (select((tag | length) == 0) | to_number)",
+        r#".c = (.t | select(kind == "alias") | to_number)"#,
+    ] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, PAIR, JSON)?;
+        let got = (out.as_str(), err.lines().next().unwrap_or(""), code);
+        assert_eq!(got, ("", NUMBER, 1), "{filter}");
+    }
+    Ok(())
+}
+
+/// Recorded in `limitations.md`: yq takes an alias of a `null` as true and writes `null`, and
+/// raises for the plain `null`.
+#[test]
+fn an_alternative_keeps_the_anchors_value_8519() -> Result<()> {
+    let doc = "a: &x [1]\nb: *x\nn: &n\nu: *n\n";
+    for left in [".u", ".n"] {
+        let filter = format!(".c = ({left} // (.b | pick([0]))) | .c");
+        let (out, err, code) = run_yq_stdin_with_stderr(&filter, doc, JSON)?;
+        let got = (out.trim_end(), err.as_str(), code);
+        assert_eq!(got, ("[1]", "", 0), "{filter}");
+    }
+    Ok(())
+}

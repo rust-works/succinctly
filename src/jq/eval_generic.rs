@@ -17031,15 +17031,16 @@ pub(crate) type EveryDocumentReadGuard = every_document_read::Guard;
 
 /// yq's `with_entries` over an unexploded alias node is `has no keys` (#8174): whether the run's
 /// program may raise it. `std` only, like [`file_names`]; the CLI driver sets it, and without it
-/// `with_entries` reads the anchored value. Beside it, the program's [`AliasOperands`].
+/// `with_entries` reads the anchored value. Beside it, the program's [`AliasOperands`], and whether
+/// its other raising reads of an alias are in doubt (`alias_raises_in_doubt`, #8519).
 #[cfg(any(feature = "std", test))]
 mod alias_refusal {
     use super::AliasOperands;
     use std::cell::Cell;
 
     thread_local! {
-        static CURRENT: Cell<(bool, AliasOperands)> =
-            const { Cell::new((false, AliasOperands::Read)) };
+        static CURRENT: Cell<(bool, AliasOperands, bool)> =
+            const { Cell::new((false, AliasOperands::Read, false)) };
     }
 
     pub(crate) fn get() -> bool {
@@ -17050,8 +17051,13 @@ mod alias_refusal {
         CURRENT.with(Cell::get).1
     }
 
+    #[cfg(feature = "std")]
+    pub(crate) fn raises_in_doubt() -> bool {
+        CURRENT.with(Cell::get).2
+    }
+
     /// Restores the previous setting when dropped.
-    pub struct Guard((bool, AliasOperands));
+    pub struct Guard((bool, AliasOperands, bool));
 
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -17059,8 +17065,10 @@ mod alias_refusal {
         }
     }
 
-    pub(crate) fn enter(allowed: bool, operands: AliasOperands) -> Guard {
-        Guard(CURRENT.with(|c| c.replace((allowed, operands))))
+    /// `in_doubt` holds for the scopes inside too: one may run a part of this scope's program.
+    pub(crate) fn enter(allowed: bool, operands: AliasOperands, in_doubt: bool) -> Guard {
+        let in_doubt = in_doubt || CURRENT.with(Cell::get).2;
+        Guard(CURRENT.with(|c| c.replace((allowed, operands, in_doubt))))
     }
 }
 
@@ -17076,7 +17084,7 @@ mod alias_refusal {
 
     pub struct Guard;
 
-    pub(crate) fn enter(_allowed: bool, _operands: super::AliasOperands) -> Guard {
+    pub(crate) fn enter(_allowed: bool, _operands: super::AliasOperands, _in_doubt: bool) -> Guard {
         Guard
     }
 }
@@ -17095,6 +17103,10 @@ pub(crate) enum AliasOperands {
 
 /// The running program's [`alias_operands`].
 pub(crate) use alias_refusal::operands as yq_alias_operands;
+
+/// Whether the running program's raising reads of an alias keep the anchor's value (#8519).
+#[cfg(feature = "std")]
+pub(crate) use alias_refusal::raises_in_doubt as yq_alias_raises_in_doubt;
 
 /// The [`AliasOperands`] of `program`: `Read` where it holds more than one `=` or `op=`, or
 /// anything but reads that leave every alias node as it is in yq (#9511).
@@ -17261,9 +17273,14 @@ fn expr_may_be_alias(expr: &Expr, o: bool, cur: bool) -> bool {
 /// Decide for `program` whether `with_entries` over an alias node raises, until the returned guard
 /// is dropped (#8174). `None` is a `--split-exp` name: that stays, and alias operands are read (#9511).
 pub(crate) fn enter_alias_refusal(program: Option<&Expr>) -> AliasRefusalGuard {
+    #[cfg(feature = "std")]
+    let in_doubt = program.is_some_and(crate::jq::eval::alias_raises_in_doubt);
+    #[cfg(not(feature = "std"))]
+    let in_doubt = false;
     alias_refusal::enter(
         program.map_or_else(alias_refusal::get, alias_nodes_stay_as_read),
         program.map_or(AliasOperands::Read, alias_operands),
+        in_doubt,
     )
 }
 
