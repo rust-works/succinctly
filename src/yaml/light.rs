@@ -4348,7 +4348,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         };
         // The first piece ends the line of the node before, the last leads this node's line.
         let mut pieces = gap.split(|&b| b == b'\n');
-        pieces.next();
+        let mut line_above = pieces.next().unwrap_or_default();
         if !pieces.next_back().is_some_and(properties_only) {
             return Vec::new();
         }
@@ -4370,6 +4370,8 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         // Built from the value upwards, then reversed.
         let mut lines: Vec<String> = Vec::new();
         let mut blank = false;
+        // How many of `lines` are below the topmost line of the node's own anchor or tag.
+        let mut below_property = 0;
         let push = |lines: &mut Vec<String>, blank: &mut bool, comment: &[u8]| {
             if let Ok(comment) = core::str::from_utf8(comment) {
                 if core::mem::take(blank) && !lines.is_empty() {
@@ -4394,9 +4396,23 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                 if !printed_elsewhere(line.as_ptr() as usize - text.as_ptr() as usize) {
                     push(&mut lines, &mut blank, line);
                 }
-            } else if !properties_only(line) {
+            } else if properties_only(line) {
+                below_property = lines.len();
+            } else {
+                line_above = line;
                 break;
             }
+        }
+        // The index holds the whole head of a flow sequence's element, so a comment read here is the
+        // foot of the element before it, or no node's, unless the element's anchor or tag is above
+        // it (#6334).
+        if !lines.is_empty()
+            && !ends_in_property(line_above)
+            && node.parent().is_some_and(|parent| {
+                parent.style() == "flow" && matches!(parent.value(), YamlValue::Sequence(_))
+            })
+        {
+            lines.truncate(below_property);
         }
         lines.reverse();
         lines
@@ -15086,6 +15102,9 @@ pub(super) fn blank_line_between_head_lines(
 /// `glue_at`, when `Some(idx)`, concatenates `ranges[idx]` onto the previous line with no line
 /// break or blank line (#7089: behind a byte-order mark, yq concatenates a scalar or flow root's
 /// attached head comment directly onto the detached document-head block above it).
+///
+/// A blank line after the `,` or `:` that separates two of the comments is not in the text go-yaml
+/// joins (#6334); one before it is.
 fn head_comment_lines_with_blanks(
     text: &[u8],
     ranges: &[(u32, u32)],
@@ -15112,7 +15131,8 @@ fn head_comment_lines_with_blanks(
             continue;
         }
         if let Some(pe) = prev_end {
-            if blank_line_between_head_lines(text, pe, start, cut_at_marker) {
+            let gap_end = indicator_line_between(text, pe, start).unwrap_or(start);
+            if blank_line_between_head_lines(text, pe, gap_end, cut_at_marker) {
                 out.push(String::new());
             }
         }
@@ -15120,6 +15140,23 @@ fn head_comment_lines_with_blanks(
         prev_end = Some(end);
     }
     out
+}
+
+/// Whether the last word of `line`, in a flow collection, is an anchor or a tag (`[a, &x`).
+fn ends_in_property(line: &[u8]) -> bool {
+    !line.contains(&b'#')
+        && line
+            .trim_ascii_end()
+            .rsplit(|&b| matches!(b, b' ' | b'\t' | b',' | b'['))
+            .next()
+            .is_some_and(|word| matches!(word.first(), Some(b'&' | b'!')))
+}
+
+/// Where the `,` or `:` is, when that is what comes first between two comments (#6334).
+fn indicator_line_between(text: &[u8], from: usize, to: usize) -> Option<usize> {
+    (from..to)
+        .find(|&at| !matches!(text[at], b' ' | b'\t' | b'\r' | b'\n'))
+        .filter(|&at| matches!(text[at], b',' | b':'))
 }
 
 /// Write a node's standalone *head* comment lines (#2795) so that the node
@@ -15692,7 +15729,12 @@ fn flow_item_of<W: AsRef<[u64]>>(
     FlowItem {
         text,
         comment,
-        head: marked.head_comment_raw().map(String::from).collect(),
+        head: head_comment_lines_with_blanks(
+            marked.text,
+            marked.index.get_head_comments(marked.bp_pos),
+            false,
+            None,
+        ),
         foot: marked.foot_comment_raw().map(String::from).collect(),
         container,
         mapping: !shape.is_alias()
