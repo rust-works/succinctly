@@ -67692,12 +67692,7 @@ fn yq_assign_noop_check_owned<S: EvalSemantics>(
     // #1351: a path descending through an alias position is the anchor's
     // own path -- redirect before the no-op classification so the check
     // and the write below agree on where the write lands.
-    redirect_paths_with_plain(
-        &mut paths,
-        &mut plains,
-        &pristine,
-        alias_identity::Redirect::THROUGH,
-    );
+    redirect_paths_with_plain(&mut paths, &mut plains, &pristine);
     // Classified once per path and reused for both the total-noop and
     // rhs-unused decisions below, instead of walking each path twice via
     // separately-called `yq_assign_is_total_noop`/`yq_assign_rhs_unused`
@@ -75889,12 +75884,7 @@ fn yq_assign_targets_from<S: EvalSemantics>(
     // own redirect (rule 3's equality gate) rightly refuses. Idempotent for
     // paths `yq_assign_noop_check` already redirected, and a no-op in jq
     // mode, where no table is ever installed.
-    redirect_paths_with_plain(
-        &mut paths,
-        &mut plains,
-        &pristine,
-        alias_identity::Redirect::THROUGH,
-    );
+    redirect_paths_with_plain(&mut paths, &mut plains, &pristine);
     redirect_yq_vivify_paths(&mut alt_vivify_paths, &pristine);
     // Change detection costs a second copy of the whole document, and only
     // ever buys something for a right side that can read one, or for a plain
@@ -75950,12 +75940,7 @@ fn yq_assign_targets_from<S: EvalSemantics>(
                 Some(&mut alt_vivify_paths2),
                 Some(&mut plains2),
             ) {
-                redirect_paths_with_plain(
-                    &mut paths2,
-                    &mut plains2,
-                    &doc,
-                    alias_identity::Redirect::THROUGH,
-                );
+                redirect_paths_with_plain(&mut paths2, &mut plains2, &doc);
                 redirect_yq_vivify_paths(&mut alt_vivify_paths2, &doc);
                 if (!paths2.is_empty() || !alt_vivify_paths2.is_empty())
                     && paths2.len() >= paths.len()
@@ -79133,28 +79118,35 @@ impl MappingIndexSteps {
     }
 }
 
+/// The slot of `at` that a yq write takes `step` to: a mapping's member by the key's text, an
+/// array's element by the integer the step names or spells (#4079, #4404).
+fn yq_step_slot<'e>(at: &OwnedValue, step: &'e Expr) -> Option<StepKey<'e>> {
+    Some(match (at, unwrap_path_component(step).0) {
+        (OwnedValue::Object(_), Expr::Field(name)) => StepKey::Field(Cow::Borrowed(name)),
+        (OwnedValue::Object(_), Expr::Index { idx, key }) => {
+            let index = index_component_value(*idx, key.as_ref());
+            let text = yq_scalar_text::<YqSemantics>(&index)?;
+            StepKey::Field(Cow::Owned(text.into_owned()))
+        }
+        (OwnedValue::Array(items), step) => {
+            let idx = match step {
+                Expr::Field(name) => yq_field_name_as_index::<YqSemantics>(name)?,
+                Expr::Index { idx, .. } => *idx,
+                _ => return None,
+            };
+            StepKey::Index(array_slot(items.len(), idx)? as i64)
+        }
+        _ => return None,
+    })
+}
+
 /// Notes the keys the steps `created` of `steps` name in `root` as no strings (#6547).
 #[cold]
 #[inline(never)]
 fn note_plain_keys(root: &mut OwnedValue, steps: &[Expr], created: &[usize]) {
     for &at in created {
         let parent = steps[..at].iter().try_fold(&mut *root, |value, step| {
-            match (value, unwrap_path_component(step).0) {
-                (OwnedValue::Object(map), Expr::Field(name)) => map.get_mut(name.as_str()),
-                (OwnedValue::Object(map), Expr::Index { idx, key }) => {
-                    let index = index_component_value(*idx, key.as_ref());
-                    let text = yq_scalar_text::<YqSemantics>(&index)?;
-                    map.get_mut(&*text)
-                }
-                (OwnedValue::Array(items), Expr::Field(name)) => {
-                    let idx = yq_field_name_as_index::<YqSemantics>(name)?;
-                    array_slot(items.len(), idx).and_then(|slot| items.get_mut(slot))
-                }
-                (OwnedValue::Array(items), Expr::Index { idx, .. }) => {
-                    array_slot(items.len(), *idx).and_then(|slot| items.get_mut(slot))
-                }
-                _ => None,
-            }
+            owned_slot_mut(&yq_step_slot(value, step)?, value)
         });
         if let (Some(OwnedValue::Object(map)), Expr::Field(name)) =
             (parent, unwrap_path_component(&steps[at]).0)
@@ -79177,12 +79169,18 @@ fn with_plain_notes<S: EvalSemantics, T, E>(
     }
     let mut steps = Vec::new();
     push_path_components(&mut steps, path);
-    let created: Vec<usize> = (0..steps.len())
-        .filter(|&at| {
-            plain.get(steps.len() - 1 - at)
-                && navigate_prefix_value::<S>(root, &steps[..=at]).is_none()
-        })
-        .collect();
+    let mut at = Some(&*root);
+    let mut created = Vec::new();
+    for (i, step) in steps.iter().enumerate() {
+        at = at.and_then(|value| match (yq_step_slot(value, step)?, value) {
+            (StepKey::Field(name), OwnedValue::Object(map)) => map.get(&*name),
+            (StepKey::Index(slot), OwnedValue::Array(items)) => items.get(slot as usize),
+            _ => None,
+        });
+        if at.is_none() && plain.get(steps.len() - 1 - i) {
+            created.push(i);
+        }
+    }
     let written = write(root)?;
     note_plain_keys(root, &steps, &created);
     Ok(written)
@@ -79193,8 +79191,8 @@ fn redirect_paths_with_plain(
     paths: &mut Vec<Expr>,
     plains: &mut Vec<PlainSteps>,
     doc: &OwnedValue,
-    opts: alias_identity::Redirect,
 ) {
+    let opts = alias_identity::Redirect::THROUGH;
     if !alias_identity::active() {
         return;
     }
@@ -119410,7 +119408,10 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
             } else {
                 let plain_step = S::TAG == EvalTag::Yq
                     && for_write
-                    && !matches!(k, OwnedValue::String(_))
+                    && !matches!(
+                        k,
+                        OwnedValue::String(_) | OwnedValue::Array(_) | OwnedValue::Object(_)
+                    )
                     && matches!(
                         &component,
                         Expr::Field(name) if super::eval_generic::key_text_may_mislead(name)

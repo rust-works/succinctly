@@ -1,5 +1,5 @@
 //! #4136: a mapping key that `.m[K] = v` creates from a bool, a null or a float is that scalar and
-//! not a string, through every step of the path (every row verified live against pinned yq v4.53.3).
+//! not a string, through every step of the path (rows verified live against pinned yq v4.53.3).
 
 use anyhow::Result;
 
@@ -20,6 +20,7 @@ fn typed_path_keys_are_bare_over_json_input_4136() -> Result<()> {
     check(&["-p=json", "-o=yaml"], &[
         ("{\"b\":true,\"f\":1.5,\"n\":null}", ".m[.b][.f][.n] = 1 | .m", "true:\n  1.5:\n    null: 1\n"),
         ("{\"b\":true}", ".b as $k | .[$k] = 1", "b: true\ntrue: 1\n"),
+        ("{\"m\":{}}", ".m[true] += 1", "m:\n  true: 1\n"),
         ("{\"m\":{}}", ".m[true][\"true\"] = 1", "m:\n  true:\n    \"true\": 1\n"),
         ("{\"m\":{}}", ".m[\"true\"][true] = 1", "m:\n  \"true\":\n    true: 1\n"),
         ("{\"m\":{}}", ".m[5][true] = 1", "m:\n  5:\n    true: 1\n"),
@@ -28,7 +29,12 @@ fn typed_path_keys_are_bare_over_json_input_4136() -> Result<()> {
         ("{\"a\":[{},{\"b\":1}]}", "(.a[] | .[true]) = 1", "a:\n  - true: 1\n  - b: 1\n    true: 1\n"),
         // A key the mapping already has stays what it is, and a string key stays a string.
         ("{\"m\":{\"true\":0}}", ".m[true] = 1", "m:\n  \"true\": 1\n"),
+        // `.a[1.0]` is the element the write goes through, so its key is not a new one.
+        ("{\"a\":[0,{\"true\":5}]}", ".a[(.a|length)/2][true] = 9", "a:\n  - 0\n  - \"true\": 9\n"),
         ("{}", ".z[true] = 1 | .z[\"true\"] = 2", "z:\n  true: 2\n"),
+        // A list or mapping key is the string key `""` here (yq creates the collection key).
+        ("{\"k\":[1]}", ".m[.k] = 1 | .m", "\"\": 1\n"),
+        ("{\"o\":{\"x\":1}}", ".m[.o] = 1 | .m", "\"\": 1\n"),
         ("{\"t\":\"xtrue\"}", ".[.t | sub(\"x\";\"\")] = 1", "t: xtrue\n\"true\": 1\n"),
     ])
 }
