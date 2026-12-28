@@ -54,7 +54,6 @@ pub(super) fn supported(expr: &Expr) -> bool {
                         || (entry_selection(part) && after_entry_list(parts, i))
                         || (key_listing_seq_op(part)
                             && (after_key_listing(parts, i) || after_entry_list(parts, i)))
-                        || (maps_into_builds(part) && after_entry_list(parts, i))
                 })
         }
         Expr::Arithmetic {
@@ -68,7 +67,6 @@ pub(super) fn supported(expr: &Expr) -> bool {
             supported(f)
                 || select_prefix(f).is_some()
                 || is_key_expr(f)
-                || builds_around_key(f)
                 || (pure_condition(f) && super::builds_bool(f))
         }
         Expr::Array(_) => key_array_nav_parts(expr).is_some(),
@@ -249,11 +247,81 @@ fn builds_around_key(f: &Expr) -> bool {
         && build_over_entry(f).is_some()
 }
 
-/// Whether `expr` is a `map` that builds a list or mapping from static reads of each item, such as
-/// `map({"name": .key})` over the entries `to_entries` lists (#5450).
-fn maps_into_builds(expr: &Expr) -> bool {
-    matches!(unwrap_paren_expr(expr), Expr::Builtin(Builtin::Map(f))
-        if !is_closed_literal(f) && !reads_key(f) && build_over_entry(f).is_some())
+/// If `expr` builds a list or mapping around each key of a mapping (#5450), the static path to that
+/// mapping, and whether the body reads `key` itself: `NAV | map({"k": key})` and
+/// `NAV |= map({"k": key})` do, `NAV | to_entries | map({"k": .key})` does not. Static reads may
+/// follow the two reading forms. [`supported`] admits none of these, so its callers (the encoders and
+/// the sequence writes among them) keep the routes they had.
+fn key_build_target(expr: &Expr) -> Option<(Vec<&Expr>, bool)> {
+    let mut stages = Vec::new();
+    if let Expr::Update { path, filter } = unwrap_paren_expr(expr) {
+        flatten_pipe(path, &mut stages);
+        let builds = matches!(unwrap_paren_expr(filter), Expr::Builtin(Builtin::Map(f))
+            if builds_around_key(f));
+        // The paths the replay of a `|= map(f)` writes to.
+        let written =
+            matches!(unwrap_paren_expr(path), Expr::Identity) || field_chain(path).is_some();
+        return (builds && written).then_some((stages, true));
+    }
+    flatten_pipe(expr, &mut stages);
+    let at = stages.iter().position(|stage| !static_path(stage))?;
+    let tail = stages.split_off(at);
+    let (around_key, rest) = match tail.as_slice() {
+        [Expr::Builtin(Builtin::Map(f)), rest @ ..] if builds_around_key(f) => (true, rest),
+        [Expr::Builtin(Builtin::ToEntries), Expr::Builtin(Builtin::Map(f)), rest @ ..]
+            if !is_closed_literal(f) && !reads_key(f) && build_over_entry(f).is_some() =>
+        {
+            (false, rest)
+        }
+        _ => return None,
+    };
+    rest.iter()
+        .copied()
+        .all(static_path)
+        .then_some((stages, around_key))
+}
+
+/// Whether `expr` is a build around each key of a mapping ([`key_build_target`]).
+pub(super) fn is_key_build(expr: &Expr) -> bool {
+    key_build_target(expr).is_some()
+}
+
+/// Whether the replay can follow the key build `expr` over the document `root` (#5450), read off
+/// the document's keys so that a build it would decline never converts the document. It follows one
+/// over a non-empty mapping whose keys are all strings. A build that reads `key` also needs each
+/// key once (`map` lists a repeated one once, `to_entries` each time) and no merge key, whose
+/// members `map` lists in place of `<<`.
+#[cold]
+#[inline(never)]
+pub(super) fn replays_key_build<C: DocumentCursor>(expr: &Expr, root: &C) -> bool {
+    let Some((nav, around_key)) = key_build_target(expr) else {
+        return false;
+    };
+    let from = Landed {
+        node: Some(*root),
+        element: false,
+    };
+    let Some(node) = nav
+        .into_iter()
+        .try_fold(from, |at, step| land(step, at))
+        .and_then(|at| at.node)
+    else {
+        return false;
+    };
+    if node.is_alias() || (around_key && node.mapping_merge_record().is_some()) {
+        return false;
+    }
+    let Some(fields) = node.value().as_object() else {
+        return false;
+    };
+    let mut keys = 0;
+    for (key, _) in DistinctKeyCursors::new(&fields, false) {
+        if key.type_name() != "string" {
+            return false;
+        }
+        keys += 1;
+    }
+    keys > 0 && (!around_key || DistinctKeyCursors::new(&fields, true).count() == keys)
 }
 
 /// If `expr` is `[NAV | .[] | key]` for an optional static navigation `NAV`, return `NAV` (#5450).
@@ -496,8 +564,8 @@ fn mapped_mapping_meta(tree: &CommentTree) -> NodeMeta {
 }
 
 /// `map(f)` over a mapping for a body that [`builds_around_key`]: the same build over the mapping's
-/// entries, whose `key` is the key's own node (#5450). Declines a repeated key, which `map` lists
-/// once and `to_entries` each time, and merge keys, whose members `map` lists in place of `<<`.
+/// entries, whose `key` is the key's own node (#5450). [`replays_key_build`] says which mappings
+/// this is asked of.
 #[cold]
 #[inline(never)]
 fn key_builds_pair(
@@ -505,18 +573,9 @@ fn key_builds_pair(
     input: &ResultWithComments,
     depth: usize,
 ) -> Option<ResultWithComments> {
-    let (OwnedValue::Object(members), tree) = input else {
-        return None;
-    };
-    if members.is_empty() || members.has_shadows() || members.has_copied_merge() {
-        return None;
-    }
     let entries = trace_at_depth(&Expr::Builtin(Builtin::ToEntries), input, &[], depth + 1)?;
     let (value, mut built) = trace_map_seq(&build_over_entry(f)?, &entries, depth, true)?;
-    if super::holds_merge_record(&built) {
-        return None;
-    }
-    *built.meta_mut() = mapped_mapping_meta(tree);
+    *built.meta_mut() = mapped_mapping_meta(&input.1);
     Some((value, built))
 }
 
@@ -4419,10 +4478,6 @@ fn trace_at_depth(
                     Some(selected) => selected,
                     None => trace_at_depth(part, &pair, groups, depth + 1)?,
                 };
-                // yq spells a merge key inside a built node its own way (`"<<": *a`).
-                if listed && maps_into_builds(part) && super::holds_merge_record(&pair.1) {
-                    return None;
-                }
                 if has_more
                     && !matches!(
                         unwrap_paren_expr(part),
@@ -4614,11 +4669,7 @@ fn trace_at_depth(
                 // #9489: the entry's key node carries the rebuilt mapping key's head, foot and
                 // line comments; any head comment on the synthetic `"value"` key is dropped.
                 let key_head = key_tree.meta().value_head().to_vec();
-                // An entry a `map` built (`{"key": key, "value": .}`) holds that foot as its value's.
-                let key_foot = match key_tree.meta().foot_comment() {
-                    [] => key_tree.meta().value_foot().to_vec(),
-                    foot => foot.to_vec(),
-                };
+                let key_foot = key_tree.meta().foot_comment().to_vec();
                 if !key_head.is_empty()
                     || !key_foot.is_empty()
                     || !field_tree.meta().head_comment().is_empty()

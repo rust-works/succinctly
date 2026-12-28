@@ -1,7 +1,7 @@
 //! #5450: a list or mapping that `map` builds around `key` (`map({"k": key})`), or around the
-//! items of `to_entries` and `keys`, keeps each key's quoting, anchor, tag and comments, and the
-//! presentation of the values beside it. Every expected output but the repeated-key decline was
-//! captured from yq v4.53.3.
+//! entries of `to_entries`, keeps each key's quoting, anchor, tag and comments, and the presentation
+//! of the values beside it. The expected outputs were captured from yq v4.53.3, but for the builds
+//! the replay declines (`_declined_`), which print their keys plain.
 
 use anyhow::Result;
 
@@ -24,7 +24,6 @@ fn test_mapping_built_around_a_key_keeps_its_presentation_5450() -> Result<()> {
         "map({\"k\": key})",
         "map(({\"k\": (key)}))",
         "to_entries | map({\"k\": .key})",
-        "keys | map({\"k\": .})",
     ] {
         check(DOC, &[], filter, keys)?;
     }
@@ -100,21 +99,30 @@ fn test_key_builds_over_nested_tagged_and_flow_mappings_5450() -> Result<()> {
     Ok(())
 }
 
+/// A static read may follow, and `|=` writes the build where the mapping was.
 #[test]
-fn test_entries_built_around_a_key_round_trip_5450() -> Result<()> {
-    for filter in [
-        "map({\"key\": key, \"value\": .}) | from_entries",
-        "to_entries | map({\"key\": .key, \"value\": .value}) | from_entries",
-    ] {
-        check(DOC, &[], filter, DOC)?;
-    }
-    Ok(())
+fn test_key_build_read_or_written_back_5450() -> Result<()> {
+    check(DOC, &[], "map({\"k\": key}) | .[2]", "k: !foo \"b\"\n")?;
+    check(
+        NESTED,
+        &[],
+        ".m |= map({\"k\": key})",
+        "m: !m\n  - k: \"web\"\n  - k: 'db' # dc\n",
+    )
+}
+
+/// A sequence's `key` is an index, which has no presentation to keep: yq prints the same.
+#[test]
+fn test_key_builds_over_a_sequence_5450() -> Result<()> {
+    let doc = "- \"a\"\n- &x 'b' # c\n";
+    check(doc, &[], "map({\"k\": key})", "- k: 0\n- k: 1\n")?;
+    check(doc, &[], "map([key])", "- - 0\n- - 1\n")
 }
 
 /// `to_entries` lists a repeated key each time, with its own quoting; `map` lists it once, where
-/// yq prints the last key's quotes and the replay declines.
+/// yq prints the last key's quotes.
 #[test]
-fn test_key_builds_over_a_repeated_key_5450() -> Result<()> {
+fn test_key_builds_over_a_repeated_key_declined_5450() -> Result<()> {
     let doc = "\"a\": 1\n'b': 2\n'a': 3\n";
     check(
         doc,
@@ -123,4 +131,30 @@ fn test_key_builds_over_a_repeated_key_5450() -> Result<()> {
         "- k: \"a\"\n- k: 'b'\n- k: 'a'\n",
     )?;
     check(doc, &[], "map({\"k\": key})", "- k: a\n- k: b\n")
+}
+
+/// yq quotes the keys here; the replay leaves a mapping with a merge key of its own, a build that
+/// would hold one, a key that is not a string and a document past 1 MB to the plain route.
+#[test]
+fn test_key_builds_over_other_mappings_declined_5450() -> Result<()> {
+    let merged =
+        "base: &q\n  \"x\": 1\nm:\n  \"p\":\n    <<: *q\n    y: 2\nn:\n  <<: *q\n  \"y\": 2\n";
+    check(merged, &[], ".n | map({\"k\": key})", "- k: x\n- k: y\n")?;
+    for filter in [
+        ".m | map({\"k\": key, \"v\": .})",
+        ".m | to_entries | map({\"k\": .key, \"v\": .value})",
+    ] {
+        let (out, code) = run_yq_stdin(filter, merged, &[])?;
+        assert_eq!(code, 0, "`{filter}`");
+        assert!(out.starts_with("- k: p\n"), "`{filter}`: {out}");
+        assert!(!out.contains("<<"), "`{filter}`: {out}");
+    }
+    check(
+        "7: 1\n\"b\": 2\n",
+        &[],
+        "map({\"k\": key})",
+        "- k: 7\n- k: b\n",
+    )?;
+    let big = format!("\"c\": 1\nz: {}\n", "x".repeat(1 << 20));
+    check(&big, &[], "map({\"k\": key})", "- k: c\n- k: z\n")
 }
