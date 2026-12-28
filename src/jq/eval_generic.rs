@@ -29986,6 +29986,15 @@ fn eval_single_pipe<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     cursor: Option<V::Cursor>,
 ) -> GenericResult<V> {
+    if cursor.is_some_and(|c| {
+        S::TAG == EvalTag::Yq
+            && c.is_document_content()
+            && crate::jq::presentation_src::has_yaml_formatter_for(c.document_token())
+            && !ambient_origin_detached()
+    }) && split_shadowed_root_yaml_pipe(exprs).is_some()
+    {
+        return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
+    }
     // #8495: in yq mode, a pipe that reads `document_index`/`file_index`/`filename` (or runs under
     // an already-detached origin) uses the sink route so root-slice detachment, alias
     // re-attachment, and bound-variable origins propagate dynamically per emitted item.
@@ -30586,6 +30595,211 @@ fn yq_step_stamped_owned_pipe<V: DocumentValue>(
         cur = elem;
     }
     None
+}
+
+struct ShadowedRootYamlPipe {
+    prefix: Vec<Expr>,
+    indent: usize,
+    trailing_newline: bool,
+    encoder: Expr,
+    tail: Vec<Expr>,
+}
+
+/// Non-generic AST split for a shadowed first-key root construction piped into `to_yaml`,
+/// `@yaml`, or `tostring` (#7099).
+#[cold]
+#[inline(never)]
+fn split_shadowed_root_yaml_pipe(exprs: &[Expr]) -> Option<ShadowedRootYamlPipe> {
+    fn array_elems<'e>(inner: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match unwrap_paren(inner) {
+            Expr::Comma(parts) => {
+                for p in parts {
+                    array_elems(p, out);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    fn matches_root(
+        head: &Expr,
+        rest: &[&Expr],
+        shadowed: bool,
+        non_first: bool,
+        d: usize,
+    ) -> bool {
+        if d >= super::value::MAX_VALUE_TREE_DEPTH {
+            return false;
+        }
+        let head = unwrap_paren(head);
+        if let Expr::Pipe(inner) = head {
+            if non_first {
+                return false;
+            }
+            let mut combined = Vec::new();
+            flatten_pipe_steps(inner, &mut combined);
+            combined.extend_from_slice(rest);
+            return combined.split_first().map_or(shadowed, |(&h, t)| {
+                matches_root(h, t, shadowed, false, d + 1)
+            });
+        }
+        fn step_inner(s: &Expr) -> &Expr {
+            match unwrap_paren(s) {
+                Expr::Optional(inner) => unwrap_paren(inner),
+                other => other,
+            }
+        }
+        let is_lit = |e: &ObjectEntry, w: &str| matches!(&e.key, ObjectKey::Literal(k) if k == w);
+        match (head, rest) {
+            (Expr::Identity, []) => shadowed && !non_first,
+            (Expr::Object(entries), [step, tail @ ..]) => {
+                let Expr::Field(want) = step_inner(step) else {
+                    return false;
+                };
+                let Some(idx) = entries.iter().position(|e| is_lit(e, want)) else {
+                    return false;
+                };
+                let dup = entries[idx + 1..].iter().any(|e| is_lit(e, want));
+                if dup && !tail.is_empty() {
+                    return false;
+                }
+                matches_root(
+                    &entries[idx].value,
+                    tail,
+                    shadowed || dup,
+                    non_first || idx > 0,
+                    d + 1,
+                )
+            }
+            (Expr::Array(inner), [step, tail @ ..]) => {
+                let Expr::Index { idx, key: None } = step_inner(step) else {
+                    return false;
+                };
+                let mut elems = Vec::new();
+                array_elems(inner, &mut elems);
+                let Some(pos) = usize::try_from(*idx).ok().or_else(|| {
+                    elems
+                        .len()
+                        .checked_sub(usize::try_from(idx.unsigned_abs()).ok()?)
+                }) else {
+                    return false;
+                };
+                let fixed =
+                    |e: &&Expr| matches!(unwrap_paren(e), Expr::Literal(_) | Expr::Identity);
+                pos < elems.len()
+                    && elems[..pos].iter().all(fixed)
+                    && (*idx >= 0 || elems[pos + 1..].iter().all(fixed))
+                    && matches_root(elems[pos], tail, shadowed, false, d + 1)
+            }
+            _ => false,
+        }
+    }
+
+    let mut flat = Vec::new();
+    flatten_pipe_steps(exprs, &mut flat);
+    if flat.len() < 3 {
+        return None;
+    }
+    let (enc_idx, indent, trailing_newline) =
+        flat.iter()
+            .enumerate()
+            .find_map(|(i, s)| match unwrap_paren(s) {
+                Expr::Format(FormatType::Yaml) => Some((i, 2, true)),
+                Expr::Format(FormatType::YqYaml(n)) => {
+                    Some((i, crate::jq::stream::yq_encoder_indent_width(*n), true))
+                }
+                Expr::Builtin(Builtin::ToString) => {
+                    Some((i, super::eval::yq_tostring_indent(), false))
+                }
+                _ => None,
+            })?;
+    let prefix = &flat[..enc_idx];
+    let core_len = prefix
+        .iter()
+        .rposition(|s| !matches!(unwrap_paren(s), Expr::Builtin(Builtin::Select(_))))
+        .map_or(0, |last| last + 1);
+    let (head, rest) = prefix[..core_len].split_first()?;
+    if !matches!(unwrap_paren(head), Expr::Object(_) | Expr::Array(_))
+        || !matches_root(head, rest, false, false, 0)
+    {
+        return None;
+    }
+    let tail: Vec<Expr> = flat[enc_idx + 1..].iter().copied().cloned().collect();
+    if yq_reemit_stage::<YqSemantics>(&tail).is_some() {
+        return None;
+    }
+    Some(ShadowedRootYamlPipe {
+        prefix: prefix.iter().copied().cloned().collect(),
+        indent,
+        trailing_newline,
+        encoder: (*flat[enc_idx]).clone(),
+        tail,
+    })
+}
+
+/// Evaluates a shadowed first-key root pipe ending in `to_yaml`, `@yaml`, or `tostring` into
+/// `sink`, carrying the document root's leading content (#7099).
+#[cold]
+#[inline(never)]
+fn yq_try_shadowed_root_yaml_pipe_sink<V: DocumentValue>(
+    exprs: &[Expr],
+    value: &V,
+    optional: bool,
+    root: V::Cursor,
+    sink: &mut dyn Sink<V>,
+) -> Option<Flow> {
+    let ShadowedRootYamlPipe {
+        prefix,
+        indent,
+        trailing_newline,
+        encoder,
+        tail,
+    } = split_shadowed_root_yaml_pipe(exprs)?;
+    let direct_retry = prefix.iter().any(crate::jq::eval::direct_pattern_retry);
+    let escape = StashedEscape::new();
+    let flow = eval_each_pipe_generic::<YqSemantics, V>(
+        RestTail::unowned(&prefix),
+        None,
+        V::clone(value),
+        optional,
+        Some(root),
+        &mut |item| {
+            escape.begin();
+            let owned = match generic_item_into_owned::<V, YqSemantics>(item) {
+                Ok(v) => v,
+                Err(control) => return escape.stop(control),
+            };
+            let encoded = match crate::jq::presentation_src::format_shadowed_root_yaml(
+                &owned,
+                indent,
+                trailing_newline,
+                super::eval::yq_unwraps_scalars(),
+            ) {
+                Some(text) => {
+                    let mut s = SharableString::from(text);
+                    if !trailing_newline {
+                        crate::jq::tostring_style::mark(&mut s);
+                    }
+                    GenericResult::Owned(OwnedValue::String(s))
+                }
+                None => fold_pipe_stages::<YqSemantics, V>(
+                    GenericResult::Owned(owned),
+                    core::slice::from_ref(&encoder),
+                    optional,
+                ),
+            };
+            let res = if tail.is_empty() {
+                encoded
+            } else {
+                fold_pipe_stages::<YqSemantics, V>(encoded, &tail, optional)
+            };
+            match drain_result_generic::<V>(res, sink) {
+                Flow::Exhausted => Demand::Continue,
+                Flow::Stopped { .. } => Demand::Stop,
+                Flow::Escaped(control) => escape.stop(control),
+            }
+        },
+    );
+    Some(escape.resume(flow, direct_retry))
 }
 
 /// Evaluate a single expression against a value with optional cursor context.
@@ -40071,6 +40285,18 @@ fn eval_each_pipe_generic<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
+    if let Some(root) = cursor.filter(|c| {
+        S::TAG == EvalTag::Yq
+            && c.is_document_content()
+            && crate::jq::presentation_src::has_yaml_formatter_for(c.document_token())
+            && !ambient_origin_detached()
+    }) {
+        if let Some(flow) =
+            yq_try_shadowed_root_yaml_pipe_sink::<V>(tail.stages(), &value, optional, root, sink)
+        {
+            return flow;
+        }
+    }
     // #6943: a stage that builds a node of its own re-emits once when the stage before it matched
     // nothing. Only the pipe as written is asked, not a rest a driver derived for one value of an
     // earlier stage: the emptiness is the whole context list's.

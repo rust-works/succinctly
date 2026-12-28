@@ -1534,6 +1534,94 @@ pub(super) fn format_yaml_scalar_from_tree(
     text
 }
 
+/// Renders a value from a shadowed first-key root construction piped into `to_yaml`, `@yaml`, or
+/// `tostring` with the document's leading presentation (#7099).
+#[cold]
+#[inline(never)]
+fn format_shadowed_root_yaml<W: AsRef<[u64]> + Clone>(
+    v: &OwnedValue,
+    cursor: &YamlCursor<'_, W>,
+    indent: usize,
+    trailing_newline: bool,
+    unwrap_scalar: bool,
+) -> Option<String> {
+    let is_container = matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_));
+    if !trailing_newline && !is_container {
+        return None;
+    }
+    let mut tree = is_container
+        .then(|| source_presentation::tree_of(v, cursor))
+        .flatten()
+        .unwrap_or_else(CommentTree::empty);
+    if !cursor.index().synthesized_empty()
+        && !cursor.index().after_bom()
+        && !FRONT_MATTER_AFTER_BOM.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        let is_doc0 = DocumentCursor::document_index(cursor) == Some(0);
+        let is_scalar = !matches!(
+            cursor.value(),
+            YamlValue::Mapping(_) | YamlValue::Sequence(_)
+        );
+        let doc_merge = !is_doc0
+            && matches!(cursor.value(), YamlValue::Mapping(_))
+            && matches!(v, OwnedValue::Object(_));
+        let mut extra_head = Vec::new();
+        if (is_doc0 || doc_merge) && tree.meta().preamble().is_none() {
+            if let Ok((_, root)) =
+                to_owned_with_comments_pruned::<_, YqSemantics>(&cursor.value(), Some(cursor))
+            {
+                let has_child_head = match v {
+                    OwnedValue::Object(m) => m
+                        .iter()
+                        .next()
+                        .is_some_and(|(k, _)| !tree.field(k).meta().head_comment().is_empty()),
+                    OwnedValue::Array(a) => {
+                        !a.is_empty() && !tree.at_index(0).meta().head_comment().is_empty()
+                    }
+                    _ => false,
+                };
+                if !(is_doc0 && root.meta().preamble().is_none() && has_child_head) {
+                    reshape_presentation::carry_document_leading(&mut tree, &root);
+                }
+                if tree.meta().preamble().is_none()
+                    && tree.meta().head_comment().is_empty()
+                    && !has_child_head
+                {
+                    if let (true, OwnedValue::Object(map)) = (doc_merge, v) {
+                        if DocumentCursor::document_has_standalone_comments(cursor) {
+                            extra_head = map.iter().next().map_or_else(Vec::new, |(k, _)| {
+                                root.field(k).meta().head_comment().to_vec()
+                            });
+                        }
+                    } else if is_doc0 {
+                        if let Some(header) =
+                            DocumentCursor::props_leading_content(cursor).filter(|h| !h.is_empty())
+                        {
+                            *tree.meta_mut() = tree.meta().with_preamble(Some(header));
+                        }
+                    }
+                }
+            }
+        } else if !is_doc0
+            && is_scalar
+            && (is_container || !unwrap_scalar)
+            && tree.meta().head_comment().is_empty()
+            && DocumentCursor::document_has_standalone_comments(cursor)
+        {
+            extra_head = DocumentCursor::head_comment_raw(cursor);
+        }
+        if !extra_head.is_empty() {
+            let foot = tree.meta().foot_comment().to_vec();
+            *tree.meta_mut() = tree.meta().with_head_foot(extra_head, foot);
+        }
+    }
+    Some(if is_container {
+        format_yaml_value_from_tree(v, &tree, indent, trailing_newline)
+    } else {
+        format_yaml_scalar_from_tree(v, &tree, indent, unwrap_scalar)
+    })
+}
+
 /// Runs `f` with `formatter` active when `enabled` is true (#6933, #7141).
 #[inline]
 fn run_with_yaml_fmt<R>(
@@ -2255,6 +2343,14 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     let branch_origins = branch_origins.flatten();
     let use_yaml_fmt = _presentation_gate.is_some() && !json_sourced;
     let yaml_from_sources = |v: &OwnedValue, fmt: jq::presentation_src::SourceFormat| {
+        if let jq::presentation_src::SourceFormat::ShadowedRootYaml(
+            indent,
+            trailing_newline,
+            unwrap_scalar,
+        ) = fmt
+        {
+            return format_shadowed_root_yaml(v, &cursor, indent, trailing_newline, unwrap_scalar);
+        }
         if !matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_)) {
             return None;
         }

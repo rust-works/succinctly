@@ -3066,7 +3066,11 @@ fn eval_documents_together_noting_origins<'a>(
                        v: &OwnedValue,
                        fmt: jq::presentation_src::SourceFormat| {
                 if !matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_))
-                    || matches!(fmt, jq::presentation_src::SourceFormat::JsonIntError(_))
+                    || matches!(
+                        fmt,
+                        jq::presentation_src::SourceFormat::JsonIntError(_)
+                            | jq::presentation_src::SourceFormat::ShadowedRootYaml(..)
+                    )
                 {
                     return None;
                 }
