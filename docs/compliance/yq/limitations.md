@@ -7614,6 +7614,9 @@ Divergences, each classified by `scripts/yq-comment-oracle-fuzz.py`:
   In a longer run the last blocks at the item's own column head it and every other block is that foot.
   Not reproduced there: before a flow item (`- [1]`), where yq drops `# A`, and before an item whose value is not on the dash line (`-`, `- # c`, `- &x`, `- !!str`), `# A` stays on a node before the item.
   Nor is a run whose third or later block sits at a closing mapping's column, which yq gives whole to that mapping's last key.
+  Also different there: after a first comment indented deeper than the item's keys, the middle block of a run goes to the next item here, where yq puts it above that item.
+  A deferred block is printed before the next item's first key's own foot, where yq prints it after.
+  Before an item that opens with a complex explicit key (`- ? [1]`), yq drops the block or puts it inside the key, and it stays after the whole key here.
   Not reproduced: a navigated sequence item's comment lines after a write (`.z = 2 | .items[1]`).
   The first document's *header* is reproduced as
   yq prints it ([#5053](https://github.com/rust-works/succinctly/issues/5053), item 3): its
