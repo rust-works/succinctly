@@ -783,7 +783,9 @@ fn picked_item_target<W: AsRef<[u64]> + Clone>(
     let (nav, rest) = (&stages[..at], &stages[at + 1..]);
     let steps =
         |stage: &&Expr| is_key_or_index(stage) || matches!(strip_parens(stage), Expr::Identity);
-    if !nav.iter().all(steps) {
+    // A static delete through a `<<` writes the merged member out as the mapping's own; the walk
+    // keeps the `<<`.
+    if !nav.iter().all(steps) || succinctly::yaml::may_hold_merge_keys(cursor) {
         return None;
     }
     let mut named: Vec<Expr> = nav.iter().map(|stage| (*stage).clone()).collect();
