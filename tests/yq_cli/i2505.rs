@@ -429,23 +429,24 @@ fn test_alias_mark_kept_for_computed_reads_in_constructions_and_commas_2505() ->
             r#".c = {"z": {"k": (.b // 0)}, "z": {"k": 1}}"#,
             "a: &x 1\nb: *x\nc:\n  z:\n    k: 1\n",
         ),
-        // Non-constant width, dynamic keys, empty filters, and comma-in-array stay plain.
+        // A computed key and a comma inside the array are spelled out.
         (
             SCALAR,
             r#".c = {("k"): (.b // 0)}"#,
-            "a: &x 1\nb: *x\nc:\n  k: 1\n",
+            "a: &x 1\nb: *x\nc:\n  k: *x\n",
         ),
+        (
+            SCALAR,
+            ".c = [(.a, (.b // 0))]",
+            "a: &x 1\nb: *x\nc:\n  - 1\n  - *x\n",
+        ),
+        // An empty filter and a computed read of unknown width stay plain.
         (
             SCALAR,
             ".c = [(.a | select(false)), (.b // 0)]",
             "a: &x 1\nb: *x\nc:\n  - 1\n",
         ),
         (SCALAR, ".c = [(.b)]", "a: &x 1\nb: *x\nc:\n  - *x\n"),
-        (
-            SCALAR,
-            ".c = [(.a, (.b // 0))]",
-            "a: &x 1\nb: *x\nc:\n  - 1\n  - 1\n",
-        ),
         (
             SCALAR,
             ".c = (.b, (.nope // .nope))",

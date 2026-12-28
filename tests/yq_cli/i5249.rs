@@ -399,20 +399,19 @@ fn test_an_alias_read_into_a_construction_stays_an_alias_5249() -> Result<()> {
     Ok(())
 }
 
-/// A construction whose slot count the tree cannot tell keeps writing plain values.
+/// A construction whose slots only the document can count keeps its aliases too (#2505).
 #[test]
-fn test_a_construction_of_unknown_width_stays_plain_5249() -> Result<()> {
+fn test_a_construction_of_unknown_width_keeps_its_aliases_5249() -> Result<()> {
     for (input, filter, expected) in [
-        // `.b[]` and a missing key yield a number of outputs the slot index cannot know.
         (
             "a: &x 1\nb: [*x]\n",
             ".c = [.b[]]",
-            "a: &x 1\nb: [*x]\nc:\n  - 1\n",
+            "a: &x 1\nb: [*x]\nc:\n  - *x\n",
         ),
         (
             "a: &x 1\nb: *x\n",
             ".c = {(\"k\"): .b}",
-            "a: &x 1\nb: *x\nc:\n  k: 1\n",
+            "a: &x 1\nb: *x\nc:\n  k: *x\n",
         ),
     ] {
         let (output, exit_code) = run_yq_stdin(filter, input, &[])?;

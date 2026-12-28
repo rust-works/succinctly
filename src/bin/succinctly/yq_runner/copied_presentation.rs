@@ -1660,7 +1660,7 @@ fn propagate_appended_copy_presentation_inner(
 }
 
 /// The items of a construction's comma (`[.b, 1, (.c, .d)]`), in order, parentheses dropped.
-fn comma_items(expr: &Expr) -> Vec<&Expr> {
+pub(super) fn comma_items(expr: &Expr) -> Vec<&Expr> {
     match strip_parens(expr) {
         Expr::Comma(items) => items.iter().flat_map(comma_items).collect(),
         item => vec![item],
