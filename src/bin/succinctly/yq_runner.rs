@@ -954,6 +954,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // #4712: `--eval-all` reads a rebuilt document, with each alias expanded.
     let reads_yaml = transcoded_input().is_none() && !args.eval_all;
     jq::set_yq_line_updates(&program.expr, reads_yaml);
+    // `--split-exp` runs a program of its own over the results.
+    let alone = args.split_exp.is_none() && args.split_exp_file.is_none();
+    jq::set_yq_rebuilt_rhs(&program.expr, alone);
     // #7154, #7180: decide once per run whether per-node yq origin tracking is observable.
     let _origin_tracking = jq::enter_yq_origin_tracking_scope(
         &program.expr,

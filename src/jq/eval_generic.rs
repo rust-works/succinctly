@@ -18219,6 +18219,84 @@ mod update_pos {
         }
     }
 
+    /// Whether [`rebuilt_rhs`] answers for `e`. Not where the program has a write that reads node
+    /// metadata, nor on the right of `null += x`: there `e` stays unresolved, so that a write which
+    /// selects by position is refused as before (#9645).
+    fn is_rebuilding_rhs(e: &Expr) -> bool {
+        rebuilds()
+            && matches!(
+                e,
+                Expr::Compare { .. }
+                    | Expr::And(..)
+                    | Expr::Or(..)
+                    | Expr::Not
+                    | Expr::Slice { .. }
+                    | Expr::Builtin(
+                        Builtin::Has(_)
+                            | Builtin::Contains(_)
+                            | Builtin::Test(_)
+                            | Builtin::Sub(..)
+                            | Builtin::Join(_)
+                            | Builtin::Upcase
+                            | Builtin::Downcase
+                            | Builtin::Trim
+                            | Builtin::Reverse
+                    )
+            )
+    }
+
+    fn rebuilds() -> bool {
+        super::REBUILT_RHS.load(core::sync::atomic::Ordering::Relaxed)
+            && !FILLS_NULL.with(Cell::get)
+    }
+
+    /// The node of a right-hand side that [`is_rebuilding_rhs`], read over `inp`, whose own is `src`.
+    #[cold]
+    #[inline(never)]
+    fn rebuilt_rhs(e: &Expr, inp: &OwnedValue, src: &PosNode) -> Option<PosNode> {
+        let node = match e {
+            Expr::Builtin(Builtin::Upcase | Builtin::Downcase | Builtin::Trim)
+            | Expr::Slice { .. }
+                if inp.as_str().is_some() =>
+            {
+                remade(src, PosChildren::Lost, false)
+            }
+            Expr::Builtin(Builtin::Reverse) | Expr::Slice { .. } => {
+                let PosChildren::Seq(it) = &src.children else {
+                    return None;
+                };
+                if it.is_empty() || it.len() != inp.as_array()?.len() {
+                    return None;
+                }
+                if let Expr::Slice { start, end, .. } = e {
+                    let range = crate::jq::slice::literal_slice_range(*start, *end, it.len());
+                    let items = it.get(range).filter(|items| !items.is_empty())?;
+                    let mut n = blank(src.meta.0);
+                    n.children = PosChildren::Seq(items.to_vec());
+                    n
+                } else {
+                    let items = it.iter().rev().cloned().collect();
+                    remade(src, PosChildren::Seq(items), true)
+                }
+            }
+            Expr::Builtin(Builtin::Upcase | Builtin::Downcase | Builtin::Trim) => return None,
+            _ => {
+                let mut n = blank(src.meta.0);
+                n.children = PosChildren::Lost;
+                n
+            }
+        };
+        (src.pos != LOST_POS).then_some(node)
+    }
+
+    /// [`resolve_rhs`] for `null += e`, without [`rebuilt_rhs`].
+    fn resolve_null_fill(e: &Expr, inp: &OwnedValue, src: &PosNode, tok: usize) -> Option<PosNode> {
+        let outer = FILLS_NULL.with(|f| f.replace(true));
+        let r = resolve_rhs(e, inp, src, tok);
+        FILLS_NULL.with(|f| f.set(outer));
+        r
+    }
+
     #[cold]
     #[inline(never)]
     fn resolve_rhs(e: &Expr, inp: &OwnedValue, src: &PosNode, tok: usize) -> Option<PosNode> {
@@ -18332,9 +18410,7 @@ mod update_pos {
                 }
                 let mut n = member(left);
                 if !matches!(out, OwnedValue::Object(_) | OwnedValue::Array(_)) {
-                    if !matches!(n.children, PosChildren::Lost) {
-                        n.children = PosChildren::None;
-                    }
+                    n.children = PosChildren::None;
                     write_meta(&mut n, (Some(&lv), Some(&out)), 0);
                 } else if matches!(op, ArithOp::Add | ArithOp::Mul(_)) {
                     transform_node(e, (inp, &out), &mut n, (Some(src), tok, 0));
@@ -18343,39 +18419,7 @@ mod update_pos {
                 }
                 (n.pos != LOST_POS).then_some(Cow::Owned(n))
             }
-            // `Lost` below a scalar keeps a later write that selects by position fail-closed (#9645).
-            Expr::Compare { .. }
-            | Expr::And(..)
-            | Expr::Or(..)
-            | Expr::Not
-            | Expr::Builtin(
-                Builtin::Has(_)
-                | Builtin::Contains(_)
-                | Builtin::Test(_)
-                | Builtin::Sub(..)
-                | Builtin::Join(_),
-            ) => made(PosChildren::Lost),
-            Expr::Builtin(Builtin::Upcase | Builtin::Downcase | Builtin::Trim)
-            | Expr::Slice { .. }
-                if inp.as_str().is_some() =>
-            {
-                (src.pos != LOST_POS).then(|| Cow::Owned(remade(src, PosChildren::Lost, false)))
-            }
-            Expr::Builtin(Builtin::Reverse) | Expr::Slice { .. } => {
-                let PosChildren::Seq(it) = &src.children else {
-                    return None;
-                };
-                if src.pos == LOST_POS || it.is_empty() || it.len() != inp.as_array()?.len() {
-                    return None;
-                }
-                let Expr::Slice { start, end, .. } = e else {
-                    let items = it.iter().rev().cloned().collect();
-                    return Some(Cow::Owned(remade(src, PosChildren::Seq(items), true)));
-                };
-                let range = crate::jq::slice::literal_slice_range(*start, *end, it.len());
-                let items = it.get(range).filter(|items| !items.is_empty())?;
-                made(PosChildren::Seq(items.to_vec()))
-            }
+            _ if is_rebuilding_rhs(e) => rebuilt_rhs(e, inp, src).map(Cow::Owned),
             _ if is_fresh_expr(e) => made(PosChildren::None),
             _ if stage_passes_input_through(e) => Some(Cow::Borrowed(src)),
             Expr::Assign { .. }
@@ -18675,6 +18719,9 @@ mod update_pos {
 
     /// yq gives a value it appends to a sequence the style of that sequence's first item.
     fn style_like(n: &mut PosNode, first: &PosNode) {
+        if n.meta.1.is_none() && !rebuilds() {
+            return;
+        }
         let own = n.meta.1.map_or(0, |(_, m)| m);
         let af = n.ovr.as_deref().map_or(own, |(_, af)| *af);
         let slots = [
@@ -18940,7 +18987,9 @@ mod update_pos {
                     clear_filled(node, io, &p);
                     if let (Some(src), None | Some(owned_null!())) = (rctx.0, owned_at(inp, &p)) {
                         let add = !fresh && matches!(op, AssignOp::Add);
-                        let r = add.then(|| resolve_rhs(value, inp, src, tok)).flatten();
+                        let r = add
+                            .then(|| resolve_null_fill(value, inp, src, tok))
+                            .flatten();
                         if fill_null(node, &p, r, tok) {
                             continue;
                         }
@@ -19229,6 +19278,7 @@ mod update_pos {
         static POS_STACK: RefCell<Vec<PosStackEntry>> = const { RefCell::new(Vec::new()) };
         static WRITE_POS_CHECK: Cell<u32> = const { Cell::new(0) };
         static BIND_POS: Cell<u32> = const { Cell::new(0) };
+        static FILLS_NULL: Cell<bool> = const { Cell::new(false) };
         static VAR_TREES: RefCell<Vec<(Weak<Tracked>, Rc<PosNode>)>> =
             const { RefCell::new(Vec::new()) };
         static DOC_POS_STACK: RefCell<Vec<Rc<PosNode>>> = const { RefCell::new(Vec::new()) };
@@ -90595,6 +90645,39 @@ impl Drop for YqPositionSourcesScope {
 #[must_use]
 pub fn enter_yq_position_sources_scope(sourced: bool) -> YqPositionSourcesScope {
     YqPositionSourcesScope(POSITION_SOURCES.swap(sourced, core::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether the run's right-hand sides made by `reverse`, a slice or a string function carry the
+/// nodes they were made from (#4712). `false` until [`set_yq_rebuilt_rhs`] finds that it is safe.
+static REBUILT_RHS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Decides once per run whether `program` may resolve such right-hand sides (#4712): it reads node
+/// metadata, but in no write, and it calls nothing whose body is elsewhere. A write that selects by
+/// position is refused where an earlier stage left positions unknown (#9645), and resolving more
+/// of them must not turn a refusal into a write. `alone`: no other program runs over the results.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn set_yq_rebuilt_rhs(program: &Expr, alone: bool) {
+    let safe = alone
+        && expr_reads_any_node_metadata(program)
+        && !any_subexpr(program, &mut |e| match e {
+            Expr::Assign { .. }
+            | Expr::Update { .. }
+            | Expr::CompoundAssign { .. }
+            | Expr::AlternativeAssign { .. }
+            | Expr::MetaAssign { .. }
+            | Expr::Builtin(
+                Builtin::Del(_) | Builtin::DelPaths(_) | Builtin::SetPath(..) | Builtin::Path(_),
+            ) => expr_reads_any_yq_node_getter(e),
+            Expr::FuncDef { .. }
+            | Expr::FuncCall { .. }
+            | Expr::DefCall { .. }
+            | Expr::NamespacedCall { .. }
+            | Expr::Builtin(Builtin::Load(..) | Builtin::EvalExpr(..)) => true,
+            _ => false,
+        });
+    REBUILT_RHS.store(safe, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether the run is one [`yq_update_selects_by_position`] may answer for.

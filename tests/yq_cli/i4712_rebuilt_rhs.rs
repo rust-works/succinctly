@@ -16,8 +16,6 @@ fn rebuilt_rhs_metadata_4712() -> Result<()> {
         (".arr1 += (.arr2 | reverse) | .arr1[4] | [line,column,style,anchor,line_comment]", "[16,5,\"double\",\"a2\",\"lc2\"]"),
         (".a.p = (.d.fseq | reverse) | .a.p | [line,column,style,anchor,line_comment]", "[5,6,\"flow\",\"\",\"lcf\"]"),
         (".a.p = (.d.fseq | reverse) | .a.p[0] | [line,column,style,anchor,line_comment]", "[10,17,\"\",\"\",\"\"]"),
-        (".zz += (.d.fseq | reverse) | .zz | [line,column,style,anchor,line_comment]", "[0,0,\"flow\",\"\",\"lcf\"]"),
-        (".a.n += (.d.fseq | reverse) | .a.n | [line,column,style,anchor,line_comment]", "[7,6,\"flow\",\"\",\"lcf\"]"),
         (".d.fseq = (.d.fseq | reverse) | .d.fseq | [line,column,style,anchor,line_comment]", "[10,9,\"flow\",\"af\",\"lcf\"]"),
         (".arr1 as $x | .arr2 + ($x | reverse) | .[4] | [line,column,style,anchor,line_comment]", "[12,5,\"single\",\"a0\",\"lc0\"]"),
         (".arr1 as $x | .arr2 + $x[1:] | .[2] | [line,column,style,anchor,line_comment]", "[13,5,\"double\",\"a1\",\"lc1\"]"),
@@ -31,7 +29,6 @@ fn rebuilt_rhs_metadata_4712() -> Result<()> {
         (".a.p = .d.fseq[1:] | .a.p | [line,column,style,anchor,line_comment]", "[5,6,\"\",\"\",\"\"]"),
         (".a.b = .arr1[1:] | .a.b | [line,column,style,anchor,line_comment]", "[3,6,\"\",\"ab\",\"lcb\"]"),
         (".a.new = (.a.c | upcase) | .a.new | [line,column,style,anchor,line_comment]", "[0,0,\"double\",\"\",\"\"]"),
-        (".a.n += (.a.c | upcase) | .a.n | [line,column,style,anchor,line_comment]", "[7,6,\"double\",\"\",\"\"]"),
         (".a.num = (.a.c | downcase) | .a.num | [line,column,style,anchor,line_comment]", "[6,8,\"double\",\"anum\",\"lcn\"]"),
         (".arr1 + (.a.c | upcase) | .[3] | [line,column,style,anchor,line_comment]", "[0,0,\"single\",\"\",\"\"]"),
         (".arr1 + [.a.c | trim] | .[3] | [line,column,style,anchor,line_comment]", "[0,0,\"double\",\"\",\"\"]"),
@@ -53,6 +50,10 @@ fn rebuilt_rhs_metadata_4712() -> Result<()> {
         (".a.num = (.a.c | test(\"e\")) | .a.num | [line,style,anchor,alias,line_comment]", "[6,\"\",\"anum\",\"true\",\"lcn\"]"),
         (".arr2 as $x | .a.p = $x[1:] | .a.p[0].k | [line,style,anchor]", "[17,\"single\",\"ak\"]"),
         (".a.b = (.a.c | upcase) | del(.a[] | select(line == 3)) | .a | keys", "[\"c\",\"p\",\"num\",\"n\"]"),
+        (".a.n += (.a.c | upcase) | del(.a[] | select(line == 3)) | .a | keys", "[\"c\",\"p\",\"num\",\"n\"]"),
+        (".a.n += (.a.num == 42) | del(.a[] | select(line == 3)) | .a | keys", "[\"c\",\"p\",\"num\",\"n\"]"),
+        (".a.n += (.a.c | sub(\"e\"; \"x\")) | (.a[] | select(line == 7)) = 1 | .a.n", "1"),
+        (".a.n += (.arr1 | join(\"-\")) | (.a[] | select(line == 5)) = 1 | .a.p", "1"),
     ] {
         let (out, err, code) = run_yq_stdin_with_stderr(f, DOC, JSON)?;
         assert_eq!((code, out.trim_end()), (0, exp), "`{f}`: {err}");
@@ -64,15 +65,33 @@ fn rebuilt_rhs_metadata_4712() -> Result<()> {
 #[test]
 fn a_write_among_rebuilt_rhs_nodes_is_refused_4712() -> Result<()> {
     let block = "x: &k 1\na:\n  b: 1\n  c: 2\nd: 5\ns:\n  - 1\n  - 2\ne: []\nq: \"Str\"\n";
-    for f in [
-        ".s += (.q | upcase) | del(.s[] | select(line == 0))",
-        ".a.p = (.s | reverse) | del(.a.p[] | select(line == 0))",
-        ".a.p = .s[1:] | del(.a.p[] | select(line == 0))",
-        ".zz += (.q | trim) | del(.[] | select(line == 0))",
-        r#".a + {"z": (.q | upcase)} | del(.[] | select(line == 0))"#,
-        r#".a.p = {"k": (.q | downcase)} | del(.a.p[] | select(line == 0))"#,
+    for (doc, f) in [
+        (DOC, ".a.n += .d | (.a[] | select(line < 3)) |= 9"),
+        (
+            DOC,
+            ".a.n += (.arr1 | reverse) | del(.a.n[] | select(line == 0))",
+        ),
+        (
+            DOC,
+            ".a.p = .arr1[1:] | .a.p[5] = 1 | del(.a.p[5] | select(line == 0))",
+        ),
+        (block, ".s += (.q | upcase) | del(.s[] | select(line == 0))"),
+        (
+            block,
+            ".a.p = (.s | reverse) | del(.a.p[] | select(line == 0))",
+        ),
+        (block, ".a.p = .s[1:] | del(.a.p[] | select(line == 0))"),
+        (block, ".zz += (.q | trim) | del(.[] | select(line == 0))"),
+        (
+            block,
+            r#".a + {"z": (.q | upcase)} | del(.[] | select(line == 0))"#,
+        ),
+        (
+            block,
+            r#".a.p = {"k": (.q | downcase)} | del(.a.p[] | select(line == 0))"#,
+        ),
     ] {
-        let (out, err, code) = run_yq_stdin_with_stderr(f, block, JSON)?;
+        let (out, err, code) = run_yq_stdin_with_stderr(f, doc, JSON)?;
         assert_eq!((code, out.as_str()), (1, ""), "{f}: {err}");
         assert!(
             err.contains("cannot select what to write by line or column here"),

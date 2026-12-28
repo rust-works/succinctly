@@ -264,8 +264,8 @@ pub use eval_generic::{
 // #4712, #9645: the CLI's comment passes and position tracker resolve targets as the evaluator does.
 #[doc(hidden)]
 pub use eval_generic::{
-    enter_yq_position_sources_scope, set_yq_line_updates, yq_update_selects_by_position,
-    yq_write_keeps_positions, YqPositionSourcesScope,
+    enter_yq_position_sources_scope, set_yq_line_updates, set_yq_rebuilt_rhs,
+    yq_update_selects_by_position, yq_write_keeps_positions, YqPositionSourcesScope,
 };
 // #8174: the CLI driver decides once per program whether `with_entries` over an alias may raise.
 #[cfg(feature = "std")]
