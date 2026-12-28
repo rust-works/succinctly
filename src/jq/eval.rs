@@ -144168,6 +144168,7 @@ fn reorder_merged_mappings(
             let mut pre_sources: Vec<Vec<Vec<String>>> = Vec::new();
             let mut post_sources: Vec<Vec<Vec<String>>> = Vec::new();
             let mut any_source_changed = any_own_removed;
+            let mut any_source_added = false;
             for slot in &mm.slots {
                 let MergedSlot::Merge(sources) = slot else {
                     continue;
@@ -144181,6 +144182,7 @@ fn reorder_merged_mappings(
                         .unwrap_or_else(|| keys_pre.clone());
                     if keys_pre != keys_post {
                         any_source_changed = true;
+                        any_source_added |= keys_post.iter().any(|k| !keys_pre.contains(k));
                     }
                     slot_pre.push(keys_pre);
                     slot_post.push(keys_post);
@@ -144328,8 +144330,10 @@ fn reorder_merged_mappings(
                 }
             }
 
-            // Avoid reordering a multi-source copied-merge mapping when no key changed (#8900).
+            // Avoid reordering a multi-source copied-merge mapping on pure deletions when no key
+            // changed (#8900), while still reordering when a source gained a key (#6838).
             if !mutated
+                && !any_source_added
                 && !mm.spec_mode
                 && mm.slots.iter().any(|s| {
                     matches!(s, MergedSlot::Merge(vs) if vs.iter().any(|v| v.keys.iter().any(|k| k == "<<")))
