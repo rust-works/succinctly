@@ -15692,7 +15692,12 @@ fn flow_item_of<W: AsRef<[u64]>>(
     FlowItem {
         text,
         comment,
-        head: marked.head_comment_raw().map(String::from).collect(),
+        head: head_comment_lines_with_blanks(
+            marked.text,
+            marked.index.get_head_comments(marked.bp_pos),
+            false,
+            None,
+        ),
         foot: marked.foot_comment_raw().map(String::from).collect(),
         container,
         mapping: !shape.is_alias()

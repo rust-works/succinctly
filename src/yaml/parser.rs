@@ -513,6 +513,9 @@ struct Parser<'a, const HAS_CR: bool> {
     /// collection around it gives them to it as a flow sequence's element, or to its key as a value
     /// ([`Self::take_flow_nested_foot`], #6334). A stale one is never matched.
     flow_nested_foot: Option<(usize, Vec<(u32, u32)>)>,
+    /// Whether a flow collection has been read below the first line go-yaml sees
+    /// ([`Self::flow_run_is_foot`], #6334). Once true it stays true.
+    flow_below_first_line: bool,
 
     /// A run of standalone `#` lines awaiting forward attachment as the
     /// *next* node's `head` (#798). Distinct from
@@ -972,6 +975,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             flow_own_comments: Vec::new(),
             flow_deferred_comment: Vec::new(),
             flow_nested_foot: None,
+            flow_below_first_line: false,
             pending_head_lines: Vec::new(),
             last_head_foot_bp: None,
             comment_watermark: 0,
@@ -8689,18 +8693,31 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// collection's last element when the closing bracket does (`take_flow_head`,
     /// `give_flow_foot`). What a comment on the line of a comma that starts its own line is depends
     /// on `on_comma_line`.
+    ///
+    /// Returns how many of the held comments are the foot of what the cursor starts after, for
+    /// [`Self::give_flow_run_foot`]: those of the block directly under it, when a blank line ends
+    /// that block. Any other blank line between held comments is held as the empty range
+    /// `(start, start)`.
     fn skip_flow_whitespace_noting_line_comment(
         &mut self,
         owner: FlowOwner,
         on_comma_line: CommaLine,
-    ) {
+    ) -> Option<usize> {
+        let from = self.pos;
+        let already_held = self.flow_own_comments.len();
         let mut same_line = true;
+        // Line breaks since the last comment (or `from`): two hold a blank line.
+        let mut breaks = 0usize;
+        // Whether no blank line has come since `from`.
+        let mut in_first_block = true;
+        let mut foot = None;
         while let Some(b) = self.peek() {
             match b {
                 b' ' | b'\t' => self.advance(),
                 b'\n' | b'\r' => {
                     same_line = false;
-                    self.advance();
+                    breaks += 1;
+                    self.pos += self.break_len_at(self.pos);
                 }
                 0xC2 | 0xE2 if HAS_CR && self.has_unicode_break => {
                     let len = self.unicode_break_len_at(self.pos);
@@ -8708,10 +8725,12 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                         break;
                     }
                     same_line = false;
+                    breaks += 1;
                     self.pos += len;
                 }
                 b'#' if !self.json_strict => {
                     let start = self.pos;
+                    let blank_above = core::mem::take(&mut breaks) >= 2;
                     match (owner, on_comma_line) {
                         (FlowOwner::Node(bp), CommaLine::Own | CommaLine::Append) if same_line => {
                             self.maybe_capture_line_comment(bp);
@@ -8728,7 +8747,19 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                             self.skip_to_eol();
                             let range = (start as u32, self.pos as u32);
                             if !same_line || (on_comma_line == CommaLine::Head) {
+                                let held = self.flow_own_comments.len();
+                                if blank_above && held > already_held {
+                                    if !in_first_block || !self.flow_run_is_foot(owner, from) {
+                                        self.flow_own_comments.push((range.0, range.0));
+                                    } else if already_held == 0 {
+                                        foot = Some(held);
+                                    }
+                                }
+                                in_first_block &= !blank_above;
                                 self.flow_own_comments.push(range);
+                                // go-yaml reads the `\n` of a CRLF after a comment as a blank
+                                // line of its own (#5053).
+                                breaks = usize::from(self.input[self.pos..].starts_with(b"\r\n"));
                             }
                         }
                     }
@@ -8737,6 +8768,45 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 _ => break,
             }
         }
+        let held = self.flow_own_comments.len();
+        if in_first_block
+            && breaks >= 2
+            && already_held == 0
+            && held > 0
+            && self.flow_run_is_foot(owner, from)
+        {
+            foot = Some(held);
+        }
+        foot
+    }
+
+    /// Whether a block of comments directly under the token that ends at `from`, with a blank line
+    /// below it, is that token's foot (#6334). It is not after a `:`, nor where the token is on the
+    /// first line go-yaml sees, which is the first one past yq's header.
+    fn flow_run_is_foot(&mut self, owner: FlowOwner, from: usize) -> bool {
+        if matches!(owner, FlowOwner::NextValue) {
+            return false;
+        }
+        if !self.flow_below_first_line {
+            let first_line = if self.yq_header_slurped {
+                super::yq_header::slurped_header_end(self.input).min(from)
+            } else {
+                0
+            };
+            self.flow_below_first_line = self.slice_contains_any_break(first_line, from);
+        }
+        self.flow_below_first_line
+    }
+
+    /// Give the first `run` held comments to the element at `last` as its foot (#6334), and say
+    /// whether there were any: the comments left are then the collection's foot when it closes.
+    /// Under the opening bracket no element owns them, and they are dropped, as yq drops them.
+    fn give_flow_run_foot(&mut self, run: Option<usize>, last: Option<usize>) -> bool {
+        let Some(run) = run else { return false };
+        let rest = self.flow_own_comments.split_off(run);
+        self.give_flow_foot(last);
+        self.flow_own_comments = rest;
+        true
     }
 
     /// What a comment on the line of the comma at `comma_pos` is, after the element at `owner` that
@@ -8788,8 +8858,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let held = core::mem::take(&mut self.flow_own_comments);
         let head = &mut self.comments.entry(bp).or_default().head;
         // Ranges ascend, so one at or before the last recorded was recorded already.
+        // A head's blank lines are read off the text, so it holds no empty range.
         for range in held {
-            if head.last().is_none_or(|last| last.1 <= range.0) {
+            if range.0 < range.1 && head.last().is_none_or(|last| last.1 <= range.0) {
                 head.push(range);
             }
         }
@@ -9420,10 +9491,15 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         self.advance();
         // One deferred by the collection around this one does not reach into it.
         self.flow_deferred_comment.clear();
+        // Whether the comments held are what is left below an element's foot, or below a block
+        // dropped after the `[`: the collection's own foot when it closes here (#6334).
+        let mut below_foot = false;
         if self.json_strict {
             self.skip_flow_whitespace();
         } else {
-            self.skip_flow_whitespace_noting_line_comment(FlowOwner::Nobody, CommaLine::Own);
+            let run =
+                self.skip_flow_whitespace_noting_line_comment(FlowOwner::Nobody, CommaLine::Own);
+            below_foot = self.give_flow_run_foot(run, None);
         }
 
         // Parse items
@@ -9475,7 +9551,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 };
                 self.advance(); // Skip `,`
                 let own_before_comma = self.flow_own_comments.len();
-                self.skip_flow_whitespace_noting_line_comment(prev_element, on_comma_line);
+                let run =
+                    self.skip_flow_whitespace_noting_line_comment(prev_element, on_comma_line);
+                below_foot = self.give_flow_run_foot(run, last_element);
 
                 // #2279: `[1,,2]` -- a second `,` where an element belongs
                 // (#2886: in YAML input too, as in go-yaml).
@@ -9552,9 +9630,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 FlowOwner::Node(element_bp)
             };
             element_end = self.pos;
-            self.skip_flow_whitespace_noting_line_comment(prev_element, CommaLine::Own);
+            let run = self.skip_flow_whitespace_noting_line_comment(prev_element, CommaLine::Own);
+            below_foot = self.give_flow_run_foot(run, last_element);
         }
-        if dropped_trailing_comma || matches!(prev_element, FlowOwner::NextValue) {
+        if below_foot || dropped_trailing_comma || matches!(prev_element, FlowOwner::NextValue) {
             self.give_flow_trailing_foot(container_bp_pos);
         } else {
             self.give_flow_foot(last_element);
@@ -9604,10 +9683,13 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // Skip `{`; as after `[`, a comment on a line of its own heads the first entry (#6334).
         self.advance();
         self.flow_deferred_comment.clear();
+        let mut below_foot = false;
         if self.json_strict {
             self.skip_flow_whitespace();
         } else {
-            self.skip_flow_whitespace_noting_line_comment(FlowOwner::Nobody, CommaLine::Own);
+            let run =
+                self.skip_flow_whitespace_noting_line_comment(FlowOwner::Nobody, CommaLine::Own);
+            below_foot = self.give_flow_run_foot(run, None);
         }
 
         // #2777: real yq's own JSON-sourced object grammar is not YAML's
@@ -9618,7 +9700,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         if self.json_strict {
             self.parse_json_strict_flow_mapping_entries()?;
         } else {
-            self.parse_yaml_flow_mapping_entries(container_bp_pos)?;
+            self.parse_yaml_flow_mapping_entries(container_bp_pos, below_foot)?;
         }
 
         // Skip `}`
@@ -9820,9 +9902,13 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// genuine YAML input and reused as-is for a JSON-sourced flow
     /// *sequence's* nested object values are not affected since arrays
     /// always route into [`Self::parse_flow_sequence_inner`], not here.
+    ///
+    /// `below_foot` is whether a block of comments was dropped after the `{`, as in a flow sequence
+    /// (#6334).
     fn parse_yaml_flow_mapping_entries(
         &mut self,
         container_bp_pos: usize,
+        mut below_foot: bool,
     ) -> Result<(), YamlError> {
         // Parse key-value pairs
         let mut first = true;
@@ -9856,7 +9942,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 let on_comma_line = self.comma_line(prev_value.node(), entry_end, self.pos);
                 self.advance(); // Skip `,`
                 let own_before_comma = self.flow_own_comments.len();
-                self.skip_flow_whitespace_noting_line_comment(prev_value, on_comma_line);
+                let run = self.skip_flow_whitespace_noting_line_comment(prev_value, on_comma_line);
+                below_foot = self.give_flow_run_foot(run, last_key);
 
                 // `{a: 1,,b: 2}` -- a second `,` where an entry belongs.
                 if self.peek() == Some(b',') {
@@ -9977,9 +10064,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             }
 
             entry_end = self.pos;
-            self.skip_flow_whitespace_noting_line_comment(prev_value, CommaLine::Own);
+            let run = self.skip_flow_whitespace_noting_line_comment(prev_value, CommaLine::Own);
+            below_foot = self.give_flow_run_foot(run, last_key);
         }
-        if dropped_trailing_comma || matches!(prev_value, FlowOwner::NextValue) {
+        if below_foot || dropped_trailing_comma || matches!(prev_value, FlowOwner::NextValue) {
             self.give_flow_trailing_foot(container_bp_pos);
         } else {
             self.give_flow_foot(last_key);
