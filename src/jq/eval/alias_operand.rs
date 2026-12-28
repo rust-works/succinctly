@@ -124,6 +124,7 @@ mod write {
         Reorder(&'static str),
         Join(&'a Expr),
         Contains(&'a Expr),
+        Pick(&'a Expr),
     }
 
     impl AliasRead<'_> {
@@ -148,6 +149,7 @@ mod write {
                     sep,
                     err("cannot join with , can only join arrays of scalars"),
                 ),
+                Self::Pick(keys) => eval_then(keys, err("cannot pick indices from type  ()")),
                 Self::Contains(arg) => Expr::pipe(vec![
                     Expr::Array(Box::new(
                         with_alias_reads(arg, at, doc).unwrap_or_else(|| arg.clone()),
@@ -177,7 +179,12 @@ mod write {
                     r("cannot get keys of , keys only works for maps and arrays")
                 }
                 B::Sort | B::SortBy(_) => o("node at path [] is not an array or map (it's a )"),
-                B::Reverse => o("node at path [] is not an array (it's a )"),
+                B::Reverse | B::Shuffle => o("node at path [] is not an array (it's a )"),
+                B::Pivot => o("cannot pivot node of type "),
+                // `Reorder`: what these answer for a node that is no alias is not tracked.
+                B::Pick(keys) => R::Pick(keys),
+                B::ToNumber => o("cannot convert node at path  of tag  to number"),
+                B::FromUnix => o("from_unix only works on numbers, found  instead"),
                 B::Unique | B::UniqueBy(_) => o("only arrays are supported for unique"),
                 B::Join(s) => R::Join(s),
                 B::Any | B::AnyC(..) => r("any only supports arrays, was"),
@@ -198,11 +205,15 @@ mod write {
     }
 
     pub(crate) fn is_reordering_alias_builtin(expr: &Expr) -> bool {
-        matches!(alias_read_of(expr), Some(AliasRead::Reorder(_)))
+        matches!(
+            alias_read_of(expr),
+            Some(AliasRead::Reorder(_) | AliasRead::Pick(_))
+        )
     }
 
     pub(in super::super) fn is_built_alias_read(expr: &Expr) -> bool {
-        alias_read_of(expr).is_some_and(|r| !matches!(r, AliasRead::Reorder(_)))
+        alias_read_of(expr)
+            .is_some_and(|r| !matches!(r, AliasRead::Reorder(_) | AliasRead::Pick(_)))
     }
 
     /// Whether `expr` holds a slice or builtin that yq reads from an alias node itself (#8519).
@@ -338,6 +349,7 @@ mod write {
                     AliasRead::Has(a) => (a, Builtin::Has),
                     AliasRead::Join(a) => (a, Builtin::Join),
                     AliasRead::Contains(a) => (a, Builtin::Contains),
+                    AliasRead::Pick(a) => (a, Builtin::Pick),
                     _ => return None,
                 };
                 with_alias_reads(arg, at, doc).map(|a| Expr::Builtin(wrap(Box::new(a))))
