@@ -7611,7 +7611,14 @@ Divergences, each classified by `scripts/yq-comment-oracle-fuzz.py`:
   A comment below a key that has no value yet (`b:` / `# c` / blank / `h: 1`) is the next sibling's head in yq and no blank line follows it, where succinctly made it `b`'s foot with a blank line; a later key with only a property after its colon (`x: 1` / `a: &x` / `# c` / blank / `b: 1`) is not valueless in yq and stays that key's foot with a blank line on every route.
   A write that changes a nested node's kind (`.a = 1` over a mapping, `.a = {}` over a scalar) dropped the standalone comments around the key, where yq keeps them; they are kept now.
   Blank-split comment blocks at differing columns (such as `k:\n  - v\n# c28\n\n  # c1\n` and its CRLF form `# c28\r\n  # c1\r\n`), first blocks dedented left of the innermost open block, intermediate closing-mapping blocks before a sequence item, and three-block dedenting runs (`a:` / `  k:` / `    - x` / `    # t1` / blank / `    # t2` / blank / `# t3`) now match yq across `.`, `-P`, writes, and comment getters.
-  Not reproduced: a CRLF comment block after a sequence item that holds a block scalar (`- run: |` with the block's `#` lines, then `# tail` and `# of the step`), and a navigated sequence item's comment lines after a write (`.z = 2 | .items[1]`).
+  A block that a blank line splits from the next one, after a sequence item and at no closing mapping's column, is the foot of the next item's first key or scalar, as in yq (`s:` / `  - run: x` / `  # A` / blank / `  # B` / `  - b: 1` prints `# A` below `b: 1` and `# B` above the item; `tests/yq_cli/i5053_next_item_foot.rs`).
+  In a longer run the last blocks at the item's own column head it and every other block is that foot.
+  Not reproduced there: before a flow item (`- [1]`), where yq drops `# A`, and before an item whose value is not on the dash line (`-`, `- # c`, `- &x`, `- !!str`), `# A` stays on a node before the item.
+  Nor is a run whose third or later block sits at a closing mapping's column, which yq gives whole to that mapping's last key.
+  Also different there: after a first comment indented deeper than the item's keys, the middle block of a run goes to the next item here, where yq puts it above that item.
+  A deferred block is printed before the next item's first key's own foot, where yq prints it after.
+  Before an item that opens with a complex explicit key (`- ? [1]`), yq drops the block or puts it inside the key, and it stays after the whole key here.
+  Not reproduced: a navigated sequence item's comment lines after a write (`.z = 2 | .items[1]`).
   The first document's *header* is reproduced as
   yq prints it ([#5053](https://github.com/rust-works/succinctly/issues/5053), item 3): its
   line breaks verbatim (not normalized to `\n` like the rest of a document's content), every

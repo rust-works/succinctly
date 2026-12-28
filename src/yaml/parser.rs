@@ -265,6 +265,9 @@ struct PendingBlock {
     /// is evaluated against the blocks still open outside it, whatever its own column (a block deeper than
     /// the first, which captures no frames of its own, takes them for this).
     follows_foot_at: Option<usize>,
+    /// The column of the sequence item that opens after this run, when the run's first block was
+    /// deferred to that item ([`Parser::defer_split_block_to_next_item`], #5053).
+    next_item: Option<usize>,
 }
 
 /// Output from parsing: the semi-index structures.
@@ -1461,6 +1464,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // split with `h1` misrouted onto `.a`'s own foot (measured; #2795
         // review).
         let mut follows_foot_at = None;
+        let mut next_item = None;
         if let Some(&(_, last_end)) = self.pending_head_lines.last() {
             if self.blank_line_between(last_end as usize, start as usize)
                 && (self.pending_block.column <= self.pending_block.prev_indent
@@ -1495,7 +1499,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 {
                     follows_foot_at = Some(self.pending_block.column);
                 }
-                if let Some(closed_at) = self.resolve_split_block(column) {
+                next_item = self.defer_split_block_to_next_item(start as usize, column);
+                if let Some(item) = next_item {
+                    // The item closes every block deeper than its own column.
+                    follows_foot_at = Some(item + 1);
+                } else if let Some(closed_at) = self.resolve_split_block(column) {
                     follows_foot_at = Some(closed_at);
                 }
             }
@@ -1517,7 +1525,19 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             && column != self.pending_block.column
             && column < self.pending_block.prev_indent
         {
-            if let Some(owner) = self.outer_key_of_settled_foot(column) {
+            if let Some(item) = self.pending_block.next_item {
+                // Every block of such a run follows the first to the item's first key, except the
+                // last ones at the item's own column, which head the item.
+                if column == item {
+                    self.mark_blank_runs_in_pending(start as usize);
+                    let pending = &mut self.pending_head_lines;
+                    self.deferred_foot_lines.append(pending);
+                    follows_foot_at = self.pending_block.follows_foot_at;
+                    next_item = Some(item);
+                } else if self.pending_block.column == item {
+                    self.pending_block.column = column;
+                }
+            } else if let Some(owner) = self.outer_key_of_settled_foot(column) {
                 self.mark_blank_runs_in_pending(start as usize);
                 self.drain_pending_into_foot(owner);
                 follows_foot_at = self.pending_block.follows_foot_at;
@@ -1535,12 +1555,16 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         if self.pending_head_lines.is_empty() {
             let blank_before = if after_split {
                 self.pending_block.blank_before
+            } else if next_item.is_some() {
+                // The run has left `PREV` behind.
+                true
             } else {
                 blank_before.unwrap_or_else(|| {
                     self.blank_line_precedes(start as usize, previous_comment_end)
                 })
             };
             self.capture_pending_block(column, after_split, blank_before, follows_foot_at);
+            self.pending_block.next_item = next_item;
         }
         self.pending_head_lines.push((start, end));
     }
@@ -2599,11 +2623,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         self.block_passed_absent_item = true;
     }
 
-    /// Column of the next non-blank, non-comment content line after `from`, or `None` at end of
-    /// input or a `---`/`...` document marker (#5053).
+    /// Column and position of the first byte of the next non-blank, non-comment content line after
+    /// `from`, or `None` at end of input or a `---`/`...` document marker (#5053).
     #[cold]
     #[inline(never)]
-    fn next_content_indent(&self, from: usize) -> Option<usize> {
+    fn next_content_line(&self, from: usize) -> Option<(usize, usize)> {
         let mut p = from;
         while p < self.input.len() {
             if self.is_break_at(p) {
@@ -2620,13 +2644,97 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     {
                         return None;
                     }
-                    return Some(indent);
+                    return Some((indent, p));
                 }
             } else {
                 p += 1;
             }
         }
         None
+    }
+
+    /// Whether the `-` at `at` is a sequence item whose value starts on its own line and is not a
+    /// flow collection: an item that surely opens a key or scalar to give a deferred foot to. An
+    /// item with nothing, a comment or only properties (`- &x`, `- !!str`) after its dashes is not
+    /// one, and neither is one yq would drop the foot before (`- [1]`).
+    fn is_item_with_block_value_on_its_line(&self, at: usize) -> bool {
+        let separates = |b: Option<&u8>| matches!(b, None | Some(b' ' | b'\t' | b'\n' | b'\r'));
+        let is_dash =
+            |p: usize| self.input.get(p) == Some(&b'-') && separates(self.input.get(p + 1));
+        if !is_dash(at) {
+            return false;
+        }
+        let mut p = at + 1;
+        loop {
+            match self.input.get(p) {
+                Some(b' ' | b'\t') => p += 1,
+                Some(b'-') if is_dash(p) => p += 1,
+                Some(b'&' | b'!') => {
+                    while !separates(self.input.get(p)) {
+                        p += 1;
+                    }
+                }
+                None | Some(b'\n' | b'\r' | b'#' | b'[' | b'{') => return false,
+                Some(_) => return true,
+            }
+        }
+    }
+
+    /// Hand a block that a blank line split off a later one of its run to the first key or scalar of
+    /// the next item of an enclosing sequence, as its foot (#5053): `s:` / `  - run: x` / `  # A` /
+    /// blank / `  # B` / `  - b: 1` is `A` on `.s[1].b`'s key and `B` on `.s[1]`'s head. go-yaml ends
+    /// the open blocks at a comment that sits at a closing mapping's column, so a run with a block
+    /// there stays with that mapping (`resolve_split_block`); with none, the comment is read after
+    /// the closing item. Returns the item's column when the block was deferred. An item that
+    /// [`Self::is_item_with_block_value_on_its_line`] rejects leaves the block where it was.
+    ///
+    /// `start` and `next_column` are those of the comment line after the blank line.
+    #[cold]
+    #[inline(never)]
+    fn defer_split_block_to_next_item(
+        &mut self,
+        start: usize,
+        next_column: usize,
+    ) -> Option<usize> {
+        let column = self.pending_block.column;
+        let prev_indent = self.pending_block.prev_indent;
+        if column >= prev_indent || self.attached_prev().is_none() {
+            return None;
+        }
+        let (item, at) = self.next_content_line(start)?;
+        let frames = &self.pending_block.frames;
+        if item >= prev_indent
+            || !frames.iter().any(|f| !f.is_mapping && f.indent == item)
+            || !self.is_item_with_block_value_on_its_line(at)
+        {
+            return None;
+        }
+        // Whether a block at column `col` sits at an open block that hands it to a closing mapping.
+        let claimed = |col: usize| {
+            let open = frames.iter().rposition(|f| f.indent == col);
+            open.is_some_and(|open| {
+                let closing = frames[..=open].iter().rev();
+                closing
+                    .take_while(|f| f.indent > item)
+                    .any(|f| f.is_mapping)
+            })
+        };
+        let later_line_claimed = self.input[start..at]
+            .split(|&b| b == b'\n')
+            .skip(1)
+            .any(|line| {
+                let col = line
+                    .iter()
+                    .take_while(|&&b| Self::is_inline_whitespace(b))
+                    .count();
+                line.get(col) == Some(&b'#') && col < prev_indent && claimed(col)
+            });
+        if claimed(column) || claimed(next_column) || later_line_claimed {
+            return None;
+        }
+        let pending = &mut self.pending_head_lines;
+        self.deferred_foot_lines.append(pending);
+        Some(item)
     }
 
     /// [`Self::resolve_pending_block_backward`] for a block that a blank line split off a later one of its run
@@ -2645,7 +2753,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         if self.pending_block.column < self.pending_block.prev_indent
             && self.attached_prev().is_some()
         {
-            let next_content = self.next_content_indent(self.pos);
+            let next_content = self.next_content_line(self.pos).map(|(col, _)| col);
             if next_content.is_none_or(|col| col < self.pending_block.prev_indent) {
                 let frames = &self.pending_block.frames;
                 let at1 = frames
@@ -2978,6 +3086,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// item's first key/scalar lands on `bp` (#2811).
     fn claim_deferred_foot(&mut self, bp: usize) {
         if !self.deferred_foot_lines.is_empty() {
+            // The item the run was deferred to has opened.
+            self.pending_block.next_item = None;
             if core::mem::take(&mut self.deferred_foot_from_first_marker) {
                 self.first_marker_foot_bp = Some(bp);
             }
