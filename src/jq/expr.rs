@@ -4995,6 +4995,15 @@ pub struct MergeFlags {
     pub clobber_tags: bool,
 }
 
+impl MergeFlags {
+    /// Whether the entries of a merge with these flags keep the presentation yq's plain `*` gives
+    /// them (#6933): with `+` and `?` they do, an array `+` appends to and a value `?` empties
+    /// aside. `n`, `d` and `c` each treat a key, an array's style or a tag another way.
+    pub(crate) fn keeps_entry_sources(self) -> bool {
+        !(self.only_new || self.deep_merge_arrays || self.clobber_tags)
+    }
+}
+
 /// Comparison operators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompareOp {

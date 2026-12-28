@@ -39583,7 +39583,7 @@ pub(crate) fn arith_add<S: EvalSemantics>(
                 // from, as yq's sum keeps the operands' value nodes.
                 let sourced = a.source().is_some() || b.source().is_some();
                 let src = if sourced && S::TAG == EvalTag::Yq {
-                    super::eval_generic::added_entry_sources(&a, &b, false)
+                    super::eval_generic::added_entry_sources(&a, &b, None)
                 } else {
                     None
                 };
@@ -40400,20 +40400,26 @@ fn merge_object_fields(
             .is_some_and(|src| src.elems.is_some() || src.entry_meta.is_some() || src.flow)
     };
     let sourced = names_nodes(&left) || names_nodes(&right);
-    if sourced && flags == MergeFlags::default() {
-        return merge_sourced_fields(left, right, depth);
+    if sourced && flags.keeps_entry_sources() {
+        return merge_sourced_fields(left, right, flags, depth);
     }
     merge_plain_fields(left, right, flags, depth)
 }
 
-/// An unflagged [`merge_object_fields`] of mappings one of which names the document nodes its
-/// entries were copied from, which only a yq run builds.
+/// A [`merge_object_fields`] of mappings one of which names the document nodes its entries were
+/// copied from, which only a yq run builds, with no flag or with `+` or `?`
+/// ([`MergeFlags::keeps_entry_sources`]).
 ///
 /// The entries of the result keep those handles (ADR-0030 P2, #6933), as yq's `*` keeps the
 /// presentation of the nodes it merges.
 #[cold]
 #[inline(never)]
-fn merge_sourced_fields(left: ObjectMap, right: ObjectMap, depth: usize) -> ObjectMap {
+fn merge_sourced_fields(
+    left: ObjectMap,
+    right: ObjectMap,
+    flags: MergeFlags,
+    depth: usize,
+) -> ObjectMap {
     if right.is_empty() && !right.source().is_some_and(|src| src.flow) {
         return left;
     }
@@ -40421,9 +40427,9 @@ fn merge_sourced_fields(left: ObjectMap, right: ObjectMap, depth: usize) -> Obje
         .json_merge_view()
         .is_some_and(|j| right.keys().any(|k| j.get(k) == Some(None)));
     let src = (!reorders)
-        .then(|| super::eval_generic::added_entry_sources(&left, &right, true))
+        .then(|| super::eval_generic::added_entry_sources(&left, &right, Some(flags)))
         .flatten();
-    let mut merged = merge_plain_fields(left, right, MergeFlags::default(), depth);
+    let mut merged = merge_plain_fields(left, right, flags, depth);
     if let Some(src) = src {
         merged.set_source(src);
     }

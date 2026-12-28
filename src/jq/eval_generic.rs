@@ -9834,9 +9834,11 @@ pub(crate) fn concat_with_elem_sources(
 /// right side's value is no node, and never the left one's. The caller of `+` has ruled out keys that
 /// differ by type only, so the sum's entries are `a`'s and then `b`'s new ones.
 ///
-/// With `multiplied` it is the source of `a * b`, whose entries are the same ones. There an entry
-/// that holds a mapping on both sides is a merge of the two and no node's copy (its own entries keep
-/// their handles), and a mapping `b` brings in prints as a block (`EntrySource::unflow`).
+/// With `merge` it is the source of `a * b` with those flags, whose entries are the same ones. There
+/// an entry that holds a mapping on both sides is a merge of the two and no node's copy (its own
+/// entries keep their handles), and a mapping `b` brings in prints as a block
+/// (`EntrySource::unflow`). `?` adds no entry and empties a mapping it writes over another kind of
+/// value, and two arrays under `+` are appended: neither value is a node's copy.
 ///
 /// `None`, and the sum prints as it did, where the entries would not line up (a repeated key), for a
 /// copied merge key, and for a small mapping added to a large one: a fold that adds an entry at a
@@ -9873,10 +9875,13 @@ fn merge_scalar_src(
 pub(crate) fn added_entry_sources(
     a: &ObjectMapOf<OwnedValue>,
     b: &ObjectMapOf<OwnedValue>,
-    multiplied: bool,
+    merge: Option<super::expr::MergeFlags>,
 ) -> Option<Rc<NodeSource>> {
     /// Up to this many entries the table is copied whatever the size of `b`.
     const SMALL: usize = 1024;
+    let multiplied = merge.is_some();
+    let only_existing = merge.is_some_and(|flags| flags.only_existing);
+    let append_arrays = merge.is_some_and(|flags| flags.append_arrays);
     let grows_slowly = a.len() > SMALL && a.len() / 16 > b.len();
     let repeated = a.has_shadows() || b.has_shadows();
     if grows_slowly || repeated || a.has_copied_merge() || b.has_copied_merge() {
@@ -9898,9 +9903,17 @@ pub(crate) fn added_entry_sources(
         let src = added.and_then(|added| added[from]);
         let b_entry = added_meta.map_or_else(|| EntrySource::new(None, from > 0), |m| m[from]);
         let at = a.get_index_of(key);
+        if only_existing && at.is_none() {
+            continue;
+        }
         let (src, unflow) = if multiplied && matches!(value, OwnedValue::Object(_)) {
             let merged = matches!(a.get(key), Some(OwnedValue::Object(_)));
-            (src.filter(|_| !merged), !merged)
+            (src.filter(|_| !merged && !only_existing), !merged)
+        } else if append_arrays
+            && matches!(value, OwnedValue::Array(_))
+            && matches!(a.get(key), Some(OwnedValue::Array(_)))
+        {
+            (None, false)
         } else {
             (src, b_entry.unflow)
         };
@@ -51620,7 +51633,7 @@ fn fanout_operand_into_owned<V: DocumentValue, S: EvalSemantics>(
                 )))
             && matches!(
                 rules.empty,
-                Some(EmptyOperandOp::Arith(ArithOp::Mul(f))) if f == super::expr::MergeFlags::default()
+                Some(EmptyOperandOp::Arith(ArithOp::Mul(f))) if f.keeps_entry_sources()
             );
         if (add && (rules.keeps_left_node || crate::jq::presentation_src::is_open_for_documents()))
             || mul
