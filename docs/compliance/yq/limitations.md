@@ -4250,7 +4250,9 @@ Only the path-context walk (`path`, `key`, `parent`, `parents`) names it that wa
 A write through the same path changes the source's node, as yq does, since [#6785](https://github.com/rust-works/succinctly/issues/6785): `.item.x = 5`, `.item.x |= . + 1`, `del(.item.x)`, `(.item | .[]) |= 7` and `setpath(["item","x"]; 5)` change `a`'s `x`, and so the `x` of every mapping that merges `a`.
 A key several sources hold is written in the last one (`.item.z = 7` sets `b.z`) while the mapping keeps showing the first (`item.z` stays `9`), the two listings of #4983.
 An alias of an anchor inside the first source names that source's own node, wherever the alias stands in the document, so `.z.p = 3` over `b: &b {a: &i {p: 5}}`, `c: &c {a: {p: 9}}`, `l: {<<: [*b, *c]}` and `z: *i` writes `b.a`, as in yq, since [#9879](https://github.com/rust-works/succinctly/issues/9879).
-Three writes to that document still differ, all after a source changed: `del(.c) | .z.p = 3` leaves `b.a` at `5` (yq writes it), `del(.b.a) | .z.p = 3` writes `c.a` (yq writes `z` only), and `.b = {"a": {"p": 7}} | .z.p = 3` writes the new `b.a` (yq writes `z` only).
+Writes can still differ after an earlier stage changed a source or the merging mapping.
+`del(.l) | .z.p = 3` leaves `b.a` at `5` (yq writes it), and so does `del(.c) | .z.p = 3`.
+`del(.b.a) | .z.p = 3` writes `c.a`, and `.b = {"a": {"p": 7}} | .z.p = 3` writes the new `b.a` (yq writes `z` only for both).
 A write to the source reaches the merging mapping too (`.a.x = 5`, `del(.a.x)`), and a key the source loses shows through from the next source that holds it, in listed order.
 A source removed whole (`del(.a)`) leaves the members it merged in place, as in yq, and a mapping that is itself anchored and aliased passes a merged member's new value on to its alias slots.
 The library does this by position, as an alias write does (`jq::alias_identity`, ADR-0017): `yaml::collect_merged_members` lists each member with the node a write lands on and the node its value is copied from, a write path that reaches one is redirected to the first, and the mapping's copy follows the second while it is still an untouched copy.
