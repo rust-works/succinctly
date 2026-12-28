@@ -521,6 +521,104 @@ pub fn eval_all_single_doc_write_per_document(expr: &Expr) -> bool {
     has_write
 }
 
+/// Whether `expr` is a pipe of writes that `yq ea` answers a document at a time (#4380): optional
+/// node-local or origin `select(...)` stages, one or more of the writes [`ea_pipe_write`] admits,
+/// and an optional navigation by fields after them (`.a = 1 | .b = 2`, `del(.a, .b)`,
+/// `del(.a) | .b = 1 | .b`, `select(.kind == "X") | .n = 3`).
+///
+/// Every stage maps each node of the context list on its own, so the pipe does too, whatever the
+/// number of documents; the plain route's presentation is then `ea`'s. The caller still evaluates
+/// the list first, and takes the list's answer where the sources and the pipe spell no presentation.
+///
+/// A metadata write stays out behind a `select`, whose dropped documents the plain route would
+/// evaluate it over, and where [`metadata_beside_literals_only`] says no.
+#[cold]
+#[inline(never)]
+pub fn eval_all_write_pipe_per_document(expr: &Expr) -> bool {
+    let mut stages = Vec::new();
+    flatten_pipe(expr, &mut stages);
+    let selects = stages
+        .iter()
+        .take_while(|stage| is_rename_select(stage) || is_origin_select(stage))
+        .count();
+    let writes = stages[selects..]
+        .iter()
+        .take_while(|stage| ea_pipe_write(stage))
+        .count();
+    let (writes, tail) = stages[selects..].split_at(writes);
+    let metadata = writes
+        .iter()
+        .any(|stage| matches!(stage, Expr::MetaAssign { .. }));
+    !writes.is_empty()
+        && (!metadata || (selects == 0 && metadata_beside_literals_only(writes)))
+        && tail.iter().all(|stage| fields_only(stage))
+}
+
+/// Whether the metadata writes among `writes` stand beside literal `=` writes alone, none of them
+/// after a `style =`: the plain route keeps the style on the scalar written next and gives a
+/// deleted node its comment back, where yq does neither.
+fn metadata_beside_literals_only(writes: &[&Expr]) -> bool {
+    let mut styled = false;
+    writes.iter().all(|stage| match stage {
+        Expr::MetaAssign { slot, .. } => {
+            styled |= *slot == MetaSlot::Style;
+            true
+        }
+        Expr::Assign { .. } => !styled,
+        _ => false,
+    })
+}
+
+/// A write stage of [`eval_all_write_pipe_per_document`], below a step down from the document: a
+/// literal `=`, `|=` or compound assignment, a pure `|=`, a `del`, or a literal line comment, style
+/// or anchor. `yq ea` reaches an index step's node once per document of the list, so only the
+/// writes that say the same thing twice take one.
+fn ea_pipe_write(stage: &Expr) -> bool {
+    fn literal(value: &Expr) -> bool {
+        matches!(strip(value), Expr::Literal(_))
+    }
+    // `del(.a, .b)` deletes the matches of each branch, all of them of the document's own nodes.
+    fn deletes(path: &Expr) -> bool {
+        match strip(path) {
+            Expr::Comma(branches) => branches.iter().all(deletes),
+            branch => steps(branch) && !has_index_step(branch),
+        }
+    }
+    fn steps(path: &Expr) -> bool {
+        let mut steps = Vec::new();
+        flatten_pipe(path, &mut steps);
+        steps.into_iter().all(steps_down)
+    }
+    match stage {
+        Expr::Assign { path, value } => steps(path) && literal(value),
+        Expr::Update { path, filter } => {
+            steps(path)
+                && (literal(filter) || (!has_index_step(path) && is_pure_per_doc_subexpr(filter)))
+        }
+        Expr::CompoundAssign { path, value, .. } => {
+            steps(path) && !has_index_step(path) && literal(value)
+        }
+        Expr::Builtin(Builtin::Del(path)) => deletes(path),
+        Expr::MetaAssign {
+            target,
+            slot: MetaSlot::LineComment | MetaSlot::Style | MetaSlot::Anchor,
+            value,
+            is_update: false,
+        } => steps(target) && literal(value),
+        _ => false,
+    }
+}
+
+/// Whether `expr` is `.` or steps down by fields alone.
+fn fields_only(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identity | Expr::Field(_) => true,
+        Expr::Optional(inner) | Expr::Paren(inner) => fields_only(inner),
+        Expr::Pipe(stages) => stages.iter().all(fields_only),
+        _ => false,
+    }
+}
+
 /// Whether `path` contains an index step (`[0]`, `[0x1]`, or a bracket expression): `yq ea`
 /// repeats index steps across documents, so non-idempotent `|=` updates over an indexed target
 /// stay off the multi-doc per-document gate (#4380).

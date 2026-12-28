@@ -93,7 +93,13 @@ pub(super) fn gather_and_evaluate(
     let single_doc_write = eval_all_single_doc_write_per_document(filter_expr);
     let nav_meta_write = split_leading_filtering_nav(filter_expr)
         .is_some_and(|s| writes_only_closed_values(&s.rest) && count_meta_assigns(&s.rest) > 0);
-    let by_per_doc = per_document_by_shape || key_rename || single_doc_write || nav_meta_write;
+    // #4380: a pipe of literal writes and deletes, over any number of documents. Not under
+    // `--split-exp` or `--doc`.
+    let write_pipe = split_expr.is_none()
+        && args.document.is_none()
+        && eval_all_write_pipe_per_document(filter_expr);
+    let by_per_doc =
+        per_document_by_shape || key_rename || single_doc_write || nav_meta_write || write_pipe;
     // #8054: or a `del()` of its own that selects by node metadata, which the owned value
     // answers with defaults and the per-document route resolves on each document's cursor.
     let is_yaml = resolve_run_input_format(args.input_format, input_files) == InputFormat::Yaml;
@@ -182,6 +188,12 @@ pub(super) fn gather_and_evaluate(
                             args.document,
                             filter_expr,
                         ))
+                    // The list's answer stands where there is no presentation to keep, so a run
+                    // over plain documents evaluates once.
+                    || (write_pipe
+                        && eval_all_presents(args, input_files)
+                        && (presented_indexes.iter().any(Option::is_some)
+                            || count_meta_assigns(filter_expr) > 0))
                     || (key_rename
                         && !all_docs.is_empty()
                         && aliases_safe_for_key_rename(&gathered.0))

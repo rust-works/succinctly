@@ -523,6 +523,47 @@ fn eval_all_single_doc_write_gate_4380() {
     }
 }
 
+/// #4380: pipes of literal writes, deletes and pure updates that answer each document on its own.
+#[test]
+fn eval_all_write_pipe_gate_4380() {
+    let admits = |f: &str| {
+        let program = succinctly::jq::parse_program_with_mode_and_extensions(
+            f,
+            succinctly::jq::ParserMode::Yq,
+            true,
+        );
+        eval_all_write_pipe_per_document(&program.expect("parses").expr)
+    };
+    #[rustfmt::skip]
+    let ok = [
+        ".a = 1 | .b = \"x\"", ".a.b = 1 | del(.c)", "(.a = 1 | .b = 2) | .c", ".a += 1 | .b |= 2",
+        "del(.a, .b)", "del(.a, (.b.c, .d[]))", ".a |= . + 1 | .b[0] = 7", ".a[] = 1 | .",
+        ".a = 1 | .b.c?", ".a = 1 | (.b | .c)", "select(.k == \"x\") | .a = 1",
+        "select(.k) | select(fi == 0) | del(.a)", "select(.k) | .a |= . + 1",
+        ".a = 1 | .b style = \"double\"", ".a line_comment = \"q\" | .a = 1 | .b anchor = \"k\"",
+    ];
+    #[rustfmt::skip]
+    let no = [
+        ".a", "select(.a)", "select(.a) | .b", ". = 1 | .a = 2", ".a = .b | .c = 1", "(.a, .b) = 1",
+        ".a | .b = 1", ".a = 1 | .b[]", ".a = 1 | .b[0]", ".a = 1 | length", ".a = 1 | select(.a)",
+        // An index step's node is reached once per document of the list.
+        "del(.a[0]) | .b = 1", ".a[0] += 1 | .b = 1", ".a[0] |= . + 1 | .b = 1",
+        "del(.) | .a = 1", "del(.a, .)", "del(..) | .a = 1", ".a = 1 | explode(.)",
+        ".a |= debug | .b = 1", "select(.a | debug) | .b = 1", ".a[1:] = 1 | .b = 1",
+        // Metadata: behind a select, before a scalar it styles, or beside a delete or an update.
+        "select(.a) | .b line_comment = \"q\"", ".a style = \"double\" | .a = 1",
+        "del(.a) | .a line_comment = \"q\"", ".a anchor = \"k\" | .a += 1",
+        ".a = 1 | .b tag = \"!!str\"", ".a = 1 | .b head_comment = \"q\"",
+        ".a = 1 | .b line_comment = .c", ".a = 1 | .b line_comment |= \"q\"",
+    ];
+    for f in ok {
+        assert!(admits(f), "{f}");
+    }
+    for f in no {
+        assert!(!admits(f), "{f}");
+    }
+}
+
 /// #8132: a key rename (with pure scalar/key right sides, or piped with static navigation, literal
 /// writes or `del`) below a step down answers each document on its own; anything else keeps the
 /// owned-value route.
