@@ -54,7 +54,8 @@ fn seq_abandoned_no_rs_and_late_rs_9856() -> Result<()> {
         let f = format!("{name}.seq");
         std::fs::write(dir.path().join(&f), parts.concat())?;
         let (out, err, route) = run_seq(dir.path(), filt, &[&f])?;
-        assert_eq!(route, "seq\n", "{name}");
+        let want_route = if filt == "." { "seq\n" } else { "seq-walk\n" };
+        assert_eq!(route, want_route, "{name}");
         assert_eq!((out.as_str(), err.as_str()), (out_w, err_w), "{name}");
         Ok(())
     };
