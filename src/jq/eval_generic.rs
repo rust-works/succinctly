@@ -89058,37 +89058,37 @@ fn yq_seq_slots<V: DocumentValue>(len: usize, slot: &SliceSlot<V>) -> Option<Vec
 
 #[inline(never)]
 fn yq_obj_slots<V: DocumentValue>(
-    o: &ObjectMapOf<OwnedValue>,
-    s: &SliceSlot<V>,
+    obj: &ObjectMapOf<OwnedValue>,
+    slot: &SliceSlot<V>,
 ) -> Option<Vec<SliceSlot<V>>> {
     use SliceSlot as S;
-    if o.has_shadows() || o.json_merge_view().is_some() {
+    if obj.has_shadows() || obj.json_merge_view().is_some() {
         return None;
     }
-    match s {
-        S::None => Some(vec![S::None; o.len()]),
+    match slot {
+        S::None => Some(vec![S::None; obj.len()]),
         S::Cursor(c) if !c.is_alias() => {
-            let (mut fs, mut out) = (c.value().as_object_listed()?, vec_with_capacity(o.len()));
+            let (mut fs, mut out) = (c.value().as_object_listed()?, vec_with_capacity(obj.len()));
             while let Some((kc, vc, r)) = fs.uncons_cursors() {
-                let t = matches!(
+                let tag = matches!(
                     kc.explicit_tag(),
                     Some("!!merge" | "!<tag:yaml.org,2002:merge>")
                 );
-                if kc.is_plain_merge_scalar() || t {
+                if kc.is_plain_merge_scalar() || tag {
                     return None;
                 }
                 out.push(S::Cursor(vc));
                 fs = r;
             }
-            (out.len() == o.len()).then_some(out)
+            (out.len() == obj.len()).then_some(out)
         }
-        S::Nested(m) => {
-            let SliceMembers::Object(es) = m.as_ref() else {
+        S::Nested(mem) => {
+            let SliceMembers::Object(es) = mem.as_ref() else {
                 return None;
             };
-            let f = |k: &str| es.iter().find(|p| p.0.as_str() == k).map(|p| p.1.clone());
-            let g = |(k, _): &(SharableString, _)| f(k.as_str()).unwrap_or(S::None);
-            Some(o.iter_stored().map(g).collect())
+            let find = |k: &str| es.iter().find(|p| p.0.as_str() == k).map(|p| p.1.clone());
+            let get = |(k, _): &(SharableString, _)| find(k.as_str()).unwrap_or(S::None);
+            Some(obj.iter_stored().map(get).collect())
         }
         _ => None,
     }
