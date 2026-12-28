@@ -4252,6 +4252,7 @@ A key several sources hold is written in the last one (`.item.z = 7` sets `b.z`)
 An alias of an anchor inside the first source names that source's own node, wherever the alias stands in the document, so `.z.p = 3` over `b: &b {a: &i {p: 5}}`, `c: &c {a: {p: 9}}`, `l: {<<: [*b, *c]}` and `z: *i` writes `b.a`, as in yq, since [#9879](https://github.com/rust-works/succinctly/issues/9879).
 Writes can still differ after an earlier stage changed a source or the merging mapping.
 `del(.l) | .z.p = 3` leaves `b.a` at `5` (yq writes it), and so does `del(.c) | .z.p = 3`.
+`del(.b) | .z.p = 3` writes `c.a` and leaves `l.a` and `z` at `5` (yq writes `l.a` and `z`, and leaves `c.a`).
 `del(.b.a) | .z.p = 3` writes `c.a`, and `.b = {"a": {"p": 7}} | .z.p = 3` writes the new `b.a` (yq writes `z` only for both).
 A write to the source reaches the merging mapping too (`.a.x = 5`, `del(.a.x)`), and a key the source loses shows through from the next source that holds it, in listed order.
 A source removed whole (`del(.a)`) leaves the members it merged in place, as in yq, and a mapping that is itself anchored and aliased passes a merged member's new value on to its alias slots.

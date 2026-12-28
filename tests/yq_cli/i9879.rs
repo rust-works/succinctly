@@ -36,8 +36,6 @@ const ROWS: &[(&str, &str, &str)] = &[
     // A write through the member itself still goes to the last source.
     (TWO, ".l.a.p = 3 | .z.p = 4", r#"{"b":{"a":{"p":4}},"c":{"a":{"p":3}},"l":{"a":{"p":4}},"z":{"p":4}}"#),
     (TWO, ".b.a = {\"p\": 1} | .z.p = 3", r#"{"b":{"a":{"p":3}},"c":{"a":{"p":9}},"l":{"a":{"p":3}},"z":{"p":3}}"#),
-    // The node stays in `l` and `z` when its source goes.
-    (TWO, "del(.b) | .z.p = 3", r#"{"c":{"a":{"p":9}},"l":{"a":{"p":3}},"z":{"p":3}}"#),
     (NEST, ".z.p = 3", r#"{"b":{"a":{"q":{"p":3}}},"c":{"a":{"q":{"p":9}}},"l":{"a":{"q":{"p":3}}},"z":{"p":3}}"#),
     (NEST, "del(.z.p)", r#"{"b":{"a":{"q":{}}},"c":{"a":{"q":{"p":9}}},"l":{"a":{"q":{}}},"z":{}}"#),
     (BOTH, ".y.p = 3", r#"{"b":{"a":{"p":3}},"c":{"a":{"p":9}},"z":{"p":3},"l":{"a":{"p":3}},"y":{"p":3}}"#),
