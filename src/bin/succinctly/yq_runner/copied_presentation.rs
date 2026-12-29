@@ -663,6 +663,32 @@ pub(super) fn propagate_assign_copied_presentation(
                 &stages[stage + 1..],
                 tree,
             );
+            if compound_op.is_some() {
+                copied_any |= propagate_merged_entries(
+                    value_expr,
+                    &raw_targets,
+                    value,
+                    stage_val,
+                    source,
+                    &stages[stage + 1..],
+                    tree,
+                );
+            }
+        }
+        if compound_op.is_none() {
+            if let Some(built) =
+                stage_val.and_then(|held| self_merged_mapping(path_expr, value_expr, held))
+            {
+                copied_any |= propagate_merged_entries(
+                    built,
+                    &raw_targets,
+                    value,
+                    stage_val,
+                    (stage == 0).then_some((pristine_value, pristine)),
+                    &stages[stage + 1..],
+                    tree,
+                );
+            }
         }
         if stage + 1 < stage_count {
             let track_alias = doc_has_aliases && cur_value.is_some();
@@ -991,6 +1017,96 @@ fn propagate_built_copies(
                 }
                 copied = true;
             }
+        }
+    }
+    copied
+}
+
+/// The mapping that `path = value` adds to a non-empty mapping of `doc`: the construction in
+/// `.g = .g + {"n": .d}`, which yq evaluates as `.g += {"n": .d}` (#2651).
+fn self_merged_mapping<'e>(path: &Expr, value: &'e Expr, doc: &OwnedValue) -> Option<&'e Expr> {
+    let Expr::Arithmetic {
+        op: ArithOp::Add,
+        left,
+        right,
+        ..
+    } = strip_parens(value)
+    else {
+        return None;
+    };
+    let built = strip_parens(right);
+    if !matches!(built, Expr::Object(_)) || !same_static_node(path, left, doc) {
+        return None;
+    }
+    let resolved = resolve_static_steps(path, doc, true);
+    let steps = static_nav_steps(resolved.as_ref().unwrap_or(path))?;
+    match owned_value_at(doc, &meta_path_of(&steps)) {
+        Some(OwnedValue::Object(held)) if !held.is_empty() => Some(built),
+        _ => None,
+    }
+}
+
+/// [`propagate_built_copies`] for a mapping added to the mapping a target already holds in `held`,
+/// the document the write found (`.g += {"n": .d}`, #2651). yq replaces the value of a key that is
+/// there and keeps the key, so the comments around that entry stay.
+///
+/// A target that is reached through an alias or holds a `<<` merge is left as the reconcile made
+/// it: the entry may belong to another node. So is one with two entries of one key text, before the
+/// write or after it (`1: a` beside `"1": 9`, #8161): the tree is keyed by that text and describes
+/// the last of them, which is not always the one written, or still holds the other's comment.
+#[cold]
+#[inline(never)]
+fn propagate_merged_entries(
+    built: &Expr,
+    targets: &[Vec<TreeStep<'_>>],
+    value: &OwnedValue,
+    held: Option<&OwnedValue>,
+    source: Option<(&OwnedValue, &CommentTree)>,
+    later: &[CopyStage<'_>],
+    tree: &mut CommentTree,
+) -> bool {
+    let (Some(held), Expr::Object(entries)) = (held, strip_parens(built)) else {
+        return false;
+    };
+    let merged: Vec<Vec<TreeStep<'_>>> = targets
+        .iter()
+        .filter(|steps| {
+            let path = meta_path_of(steps);
+            [held, value].into_iter().all(|doc| {
+                matches!(
+                    owned_value_at(doc, &path),
+                    Some(OwnedValue::Object(fields)) if !fields.has_shadows()
+                )
+            }) && (0..=steps.len()).all(|depth| {
+                comment_tree_at_path(tree, &steps[..depth]).is_none_or(|node| {
+                    node.alias_name().is_none() && node.meta().merge_record().is_none()
+                })
+            })
+        })
+        .cloned()
+        .collect();
+    let mut keys: Vec<(Vec<TreeStep<'_>>, NodeMeta)> = Vec::new();
+    for target in &merged {
+        for entry in entries {
+            let ObjectKey::Literal(key) = &entry.key else {
+                continue;
+            };
+            let mut steps = target.clone();
+            steps.push(TreeStep::Key(key));
+            if let Some(meta) = comment_tree_at_path(tree, &steps).map(CommentTree::meta) {
+                if !meta.head_comment().is_empty() || !meta.foot_comment().is_empty() {
+                    let meta = meta.clone();
+                    keys.push((steps, meta));
+                }
+            }
+        }
+    }
+    let copied = propagate_built_copies(built, &merged, value, source, later, tree);
+    for (steps, key) in &keys {
+        if let Some(node) = comment_tree_at_path_mut(tree, steps) {
+            let (head, foot) = (key.head_comment().to_vec(), key.foot_comment().to_vec());
+            let meta = node.meta().with_head_foot_of(head, foot, key);
+            *node.meta_mut() = meta;
         }
     }
     copied
