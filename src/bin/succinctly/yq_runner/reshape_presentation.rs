@@ -4375,6 +4375,21 @@ pub(super) fn carries_document_leading(expr: &Expr) -> bool {
     }
 }
 
+/// Whether the result of `expr` keeps the document's own foot comment in yq (#5053): the entries
+/// operators ([`carries_document_leading`]), whose result copies the node's comments, and a `sort`,
+/// `sort_by`, `reverse`, `unique`, `unique_by` or `flatten` of the document itself, which edits the
+/// node in place.
+pub(super) fn keeps_document_foot(expr: &Expr) -> bool {
+    let mut parts = Vec::new();
+    flatten_pipe(expr, &mut parts);
+    parts.retain(|part| !matches!(part, Expr::Identity));
+    match parts.as_slice() {
+        [Expr::Builtin(Builtin::Flatten | Builtin::FlattenDepth(_))] => true,
+        [stage] if super::reorders_a_sequence(stage) => true,
+        _ => carries_document_leading(expr),
+    }
+}
+
 /// Whether `expr` is `map(f)` (whatever its body), `map_values(f)` or `omit(keys)` applied to the whole document, which
 /// over a scalar or null document yq answers with the document's own leading content too (#7099):
 /// the comments above it, an explicit `---` and its head comment come with the result, a scalar
@@ -5150,7 +5165,8 @@ fn trace_at_depth(
             let mut trees = Vec::new();
             flatten_pairs(value, tree, depth, &mut values, &mut trees)?;
             // A trailing comment of the sequence is not carried: yq drops it, as it does the
-            // comment above a sequence that `flatten` dissolves.
+            // comment above a sequence that `flatten` dissolves. The document's own foot, which yq
+            // keeps, comes back with `carry_document_foot` (#5053).
             let meta = tree
                 .meta()
                 .with_head_foot(tree.meta().head_comment().to_vec(), Vec::new());

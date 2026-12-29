@@ -184,6 +184,7 @@ pub(super) fn carry_leading_presentation<W: AsRef<[u64]> + Clone>(
     if !need_comments || docs.len() != 1 || cursor.index().synthesized_empty() {
         return;
     }
+    carry_document_foot(&mut docs[0], cursor, expr);
     let scalar_root = !matches!(
         cursor.value(),
         YamlValue::Mapping(_) | YamlValue::Sequence(_)
@@ -265,6 +266,29 @@ pub(super) fn carry_leading_presentation<W: AsRef<[u64]> + Clone>(
             let foot = docs[0].1.meta().foot_comment().to_vec();
             *docs[0].1.meta_mut() = docs[0].1.meta().with_head_foot(extra_head, foot);
         }
+    }
+}
+
+/// Give the result of a filter that keeps the document's node the document's own foot comment
+/// (#5053), which no replayed entry or item holds. A foot the replay placed stays.
+fn carry_document_foot<W: AsRef<[u64]> + Clone>(
+    result: &mut ResultWithComments,
+    cursor: YamlCursor<'_, W>,
+    expr: &Expr,
+) {
+    let (value, tree) = result;
+    if !matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
+        || !tree.meta().foot_comment().is_empty()
+        || !DocumentCursor::is_document_content(&cursor)
+        || !DocumentCursor::document_has_standalone_comments(&cursor)
+        || !reshape_presentation::keeps_document_foot(expr)
+    {
+        return;
+    }
+    let foot = DocumentCursor::foot_comment_raw(&cursor);
+    if !foot.is_empty() {
+        let head = tree.meta().head_comment().to_vec();
+        *tree.meta_mut() = tree.meta().with_head_foot(head, foot);
     }
 }
 

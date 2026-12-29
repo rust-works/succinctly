@@ -1959,6 +1959,8 @@ What is still different, each a place that has not been taught the entries (an e
   `map(select(c))` and `with_entries(select(c))` keep each surviving item as written since #6674, including over sequences (whose `with_entries` keys are integers), flow-style root sequences (`[1, 2]`), documents with a `# header` comment before `---`, tests that yield empty on non-matching scalar entries (`.value.c == 2`), value-only predicates (`//`, plain arithmetic without merge flags, `?`, `test`, `startswith`/`endswith`, case builtins, and `empty`), and container/conversion predicates (`length`, `keys`, `has`, `contains`, `tostring`, `tonumber`) where no colliding items carry cursor-metadata hazards; cursor-metadata getters (`tag`, `line`, `comment`), colliding items with `!!null`-tagged containers, merge keys or aliases under those builtins, and a filter other than `select` in the same position still take the plain route.
   yq keeps a document's head comment on its first key: `with_entries` keeps it whatever its filter drops, and the written-out `to_entries | map(select(...)) | from_entries` drops it with the first entry, as yq does.
   The entries operators over the whole document (`from_entries`, `with_entries(f)`, and `to_entries` followed by nothing but `reverse`, `sort_by`, `del` and at most a `from_entries`) give their result what yq reads before the document: the comments above it, an explicit `---` and the root's head comment (#7081), as yq's `CreateReplacementWithComments` does, where `keys`, `length`, `pick` and `[.]` build theirs without.
+  The document's own foot comment comes with the result too, and with that of a `sort`, `sort_by`, `reverse`, `unique`, `unique_by` or `flatten` of the document (#5053): `- 3` / `- 1` / blank / `# f` under `reverse` keeps `# f` below the items (`tests/yq_cli/i5053_document_foot.rs`).
+  It is still lost where another stage stands before or after the operator (`.z = 1 | with_entries(.)`, `with_entries(.) | .z = 1`, `reverse | reverse`, `to_entries | foot_comment`), inside a construction (`[reverse]`), for a reorder that is one branch of a comma (`reverse, 1`), and for a reorder of a sequence that holds an alias.
   The carry is for the document as the filter's first stage: a step into it (`.a | to_entries`), a `map` between the two operators and an alias-sensitive write are not it.
   What is carried is the comment block above the first `---` (or above the document where there is none), blank lines between them included: 2,485 random inputs of that shape, over five operators and five flag sets, print as yq prints them.
   The comments after the `---` are carried with it since [#7240](https://github.com/rust-works/succinctly/issues/7240).
@@ -7371,9 +7373,9 @@ position and then by length, as `sort_by(.a, .b)` is in yq. jq mode is untouched
   A document of the input holding such a sequence sends the whole input to the DOM route, as a sort of a mapping does (#4386).
   `-i` and a prefix that is not a static path (`select(...) | .l | sort`) keep the streamers' block style.
   Not covered: a block-style sequence reached through a path (its items stream without the node's own comments), a reorder that is only part of the read (`[.a | sort]`, `.a | sort, .b | sort`), the comment block above a later document,
-  which yq attaches to the item that ends up first, the foot comment below the sequence,
-  which yq moves with its last item, and a sequence whose items include an alias (reordered as
-  owned values, so it keeps neither the head nor the `&anchor`/`*alias` marks).
+  which yq attaches to the item that ends up first, and a sequence whose items include an alias (reordered as
+  owned values, so it keeps neither the head, the foot nor the `&anchor`/`*alias` marks).
+  The foot comment below the sequence stays below it since #5053, as in yq.
 
 Cost. Interleaved A/B against `main`, release builds, minimum of 9 runs, 1M-element arrays on
 5-10 MB documents (outputs identical; `sort_by` on 250k records):
@@ -7714,7 +7716,7 @@ Divergences, each classified by `scripts/yq-comment-oracle-fuzz.py`:
   An input that does not end in a line break leaves the blocks at or left of its last column open, so a dedented comment there with no blank line before it is the foot of the innermost of them, as in yq: `s:` / `  i: d` / `# c` prints `  # c` below `i`, and `# c` at column 0 when a line break follows it (`tests/yq_cli/i5053_end_of_input.rs`).
   Not reproduced there: a run of dedented comments at different columns (yq keeps both on `s` for `- s:` / `# a` / ` # b`, and drops the first below `- a: 1`), and one split by a blank line below nested blocks.
   Also different: comments below a last key with no value (`steps:` / `# - uses: a` / blank / `# note`) are the document's foot in yq, with the blank line kept, and stay the key's foot here.
-  Moving them would lose them wherever a new value is built from the root (`with_entries(.)`, `reverse`), since the document's foot is not carried there.
+  Moving them would lose them wherever the document's foot is not carried (`.z = 1 | with_entries(.)`, `reverse | reverse`).
   Not reproduced: a navigated sequence item's comment lines after a write (`.z = 2 | .items[1]`).
   The first document's *header* is reproduced as
   yq prints it ([#5053](https://github.com/rust-works/succinctly/issues/5053), item 3): its

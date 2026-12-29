@@ -1783,7 +1783,8 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                         // non-colored path writes the real terminator
                         // directly.
                         // #4926: a sort/reverse/unique of the document's own sequence keeps the
-                        // comment block above it, which the items' streaming has no node to read.
+                        // comment block above it, which the items' streaming has no node to read,
+                        // and #5053 the one below it.
                         let reordered_head =
                             reorders_root_sequence && matches!(result, GenericResult::LazySeq(_));
                         // #6986: a `map` over a flow-style node is written in flow, as yq writes
@@ -1829,7 +1830,12 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                                         Some(&mut |w: &mut ColorSink<'_, _>| {
                                             w.end_header_only_result(terminator)
                                         }),
-                                        |w| w.write_result_terminator(terminator),
+                                        |w| {
+                                            if reordered_head {
+                                                $cursor.stream_reordered_sequence_foot(w)?;
+                                            }
+                                            w.write_result_terminator(terminator)
+                                        },
                                     )
                                     .map_err(StreamFailure::from)
                             },
