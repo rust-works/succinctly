@@ -44645,7 +44645,27 @@ pub fn yq_empty_rhs_harmless(expr: &Expr) -> bool {
             init.iter().all(yq_keeps_empty_after_empty) && yq_empty_rhs_harmless(last)
         }),
         Expr::Comma(items) => items.iter().all(yq_empty_rhs_harmless),
+        Expr::Builtin(Builtin::EnvObject(_) | Builtin::StrEnv(_)) => !yq_env_read_raises(expr),
         other => yq_navigates_only(other),
+    }
+}
+
+/// Whether `expr` is an environment read that yq refuses whatever its context list holds, an empty
+/// one included (#8180): `env(NAME)` of an unset or empty variable, and `env(..)` or `strenv(..)`
+/// under `--security-disable-env-ops`. A value that is set but does not decode is not counted.
+///
+/// Not a supported entry point.
+#[doc(hidden)]
+#[must_use]
+pub fn yq_env_read_raises(expr: &Expr) -> bool {
+    match unwrap_paren(expr) {
+        Expr::Builtin(Builtin::StrEnv(_)) => env_ops_refusal().is_some(),
+        #[cfg(feature = "std")]
+        Expr::Builtin(Builtin::EnvObject(name)) => {
+            env_ops_refusal().is_some()
+                || std::env::var_os(name).is_none_or(|value| value.is_empty())
+        }
+        _ => false,
     }
 }
 
