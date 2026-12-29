@@ -137,6 +137,18 @@ const KEPT: &[(&str, &str)] = &[
         "5 as $v | del(.a[] | ($v, .) | key)",
         "{\"a\":[],\"n\":4}\n",
     ),
+    (
+        "5 as $v | sort_keys(.a[] | (($v | parent), .))",
+        "{\"a\":[1,2,3],\"n\":4}\n",
+    ),
+    (
+        "5 as $v | sort_keys(.a[] | ($v, .) | key)",
+        "{\"a\":[1,2,3],\"n\":4}\n",
+    ),
+    (
+        "5 as $v | explode(.a[] | (($v | parent), .))",
+        "{\"a\":[1,2,3],\"n\":4}\n",
+    ),
 ];
 
 fn assert_rows(rows: &[(&str, &str)]) -> Result<()> {

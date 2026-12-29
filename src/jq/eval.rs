@@ -129402,8 +129402,9 @@ impl YqScalarVar<'_> {
     }
 }
 
-/// The operand of `expr` that is resolved to paths, not to values: what a write writes to, and the
-/// argument of `del` and of the jq extension `path(f)`.
+/// The operand of `expr` that yq mode resolves to paths, not to values: what a write writes to
+/// (`explode(f)` is one, on [`MetaSlot`]), and the argument of `del`, of `sort_keys` and of the jq
+/// extension `path(f)`. `pick` takes paths in jq mode only.
 fn yq_path_operand(expr: &Expr) -> Option<&Expr> {
     match expr {
         Expr::Assign { path, .. }
@@ -129411,7 +129412,9 @@ fn yq_path_operand(expr: &Expr) -> Option<&Expr> {
         | Expr::CompoundAssign { path, .. }
         | Expr::AlternativeAssign { path, .. }
         | Expr::MetaAssign { target: path, .. }
-        | Expr::Builtin(Builtin::Del(path) | Builtin::Path(path)) => Some(path),
+        | Expr::Builtin(Builtin::Del(path) | Builtin::Path(path) | Builtin::SortKeys(Some(path))) => {
+            Some(path)
+        }
         _ => None,
     }
 }
