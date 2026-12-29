@@ -554,7 +554,11 @@ fn resolve_rhs_member(expr: &Expr, root: &OwnedValue, tree: &CommentTree) -> Opt
 /// Computed reads of one node (`[(.b // 0)]`) are resolved on the way, as [`resolve_rhs_member`]
 /// does. `None` when nothing needs spelling out, when a slot is none of those shapes, when `path`
 /// is not static (each target would read what the last one wrote), or when the spelled-out
-/// construction does not build the value the evaluator does. Only for a document with an alias.
+/// construction does not build the value the evaluator does.
+///
+/// A document without an alias is read too, for the comments, quoting and tags of its nodes (#9171),
+/// and there a slot may be scalar arithmetic. `NAV | map(f)` is read as `[NAV[] | f]`
+/// ([`map_as_construction`]).
 #[cold]
 #[inline(never)]
 fn resolve_open_construction(
@@ -563,16 +567,23 @@ fn resolve_open_construction(
     root: &OwnedValue,
     tree: &CommentTree,
 ) -> Option<Expr> {
-    let value = strip_parens(value);
-    if !matches!(value, Expr::Array(_) | Expr::Object(_)) || !contains_alias_mark(tree) {
+    let mapped = map_as_construction(value, tree);
+    let built = mapped.as_ref().unwrap_or_else(|| strip_parens(value));
+    if !matches!(built, Expr::Array(_) | Expr::Object(_)) || matches!(tree, CommentTree::Silent(_))
+    {
         return None;
     }
     let targets = static_nav_targets(path, false)?;
-    let mut opened = false;
-    let spelled = spell_out_construction(value, root, tree, &mut opened)?;
-    if !opened {
+    let doc = SpelledFrom {
+        root,
+        tree,
+        aliases: contains_alias_mark(tree),
+    };
+    let mut opened = Opened::default();
+    let [spelled] = <[Expr; 1]>::try_from(spell_out_construction(built, doc, &mut opened)?).ok()?;
+    if !opened.any {
         // Only computed reads of one node were resolved, each checked as it was.
-        return (spelled != *value).then_some(spelled);
+        return (spelled != *built).then_some(spelled);
     }
     // Asked of the write: only as a right side does `[.zz, .b]` leave the absent key out. Read by
     // itself it is `[null, 1]`, in yq too.
@@ -581,31 +592,107 @@ fn resolve_open_construction(
         value: Box::new(value.clone()),
     };
     let [written] = <[OwnedValue; 1]>::try_from(evaluate_input_quiet(root, &write)?).ok()?;
-    let built = eval_static_rhs_owned(root, &spelled)?;
+    let built = spelled_value(&spelled, doc)?;
     targets
         .iter()
         .all(|target| owned_value_at(&written, &meta_path_of(target)) == Some(&built))
         .then_some(spelled)
 }
 
-/// [`resolve_open_construction`] for one construction, setting `opened` where a slot changed.
+/// The most slots [`resolve_open_construction`] spells out in a document without an alias, and from
+/// what a member builds in any: passes that read the result compare its slots with each other.
+const MAX_SPELLED_SLOTS: usize = 1000;
+
+/// What [`spell_out_construction`] did so far.
+#[derive(Default)]
+struct Opened {
+    /// A slot changed.
+    any: bool,
+    /// The reads, literals and sums spelled.
+    slots: usize,
+}
+
+/// The value of a spelled-out construction, each slot read in place: evaluating the construction
+/// itself settles every sum in it over the whole document (#9171).
+fn spelled_value(expr: &Expr, doc: SpelledFrom<'_>) -> Option<OwnedValue> {
+    match expr {
+        _ if is_closed_literal(expr) => eval_static_rhs_owned(doc.root, expr),
+        Expr::Array(inner) => comma_items(inner)
+            .into_iter()
+            .map(|item| spelled_value(item, doc))
+            .collect::<Option<Vec<_>>>()
+            .map(|items| OwnedValue::Array(items.into())),
+        Expr::Object(entries) => {
+            let mut map = IndexMap::with_capacity(entries.len());
+            for entry in entries {
+                let ObjectKey::Literal(key) = &entry.key else {
+                    return None;
+                };
+                map.insert(key.clone(), spelled_value(&entry.value, doc)?);
+            }
+            Some(OwnedValue::Object(map.into()))
+        }
+        Expr::Arithmetic { .. } => {
+            scalar_arithmetic_node(expr, doc.root, doc.tree).map(|(sum, _)| sum)
+        }
+        read => eval_static_rhs_owned(doc.root, read),
+    }
+}
+
+/// The document [`resolve_open_construction`] reads.
+#[derive(Clone, Copy)]
+struct SpelledFrom<'a> {
+    root: &'a OwnedValue,
+    tree: &'a CommentTree,
+    /// `tree` holds an alias mark.
+    aliases: bool,
+}
+
+/// `NAV | map(f)` as the construction `[NAV[] | f]` (#9171), which builds the same value. `None`
+/// where [`reshape_presentation`] replays the `map`, and where the node at `NAV` has a style, tag or
+/// comment of its own (or its key's), since `map` keeps the first two and a construction neither.
+fn map_as_construction(value: &Expr, tree: &CommentTree) -> Option<Expr> {
+    if !matches!(strip_parens(value), Expr::Pipe(_))
+        || reshape_presentation::assign_entries_rhs_supported(value)
+    {
+        return None;
+    }
+    let mut stages = Vec::new();
+    flatten_pipe_stages(value, &mut stages);
+    let Some(Expr::Builtin(Builtin::Map(f))) = stages.pop() else {
+        return None;
+    };
+    let mut steps = Vec::new();
+    for stage in stages.iter().copied() {
+        steps.extend(static_nav_steps(stage)?);
+    }
+    let plain = comment_tree_at_path(tree, &steps).is_none_or(|mapped| mapped.meta().is_empty());
+    plain.then(|| {
+        let mut members: Vec<Expr> = stages.into_iter().cloned().collect();
+        members.push(Expr::Iterate);
+        members.push((**f).clone());
+        Expr::array(Expr::pipe(members))
+    })
+}
+
+/// [`resolve_open_construction`] for one construction, setting `opened` where a slot changed. No
+/// expression for a mapping whose every entry reads an absent key: yq builds nothing there.
 fn spell_out_construction(
     expr: &Expr,
-    root: &OwnedValue,
-    tree: &CommentTree,
-    opened: &mut bool,
-) -> Option<Expr> {
+    doc: SpelledFrom<'_>,
+    opened: &mut Opened,
+) -> Option<Vec<Expr>> {
     match expr {
         Expr::Array(inner) => {
             // `[(.a, .b)]` fills two slots, which the passes do not look for under parentheses.
-            *opened |= array_literal_items(inner)
+            opened.any |= array_literal_items(inner)
                 .iter()
                 .any(|item| matches!(strip_parens(item), Expr::Comma(_)));
             let mut slots = Vec::new();
             for item in comma_items(inner) {
-                slots.extend(spell_out_member(item, root, tree, opened)?);
+                slots.extend(spell_out_member(item, doc, opened)?);
             }
-            (!slots.is_empty()).then(|| Expr::array(Expr::comma(slots)))
+            (!slots.is_empty()).then(|| vec![Expr::array(Expr::comma(slots))])
         }
         Expr::Object(entries) => {
             let mut out = Vec::with_capacity(entries.len());
@@ -613,7 +700,7 @@ fn spell_out_construction(
                 let key = match &entry.key {
                     ObjectKey::Literal(key) => key.clone(),
                     ObjectKey::Expr(key) if is_pure_target_expr(key) => {
-                        let keys = evaluate_input_quiet(root, key)?;
+                        let keys = evaluate_input_quiet(doc.root, key)?;
                         let [OwnedValue::String(key)] = keys.as_slice() else {
                             return None;
                         };
@@ -621,12 +708,12 @@ fn spell_out_construction(
                         if key.time_mark() != jq::TimeMark::Text && key_reads_as_non_string(key) {
                             return None;
                         }
-                        *opened = true;
+                        opened.any = true;
                         key.to_string()
                     }
                     ObjectKey::Expr(_) | ObjectKey::Bare => return None,
                 };
-                let mut members = spell_out_member(strip_parens(&entry.value), root, tree, opened)?;
+                let mut members = spell_out_member(strip_parens(&entry.value), doc, opened)?;
                 // yq keeps the last of several results, merging mappings: not one node's copy.
                 if members.len() > 1 {
                     return None;
@@ -638,24 +725,106 @@ fn spell_out_construction(
                     });
                 }
             }
-            (!out.is_empty()).then(|| Expr::object(out))
+            Some(if out.is_empty() {
+                Vec::new()
+            } else {
+                vec![Expr::object(out)]
+            })
         }
         _ => None,
     }
 }
 
-/// The slots one member of a construction fills, each a static read, a literal or a construction.
-fn spell_out_member(
-    item: &Expr,
-    root: &OwnedValue,
-    tree: &CommentTree,
-    opened: &mut bool,
-) -> Option<Vec<Expr>> {
-    if is_closed_literal(item) {
-        return Some(vec![item.clone()]);
+/// Split a member that builds or computes from the nodes it names (`.l[] | {"n": .n}`,
+/// `.l[].n + 1`) into the navigation to those nodes and what it makes of each (#9171).
+fn split_built_member(item: &Expr) -> Option<(Expr, Expr)> {
+    if let Expr::Arithmetic {
+        op, left, right, ..
+    } = item
+    {
+        return is_closed_literal(right).then(|| {
+            let made = Expr::arithmetic(*op, Expr::Identity, (**right).clone());
+            ((**left).clone(), made)
+        });
     }
-    if matches!(item, Expr::Array(_) | Expr::Object(_)) {
-        return spell_out_construction(item, root, tree, opened).map(|built| vec![built]);
+    let mut stages = Vec::new();
+    flatten_pipe_stages(item, &mut stages);
+    let made = stages.pop()?;
+    let builds = matches!(
+        made,
+        Expr::Array(_) | Expr::Object(_) | Expr::Arithmetic { .. }
+    );
+    (builds && !stages.is_empty()).then(|| {
+        let nodes = stages.into_iter().cloned().collect();
+        (Expr::pipe(nodes), made.clone())
+    })
+}
+
+/// `made`, a construction, arithmetic or navigation run on the node at `nav`, as the same thing run
+/// on the document. `None` for any other part, and for a key that is not spelled.
+fn made_at(made: &Expr, nav: &[Expr]) -> Option<Expr> {
+    if is_closed_literal(made) {
+        return Some(made.clone());
+    }
+    let at = |e: &Expr| made_at(e, nav);
+    match made {
+        Expr::Paren(inner) => at(inner),
+        Expr::Array(inner) => at(inner).map(Expr::array),
+        Expr::Comma(items) => items.iter().map(at).collect::<Option<_>>().map(Expr::comma),
+        Expr::Object(entries) => entries
+            .iter()
+            .map(|entry| {
+                matches!(entry.key, ObjectKey::Literal(_)).then_some(jq::ObjectEntry {
+                    key: entry.key.clone(),
+                    value: at(&entry.value)?,
+                })
+            })
+            .collect::<Option<_>>()
+            .map(Expr::object),
+        Expr::Arithmetic {
+            op, left, right, ..
+        } => Some(Expr::arithmetic(*op, at(left)?, at(right)?)),
+        _ => {
+            let navigates = !jq::walk::any_subexpr(made, &mut |e| {
+                !matches!(
+                    e,
+                    Expr::Identity
+                        | Expr::Field(_)
+                        | Expr::Index { .. }
+                        | Expr::Iterate
+                        | Expr::Pipe(_)
+                        | Expr::Paren(_)
+                )
+            });
+            navigates.then(|| {
+                let mut stages = nav.to_vec();
+                if !matches!(made, Expr::Identity) {
+                    stages.push(made.clone());
+                }
+                Expr::pipe(stages)
+            })
+        }
+    }
+}
+
+/// The slots one member of a construction fills, each a static read, a literal, a construction or,
+/// in a document without an alias, scalar arithmetic on those reads.
+fn spell_out_member(item: &Expr, doc: SpelledFrom<'_>, opened: &mut Opened) -> Option<Vec<Expr>> {
+    let SpelledFrom {
+        root,
+        tree,
+        aliases,
+    } = doc;
+    let closed = is_closed_literal(item);
+    if !closed && matches!(item, Expr::Array(_) | Expr::Object(_)) {
+        return spell_out_construction(item, doc, opened);
+    }
+    opened.slots += 1;
+    if opened.slots > MAX_SPELLED_SLOTS && !aliases {
+        return None;
+    }
+    if closed {
+        return Some(vec![item.clone()]);
     }
     let holds = |steps: &[MetaPathStep]| owned_value_at(root, steps).is_some();
     if static_nav_steps(item).is_some_and(|steps| holds(&meta_path_of(&steps))) {
@@ -663,16 +832,58 @@ fn spell_out_member(
     }
     // yq compares an alias node itself in a `select`, not the value it stands for. A comma with a
     // literal branch is declined too: the literal is a result, but no path.
-    let selects = jq::walk::any_subexpr(item, &mut |e| {
-        matches!(e, Expr::Builtin(Builtin::Select(_)))
-    });
-    let paths = (!selects)
-        .then(|| expand_iterated_targets(item, root, Some(tree), false))
-        .flatten();
-    let Some(paths) = paths else {
+    let named = |nodes: &Expr| {
+        let selects = aliases
+            && jq::walk::any_subexpr(nodes, &mut |e| {
+                matches!(e, Expr::Builtin(Builtin::Select(_)))
+            });
+        (!selects)
+            .then(|| expand_iterated_targets(nodes, root, Some(tree), false))
+            .flatten()
+    };
+    if matches!(item, Expr::Arithmetic { .. }) {
+        if aliases {
+            return None;
+        }
+        if scalar_arithmetic_node(item, root, tree).is_some() {
+            return Some(vec![item.clone()]);
+        }
+    }
+    if let Some((nodes, made)) = split_built_member(item) {
+        opened.any = true;
+        opened.slots -= 1;
+        let mut slots = Vec::new();
+        for path in named(&nodes)? {
+            let steps = meta_path_of_path_steps(&path)?;
+            if steps.is_empty() || !holds(&steps) {
+                return None;
+            }
+            let nav = match nav_expr_of(&steps)? {
+                Expr::Pipe(stages) => stages.to_vec(),
+                step => vec![step],
+            };
+            let made = made_at(&made, &nav)?;
+            // Arithmetic on an absent key is no arithmetic on a node, and would be split again.
+            if matches!(made, Expr::Arithmetic { .. })
+                && scalar_arithmetic_node(&made, root, tree).is_none()
+            {
+                return None;
+            }
+            slots.extend(spell_out_member(&made, doc, opened)?);
+            if opened.slots > MAX_SPELLED_SLOTS {
+                return None;
+            }
+        }
+        return Some(slots);
+    }
+    let Some(paths) = named(item) else {
         return resolve_rhs_member(item, root, tree).map(|read| vec![read]);
     };
-    *opened = true;
+    opened.any = true;
+    opened.slots += paths.len().saturating_sub(1);
+    if opened.slots > MAX_SPELLED_SLOTS && !aliases {
+        return None;
+    }
     let mut reads = Vec::with_capacity(paths.len());
     for path in &paths {
         let steps = meta_path_of_path_steps(path)?;
