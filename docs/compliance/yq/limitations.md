@@ -7572,7 +7572,8 @@ Three narrower residuals of the same fix, each captured live from v4.53.3:
   Every other target still reads `0` in a `select` after an earlier write: one with a slice, several indexes in one bracket (`.a[0, 2]`), a variable or `getpath` in its pipe, or a step after `..`; and one whose steps after the `select` cannot start at the node (`(.a[] | select(line == 3) | .x) = 9` over a scalar).
   So does one with an index or a `[]?` in a path of a comma, or with a quoted number that indexes a sequence (`.a["0"]`), in the target or in the condition.
   Where the steps after the `select` go through a `[]` over a node that is `null` or missing (`(.s[] | select(line > 5) | .v[]) = 9`), the write is refused with `Cannot iterate over null`, and with `[]?` nothing is created; yq makes the node `[]`.
-  For `=` and `del`, a condition may also ask for the line of a node below or of the key (`select((.x | line) == 3)`, `select(key | line == 3)`); for the updates that still reads `0`.
+  For `=` and `del`, a condition may also ask for the line of a node below (`select((.x | line) == 3)`); for the updates that still reads `0`.
+  So does each `line` in the target of a `=` or an update that also reads `key` (`(.m[] | select(key == "k" and line == 0)) = 9`, `(.m[] | select(key | line == 3)) = 9`); a `del` with such a condition selects by line.
   So does one over a document with an alias, one that selects the input itself, a key with `*` or `?` in its name or a member of a mapping with a repeated key, and one over a document of more than 65,536 nodes.
   So does any such write inside a `|=` or `with` (`.a |= (.[0] = 5 | (.[] | select(line == 0)) = 9)`), and one straight after a write of a style or comment can (`.b style="double" | (.a[] | select(line == 0)) = 9`).
   So does a node that `from_yaml` or another decoder made under a key that an earlier write added (`.new = "- 1" | .new |= from_yaml`), where yq has the line in the decoded text.

@@ -90947,7 +90947,7 @@ fn resolve_yq_selected_target<V: DocumentValue>(
         expr_node_metadata_bits(e) & META_POS != 0
     }
     // Whether each `line` and `column` of a condition is that of the node it is asked of, or of one
-    // that plain steps lead to from there, or of its key.
+    // that plain steps lead to from there.
     fn asks_own_pos(cond: &Expr) -> bool {
         match strip_parens(cond) {
             cond if !reads_pos(cond) => true,
@@ -90966,7 +90966,6 @@ fn resolve_yq_selected_target<V: DocumentValue>(
                             | Expr::Field(_)
                             | Expr::Iterate
                             | Expr::Index { key: None, .. }
-                            | Expr::Builtin(Builtin::Key)
                     )
                 };
                 let steps = stages.iter().take_while(step).count();

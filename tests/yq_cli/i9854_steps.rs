@@ -66,7 +66,8 @@ fn a_target_that_goes_on_or_asks_below_selects_by_line_9854() -> Result<()> {
         (r#".a[0] = 5 | del(.s[] | select(line == 9) | .["v"].p) | .s"#, r#"[{"n":"a","v":{"p":1,"q":[1,2]}},{"n":"b","v":{"q":[3,4]}}]"#),
         (r#".a[0] = 5 | del(.s[] | select(line == 0) | .["v"].p) | .s"#, r#"[{"n":"a","v":{"p":1,"q":[1,2]}},{"n":"b","v":{"p":2,"q":[3,4]}}]"#),
         (".a[0] = 5 | (.s[] | select(line == 9) | .v[]?) = 9 | .s", r#"[{"n":"a","v":{"p":1,"q":[1,2]}},{"n":"b","v":{"p":9,"q":9}}]"#),
-        (".a[0] = 5 | (.m[] | select(key | line == 12)) = 9 | .m", r#"{"k":9,"j":2}"#),
+        (".a[0] = 5 | del(.m[] | select(key | line == 12)) | .m", r#"{"j":2}"#),
+        (r#".a[0] = 5 | del(.m[] | select(key == "k" and line == 12)) | .m"#, r#"{"j":2}"#),
     ])
 }
 
