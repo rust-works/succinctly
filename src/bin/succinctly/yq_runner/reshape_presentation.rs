@@ -1501,10 +1501,12 @@ fn iterated_arithmetic(expr: &Expr, entry: &dyn Fn(&Expr) -> bool) -> bool {
         op, left, right, ..
     } = unwrap_paren_expr(expr)
     {
+        // The left operand first: `entry(right)` has already been asked by the caller where the left
+        // does not iterate, and asking again at each level of `[1 + [1 + ...]]` is exponential.
         return plain_op(op)
-            && entry(right)
             && (iterated_reads(left).is_some_and(|(_, tail)| tail.is_empty())
-                || iterated_arithmetic(left, entry));
+                || iterated_arithmetic(left, entry))
+            && entry(right);
     }
     let Some((_, tail)) = iterated_reads(expr).filter(|(_, tail)| !tail.is_empty()) else {
         return false;

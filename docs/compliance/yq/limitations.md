@@ -6486,6 +6486,7 @@ Since #9171's eighth slice, built-collection and literal-slice arithmetic stages
 Since #9171's ninth slice, arithmetic over comma streams collected into a sequence replays each result on its own: a product with a comma on both sides (`[(.n, .s) + (.f, .t)]`), chained or nested arithmetic over one (`[((.n, .f) + 1) * 2]`), and the literal stages of a union (`[(.n, .f) | . + 1]`).
 It still prints plain where yq drops an absent operand from such a product (`[(.n, .zz) + (.f, .t)]`), where a stage is not `. OP literal` (`[(.n, .f) | . + .]`), and for a product of more than 256 results.
 Since #9171's tenth slice, arithmetic over the nodes an iteration names, collected into a sequence, keeps the node each result is computed on: `[.a[] + "z"]`, `[.a[].x + .n]`, `[.a[] | .x + 1]`, `[.m[] | . + "z"]`, `[.a[] | . + {"z": 1}]` and `[.a[] | {"n": .name, "k": .x + 1}]`.
+For a collection that holds with `+` and `*` only: a sequence that `-` takes items from (`[.c[] - ["a"]]`) prints as a block with none of its presentation, and a mapping that `+` adds to (`[.m[] + {"z": 1}]`) prints without its anchor, as both do when the item is named (`[.c[0] - ["a"]]`, `[.m[0] + {"z": 1}]`).
 It still prints plain where the right operand iterates (`[.zz + .a[]]`) or yields several results (`[.a[] + (1, 2)]`), where a `select` stands before the arithmetic (`[.a[] | select(.x > 1) | .x + 1]`), where a stage follows an iterating operand (`[.a[] + 1 | . * 2]`), over a mapping that repeats a key, and where the results are not collected (`.a[] | {"k": .x + 1}`, `{"k": .a[] + "z"}`).
 A mapping built with a key read from the document (`{(.s): .n}`, `{.s: .n}`) keeps that key's quoting, explicit tag, and anchor, places its line comment on the key line for a block collection value or on an uncommented scalar value, and keeps the value's presentation (including collections, anchors, aliases, and absent `null`), as yq does.
 It does so when the filter is that mapping (or pipes it into further supported stages), every key and value is a supported read, literal, or construction, and every computed key is a non-alias, non-block scalar string with no head or foot comment.
@@ -8890,11 +8891,9 @@ the second file reports `.k` on line 2 where the same file alone reports 1), whi
 
 A sequence item printed by itself keeps the comment after its bare dash when the item is a container:
 `a:` / `  - # own` / `    c: 2` with `.a[1]`, `.a[-1]`, `.a | .[1]`, `.a[]` or `.a[] | select(.)` prints `# own` /
-`c: 2`, as yq does. A scalar item's comment is dropped, as in yq. The two routes that collect items first
-(`[.a[]]`) or slice (`.a[1:]`) still print the container without that comment; yq keeps it there. So does
-any route that binds or wraps the item before the final print, since the comment is recovered only when a
-navigated item is printed: `.a[1] as $v | $v`, `.a[1] | [.]`, `.a[1] | {"k": .}`, `.a | map(select(.c))` and the
-first result of `.a[1] | ..`. A block container's `&anchor`/`!tag` line prints above the comment and a flow
+`c: 2`, as yq does. A scalar item's comment is dropped, as in yq.
+A bound item (`.a[1] as $v | $v`) still prints the container without that comment, where yq keeps it.
+A block container's `&anchor`/`!tag` line prints above the comment and a flow
 container's below it, as in yq. An alias item (`- # own` / `  *x`) prints its target after the comment, where yq
 prints `*x` (the pre-existing root-alias expansion, #1350). Separately, `.a` on a sequence whose dash-comment item
 carries an `&anchor` drops that anchor (`- &x` is printed as `-`), which predates this change.

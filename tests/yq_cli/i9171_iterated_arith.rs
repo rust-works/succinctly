@@ -116,3 +116,19 @@ fn test_iterated_arithmetic_outside_the_replay_9171() -> Result<()> {
     }
     Ok(())
 }
+
+/// A nested construction the replay declines is asked about once per level: asking twice made this
+/// depth 2^40 checks.
+#[test]
+fn test_nested_arithmetic_construction_is_checked_once_per_level_9171() -> Result<()> {
+    let doc = "n: 5 # n\nb:\n  - [1] # b\n";
+    for open in ["[[0] + ", "[.b[] + "] {
+        let flt = format!("{}[.n | tag]{}", open.repeat(40), "]".repeat(40));
+        let (yaml, code) = run_yq_stdin(&flt, doc, &[])?;
+        assert_eq!(code, 0, "`{flt}`");
+        let values = run_yq_stdin(&flt, doc, JSON)?;
+        assert_eq!(values.0.matches("!!int").count(), 1, "`{flt}`");
+        assert_eq!(run_yq_stdin(".", &yaml, JSON)?, values, "`{flt}`");
+    }
+    Ok(())
+}
