@@ -8946,7 +8946,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
     /// Whether a block of comments directly under the token that ends at `from`, with a blank line
     /// below it, is that token's foot (#6334). It is not after a `:`, nor where the token is on the
-    /// first line go-yaml sees, which is the first one past yq's header.
+    /// first line go-yaml sees, which is the first one past yq's header. A plain scalar that ends that
+    /// line does not count as on it ([`Self::trim_flow_plain_end`]).
     fn flow_run_is_foot(&mut self, owner: FlowOwner, from: usize) -> bool {
         if matches!(owner, FlowOwner::NextValue) {
             return false;
@@ -10595,7 +10596,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// (`[42` / `` / `]`, `{k` / `` / `}`) leaves the scan at the second break, so the run of line
     /// breaks that ended it goes too, a NEL, LS or PS among them: it separates the scalar from what
     /// follows and is no content of it (#6855, #6941). The one definition for a value and a key.
-    fn trim_flow_plain_end(&self, start: usize) -> usize {
+    ///
+    /// go-yaml's scan of a plain scalar reads the line break after it too, so what follows one that
+    /// ends its line is below the first line ([`Self::flow_run_is_foot`], #6334).
+    fn trim_flow_plain_end(&mut self, start: usize) -> usize {
         let mut end = self.pos;
         while end > start {
             if matches!(self.input[end - 1], b' ' | b'\t' | b'\n' | b'\r') {
@@ -10607,6 +10611,13 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             } else {
                 break;
             }
+        }
+        if !self.flow_below_first_line {
+            let mut next = end;
+            while matches!(self.input.get(next), Some(b' ' | b'\t')) {
+                next += 1;
+            }
+            self.flow_below_first_line = self.is_break_at(next);
         }
         end
     }

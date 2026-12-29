@@ -79,6 +79,39 @@ const TRAILING: &[Row] = &[
     ("z: 0\nv: [[\n  a,\n  # c\n\n  # d\n\n], 2]\nw: 1\n", ".", &["-P"], "z: 0\nv:\n  - - a\n    # c\n  - 2\n  # d\nw: 1\n"),
 ];
 
+/// On the document's first line, only a plain scalar that ends the line has its foot ended there.
+#[rustfmt::skip]
+const FIRST_LINE: &[Row] = &[
+    ("v: [b\n  # c\n\n]\nw: 1\n", ".v[0] | foot_comment", &[], "c\n"),
+    ("v: [b\n  # c\n\n  # d\n]\nw: 1\n", ".", &[], "v: [b,\n  # c\n]\n# d\n\nw: 1\n"),
+    ("v: {p: &x b c \n  # c\n\n}\nw: 1\n", ".v.p | key | foot_comment", &[], "c\n"),
+    ("v: {p: &x b c \n  # c\n\n  # d\n}\nw: 1\n", ".", &[], "v: {p: &x b c,\n  # c\n}\n# d\n\nw: 1\n"),
+    ("v: {b\n  # c\n\n}\nw: 1\n", ".v.b | key | foot_comment", &[], "c\n"),
+    ("v: {b\n  # c\n\n  # d\n}\nw: 1\n", ".", &[], "v: {b: null,\n  # c\n}\n# d\n\nw: 1\n"),
+    ("v: {? b \n  # c\n\n}\nw: 1\n", ".v.b | key | foot_comment", &[], "c\n"),
+    ("v: {? b \n  # c\n\n  # d\n}\nw: 1\n", ".", &[], "v: {b: null,\n  # c\n}\n# d\n\nw: 1\n"),
+    ("v: [p: b\n  # c\n\n]\nw: 1\n", ".v[0].p | key | foot_comment", &[], "c\n"),
+    ("v: [p: b\n  # c\n\n  # d\n]\nw: 1\n", ".", &[], "v: [{p: b,\n    # c\n}]\n# d\n\nw: 1\n"),
+    ("v: [[b\n  # c\n\n]]\nw: 1\n", ".v[0][0] | foot_comment", &[], "c\n"),
+    ("v: [[b\n  # c\n\n  # d\n]]\nw: 1\n", ".", &[], "v: [[b,\n    # c\n  ]\n  # d\n]\nw: 1\n"),
+    ("# h\n---\nv: [b\n  # c\n\n]\nw: 1\n", ".v[0] | foot_comment", &[], "c\n"),
+    ("# h\n---\nv: [b\n  # c\n\n  # d\n]\nw: 1\n", ".", &[], "# h\n---\nv: [b,\n  # c\n]\n# d\n\nw: 1\n"),
+    ("v: ['b'\n  # c\n\n]\nw: 1\n", ".v[0] | foot_comment", &[], "c\n\n"),
+    ("v: ['b'\n  # c\n\n  # d\n]\nw: 1\n", ".", &[], "v: ['b',\n  # c\n\n  # d\n]\nw: 1\n"),
+    ("v: [&x 1, *x\n  # c\n\n]\nw: 1\n", ".v[1] | foot_comment", &[], "c\n\n"),
+    ("v: [&x 1, *x\n  # c\n\n  # d\n]\nw: 1\n", ".", &[], "v: [&x 1, *x,\n  # c\n\n  # d\n]\nw: 1\n"),
+    ("v: [[1]\n  # c\n\n]\nw: 1\n", ".v[0] | foot_comment", &[], "c\n\n"),
+    ("v: [[1]\n  # c\n\n  # d\n]\nw: 1\n", ".", &[], "v: [[1]\n  # c\n\n  # d\n]\nw: 1\n"),
+    ("v: [b # l\n  # c\n\n]\nw: 1\n", ".v[0] | foot_comment", &[], "c\n\n"),
+    ("v: [b # l\n  # c\n\n  # d\n]\nw: 1\n", ".", &[], "v: [b, # l\n  # c\n\n  # d\n]\nw: 1\n"),
+    ("v: [b\n  # c\n\n]\nw: 1\n", ".", &["-o=xml"], "<v>b</v><!-- c -->\n<w>1</w>\n"),
+    ("v: [b\n  # c\n\n  # d\n]\nw: 1\n", ".zz = 1", &[], "v: [b,\n  # c\n]\n# d\n\nw: 1\nzz: 1\n"),
+    ("v: [b\n  # c\n\n  , a]\nw: 1\n", ".", &[], "v: [b,\n  # c\n\n  a]\nw: 1\n"),
+    ("v: [b\n\n  # c\n\n]\nw: 1\n", ".v[0] | foot_comment", &[], "c\n\n"),
+    ("v: [b\r\n  # c\r\n]\r\nw: 1\r\n", ".v[0] | foot_comment", &[], "c\n"),
+    ("v: [b\r\n  # c\r\n  # d\r\n]\r\nw: 1\r\n", ".", &[], "v: [b,\n  # c\n]\n# d\n\nw: 1\n"),
+];
+
 fn check(rows: &[Row]) -> Result<()> {
     let mut wrong = String::new();
     for &(doc, filter, flags, expected) in rows {
@@ -106,4 +139,9 @@ fn test_flow_comments_without_that_blank_line_stay_together_6334() -> Result<()>
 #[test]
 fn test_blank_line_before_a_flow_bracket_is_read_not_printed_6334() -> Result<()> {
     check(TRAILING)
+}
+
+#[test]
+fn test_flow_comments_below_a_plain_scalar_that_ends_the_first_line_6334() -> Result<()> {
+    check(FIRST_LINE)
 }
