@@ -5918,12 +5918,16 @@ stays a no-op but walks on over `null`, so `del(.a[0:2][5][-1])` fails with size
 An unquoted YAML timestamp (`a: 2024-01-01`) or a `!!binary` scalar is a string to succinctly but not to yq.
 A *read* of a slice over one matches yq (#4569), and so does a `del()` of a document node (`del(.a[0:2].x)`, `.m | del(.n[0:2].x)`), which asks the node before it runs.
 That holds for each target of a comma (`del(.a[0:2].x, .q)`, `del((.a, .q)[0:2].x)`), for a computed bound (`del(.a[1+0:].x)`) and with a `select` or `..` on either side of the slice.
+A bracket key on either side of the slice is read too (`del(.["a"][0:2].x)`, `del(.a[0:2]["x"])`), and so is a computed one ahead of it (`del(.[.k][0:2].x)`) or in a pipe after it (`del(.a[0:2] | .[.k])`).
 yq slices only a plain string as text and every other scalar to an empty sequence.
 So `.a[0:2]`, `.a[1+0:]` (a computed bound) and what follows (`| length`, `[0]`, `.x`) answer `[]`, `0`, `null` and an error for an unquoted timestamp, a `!!binary`, an explicit core tag other than `!!str` (`!!int "5"`) and an alias to any node.
 A quoted date, `!!str` and a custom-tagged scalar still cut their text.
 That is read from the cursor, where the style and the tag are.
 A write evaluates over the owned value, which holds the text and nothing else, so `|= .[0:2]` and `with_entries(.value |= .[0:2])` still cut the text.
-A `del()` over such a value still no-ops where yq fails: after a write (`.q = 1 | del(.a[0:2].x)`), inside `|=` or `with`, on a constructed value, under `--eval-all`, or where the failing step comes after one that is not a field, index, `.[]`, `..`, `select` or slice (`del(.["a"][0:2].x)`), in its own target or in one before it.
+A `del()` over such a value still no-ops where yq fails: after a write (`.q = 1 | del(.a[0:2].x)`), inside `|=` or `with`, on a constructed value, under `--eval-all`, or where the failing step comes after one that is not a field, index, bracket key, `.[]`, `..`, `select` or slice (`del((.a // .b)[0:2].x)`), in its own target or in one before it.
+So does a path with a computed key behind the slice and no pipe between them (`del(.a[0:2][.k])`, `del(.a[0:2]["y"][.k])`): that key reads the input of the whole path.
+A computed key that reads the slice's own tag can fail here where yq succeeds: `del(.a[0:2] | .[tag | length - 8])` is index 3 in yq (`!!timestamp`) and index -3 here (`!!seq`).
+A bracket key after a slice, an index and another slice (`del(.a[0:2][0][0:1]["x"])`) cannot fail in yq and is not read ahead, and no later comma target is checked either.
 So does a `del()` whose commas spell more than 256 targets.
 Closing them needs a scalar kind carried with the value, the same question as #2802's spellings.
 Under `--eval-all` the document is read back from the owned value, which has lost the quotes, so a quoted date there reads as a plain one, as it already does for `tag` (`.a | tag` of `"2024-01-01"` is `!!timestamp`), and `map(.[0:2])` slices it to `[]`.
