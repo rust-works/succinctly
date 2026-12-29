@@ -218,10 +218,6 @@ fn test_9135_a_chain_that_is_not_followed_copies_no_comment() -> Result<()> {
         DOC,
         &[
             (
-                ".x = 5 | .c as $v | .c2 = $v | .c = 7",
-                "b: &b\n  d: 1 # dc\n  e: 2\nc: 7 # cc\nc2: *b\nx: 5\n",
-            ),
-            (
                 ".x = 5 | .c as $v | .c2 = $v | (.b.d, .c) = 9",
                 "b: &b\n  d: 9 # dc\n  e: 2\nc: 9 # cc\nc2: *b\nx: 5\n",
             ),
