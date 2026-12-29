@@ -2052,7 +2052,7 @@ fn propagate_merge_write_keys(
                         if let Some((v, m)) =
                             rp::merge_pair(&ArithOp::Mul(flags), (held.clone(), node), added)
                         {
-                            overlay(at, (&v, &m), tree, Some(added), false, true);
+                            overlay(at, (&v, &m), tree, Some(added), flags.clobber_tags, true);
                         }
                     }
                     continue;
