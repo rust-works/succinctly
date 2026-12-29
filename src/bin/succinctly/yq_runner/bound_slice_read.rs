@@ -185,6 +185,14 @@ fn is_slice_stage(stage: &Expr) -> bool {
     }
 }
 
+/// Whether `stage` is a `select` that hands on its input, or nothing, and leaves it unchanged.
+fn is_plain_select(stage: &Expr) -> bool {
+    matches!(
+        strip_parens(stage),
+        Expr::Builtin(Builtin::Select(cond)) if is_pure_expr(cond) && leaves_what_it_reads(cond)
+    )
+}
+
 /// The steps to the node `source` names, or to the sequence that `source` slices.
 ///
 /// `source` is a static navigation (`.`, `.a`, `.m`, `.a[1]`), optionally followed by one or more
@@ -212,7 +220,8 @@ fn sliced_base(source: &Expr) -> Option<Vec<OwnedValue>> {
 }
 
 /// Push onto `bases` the places that every node of `source`, run at `prefix`, lies at or below;
-/// `false` for a source that does more than step down (`.a[]`, `(.a, .b)`, `.a[1:][]`).
+/// `false` for a source that does more than step down and select (`.a[]`, `(.a, .b)`, `.a[1:][]`,
+/// `.a[] | select(.k)`). yq evaluates it once, before any of the writes.
 fn bases_of_several(
     source: &Expr,
     prefix: &[OwnedValue],
@@ -244,8 +253,7 @@ fn bases_of_several(
     true
 }
 
-/// Whether every node `expr` answers is its input or below it. `select` is left out: read with no
-/// write, a node bound behind one is a copy with no place in the document.
+/// Whether every node `expr` answers is its input or below it.
 fn only_steps_down(expr: &Expr) -> bool {
     match strip_parens(expr) {
         Expr::Identity
@@ -254,6 +262,7 @@ fn only_steps_down(expr: &Expr) -> bool {
         | Expr::Iterate
         | Expr::Slice { .. }
         | Expr::RecursiveDescent => true,
+        Expr::Builtin(Builtin::Select(_)) => is_plain_select(expr),
         Expr::Optional(inner) => only_steps_down(inner),
         Expr::Pipe(stages) => stages.iter().all(only_steps_down),
         Expr::Comma(items) => items.iter().all(only_steps_down),
@@ -492,6 +501,13 @@ fn try_split_bind(
             (pipe_of(&stages[..split]), stages[split..].to_vec(), false)
         }
     };
+    // Read with no write, a node behind a `select` prints as it was bound but may answer another
+    // position or metadata than yq does (`$s as $t | $t | path`); the route below has those right.
+    if jq::walk::contains_builtin(source, |b| matches!(b, Builtin::Select(_)))
+        && read_stages.iter().any(|stage| reads_node_context(stage))
+    {
+        return None;
+    }
     let targets = collect_write_targets(&writes)?;
     if several
         && (!is_only_writes(&writes, &leaves_what_it_reads)
