@@ -100,6 +100,31 @@ fn a_later_index_names_the_node_it_names_in_the_value_9854() -> Result<()> {
     ])
 }
 
+/// A sequence that a write made longer than it was read, by a `del` or a selection past its end
+/// among others, and one deleted by a slice. Captured from yq v4.53.3.
+#[test]
+#[rustfmt::skip]
+fn items_past_the_end_have_no_line_9854() -> Result<()> {
+    let doc = "a:\n  - 1\n  - 2\n  - 3\nb: 0\ne: []\nn:\n  - [1, 2]\n  - 5\n";
+    check(&["-o=json", "-I=0"], doc, &[
+        ("del(.a[4]) | .a[] | line", "2\n3\n4\n0"),
+        ("del(.a[0], .a[5]) | [.a[] | line]", "[3,4,0,0]"),
+        ("del(.a[4]) | (.a[] | select(line == 0)) |= 7 | .a", "[1,2,3,7]"),
+        ("(.a[3] | select(. != null)) |= 3 | [.a[] | line]", "[2,3,4,0]"),
+        ("(.a[3] | select(. != null)) |= 3 | (.a[] | select(line == 3)) = 7 | .a", "[1,7,3,null]"),
+        (".a.3 = 9 | [.a[] | line]", "[2,3,4,0]"),
+        (".a.3 = 9 | (.a[] | select(line == 0)) |= 7 | .a", "[1,2,3,7]"),
+        ("del(.a.2) | [.a[] | line]", "[2,3]"),
+        ("del(.a.0) | (.a[] | select(line == 3)) |= 7 | .a", "[7,3]"),
+        (".a = [1] | .a *=+ [2] | del(.a[] | select(line == 0)) | .a", "[]"),
+        (".e *=d [3] | (.e[] | select(line == 0)) |= 7 | .e", "[7]"),
+        (".e *=+ [3] | del(.e[] | select(line == 0)) | .e", "[]"),
+        ("del(.n[0][0:1]) | [.n[] | line]", "[9]"),
+        ("del(.n[0][0:1]) | (.n[] | select(line == 8)) |= 7 | .n", "[5]"),
+        (".a[5].x = 9 | del(.a[-6]) | (.a[] | select(line > 0)) |= 7 | .a", r#"[7,7,null,null,{"x":9}]"#),
+    ])
+}
+
 /// Which items are left is not known in each, so the write is refused. yq v4.53.3 selects by the
 /// lines the items had.
 #[test]
@@ -107,7 +132,7 @@ fn a_later_index_names_the_node_it_names_in_the_value_9854() -> Result<()> {
 fn a_write_among_items_that_do_not_pair_up_is_refused_9854() -> Result<()> {
     let doc = "a:\n  - 1\n  - [2, 3]\n  - 4\nb: 0\n";
     for filter in [
-        "del(.a[1][0:1]) | (.a[] | select(line == 0)) |= 9", "del(.a[1][0:1]) | del(.a[] | select(line == 0))",
+        "del(.a[5], .a[-1]) | del(.a[] | select(line == 0))",
         ".a *=n [9] | (.a[] | select(line == 0)) |= 9", ".a *=d [9] | del(.a[] | select(line == 0))",
     ] {
         let (out, err, code) = run_yq_stdin_with_stderr(filter, doc, &["-o=json", "-I=0"])?;

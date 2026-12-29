@@ -18669,31 +18669,19 @@ mod update_pos {
             path.iter().try_fold(self, Self::step_mut)
         }
 
-        /// Pads each sequence on the way down `path` up to the item it names: a write past the end
-        /// adds the items before it too, all without a position.
-        fn grow(&mut self, path: &[OwnedValue]) {
-            let mut cur = self;
-            for step in path {
-                if let (PosChildren::Seq(it), Some(i)) = (&mut cur.children, step.as_i64()) {
-                    if let Some(i) = usize::try_from(i).ok().filter(|&i| i < MAX_POS_NODES) {
-                        pad_seq(it, i + 1, false);
-                    }
-                }
-                let Some(next) = cur.step_mut(step) else {
-                    return;
-                };
-                cur = next;
-            }
-        }
-
         /// Makes the tree name what `value`, the value of this node, holds (#9854). An entry of a
-        /// key that is gone goes, so that the key is a new one if it comes back. Items that do not
-        /// pair up with those of `value` are lost: an index would name another node.
+        /// key that is gone goes, so that the key is a new one if it comes back. Items that `value`
+        /// has past those of the tree were added, and have no position. Items of a longer tree are
+        /// lost: which of them are left is not known.
         fn mirror(&mut self, value: &OwnedValue) {
             match (&mut self.children, value) {
                 (PosChildren::Seq(items), OwnedValue::Array(values))
-                    if items.len() == values.len() =>
+                    if items.len() <= values.len() && values.len() <= MAX_POS_NODES =>
                 {
+                    if !pad_seq(items, values.len(), false) {
+                        self.children = PosChildren::Lost; // patchcov: coverage tolerate-line reason="defensive: OOM guard"
+                        return;
+                    }
                     for (item, value) in items.iter_mut().zip(values.iter()) {
                         item.mirror(value);
                     }
@@ -18722,15 +18710,35 @@ mod update_pos {
         }
 
         fn delete_paths(&mut self, mut paths: Vec<Vec<OwnedValue>>) {
+            let (mut past_end, mut from_end) = (false, false);
             for p in &mut paths {
-                let _ = p.iter_mut().try_fold(&mut *self, |cur, step| {
-                    if let (PosChildren::Seq(it), Some(i)) = (&cur.children, step.as_i64()) {
-                        if let Some(idx) = seq_idx(it.len(), i) {
-                            *step = OwnedValue::Int(idx as i64);
+                let (last, mut slice) = (p.len().saturating_sub(1), false);
+                let mut cur = Some(&mut *self);
+                for (at, step) in p.iter_mut().enumerate() {
+                    let Some(node) = cur else { break };
+                    if let PosChildren::Seq(it) = &node.children {
+                        match step.as_i64() {
+                            Some(i) => {
+                                from_end |= i < 0;
+                                match seq_idx(it.len(), i) {
+                                    Some(idx) => *step = OwnedValue::Int(idx as i64),
+                                    None => past_end |= i >= 0,
+                                }
+                            }
+                            None => slice = at == last,
                         }
                     }
-                    cur.step_mut(step)
-                });
+                    cur = node.step_mut(step);
+                }
+                // yq's `del` of a slice deletes the sequence itself.
+                if slice && last > 0 {
+                    p.pop();
+                }
+            }
+            if past_end && from_end {
+                // Each `del` past the end pads the sequence, which moves what `-1` names.
+                self.children = PosChildren::Lost;
+                return;
             }
             fn sk(v: &OwnedValue) -> (Option<i64>, Option<&str>) {
                 (v.as_i64(), v.as_str())
@@ -18757,6 +18765,24 @@ mod update_pos {
                     }
                 }
             }
+        }
+    }
+
+    /// Spells as an integer each step of `path` that indexes an array of `root` by name (`.a.0`).
+    fn int_steps(path: &mut [OwnedValue], root: &OwnedValue) {
+        let mut at = Some(root);
+        for step in path {
+            let Some(node) = at else { return };
+            let index = match (node, &*step) {
+                (OwnedValue::Array(_), OwnedValue::String(name)) => {
+                    super::super::eval::yq_field_name_as_index::<YqSemantics>(name.as_str())
+                }
+                _ => None,
+            };
+            if let Some(i) = index {
+                *step = OwnedValue::Int(i);
+            }
+            at = owned_at(node, core::slice::from_ref(&*step));
         }
     }
 
@@ -18921,24 +18947,18 @@ mod update_pos {
         };
         write_meta(node, (lhs, Some(rhs)), mode);
         let (PosChildren::Map(entries), Some(ro)) = (&mut node.children, rhs.as_object()) else {
-            let arrays = lhs
-                .and_then(OwnedValue::as_array)
-                .zip(rhs.as_array())
-                .map(|(l, r)| l.len() + r.len());
-            match (&mut node.children, arrays) {
-                (PosChildren::Lost, _) => {}
-                // The items that were there stay, and the added ones have no position (#9854).
-                (PosChildren::Seq(it), Some(len)) if fresh && append && !flags.only_new => {
-                    if len > MAX_POS_NODES || !pad_seq(it, len, false) {
-                        node.children = PosChildren::Lost; // patchcov: coverage tolerate-line reason="defensive: MAX_POS_NODES cap or OOM guard"
-                    }
-                }
-                _ => {
-                    let kept = lhs.is_some_and(is_c)
-                        && (flags.only_new
-                            || (arrays.is_some() && (append || flags.deep_merge_arrays)));
-                    node.children = fresh_children(fresh && !kept);
-                }
+            let arrays = lhs.and_then(OwnedValue::as_array).is_some() && rhs.as_array().is_some();
+            // Whether nodes that were there stay, among added ones (#9854). Nodes that the tree
+            // does not hold have no position to keep.
+            let kept = flags.only_new || (arrays && (append || flags.deep_merge_arrays));
+            match &node.children {
+                PosChildren::Lost => {}
+                // `mirror` adds the items appended.
+                PosChildren::Seq(_) if arrays && fresh && append && !flags.only_new => {}
+                PosChildren::Seq(it) if kept && !it.is_empty() => node.children = PosChildren::Lost,
+                PosChildren::Map(es) if kept && !es.is_empty() => node.children = PosChildren::Lost,
+                PosChildren::Truncated if kept => node.children = PosChildren::Lost,
+                _ => node.children = fresh_children(fresh),
             }
             return;
         };
@@ -18984,6 +19004,7 @@ mod update_pos {
                 }
                 Demand::Continue
             });
+            ps.iter_mut().for_each(|p| int_steps(p, inp));
             alias_identity::expand_paths(&mut ps, at_root, s);
             ps
         };
@@ -19012,9 +19033,6 @@ mod update_pos {
                     .flatten();
                 for p in ps {
                     clear_filled(node, io, &p);
-                    if fresh {
-                        node.grow(&p);
-                    }
                     if let Some(r) = rhs.as_ref() {
                         if let Some(n) = node.ensure_at_mut(&p, tok) {
                             assign_from_rhs(n, r, (owned_at(inp, &p), owned_at(out, &p)));
@@ -19046,6 +19064,7 @@ mod update_pos {
                         .iter()
                         .filter_map(|i| i.as_array().map(<[OwnedValue]>::to_vec))
                         .collect();
+                    ps.iter_mut().for_each(|p| int_steps(p, inp));
                     alias_identity::expand_paths(&mut ps, at_root, false);
                     node.delete_paths(ps);
                 }
@@ -19053,7 +19072,6 @@ mod update_pos {
             Expr::Update { path, filter } => {
                 for p in tp(path, true) {
                     clear_filled(node, io, &p);
-                    node.grow(&p);
                     if let (Some(si), Some(so), Some(sn)) =
                         (owned_at(inp, &p), owned_at(out, &p), node.at_mut(&p))
                     {
@@ -19079,9 +19097,6 @@ mod update_pos {
                             continue;
                         }
                     }
-                    if fresh {
-                        node.grow(&p);
-                    }
                     if let (Some(si), Some(so), Some(sn)) =
                         (owned_at(inp, &p), owned_at(out, &p), node.at_mut(&p))
                     {
@@ -19090,8 +19105,8 @@ mod update_pos {
                         }
                         match (op, si, so) {
                             (AssignOp::Add, OwnedValue::Array(a), OwnedValue::Array(b)) => {
-                                if b.len() > a.len() {
-                                    if !fresh && matches!(sn.children, PosChildren::None) {
+                                if !fresh && b.len() > a.len() {
+                                    if matches!(sn.children, PosChildren::None) {
                                         sn.children = PosChildren::Seq(Vec::new());
                                     }
                                     if let PosChildren::Seq(it) = &mut sn.children {
