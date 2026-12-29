@@ -29576,7 +29576,7 @@ pub(crate) fn update_body_can_be_placed(body: &Expr) -> bool {
         && !crate::jq::walk::any_subexpr(body, &mut |e| {
             matches!(e, Expr::Builtin(Builtin::SplitDoc))
         })
-        && owned_identity_pipe_supported(owned_identity_body_stages(body))
+        && owned_identity_pipe_supported_at(owned_identity_body_stages(body), 0, true)
 }
 
 /// Run the body of a yq update over `input`, its target's value, from where the target stands:
@@ -82923,7 +82923,7 @@ fn owned_identity_body_stages(body: &Expr) -> &[Expr] {
 /// still read it -- `key` alone flags its output as a key node, which
 /// answers a second `key` with nothing.
 fn owned_identity_pipe_supported(stages: &[Expr]) -> bool {
-    owned_identity_pipe_supported_at(stages, 0)
+    owned_identity_pipe_supported_at(stages, 0, false)
 }
 
 /// Mode-aware [`owned_identity_pipe_supported`]: yq keeps its exact existing gate, while jq mode
@@ -82977,7 +82977,7 @@ fn charge_def_spine(unfolded: u8, then: &Expr) -> Option<u8> {
 ///   not bound it either: an operand that reads the position is asked through
 ///   [`path_context_resolvable`], whose `DefCall` arm asks the gate again from zero unfolds.
 ///   The probe binds `bind_def_call_body(def, args, frames)` and gates it at `unfolded + 1`, so
-///   the verdict is a function of the definition, the arguments, `frames` and `unfolded`
+///   the verdict is a function of the definition, the arguments, `frames`, `unfolded` and `in_update`
 ///   ([`Walk::OwnedIdentityGate`]). It is remembered when every argument is an
 ///   [`Expr::Shared`], as a bound body passes its own parameters on (`def g1(f): g0(f) +
 ///   g0(f)`): the two calls then hold the same `Rc`, which stands for the argument.
@@ -83003,8 +83003,12 @@ mod def_call_gate_memo {
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     pub(super) enum Walk {
         /// [`super::owned_identity_pipe_supported_at`] on a call: the call's `frames`, and the
-        /// unfolds so far.
-        OwnedIdentityGate { frames: u32, unfolded: u8 },
+        /// unfolds so far, and whether it is asked for the body of an update.
+        OwnedIdentityGate {
+            frames: u32,
+            unfolded: u8,
+            in_update: bool,
+        },
         /// [`super::path_context_single_native`] on the definition's body.
         SingleNative,
     }
@@ -83121,9 +83125,15 @@ mod def_call_gate_memo {
     }
 }
 
-/// [`owned_identity_pipe_supported`], `unfolded` levels of `def` binding in.
-fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
-    let body = |e: &Expr| owned_identity_pipe_supported_at(owned_identity_body_stages(e), unfolded);
+/// [`owned_identity_pipe_supported`], `unfolded` levels of `def` binding in. `in_update`: `stages`
+/// are the body of an update ([`update_body_can_be_placed`]), where the positions in a write's
+/// target are not resolved, so a stage that [`yq_selects_by_key_and_position`] is refused (#9854).
+fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8, in_update: bool) -> bool {
+    let pipe = |stages: &[Expr]| owned_identity_pipe_supported_at(stages, unfolded, in_update);
+    let body = |e: &Expr| pipe(owned_identity_body_stages(e));
+    let refuses_target = |path: &Expr, stage: &Expr| {
+        needs_path_context(path) && (in_update || !yq_selects_by_key_and_position(stage))
+    };
     for stage in stages {
         if owned_identity_nav_supported(stage) {
             continue;
@@ -83160,15 +83170,13 @@ fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
                     {
                         return false;
                     }
-                } else if !owned_identity_operand_supported(left)
-                    && !owned_identity_pipe_supported_at(owned_identity_body_stages(left), unfolded)
-                {
+                } else if !owned_identity_operand_supported(left) && !body(left) {
                     return false;
                 }
             }
             // A nested pipe is its stages, spliced in place.
             Expr::Pipe(inner) => {
-                if !owned_identity_pipe_supported_at(inner, unfolded) {
+                if !pipe(inner) {
                     return false;
                 }
             }
@@ -83187,12 +83195,7 @@ fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
                     if !owned_identity_operand_resolvable(inner) {
                         return false;
                     }
-                } else if !owned_identity_operand_supported(inner)
-                    && !owned_identity_pipe_supported_at(
-                        owned_identity_body_stages(inner),
-                        unfolded,
-                    )
-                {
+                } else if !owned_identity_operand_supported(inner) && !body(inner) {
                     return false;
                 }
             }
@@ -83328,6 +83331,7 @@ fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
                 if !owned_identity_pipe_supported_at(
                     owned_identity_body_stages(&installed),
                     unfolded,
+                    in_update,
                 ) {
                     return false;
                 }
@@ -83345,6 +83349,7 @@ fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
                     Ok(bound_body) => owned_identity_pipe_supported_at(
                         owned_identity_body_stages(&bound_body),
                         unfolded + 1,
+                        in_update,
                     ),
                     Err(_) => {
                         def_call_gate_memo::refused();
@@ -83358,6 +83363,7 @@ fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
                         def_call_gate_memo::Walk::OwnedIdentityGate {
                             frames: *frames,
                             unfolded,
+                            in_update,
                         },
                         gate,
                     ),
@@ -83387,14 +83393,14 @@ fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
             Expr::Assign { path, value }
             | Expr::CompoundAssign { path, value, .. }
             | Expr::AlternativeAssign { path, value } => {
-                if needs_path_context(path)
+                if refuses_target(path, stage)
                     || (needs_path_context(value) && !owned_identity_stage_resolvable(value))
                 {
                     return false;
                 }
             }
             Expr::Update { path, .. } => {
-                if needs_path_context(path) {
+                if refuses_target(path, stage) {
                     return false;
                 }
             }
@@ -90762,19 +90768,27 @@ pub fn set_yq_line_updates(program: &Expr, reads_yaml: bool) {
 ///
 /// - The target is fields, `[]`, `[]?` and indexes, then `select`s and then fields, or several of
 ///   these in a `,` with or without `select`s after it. A condition is made of `line`, `column`,
-///   `.`, literals, comparisons, `and`, `or` and `not`.
+///   `key`, `.`, literals, comparisons, `and`, `or` and `not`.
 /// - The right side is a literal, `. + LITERAL` (or `-`, `*`), or `=`, `+=`, `-=` and `*=` of a
 ///   literal to fields.
 #[doc(hidden)]
 #[cold]
 #[inline(never)]
 pub fn yq_update_selects_by_position(update: &Expr) -> bool {
+    yq_update_may_select_by_position(update)
+        && LINE_UPDATES.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// [`yq_update_selects_by_position`] as far as `update` itself says, in any run.
+#[cold]
+#[inline(never)]
+fn yq_update_may_select_by_position(update: &Expr) -> bool {
     fn condition(cond: &Expr) -> bool {
         match strip_parens(cond) {
             Expr::Literal(_)
             | Expr::Identity
             | Expr::Not
-            | Expr::Builtin(Builtin::Line | Builtin::Column) => true,
+            | Expr::Builtin(Builtin::Line | Builtin::Column | Builtin::Key) => true,
             Expr::Compare { left, right, .. } | Expr::And(left, right) | Expr::Or(left, right) => {
                 condition(left) && condition(right)
             }
@@ -90834,7 +90848,7 @@ pub fn yq_update_selects_by_position(update: &Expr) -> bool {
             _ => false,
         }
     }
-    let selects = match strip_parens(update) {
+    match strip_parens(update) {
         Expr::Update { path, filter } => {
             let computes = matches!(strip_parens(filter),
                 Expr::Arithmetic {
@@ -90851,8 +90865,41 @@ pub fn yq_update_selects_by_position(update: &Expr) -> bool {
             value,
         } => is_non_null_literal(value) && target(path),
         _ => false,
+    }
+}
+
+/// Whether `stage` is a `=`, `|=` or compound assignment whose target reads `key` (or `path`,
+/// `parent`) and `line` or `column`, all of it in `select`s between plain steps (#9854).
+/// [`resolve_yq_selected_target`] then answers both from the position, so the owned identity pipe
+/// takes the stage. Where it declines, the target is evaluated as written, as without that pipe.
+/// Not where the right side reads `key` or the like too, which is left to the route it had.
+#[inline(never)]
+fn yq_selects_by_key_and_position(stage: &Expr) -> bool {
+    fn steps_and_selects(path: &Expr) -> bool {
+        match strip_parens(path) {
+            Expr::Identity | Expr::Field(_) | Expr::Iterate | Expr::Builtin(Builtin::Select(_)) => {
+                true
+            }
+            Expr::Comma(paths) => paths.iter().all(steps_and_selects),
+            pipe @ Expr::Pipe(stages) => {
+                !pipe.is_yq_dotless_sentinel() && stages.iter().all(steps_and_selects)
+            }
+            step => yq_steps_to_an_item(step),
+        }
+    }
+    let stage = strip_parens(stage);
+    let (Expr::Assign { path, .. } | Expr::Update { path, .. } | Expr::CompoundAssign { path, .. }) =
+        stage
+    else {
+        return false;
     };
-    selects && LINE_UPDATES.load(core::sync::atomic::Ordering::Relaxed)
+    needs_path_context(path)
+        && expr_node_metadata_bits(path) & META_POS != 0
+        && steps_and_selects(path)
+        && match stage {
+            Expr::Assign { value, .. } => !needs_path_context(value),
+            update => yq_update_may_select_by_position(update),
+        }
 }
 
 /// Whether `stage`, a step of a write's target, is an index, a `[]?` or a literal key in brackets
@@ -90947,7 +90994,7 @@ fn resolve_yq_selected_target<V: DocumentValue>(
         expr_node_metadata_bits(e) & META_POS != 0
     }
     // Whether each `line` and `column` of a condition is that of the node it is asked of, or of one
-    // that plain steps lead to from there.
+    // that plain steps lead to from there, or of the key of either.
     fn asks_own_pos(cond: &Expr) -> bool {
         match strip_parens(cond) {
             cond if !reads_pos(cond) => true,
@@ -90969,7 +91016,9 @@ fn resolve_yq_selected_target<V: DocumentValue>(
                     )
                 };
                 let steps = stages.iter().take_while(step).count();
-                stages[steps..].split_first().is_some_and(|(head, rest)| {
+                let of_key = matches!(stages.get(steps), Some(Expr::Builtin(Builtin::Key)));
+                let asked = &stages[steps + usize::from(of_key)..];
+                asked.split_first().is_some_and(|(head, rest)| {
                     asks_own_pos(head) && !rest.iter().any(|stage| reads_pos(stage))
                 })
             }
