@@ -60,8 +60,8 @@ use super::document::{
 use super::element_run::ElementRun;
 use super::encoder_comments::{EncoderComments, EncoderEntry, EncoderMembers, EncoderNodeComments};
 use super::error::EvalEscape;
-use super::eval::alias_operand_error;
 use super::eval::YqSetpathUncounted;
+use super::eval::{alias_division_error, alias_operand_error};
 use super::eval::{
     apply_compare_op, arith_combine, as_var_refs, binary_fanout_rules, bind_def, bind_def_call,
     boolean_fanout_bools, boolean_fanout_each, bound_shape, by_key_scope,
@@ -4879,7 +4879,7 @@ fn fanout_int_node<V: DocumentValue, S: EvalSemantics>(
 }
 
 /// Returns the yq binary op when either fanout operand is a `!!int` cursor `ParseInt` refuses
-/// (#7141), or the right one an alias node (#9511).
+/// (#7141), the right one is an alias node, or either is one under `/` or `%` (#9511).
 /// Out of line so `on_inner` stays flat in debug builds (ADR-0025).
 #[inline(never)]
 fn fanout_int_op<V: DocumentValue, S: EvalSemantics>(
@@ -4897,6 +4897,7 @@ fn fanout_int_op<V: DocumentValue, S: EvalSemantics>(
                 || left.is_some_and(yq_cursor_is_bad_alias::<V>)
                 || right.is_some_and(yq_cursor_is_bad_alias::<V>)
                 || alias_operand_op(*op, left, right, rules.alias_after_any).is_some()
+                || alias_division_op(*op, left, right).is_some()
                 || (matches!(op, EmptyOperandOp::Arith(ArithOp::Mul(_)))
                     && (left.is_some_and(|c| c.is_alias()) || right.is_some_and(|c| c.is_alias()))))
     })
@@ -4913,6 +4914,21 @@ fn alias_operand_op<C: DocumentCursor>(
         return None;
     };
     (right?.is_alias() && left.map_or(after_any, |c| !c.is_alias())).then_some(op)
+}
+
+/// The `/` or `%` with an alias node on either side, where the program leaves alias nodes as they
+/// are in yq (#9511).
+fn alias_division_op<C: DocumentCursor>(
+    op: EmptyOperandOp,
+    left: Option<C>,
+    right: Option<C>,
+) -> Option<ArithOp> {
+    let EmptyOperandOp::Arith(op @ (ArithOp::Div | ArithOp::Mod)) = op else {
+        return None;
+    };
+    let is_alias = |c: Option<C>| c.is_some_and(|c| c.is_alias());
+    ((is_alias(left) || is_alias(right)) && yq_alias_operands() >= AliasOperands::AfterNode)
+        .then_some(op)
 }
 
 /// Builds the [`Flow`] that aborts a binary fanout on a `combine` error.
@@ -4999,6 +5015,13 @@ fn yq_int_fanout_push<V: DocumentValue, S: EvalSemantics>(
             return abort.stop_with_downstream(fanout_combine_err(optional, e));
         }
     }
+    if let Some(op) = alias_division_op(op, lc, rc) {
+        let left = l_alias.is_none().then_some(outer_val);
+        let right = r_alias.is_none().then_some(inner_val);
+        if let Some(e) = alias_division_error(op, left, right) {
+            return abort.stop_with_downstream(fanout_combine_err(optional, e));
+        }
+    }
     let mul_alias_right = matches!(op, EmptyOperandOp::Arith(ArithOp::Mul(_)))
         && r_alias.is_some()
         && l_alias.is_none();
@@ -5043,7 +5066,13 @@ fn yq_int_fanout_push<V: DocumentValue, S: EvalSemantics>(
                 refs.push(rc.as_ref().and_then(stamp_cursor));
                 return sink.push(GenericItem::Owned(with_elem_sources(v, refs)));
             }
-            sink.push(if mul_alias_right || li.is_some() {
+            // yq multiplies the number an alias is named, which leaves no alias node either (#9511).
+            let mul_alias_left = matches!(op, EmptyOperandOp::Arith(ArithOp::Mul(_)))
+                && l_alias
+                    .as_ref()
+                    .and_then(DocumentCursor::alias)
+                    .is_some_and(|name| super::eval::yq_parse_int64(name).is_some());
+            sink.push(if mul_alias_right || mul_alias_left || li.is_some() {
                 GenericItem::Owned(v)
             } else {
                 fanout_result::<V, S>(rules, left_node, outer_val, v, false)

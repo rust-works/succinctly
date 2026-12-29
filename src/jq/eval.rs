@@ -617,7 +617,7 @@ pub use alias_operand::stage_may_read_after_write as alias_stage_may_read_after_
 #[cfg(feature = "std")]
 pub use alias_operand::stage_may_refuse_after_write as alias_stage_may_refuse_after_write;
 pub(crate) use alias_operand::{
-    alias_operand_error, is_alias_read_expr, is_reordering_alias_builtin,
+    alias_division_error, alias_operand_error, is_alias_read_expr, is_reordering_alias_builtin,
     may_read_alias as alias_may_read, read_as_yq_after_write as alias_read_after_write,
     rewrite_as_after_write as alias_rewrite_as_after_write,
     rewrite_expr_after_write as alias_rewrite_expr_after_write,
@@ -70727,6 +70727,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 &Expr::Identity,
                 filter_expr,
                 first_write.0,
+                true,
                 &mut merge_relaid,
             )
             .and_then(|filter| {
@@ -71071,6 +71072,7 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                         live_path,
                         cfg.filter_expr,
                         cfg.first_write.0,
+                        false,
                         &mut merge_relaid,
                     )?;
                     let outcome = {
@@ -71197,6 +71199,7 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                         &Expr::Identity,
                         cfg.filter_expr,
                         cfg.first_write.0,
+                        true,
                         &mut merge_relaid,
                     )?;
                     let armed = yq_update_self_delete::is_armed();
@@ -71215,6 +71218,7 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                         path,
                         cfg.filter_expr,
                         cfg.first_write.0,
+                        false,
                         &mut merge_relaid,
                     )?;
                     let _body = (!root_path).then(alias_identity::enter_update_body);
@@ -71381,6 +71385,7 @@ fn eval_update_default_step<S: EvalSemantics>(
         alias.unwrap_or(path),
         filter_expr,
         first_write.0,
+        wrote_paths.is_empty(),
         merge_relaid,
     )?;
     // #6839: the body's own writes are relative to this target, not to the root. Only an update
@@ -71425,6 +71430,7 @@ fn prepare_update_node_merge_into<'e, S: EvalSemantics>(
     path: &Expr,
     filter_expr: &'e Expr,
     #[cfg_attr(not(feature = "std"), allow(unused_variables))] first_write: bool,
+    #[cfg_attr(not(feature = "std"), allow(unused_variables))] settled: bool,
     relaid: &mut Vec<Vec<OwnedValue>>,
 ) -> Result<Cow<'e, Expr>, EvalEscape> {
     if S::TAG == EvalTag::Yq && pre.is_some() && alias_identity::active() {
@@ -71443,7 +71449,7 @@ fn prepare_update_node_merge_into<'e, S: EvalSemantics>(
         .map_or(Cow::Borrowed(filter_expr), |as_yq| Cow::Owned(*as_yq));
     #[cfg(feature = "std")]
     if let Some(e) = (S::TAG == EvalTag::Yq)
-        .then(|| alias_operand::refuse_at(first_write, path, doc, &filter))
+        .then(|| alias_operand::refuse_at(first_write, settled, path, doc, &filter))
         .flatten()
     {
         return Err(EvalEscape::Error(e));
