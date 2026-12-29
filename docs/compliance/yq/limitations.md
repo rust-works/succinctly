@@ -8917,14 +8917,13 @@ documents x 8 filters, and #7230's random fuzz of 3,483 documents and writes. St
   Own-line comments after an empty value that ends a flow mapping (`v: {a:` / `# f` / `}`) or a single-pair flow sequence (`v: [a:` / `# f` / `]`) become the closing collection's foot (its key's foot in a mapping), as in yq.
   A blank line between those comments is kept, and it decides whose they are, as in yq: the ones directly below an element and above a blank line are that element's foot (`[a,` / `# c` / blank / `# d` / `b]`: `# c` is `a`'s foot, `# d` is `b`'s head).
   Where the closing bracket comes next, the ones after the blank line are the collection's own foot and print below it.
+  A blank line between the last of those and the bracket is kept in `foot_comment`, and before a comment below the bracket that joins the same foot (`# d` / blank / `]` / `# e`), as in yq; in a CRLF file every such comment has one.
   A key with no value and an explicit `? key` take the comments below them the same way, and a comment on the line of a comma that follows such a foot joins the element's own line comment (`[a # l` / `# c` / blank / `, # m`).
   A blank line right after a comma or colon on a line of its own is not kept, as in yq.
   Comments directly below the opening bracket and above a blank line belong to nothing, and are dropped, as in yq.
   None of this applies, in yq or here, to comments after a `:`, or below an element on the first line of the input (yq's own header lines not counted), where all of them stay together.
   `-P`, which writes the collection as a block, keeps the head, the foot and a comment on a scalar element's line, and holds the comment of an element that is a collection for the next line without a comment, as it does one after the whole collection (an element with a comment of its own overwrites the held one).
   Still different, each seen against yq v4.53.3 over generated documents:
-  With blank lines between the comments: a nested collection's foot with a blank line below it, then a foot of that collection's own (`[[a,` / `# c` / blank / `# d` / blank / `],` / `# e` / blank / `2]`), prints in yq with a blank line between `# d` and `# e`.
-  In a CRLF file every one of those comments has such a blank line below it, so two in the nested collection and one after it are enough (`[{` / `# c1` / `# c2` / `},` / `# c3` / `b]`, where yq keeps `# c2` and `# c3` apart).
   A comment indented less than the key that holds the collection goes in yq to the element after the one it follows.
   Under an explicit key, own-line comments left between its foot and the `:` of an empty value (`{? a` / `# c` / blank / `# d` / `:` / `}`) are dropped by yq and become the collection's foot here, and a foot that only comments after the `:` follow (`{? a` / `# c` / blank / `:` / `# d` / `1}`) loses its blank line here.
   Own-line comments between a colon and a scalar value (`{a:` / `# c` / `1,` / `# d` / `b: 2}`) are dropped by yq when others follow the comma, and are kept here.
