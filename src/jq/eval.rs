@@ -8118,6 +8118,23 @@ pub mod alias_identity {
             .collect()
     }
 
+    /// `src` with each alias it goes through replaced by its anchor's position, and the length of
+    /// the last such position (0 for none).
+    fn past_aliases(tbl: &AliasTable, src: &[OwnedValue]) -> (Vec<OwnedValue>, usize) {
+        let (mut res, mut home_len) = (src.to_vec(), 0);
+        for _ in 0..tbl.hop_bound() {
+            let next = (1..res.len()).find_map(|cut| {
+                let home = tbl.anchor_for(&res[..cut])?;
+                Some(([home, &res[cut..]].concat(), home.len()))
+            });
+            match next {
+                Some(next) => (res, home_len) = next,
+                None => break,
+            }
+        }
+        (res, home_len)
+    }
+
     fn extract_path_aliases(
         tbl: &AliasTable,
         dst: &[OwnedValue],
@@ -8137,15 +8154,7 @@ pub mod alias_identity {
         out: &mut Vec<BoundAlias>,
         open: &mut Vec<Vec<OwnedValue>>,
     ) {
-        let mut res = src.to_vec();
-        for _ in 0..tbl.hop_bound() {
-            match (1..res.len())
-                .find_map(|cut| Some([tbl.anchor_for(&res[..cut])?, &res[cut..]].concat()))
-            {
-                Some(next) => res = next,
-                None => break,
-            }
-        }
+        let (res, _) = past_aliases(tbl, src);
         if open.contains(&res) {
             return;
         }
@@ -8182,12 +8191,84 @@ pub mod alias_identity {
         open.pop();
     }
 
+    /// A static read: the slot it fills and the position it reads.
+    type ReadSlot = (Vec<OwnedValue>, Vec<OwnedValue>);
+
+    /// A position a copied alias is read from, and how short a target can be to rewrite it there.
+    type ReadFrom = (Vec<OwnedValue>, usize);
+
+    /// An alias a write copies, and where it is read from: as spelled, and past the aliases on the
+    /// way.
+    type CopiedAlias = (BoundAlias, Vec<ReadFrom>);
+
+    /// [`collect_copied`] for the right side `rhs` of an assignment over `doc`. Only for a
+    /// construction does it say where each alias is read from, for [`drop_rewritten`].
+    #[cold]
+    #[inline(never)]
+    fn copied_aliases(tbl: &AliasTable, doc: &OwnedValue, rhs: &Expr) -> Vec<CopiedAlias> {
+        let (mut out, mut reads) = (Vec::new(), Vec::new());
+        collect_copied(tbl, Some(doc), rhs, &[], &mut out, &mut reads);
+        if !matches!(unwrap_paren(rhs), Expr::Array(_) | Expr::Object(_)) {
+            return out.into_iter().map(|alias| (alias, Vec::new())).collect();
+        }
+        let reads: Vec<(ReadSlot, ReadFrom)> = reads
+            .into_iter()
+            .map(|read| {
+                let past = past_aliases(tbl, &read.1);
+                (read, past)
+            })
+            .collect();
+        out.into_iter()
+            .map(|alias| {
+                let from = reads
+                    .iter()
+                    .rfind(|((slot, _), _)| path_starts_with(&alias.0, slot))
+                    .map_or_else(Vec::new, |((slot, at), (past, home_len))| {
+                        let below = &alias.0[slot.len()..];
+                        vec![
+                            ([at.as_slice(), below].concat(), 0),
+                            ([past.as_slice(), below].concat(), *home_len),
+                        ]
+                    });
+                (alias, from)
+            })
+            .collect()
+    }
+
+    /// Drops from `copied` what a later target of the same write no longer copies, now that a
+    /// construction is written at `target` (#2505): it is read again for each target, so an alias
+    /// read at or below `target` is there only if the construction put the same one there. A target
+    /// above an anchor leaves the anchor's node to its aliases, which still read it.
+    #[cold]
+    #[inline(never)]
+    fn drop_rewritten(copied: &mut Vec<CopiedAlias>, target: &[OwnedValue]) {
+        fn below<'f>(from: &'f [ReadFrom], target: &[OwnedValue]) -> Option<&'f [OwnedValue]> {
+            from.iter()
+                .find(|(at, least)| target.len() >= *least && path_starts_with(at, target))
+                .map(|(at, _)| &at[target.len()..])
+        }
+        if !copied.iter().any(|(_, from)| below(from, target).is_some()) {
+            return;
+        }
+        let written: Vec<BoundAlias> = copied.iter().map(|(alias, _)| alias.clone()).collect();
+        copied.retain(|((_, orig, is_m), from)| {
+            below(from, target).is_none_or(|at| {
+                written
+                    .iter()
+                    .any(|(rel, of, m)| path_eq(rel, at) && of == orig && m == is_m)
+            })
+        });
+    }
+
+    /// The aliases in what `expr` copies, by their slots below `dst`, into `out`, and its static
+    /// reads into `reads`.
     fn collect_copied(
         tbl: &AliasTable,
         pre: Option<&OwnedValue>,
         expr: &Expr,
         dst: &[OwnedValue],
         out: &mut Vec<BoundAlias>,
+        reads: &mut Vec<ReadSlot>,
     ) {
         match super::unwrap_bind_source(unwrap_path_component(expr).0) {
             Expr::TrackedVar(tv) => {
@@ -8201,7 +8282,7 @@ pub mod alias_identity {
                 for ent in entries {
                     if let super::ObjectKey::Literal(name) = &ent.key {
                         let next = push_step(dst, OwnedValue::String(name.as_str().into()));
-                        collect_copied(tbl, pre, &ent.value, &next, out);
+                        collect_copied(tbl, pre, &ent.value, &next, out, reads);
                     }
                 }
             }
@@ -8218,12 +8299,13 @@ pub mod alias_identity {
                         break;
                     }
                     let next = push_step(dst, OwnedValue::Int(idx as i64));
-                    collect_copied(tbl, pre, item, &next, out);
+                    collect_copied(tbl, pre, item, &next, out, reads);
                 }
             }
             _ if is_static_nav_stage(expr) || matches!(unwrap_paren(expr), Expr::Identity) => {
                 if let Some(steps) = resolve_nav_steps(expr, pre) {
                     extract_path_aliases(tbl, dst, &steps, out);
+                    reads.push((dst.to_vec(), steps));
                 }
             }
             _ => {}
@@ -8240,7 +8322,9 @@ pub mod alias_identity {
     #[inline(never)]
     pub(crate) fn bound_stamp_for_expr(expr: &Expr) -> Option<BindStamp> {
         let mut out = Vec::new();
-        active().then(|| with_table(|t| collect_copied(t, None, expr, &[], &mut out)))??;
+        active().then(|| {
+            with_table(|t| collect_copied(t, None, expr, &[], &mut out, &mut Vec::new()))
+        })??;
         stamp_subtree(out)
     }
     fn collect_from_cur(
@@ -8915,7 +8999,7 @@ pub mod alias_identity {
             return None;
         }
         let mut out = Vec::new();
-        collect_copied(table, pre_doc, stage, &[], &mut out);
+        collect_copied(table, pre_doc, stage, &[], &mut out, &mut Vec::new());
         from_bound_aliases(&out, table.wrote.get(), table.exploded.get()).map(Rc::new)
     }
 
@@ -10864,10 +10948,8 @@ pub mod alias_identity {
                     (Some(value), Some(src), arith)
                 }
             };
-            let mut copied = Vec::new();
-            if let Some(rhs) = copy_rhs {
-                collect_copied(table, Some(step.source_doc), rhs, &[], &mut copied);
-            }
+            let mut copied =
+                copy_rhs.map_or_else(Vec::new, |rhs| copied_aliases(table, step.source_doc, rhs));
             let replaced_merges = if table.merged_mappings.is_empty() {
                 Vec::new()
             } else if let Some(src) = match &source {
@@ -10949,7 +11031,7 @@ pub mod alias_identity {
                     if table.alias_prefixes.contains(&key) || table.merged_prefixes.contains(&key) {
                         cut_below.insert(key.clone());
                     }
-                    for (rel, orig, is_m) in &copied {
+                    for ((rel, orig, is_m), _) in &copied {
                         if let Some((to, base)) = table.live_for_orig(orig) {
                             let dst = [steps.as_slice(), rel.as_slice()].concat();
                             match (*is_m, rel.last(), to) {
@@ -10981,6 +11063,7 @@ pub mod alias_identity {
                         cut.insert(key);
                     }
                 }
+                drop_rewritten(&mut copied, &steps);
             }
             let has_cut = |p: &[OwnedValue], def: Option<&[OwnedValue]>| {
                 (0..p.len()).any(|d| {
