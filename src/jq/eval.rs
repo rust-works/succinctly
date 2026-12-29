@@ -71348,7 +71348,7 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
 /// Runs the default (non-`alias_slice`, non-untouched-root) update step out-of-line so
 /// [`eval_update_impl`] stays compact under ARM64 `opt-level = 0` (ADR-0025, #8139).
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 fn eval_update_default_step<S: EvalSemantics>(
     result: &mut OwnedValue,
     path: &Expr,
