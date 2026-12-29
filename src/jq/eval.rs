@@ -10820,6 +10820,16 @@ pub mod alias_identity {
                     }));
                 }
             }
+            // Before the targets that read an earlier one are cut off below.
+            let open = match (step.rebind, targets.as_slice()) {
+                (Rebind::Assign(value), [target]) if step.all_paths.len() == 1 => {
+                    open_construction_links(table, target, value, &step)
+                }
+                _ => None,
+            };
+            if open.is_some() {
+                copied.clear();
+            }
             if targets.len() > 1 {
                 let mut reads: Vec<_> = match &source {
                     Some(ValueSource::Read(Some(src))) => vec![src.clone()],
@@ -10839,13 +10849,6 @@ pub mod alias_identity {
                             .map_or(targets.len(), |i| i + 1),
                     );
                 }
-            }
-            let open = match step.rebind {
-                Rebind::Assign(value) => open_construction_links(table, &targets, value, &step),
-                _ => None,
-            };
-            if open.is_some() {
-                copied.clear();
             }
             for steps in targets {
                 let Some(key) = position_key(&steps) else {
@@ -11001,19 +11004,19 @@ pub mod alias_identity {
         }
     }
 
-    /// The alias nodes in what `targets = value` wrote, by their positions below each target, for a
+    /// The alias nodes in what `target = value` wrote, by their positions below the target, for a
     /// `value` that [`is_open_construction`] (#2505): `.c = [.l[]] | .a = 5` writes the copies in
     /// `c` too, as `.c = [.l[0], .l[1]] | .a = 5` does.
     ///
     /// [`eval_prov`] builds the value again with the node each slot came from. Its answer is used
-    /// only where every target holds that very value, so a slot it counts otherwise than the write
-    /// did, or a target that read what an earlier one wrote, leaves the table to
-    /// [`collect_copied`]. A document with a `<<` is left to it as well.
+    /// only where the target holds that very value, so a slot it counts otherwise than the write
+    /// did leaves the table to [`collect_copied`], as a document with a `<<` does. The caller asks
+    /// for a write's only target ([`ProvReads::open`]).
     #[cold]
     #[inline(never)]
     fn open_construction_links(
         table: &AliasTable,
-        targets: &[Vec<OwnedValue>],
+        target: &[OwnedValue],
         value: &Expr,
         step: &SeverStep<'_>,
     ) -> Option<Vec<LinkedPosition>> {
@@ -11022,17 +11025,18 @@ pub mod alias_identity {
             return None;
         }
         let held = aliases_at(table, &[]);
-        let (built, aliases) = eval_prov(value, (doc, table, true), (doc, &held), 0, &mut false)?;
-        targets
-            .iter()
-            .all(|at| child_at(step.post, at) == Some(&built))
-            .then(|| {
-                let link = |(rel, to)| match to {
-                    Ok(group) => (AliasLink::Group(group), rel),
-                    Err(group) => (AliasLink::External(group), rel),
-                };
-                aliases.into_iter().map(link).collect()
-            })
+        let reads = ProvReads {
+            ro: true,
+            open: true,
+        };
+        let (built, aliases) = eval_prov(value, (doc, table, reads), (doc, &held), 0, &mut false)?;
+        (child_at(step.post, target) == Some(&built)).then(|| {
+            let link = |(rel, to)| match to {
+                Ok(group) => (AliasLink::Group(group), rel),
+                Err(group) => (AliasLink::External(group), rel),
+            };
+            aliases.into_iter().map(link).collect()
+        })
     }
 
     /// Source path of a body-rewritten arithmetic RHS (`BASE | (LEFT op RIGHT)`, #9498): returns
@@ -13936,12 +13940,26 @@ pub mod alias_identity {
     type PL = Vec<(Vec<OwnedValue>, PT)>;
     type PR = Option<(OwnedValue, PL)>;
 
+    /// How [`eval_prov`] reads the document.
+    #[derive(Clone, Copy)]
+    struct ProvReads {
+        /// A read of an absent key yields nothing.
+        ro: bool,
+        /// The write has one target, so it read the document as it stands here: the slots only the
+        /// document can tell (`.[]`, `//`, a computed key, a comma in parentheses) may be named
+        /// (#2505). For a later one of several targets yq reads the right side again, and an equal
+        /// value may then come from another node.
+        open: bool,
+    }
+
     fn aliases_at(t: &AliasTable, p: &[OwnedValue]) -> PL {
         let mut out = Vec::new();
-        // Asked for each item an iteration names, most of which hold no alias.
-        if position_key(p)
-            .is_some_and(|key| t.link_of(&key).is_none() && !t.alias_prefixes.contains(&key))
-        {
+        // Asked for each item an iteration names, most of which hold no alias or are one. Only an
+        // item with aliases below it needs the scan.
+        if let Some(key) = position_key(p).filter(|key| !t.alias_prefixes.contains(key)) {
+            let group = t.alias_group.get(&key).map(|&at| Ok(at));
+            let external = t.external_by_member.get(&key).map(|&at| Err(at));
+            out.extend(group.into_iter().chain(external).map(|to| (Vec::new(), to)));
             return out;
         }
         for (i, (_, ms)) in t.groups.iter().enumerate() {
@@ -14309,7 +14327,7 @@ pub mod alias_identity {
 
     fn eval_prov_many(
         ex: &Expr,
-        ctx: (&OwnedValue, &AliasTable, bool),
+        ctx: (&OwnedValue, &AliasTable, ProvReads),
         cur: (&OwnedValue, &[(Vec<OwnedValue>, PT)]),
         depth: usize,
         did: &mut bool,
@@ -14335,16 +14353,15 @@ pub mod alias_identity {
                         .collect()
                 })
             }
-            Expr::Field(_) | Expr::Index { .. } => step_prov_val(ex, ctx.1, cur, ctx.2),
-            Expr::Iterate => iterate_prov(ctx.1, cur),
+            Expr::Field(_) | Expr::Index { .. } => step_prov_val(ex, ctx.1, cur, ctx.2.ro),
+            Expr::Iterate if ctx.2.open => iterate_prov(ctx.1, cur),
             Expr::Pipe(ps) => {
                 use Builtin::Select;
                 use Expr::{Builtin as B, Field, Index, Iterate};
-                let ok = |r| {
-                    matches!(
-                        unwrap_paren(r),
-                        Field(_) | Index { .. } | Iterate | B(Select(_))
-                    )
+                let ok = |r| match unwrap_paren(r) {
+                    Field(_) | Index { .. } | B(Select(_)) => true,
+                    Iterate => ctx.2.open,
+                    _ => false,
                 };
                 let mut acc = vec![(cur.0.clone(), cur.1.to_vec())];
                 for (idx, st) in ps.iter().enumerate() {
@@ -14365,7 +14382,7 @@ pub mod alias_identity {
 
     fn eval_prov(
         expr: &Expr,
-        ctx: (&OwnedValue, &AliasTable, bool),
+        ctx: (&OwnedValue, &AliasTable, ProvReads),
         cur: (&OwnedValue, &[(Vec<OwnedValue>, PT)]),
         depth: usize,
         did: &mut bool,
@@ -14374,7 +14391,8 @@ pub mod alias_identity {
         if depth > 64 {
             return None;
         }
-        let ((root, tbl, ro), (cur_v, cp)) = (ctx, cur);
+        let ((root, tbl, reads), (cur_v, cp)) = (ctx, cur);
+        let operand = ProvReads { ro: true, ..reads };
         match expr {
             Expr::Paren(inner) => eval_prov(inner, ctx, cur, depth + 1, did),
             Expr::Pipe(ps) => ps.iter().try_fold((cur_v.clone(), cp.to_vec()), |a, s| {
@@ -14383,7 +14401,7 @@ pub mod alias_identity {
             Expr::Identity => Some((cur_v.clone(), cp.to_vec())),
             Expr::Literal(lit) => Some((super::literal_to_owned(lit), Vec::new())),
             // `//` hands on its left node where that is truthy.
-            Expr::Alternative(left, _) => {
+            Expr::Alternative(left, _) if reads.open => {
                 eval_prov(left, ctx, cur, depth + 1, did).filter(|(v, _)| v.is_truthy())
             }
             Expr::TrackedVar(tv) => {
@@ -14419,7 +14437,10 @@ pub mod alias_identity {
             }
             Expr::Array(in_) => {
                 let mut its = Vec::new();
-                flatten_commas(in_, &mut its);
+                match unwrap_paren(in_) {
+                    Expr::Comma(items) if !reads.open => its.extend(items.iter()),
+                    all => flatten_commas(all, &mut its),
+                }
                 let (mut vs, mut ps) = (Vec::new(), PL::new());
                 for it in its {
                     for (val, prov) in eval_prov_many(it, ctx, cur, depth + 1, did)? {
@@ -14434,11 +14455,13 @@ pub mod alias_identity {
                 for en in ents {
                     let key = match &en.key {
                         ObjectKey::Literal(key) => key.clone(),
-                        ObjectKey::Expr(key) => match eval_prov(key, ctx, cur, depth + 1, did)? {
-                            (Str(key), _) => key.to_string(),
-                            _ => return None,
-                        },
-                        ObjectKey::Bare => return None,
+                        ObjectKey::Expr(key) if reads.open => {
+                            match eval_prov(key, ctx, cur, depth + 1, did)? {
+                                (Str(key), _) => key.to_string(),
+                                _ => return None,
+                            }
+                        }
+                        _ => return None,
                     };
                     let (val, prov) = eval_prov(&en.value, ctx, cur, depth + 1, did)?;
                     map.insert(key.clone(), val);
@@ -14452,13 +14475,13 @@ pub mod alias_identity {
                 }
                 Some((Object(map), ps))
             }
-            Expr::Field(_) | Expr::Index { .. } => step_prov_val(expr, tbl, cur, ro)?.pop(),
+            Expr::Field(_) | Expr::Index { .. } => step_prov_val(expr, tbl, cur, reads.ro)?.pop(),
             Expr::Arithmetic {
                 op, left, right, ..
             } if matches!(op, ArithOp::Add | ArithOp::Sub | ArithOp::Mul(_)) => combine_prov(
                 *op,
-                eval_prov(left, (root, tbl, true), cur, depth + 1, did)?,
-                eval_prov(right, (root, tbl, true), cur, depth + 1, did)?,
+                eval_prov(left, (root, tbl, operand), cur, depth + 1, did)?,
+                eval_prov(right, (root, tbl, operand), cur, depth + 1, did)?,
                 did,
             ),
             Expr::Builtin(Builtin::Map(body)) => {
@@ -14558,12 +14581,11 @@ pub mod alias_identity {
             return false;
         }
         // How many slots these fill is the write's to say: use them only if it built that value.
-        let mut is_open = |x: &Expr| match x {
+        let mut counts = |x: &Expr| match x {
             Expr::Iterate => true,
             Expr::Paren(inner) => matches!(unwrap_paren(inner), Expr::Comma(_)),
             _ => false,
         };
-        let open = any_subexpr(ex, &mut is_open);
         let mut dsts: Vec<Vec<OwnedValue>> = vec_with_capacity(paths.len());
         for p in paths {
             if let Some(d) = concrete_steps(p, pre) {
@@ -14574,9 +14596,13 @@ pub mod alias_identity {
                 return false;
             }
         }
+        // Not for a step of a multi-target write (`rm`), nor for an update's own targets.
+        let open = root && rm.is_none() && dsts.len() == 1;
+        let reads = ProvReads { ro, open };
+        let checked = open && any_subexpr(ex, &mut counts);
         let root_res = if root && !dsts.is_empty() {
             let (cp, mut d) = (aliases_at(&tbl, &[]), false);
-            let Some(r) = eval_prov(ex, (pre, &tbl, ro), (pre, &cp), 0, &mut d) else {
+            let Some(r) = eval_prov(ex, (pre, &tbl, reads), (pre, &cp), 0, &mut d) else {
                 return false;
             };
             Some((r, d))
@@ -14611,7 +14637,7 @@ pub mod alias_identity {
                 Some((r, d)) => (*d, r.clone()),
                 None => {
                     let (cp, mut d) = (dst_cp(), false);
-                    let r = eval_prov(ex, (pre, &tbl, ro), (at_dst()?, &cp), 0, &mut d)?;
+                    let r = eval_prov(ex, (pre, &tbl, reads), (at_dst()?, &cp), 0, &mut d)?;
                     (d, r)
                 }
             };
@@ -14620,7 +14646,7 @@ pub mod alias_identity {
                 Some(o) => combine_prov(o, (at_dst()?.clone(), dst_cp()), res, &mut did)?,
             };
             if !did
-                || (open && child_at(post, &dst) != Some(&value))
+                || (checked && child_at(post, &dst) != Some(&value))
                 || (list.iter().any(|(r, _)| r.is_empty())
                     && tbl.groups.iter().any(|(d, _)| d == &dst))
             {
