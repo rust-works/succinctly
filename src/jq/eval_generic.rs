@@ -44806,6 +44806,12 @@ fn yq_env_read_raises(expr: &Expr) -> bool {
 /// (#8180, `yq_env_read_raises`): the read itself, one in a string (`"v\(env(X))"`), or one
 /// an operator or a pipe evaluates first (`(env(X) // "d")`) or after a literal (`("v" + env(X))`).
 ///
+/// Not one in the body of a `|=` or a `with`, which yq runs per target and so not at all over an
+/// empty list. The parser hands such a write on as a stage of the pipe (`with_meta_stages`), where
+/// `.d |= (.b line_comment = env(X))` is `.d.b line_comment = (.d | env(X))`, or a `|=` where the
+/// path is not fixed steps (`.`, `.[]`). So a pipe is asked by its first stage alone: passing over
+/// a leading navigation here would raise where yq answers.
+///
 /// Not a supported entry point.
 #[doc(hidden)]
 #[must_use]

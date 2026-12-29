@@ -138,3 +138,43 @@ fn a_write_yq_answers_behind_another_write_still_answers_8180() -> Result<()> {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }
+
+/// yq runs the body of a `|=` or a `with` once per target, so a refused read in it raises nothing
+/// where nothing is there to update. The parser makes such a write a stage of the pipe, which must
+/// not be taken for one that yq runs over the empty list.
+#[test]
+fn an_unset_env_in_an_update_body_without_a_target_answers_8180() -> Result<()> {
+    let mut failures = Vec::new();
+    for rhs in [
+        "env(T8180_UNSET)",
+        "(env(T8180_UNSET) // \"d\")",
+        "(env(T8180_UNSET) | tostring)",
+        "(\"v\" + env(T8180_UNSET))",
+        r#""v\(env(T8180_UNSET))""#,
+    ] {
+        for (before, after) in [
+            (".d |= (.b line_comment = ", ")"),
+            ("with(.d; .b line_comment = ", ")"),
+            ("with(.d; .e | .b line_comment = ", ")"),
+            (".b |= 1 | with(.d; .b line_comment = ", ")"),
+            (".d |= (.b line_comment = \"q\" | .c line_comment = ", ")"),
+            ("with(.; .b line_comment = ", ")"),
+            (". |= (.b line_comment = ", ")"),
+        ] {
+            let write = format!("{before}{rhs}{after}");
+            for (filter, expected) in [
+                (format!(".zz[] | {write}"), ""),
+                (format!("(.zz[] | {write}) // 3"), "3\n3\n"),
+                (format!("[.zz[] | {write}]"), "[]\n"),
+                (format!("select(false) | ({write}, 1)"), "1\n"),
+            ] {
+                let got = run(&filter, &["--eval-all"])?;
+                if (got.0.as_str(), got.1.as_str(), got.2) != (expected, "", 0) {
+                    failures.push(format!("{filter}: {got:?}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
