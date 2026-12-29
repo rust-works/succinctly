@@ -4161,7 +4161,7 @@ fn eval_all_pair(expr: &Expr, docs: &[EaDocument], depth: usize) -> Option<Resul
 }
 
 /// `left OP right` over two nodes: the value the evaluator gives, and the tree `merge_tree` makes.
-fn merge_pair(
+pub(super) fn merge_pair(
     op: &ArithOp,
     left: ResultWithComments,
     right: &ResultWithComments,

@@ -397,7 +397,7 @@ fn has_unbindable_shape(expr: &Expr) -> bool {
         Expr::Identity
         | Expr::Assign { .. }
         | Expr::CompoundAssign {
-            op: AssignOp::Add | AssignOp::Sub,
+            op: AssignOp::Add | AssignOp::Sub | AssignOp::Mul(_),
             ..
         } => true,
         Expr::Update { filter, .. } => {
@@ -1392,6 +1392,19 @@ impl<'e> UnbindState<'_, 'e> {
         })
     }
 
+    /// Whether a target is, holds or lies below a position outside `alias_groups` that took an alias
+    /// (#9135). yq refuses a merge at such a node or replaces it, and the evaluator detaches it, so
+    /// neither the alias nor its comment can be told from the copy (#2651).
+    fn overlaps_copied_alias(&self, targets: &[Vec<MetaPathStep>]) -> bool {
+        self.overlaps_linked(targets)
+            || self.pristine_copies.iter().any(|copy| {
+                copy.anchor.is_some()
+                    && targets
+                        .iter()
+                        .any(|target| meta_paths_overlap(target, &copy.target))
+            })
+    }
+
     fn overlaps_pending(&self, targets: &[Vec<MetaPathStep>]) -> bool {
         targets.iter().any(|target| {
             self.pending_unlinked_copies
@@ -1900,6 +1913,22 @@ impl<'e> UnbindState<'_, 'e> {
         None
     }
 
+    /// [`Self::resolve_target_path`] for a `*=` stage, whose path may also be the document or name
+    /// its nodes with `[]` or a `select` (#2651). Such a path stays as written.
+    fn resolve_merge_target(&self, path: &Expr) -> Option<(Expr, Vec<Vec<MetaPathStep>>)> {
+        if matches!(strip_parens(path), Expr::Identity) {
+            return Some((path.clone(), vec![Vec::new()]));
+        }
+        if let Some(resolved) = self.resolve_target_path(path) {
+            return Some(resolved);
+        }
+        let targets = expand_iterated_targets(path, &self.cur_doc, Some(self.tree), true)?
+            .iter()
+            .map(|steps| meta_path_of_path_steps(steps))
+            .collect::<Option<Vec<_>>>()?;
+        Some((path.clone(), targets))
+    }
+
     fn resolve_comma_rhs(&self, items: &[Expr]) -> Option<ResolvedRhs> {
         let mut resolved = Vec::with_capacity(items.len());
         for item in items {
@@ -2259,12 +2288,25 @@ impl<'e> UnbindState<'_, 'e> {
         if self.links == GroupLinks::Closed {
             return self.walk_closed_assign(compound_op, path_expr, value_expr);
         }
-        let (mut resolved_path, mut target_meta_paths) = self.resolve_target_path(path_expr)?;
+        let merges = matches!(compound_op, Some(AssignOp::Mul(_)));
+        let (mut resolved_path, mut target_meta_paths) = if merges {
+            self.resolve_merge_target(path_expr)?
+        } else {
+            self.resolve_target_path(path_expr)?
+        };
         if target_meta_paths.is_empty() {
             return Some(());
         }
+        if merges && self.overlaps_copied_alias(&target_meta_paths) {
+            return None;
+        }
         let one = target_meta_paths.len() == 1;
-        let resolved_rhs = self.resolve_assign_rhs(value_expr, compound_op.is_some(), one)?;
+        let resolved_rhs = if merges {
+            // Only a read says which node a merge copies: a value in its place would lose it.
+            ResolvedRhs::Expr(self.substitute_visible_nav(value_expr)?)
+        } else {
+            self.resolve_assign_rhs(value_expr, compound_op.is_some(), one)?
+        };
         match resolved_rhs {
             ResolvedRhs::Absent => {
                 self.forget_links()?;
@@ -2284,7 +2326,7 @@ impl<'e> UnbindState<'_, 'e> {
                     .then(|| self.alias_read(value_expr, &rhs_expr, &target_meta_paths))
                     .flatten();
                 let copied_alias = alias.clone().filter(|source| self.is_pristine(source));
-                let scalar = matches!(strip_parens(value_expr), Expr::Literal(_));
+                let scalar = !merges && matches!(strip_parens(value_expr), Expr::Literal(_));
                 let over_linked = self.overlaps_linked(&target_meta_paths);
                 let mut rebound = compound_op
                     .is_none()
@@ -2503,6 +2545,14 @@ impl<'e> UnbindState<'_, 'e> {
                 path,
                 value,
             } => self.walk_assign(Some(*op), path, value),
+            // #2651: a merge through an alias group, or beside integer keys, is not followed.
+            Expr::CompoundAssign {
+                op: op @ AssignOp::Mul(_),
+                path,
+                value,
+            } if self.links != GroupLinks::Closed && self.live_int_keys.is_empty() => {
+                self.walk_assign(Some(*op), path, value)
+            }
             Expr::Builtin(Builtin::Del(inner)) => {
                 let mut path_list = Vec::new();
                 if !collect_key_del_paths(inner, &mut path_list) {
