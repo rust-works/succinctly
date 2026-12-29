@@ -88155,10 +88155,10 @@ enum PairsKind {
 }
 
 impl PairsKind {
-    fn tail<'a, V: DocumentValue>(
+    fn tail<V: DocumentValue>(
         self,
-        pairs: &'a mut dyn FnMut(Cow<'_, OwnedValue>, OwnedIdentity<V>) -> Flow,
-    ) -> OwnedIdentityTail<'a, V> {
+        pairs: &mut dyn FnMut(Cow<'_, OwnedValue>, OwnedIdentity<V>) -> Flow,
+    ) -> OwnedIdentityTail<'_, V> {
         match self {
             Self::Plain => OwnedIdentityTail::Pairs(pairs),
             Self::Nodes => OwnedIdentityTail::NodePairs(pairs),
