@@ -11,6 +11,12 @@ const MAPS: &str = "arr:\n  - k: b # c1\n    v: 1 # v1\n  - k: a # c2\n    v: 2\
 const FLOW: &str = "arr: [\"a\", 'b', c] # carr\no: ['d', e] # co\nk: arr\n";
 const INTS: &str = "arr:\n  - 1: b # c1\n  - 1: a # c2\no:\n  - 1: z # cz\nk: q # ck\n";
 const PLAIN: &str = "arr:\n  - a # ca\n  - 'b' # cb\no: [1, 2]\np: {q: 1, r: 2}\nj: 'x' # cj\n";
+const NULL_SEQ: &str = "arr:\n  - z\n  - b # cb\no:\n  - 'd' # cd\nk: null\n";
+const NULL_MAP: &str = "arr:\n  - z\n  - b # cb\no: {p: 'd'}\nk: null\n";
+const NULL_KEY: &str = "arr:\n  - z\n  - b # cb\nk:\n";
+const MIXED: &str = "arr:\n  - x\n  - a: 2\n    v: 1\n  - a: 1\n    v: 9 # v\n";
+const COPIED: &str = "arr:\n  - 1\n  - 2\no:\n  v: 9 # v\np:\n  v: 2\n";
+const SLICED: &str = "arr:\n  - 3\n  - 2\n  - 1\n  - v: 9 # v\n  - v: 1\n";
 
 fn assert_rows(rows: &[(&str, &str, &str)]) -> Result<()> {
     for &(doc, filter, expected) in rows {
@@ -80,6 +86,23 @@ fn adds_with_an_integer_key_or_a_plain_node_5431() -> Result<()> {
         (INTS, r".arr |= sort | .arr += .o", "arr:\n  - 1: b # c1\n  - 1: a # c2\n  - 1: z # cz\no:\n  - 1: z # cz\nk: q # ck\n"),
         (INTS, r#".arr += .o | .arr |= reverse | .k = "w""#, "arr:\n  - 1: z # cz\n  - 1: a # c2\n  - 1: b # c1\no:\n  - 1: z # cz\nk: w # ck\n"),
         (PLAIN, r".arr |= reverse | .arr += [.j, .p.r, .o[1]]", "arr:\n  - 'b' # cb\n  - a # ca\n  - 'x' # cj\n  - 2\n  - 2\no: [1, 2]\np: {q: 1, r: 2}\nj: 'x' # cj\n"),
+    ];
+    assert_rows(rows)
+}
+
+#[test]
+fn adds_that_are_matched_at_once_5431() -> Result<()> {
+    #[rustfmt::skip]
+    let rows = &[
+        (NULL_SEQ, r".k = .k + .o | .arr |= reverse", "arr:\n  - b # cb\n  - z\no:\n  - 'd' # cd\nk:\n  - 'd' # cd\n"),
+        (NULL_MAP, r".k = .k + .o | .arr |= reverse", "arr:\n  - b # cb\n  - z\no: {p: 'd'}\nk: {p: 'd'}\n"),
+        (NULL_KEY, r".k = .k + .arr | .arr |= reverse", "arr:\n  - b # cb\n  - z\nk:\n  - z\n  - b # cb\n"),
+        (MIXED, r".arr |= reverse | .arr[0] += .arr[1]", "arr:\n  - a: 2\n    v: 1\n  - a: 2\n    v: 1\n  - x\n"),
+        (MIXED, r".arr |= .[1:] | .arr[1] += .arr[0]", "arr:\n  - a: 2\n    v: 1\n  - a: 2\n    v: 1\n"),
+        (MIXED, r#".arr -= ["x"] | .arr[1] += .arr[0]"#, "arr:\n  - a: 2\n    v: 1\n  - a: 2\n    v: 1\n"),
+        (COPIED, r".arr |= reverse | .arr += [.o, .p] | .arr[2] += .arr[3]", "arr:\n  - 2\n  - 1\n  - v: 2\n  - v: 2\no:\n  v: 9 # v\np:\n  v: 2\n"),
+        (COPIED, r".arr |= reverse | .arr += [.o] | .arr[2] += .p", "arr:\n  - 2\n  - 1\n  - v: 2\no:\n  v: 9 # v\np:\n  v: 2\n"),
+        (SLICED, r".arr |= .[3:] | .arr[0] += .arr[1]", "arr:\n  - v: 1\n  - v: 1\n"),
     ];
     assert_rows(rows)
 }
