@@ -9058,7 +9058,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         for range in held {
             // An empty range is a blank line after a comment, so a foot does not start with one.
             if foot.last().map_or(range.0 < range.1, |last| {
-                last.1 <= range.0 && *last != range
+                let follows = last.1 <= range.0;
+                follows && *last != range
             }) {
                 foot.push(range);
             }
