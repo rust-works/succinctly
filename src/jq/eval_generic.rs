@@ -19995,6 +19995,7 @@ mod update_pos {
 mod update_pos {
     use super::{Builtin, DocumentCursor, EvalError, Expr, NodePos, OwnedValue};
     use alloc::rc::Rc;
+    use alloc::vec::Vec;
 
     pub(super) const POS_NODE_EXACT: u8 = 1 << 6;
     pub(super) const POS_NODE_REPLACED: u8 = 1 << 7;
