@@ -267,7 +267,7 @@ pub(super) fn propagate_assign_copied_presentation(
         CopyStage::Assign(_, value_expr) => {
             is_assign_merge_rhs(value_expr)
                 || reshape_presentation::assign_entries_rhs_supported(value_expr)
-                || classify_seq_copy(value_expr).is_some()
+                || RebuiltCopy::of(value_expr).is_some()
         }
         CopyStage::AddSub(AssignOp::Add, _, value_expr) => is_assign_merge_rhs(value_expr),
         _ => false,
@@ -626,7 +626,7 @@ pub(super) fn propagate_assign_copied_presentation(
             }
         } else if let Some(copy) = compound_op
             .is_none()
-            .then(|| classify_seq_copy(value_expr))
+            .then(|| RebuiltCopy::of(value_expr))
             .flatten()
         {
             let base = if stage == 0 {
@@ -1043,14 +1043,51 @@ fn propagate_assign_entries_rhs(
     last_traced
 }
 
-/// Write the nodes of a sequence rebuilt from another one (`.k = (.d | sort)`, `.k = .d[1:]`,
-/// `.k = .d - [5]`, #6933) onto each target that holds it, and answer its value. A target the read
-/// overlaps (`.d = (.d | sort)`) is the reconcile's, which keeps the anchors below it. One that a
-/// stage of `later` builds anew from literals has lost these nodes, even where the values are equal.
+/// A right side that reads a mapping or sequence at a static path and rebuilds it from its own nodes.
+enum RebuiltCopy<'e> {
+    /// A sequence, by `sort`, `reverse`, `unique`, a slice, a list of indexes or `-`.
+    Items(SeqCopy<'e>),
+    /// Either one, by `omit`, `pick` and `del` (#6933).
+    Members(MemberCopy<'e>),
+}
+
+impl<'e> RebuiltCopy<'e> {
+    fn of(value: &'e Expr) -> Option<Self> {
+        classify_seq_copy(value)
+            .map(Self::Items)
+            .or_else(|| classify_member_copy(value).map(Self::Members))
+    }
+
+    /// The path it reads.
+    fn read(&self) -> &[TreeStep<'e>] {
+        match self {
+            Self::Items((read, _)) | Self::Members((read, _)) => read,
+        }
+    }
+
+    /// What it makes of the document `doc`, whose nodes are `nodes`.
+    fn rebuild(&self, doc: &OwnedValue, nodes: &CommentTree) -> Option<ResultWithComments> {
+        match self {
+            Self::Items(copy) => rebuilt_copy(copy, doc, nodes),
+            Self::Members(copy) => members_copy(copy, doc, nodes),
+        }
+    }
+
+    /// Whether it changes the node it reads too: yq's `.k = (.m | del(.x))` deletes `.m.x`.
+    fn writes_source(&self) -> bool {
+        matches!(self, Self::Members((_, stages)) if stages.iter().any(|stage| holds_a_write(stage)))
+    }
+}
+
+/// Write the nodes of a mapping or sequence rebuilt from another one (`.k = (.d | sort)`,
+/// `.k = .d[1:]`, `.k = .d - [5]`, `.k = (.m | omit(["x"]))`, #6933) onto each target that holds it,
+/// and answer its value unless the document changed elsewhere too. A target the read overlaps
+/// (`.d = (.d | sort)`) is the reconcile's, which keeps the anchors below it. One that a stage of
+/// `later` deletes or builds anew from literals has lost these nodes, even where the values are equal.
 #[cold]
 #[inline(never)]
 fn propagate_rebuilt_copy(
-    copy: &SeqCopy<'_>,
+    copy: &RebuiltCopy<'_>,
     raw_targets: &[Vec<TreeStep<'_>>],
     later: &[CopyStage<'_>],
     value: &OwnedValue,
@@ -1058,8 +1095,8 @@ fn propagate_rebuilt_copy(
     (doc, nodes): (&OwnedValue, &CommentTree),
     tree: &mut CommentTree,
 ) -> Option<OwnedValue> {
-    let (built, node) = rebuilt_copy(copy, doc, nodes)?;
-    let read = meta_path_of(&copy.0);
+    let (built, node) = copy.rebuild(doc, nodes)?;
+    let read = meta_path_of(copy.read());
     for path_steps in raw_targets {
         let at = meta_path_of(path_steps);
         if meta_paths_overlap(&at, &read)
@@ -1074,12 +1111,12 @@ fn propagate_rebuilt_copy(
             *target = copied_node(target.meta().clone(), &node, &built, old);
         } // patchcov: coverage tolerate-line reason="unreachable: the value at the target exists (checked above), and the tree stops short of it only at a leaf, which the lookup grows (#6933)"
     }
-    Some(built)
+    (!copy.writes_source()).then_some(built)
 }
 
-/// Whether one of the stages `later` writes a value made of literals (`["a", "b"]`, `["a", .c]`,
-/// `{"k": .c}`) onto the node at `at` or one around it. A write below it (`.k[0] = "a"`) or one of
-/// the nodes it holds (`.k |= map(.)`) leaves the others.
+/// Whether one of the stages `later` deletes the node at `at` or one around it, or writes a value
+/// made of literals (`["a", "b"]`, `["a", .c]`, `{"k": .c}`) onto one of them. A write below it
+/// (`.k[0] = "a"`) or one of the nodes it holds (`.k |= map(.)`) leaves the others.
 fn built_anew_later(later: &[CopyStage<'_>], at: &[MetaPathStep]) -> bool {
     fn builds(rhs: &Expr) -> bool {
         is_closed_literal(rhs)
@@ -1090,8 +1127,13 @@ fn built_anew_later(later: &[CopyStage<'_>], at: &[MetaPathStep]) -> bool {
             }
     }
     later.iter().any(|stage| {
-        let (CopyStage::Assign(path, rhs) | CopyStage::Update(path, rhs)) = stage else {
-            return false;
+        let (path, rhs) = match stage {
+            CopyStage::Assign(path, rhs) | CopyStage::Update(path, rhs) => (*path, *rhs),
+            CopyStage::AddSub(..) => return false,
+            CopyStage::Del(steps) => {
+                return meta_path_of_path_steps(steps)
+                    .is_none_or(|gone| gone.len() <= at.len() && same_node_or_under(&gone, at));
+            }
         };
         builds(rhs)
             && write_regions(path, None).is_none_or(|regions| {

@@ -2703,6 +2703,61 @@ pub(super) fn classify_seq_copy(value: &Expr) -> Option<SeqCopy<'_>> {
     }
 }
 
+/// The path a right side reads a mapping or sequence at, and the stages that take members out of it.
+pub(super) type MemberCopy<'e> = (Vec<TreeStep<'e>>, Vec<&'e Expr>);
+
+/// `value` as a node it reads below the root and the `omit`, `pick` and `del` stages after it, which
+/// leave the members they keep as they are: `.m | omit(["x"])`, `.m | del(.x)` (#6933).
+pub(super) fn classify_member_copy(value: &Expr) -> Option<MemberCopy<'_>> {
+    let (mut stages, mut src) = (Vec::new(), Vec::new());
+    pipe_parts(value, &mut stages);
+    let first = stages
+        .iter()
+        .position(|&stage| !push_static_nav_steps(stage, None, &mut src))?;
+    stages.drain(..first);
+    let takes_members = |stage: &Expr| {
+        matches!(
+            stage,
+            Expr::Builtin(Builtin::Omit(_) | Builtin::Pick(_) | Builtin::Del(_))
+        ) && reshape_presentation::supported(stage)
+    };
+    (!src.is_empty() && stages.iter().all(|&stage| takes_members(stage))).then_some((src, stages))
+}
+
+/// Whether `src` reaches its node in `nodes` through an alias, or is one: such a node holds no child.
+fn reads_through_alias(nodes: &CommentTree, src: &[TreeStep<'_>]) -> bool {
+    (0..=src.len()).any(|depth| {
+        comment_tree_at_path(nodes, &src[..depth]).is_some_and(|at| at.alias_name().is_some())
+    })
+}
+
+/// What the stages of `copy` leave of the node it reads in `doc`, each member with its own node
+/// (#6933). `None` for a read through an alias, for mis-tagged scalars, which [`rebuilt_copy`]
+/// leaves too, and for a mapping that repeats a key.
+#[cold]
+#[inline(never)]
+pub(super) fn members_copy(
+    (src, stages): &MemberCopy<'_>,
+    doc: &OwnedValue,
+    nodes: &CommentTree,
+) -> Option<ResultWithComments> {
+    let held = owned_value_at(doc, &meta_path_of(src))?;
+    let node = comment_tree_at_path(nodes, src)?;
+    let followed = match held {
+        OwnedValue::Object(members) => !members.has_shadows(),
+        OwnedValue::Array(_) => true,
+        _ => false,
+    };
+    if !followed || reads_through_alias(nodes, src) || tree_has_any_mistagged_spelling(node) {
+        return None;
+    }
+    stages
+        .iter()
+        .try_fold((held.clone(), node.clone()), |left, stage| {
+            reshape_presentation::trace(stage, &left)
+        })
+}
+
 /// The one value `expr` answers for `input`.
 fn eval_single(input: &OwnedValue, expr: &Expr) -> Option<OwnedValue> {
     <[OwnedValue; 1]>::try_from(evaluate_input_quiet(input, expr)?)
@@ -2777,11 +2832,8 @@ pub(super) fn rebuilt_copy(
         .as_array()?
         .to_vec();
     let node = comment_tree_at_path(nodes, src)?;
-    let is_alias = |depth: usize| {
-        comment_tree_at_path(nodes, &src[..depth]).is_some_and(|at| at.alias_name().is_some())
-    };
     let sorts = ops.iter().any(|op| matches!(op, SeqRebuildOp::Sort(_)));
-    if (0..=src.len()).any(is_alias)
+    if reads_through_alias(nodes, src)
         || tree_has_any_mistagged_spelling(node)
         || (sorts && tree_null_spellings(node) != (false, false))
     {
