@@ -97,7 +97,7 @@ mod write {
     pub(crate) const fn may_read_alias(_: &E) -> bool {
         false
     }
-    pub(in super::super) const fn may_check_alias(_: &E) -> bool {
+    pub(in super::super) const fn may_check_alias(_: &E, _: &[E], _: bool, _: &V) -> bool {
         false
     }
 }
@@ -105,8 +105,9 @@ mod write {
 #[cfg(feature = "std")]
 mod write {
     use super::super::alias_identity::{
-        followed_value, has_merge_at, is_live_alias_at, is_live_alias_below_orig,
-        is_static_nav_stage, resolve_step_for_container, shows_what_yq_reads,
+        any_target_holds_alias, followed_value, has_merge_at, is_live_alias_at,
+        is_live_alias_below_orig, is_static_nav_stage, resolve_step_for_container,
+        shows_what_yq_reads,
     };
     use super::super::{
         arith_combine, edits_no_node, input_free_operand, literal_to_owned, push_path_components,
@@ -332,11 +333,28 @@ mod write {
         }
     }
 
-    /// Whether `expr` reads or refuses an alias node directly (#8519, #9511).
+    /// Whether the update body `expr` reads or refuses an alias node directly in one of `targets`
+    /// (#8519, #9511), so that they run one after another, each with the table up to date.
+    ///
+    /// A division refuses only a variable, or an alias at or below a target: with none there, the
+    /// linear passes stay. `named` is whether a target was reached by an alias's own path.
     #[cold]
     #[inline(never)]
-    pub(in super::super) fn may_check_alias(expr: &Expr) -> bool {
-        may_read_alias(expr) || may_refuse_right(expr)
+    pub(in super::super) fn may_check_alias(
+        expr: &Expr,
+        targets: &[Expr],
+        named: bool,
+        doc: &OwnedValue,
+    ) -> bool {
+        let reads_variable = |expr: &Expr| {
+            any_subexpr(expr, &mut |e| {
+                matches!(e, Expr::Var(_) | Expr::TrackedVar(_))
+            })
+        };
+        may_read_alias(expr)
+            || may_refuse_add_sub(expr)
+            || (may_divide_by_alias(expr)
+                && (named || reads_variable(expr) || any_target_holds_alias(targets, doc)))
     }
 
     /// Rewrite alias-node reads (`slice`, `length`, `tag`, `type`, `kind`, `has`, raising builtins)
@@ -725,14 +743,29 @@ mod write {
         })
     }
 
+    /// Whether `expr` holds a `/` or `%` whose right side may be an alias.
+    fn may_divide_by_alias(expr: &Expr) -> bool {
+        any_subexpr(expr, &mut |e| {
+            matches!(
+                e,
+                Expr::Arithmetic { op: ArithOp::Div | ArithOp::Mod, right, .. }
+                    if !matches!(unwrap_paren(right), Expr::Literal(_))
+            )
+        })
+    }
+
     /// Whether `expr` holds a `+`, `-`, `/` or `%` that may refuse an alias on its right.
     ///
-    /// An update of many targets asks this before it flushes each one, so `. / 2` is left to
+    /// An update of many targets flushes each one before such a body, so `. / 2` is left to
     /// [`may_refuse_arith`].
     fn may_refuse_right(expr: &Expr) -> bool {
+        may_refuse_add_sub(expr) || may_divide_by_alias(expr)
+    }
+
+    fn may_refuse_add_sub(expr: &Expr) -> bool {
         any_subexpr(expr, &mut |e| match e {
             Expr::Arithmetic {
-                op: ArithOp::Add | ArithOp::Sub | ArithOp::Div | ArithOp::Mod,
+                op: ArithOp::Add | ArithOp::Sub,
                 right: r,
                 ..
             }

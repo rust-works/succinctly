@@ -74,6 +74,7 @@ fn a_write_refuses_an_alias_under_division_9511() -> Result<()> {
         (".m |= .k / 2", LEFT_INT),
         (".m |= .l[1] / .k", RIGHT_INT),
         (".m |= (.l[1] = .l[1] / .k)", RIGHT_INT),
+        ("(.b, .c) |= . / 2", LEFT_INT),
     ])
 }
 
@@ -124,4 +125,34 @@ fn a_division_yq_accepts_is_not_refused_9511() -> Result<()> {
         assert_eq!(run_yq_stdin(filter, named, &[])?.1, 0, "{filter}");
     }
     Ok(())
+}
+
+#[test]
+fn an_update_of_many_targets_finds_the_alias_in_one_9511() -> Result<()> {
+    let doc = "a: &x 1\nb: *x\ni: [{n: 8, d: 2}, {n: 6, d: 3}]\nj: [{n: 8, d: 2}, {n: 6, d: *x}]\n";
+    for filter in [
+        ".j[] |= (.q = .n / .d)",
+        ".j[] |= .n / .d",
+        ".b as $v | .i[] |= .n / $v",
+    ] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
+        let got = (out.as_str(), err.lines().next(), code);
+        assert_eq!(got, ("", Some(RIGHT_INT), 1), "{filter}");
+    }
+    // No alias is in a target, so these keep the linear passes.
+    assert_answers(
+        doc,
+        &[
+            (
+                ".i[] |= (.q = .n / .d) | .i",
+                "[{\"n\":8,\"d\":2,\"q\":4.0},{\"n\":6,\"d\":3,\"q\":2.0}]\n",
+            ),
+            (".i[] |= .n / .d | .i", "[4.0,2.0]\n"),
+            (
+                ".i[].n |= 24 / . | .i",
+                "[{\"n\":3.0,\"d\":2},{\"n\":4.0,\"d\":3}]\n",
+            ),
+            (".a as $v | .i[] |= .n / $v | .i", "[8.0,6.0]\n"),
+        ],
+    )
 }

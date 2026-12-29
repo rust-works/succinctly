@@ -5459,6 +5459,33 @@ pub mod alias_identity {
         .unwrap_or(false)
     }
 
+    /// Whether an alias stands at, above or below one of `targets` in `doc`, or may (#9511).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn any_target_holds_alias(targets: &[Expr], doc: &OwnedValue) -> bool {
+        with_table(|table| {
+            if table.root_is_alias || !table.external_by_member.is_empty() {
+                return true;
+            }
+            if table.alias_group.is_empty() {
+                return false;
+            }
+            // A merged member's own aliases are named at its source.
+            table.has_merges
+                || targets.iter().any(|target| {
+                    let Some(steps) = concrete_steps(target, doc) else {
+                        return true;
+                    };
+                    let mut key = Vec::new();
+                    steps.iter().any(|step| {
+                        push_step_key(&mut key, step).is_none()
+                            || table.alias_group.contains_key(&key)
+                    }) || table.alias_prefixes.contains(&key)
+                })
+        })
+        .unwrap_or(false)
+    }
+
     /// Whether a multi-target replacing write needs per-step detach/re-homing (#9014): a target
     /// stands at or above a tracked anchor, external group, or merge position, and another target
     /// can reach what it replaces, because it is named twice, lies under another target, passes
@@ -70598,8 +70625,16 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             Err(escape) => return escape.into(),
         }
     }
+    let checks_alias = S::TAG == EvalTag::Yq
+        && paths.len() > 1
+        && alias_operand::may_check_alias(
+            filter_expr,
+            &paths,
+            target_was_alias.contains(&true),
+            &result,
+        );
     if body_on_document && !merge_chain_on_doc {
-        match eval_update_body_for_all::<S>(&result, &paths, filter_expr) {
+        match eval_update_body_for_all::<S>(&result, &paths, filter_expr, checks_alias) {
             Ok(Some(done)) => return QueryResult::Owned(done),
             Ok(None) => {}
             Err(escape) => return escape.into(),
@@ -70618,7 +70653,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             && S::TAG == EvalTag::Yq
             && paths.len() > 1
             && !descends_at_alias
-            && !alias_operand::may_check_alias(filter_expr)
+            && !checks_alias
         {
             match alias_identity::eval_linear_body(&result, &paths, &target_aliases, filter_expr) {
                 Ok(Some(done)) => return QueryResult::Owned(done),
@@ -70759,6 +70794,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 &mut last_rebased_idx,
                 &mut slice_handled,
                 first_write,
+                checks_alias,
                 &mut merge_relaid,
             )
         };
@@ -71218,7 +71254,7 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                         path,
                         cfg.filter_expr,
                         cfg.first_write.0,
-                        false,
+                        untouched,
                         &mut merge_relaid,
                     )?;
                     let _body = (!root_path).then(alias_identity::enter_update_body);
@@ -71331,6 +71367,7 @@ fn eval_update_default_step<S: EvalSemantics>(
     last_rebased_idx: &mut usize,
     slice_handled: &mut bool,
     first_write: (bool, u32),
+    checks_alias: bool,
     merge_relaid: &mut Vec<Vec<OwnedValue>>,
 ) -> Result<UpdateStep, EvalEscape> {
     if S::TAG == EvalTag::Yq
@@ -71364,8 +71401,7 @@ fn eval_update_default_step<S: EvalSemantics>(
         S::TAG == EvalTag::Yq
             && !wrote_paths.is_empty()
             && (alias_operand::may_read_alias(filter_expr)
-                || (alias_operand::may_check_alias(filter_expr)
-                    && !writes_only_below_target(filter_expr)))
+                || (checks_alias && !writes_only_below_target(filter_expr)))
     }) {
         flush_alias_update_range(
             prev,
@@ -72760,8 +72796,9 @@ fn eval_update_body_for_all<S: EvalSemantics>(
     doc: &OwnedValue,
     targets: &[Expr],
     filter_expr: &Expr,
+    checks_alias: bool,
 ) -> Result<Option<OwnedValue>, EvalEscape> {
-    if targets.len() < 2 || (S::TAG == EvalTag::Yq && alias_operand::may_check_alias(filter_expr)) {
+    if targets.len() < 2 || checks_alias {
         return Ok(None);
     }
     let (mut selects, mut stages) = (Vec::new(), Vec::new());
