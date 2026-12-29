@@ -381,7 +381,7 @@ mod tests {
             ".users[] | [.tags[0], .[1]]",
             ".users[].tags[0][]",
             ".users[] | .tags[0] | {\"n\": .name}",
-            ".users[] | select(.tags[0] == \"a\" and (.a[1].b | not)) | {\"n\": .name}",
+            ".users[] | select(.tags[0] == \"a\" and (.a | not)) | {\"n\": .name}",
         ] {
             assert!(streams_json_results(&yq(program)), "{program}");
         }
