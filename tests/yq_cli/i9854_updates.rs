@@ -71,3 +71,48 @@ fn an_update_selected_by_line_keeps_the_comments_9854() -> Result<()> {
         (".new = 4 | (.a[] | select(line == 6)) |= 1", "# h\na:\n  # one\n  - 1 # c1\n  # two\n  - 2 # c2\n  - 1 # c3\nb: 0\nnew: 4"),
     ])
 }
+
+/// An index from the end, or a slice, after a write changed how many items there are. Captured
+/// from yq v4.53.3.
+#[test]
+#[rustfmt::skip]
+fn a_later_index_names_the_node_it_names_in_the_value_9854() -> Result<()> {
+    let doc = "a:\n  - 1\n  - 2\n  - 3\nb: 0\n";
+    check(&["-o=json", "-I=0"], doc, &[
+        (".a += [9] | del(.a[-2]) | (.a[] | select(line == 4)) |= 77", r#"{"a":[1,2,9],"b":0}"#),
+        (".a += [9] | del(.a[-2]) | (.a[] | select(line == 3)) = 77", r#"{"a":[1,77,9],"b":0}"#),
+        (".a += [9] | del(.a[-1]) | (.a[] | select(line == 0)) |= 77", r#"{"a":[1,2,3],"b":0}"#),
+        (".a += [9] | del(.a[-1]) | del(.a[] | select(line == 4))", r#"{"a":[1,2],"b":0}"#),
+        (".a += [8, 9] | del(.a[-3]) | (.a[] | select(line > 0)) += 70", r#"{"a":[71,72,8,9],"b":0}"#),
+        (".a[4] = 9 | del(.a[-3]) | (.a[] | select(line == 4)) |= 77", r#"{"a":[1,2,null,9],"b":0}"#),
+        (".a[4] = 9 | del(.a[-3]) | del(.a[] | select(line == 0))", r#"{"a":[1,2],"b":0}"#),
+        (".a[4] |= 9 | del(.a[-3]) | (.a[] | select(line == 0)) |= 77", r#"{"a":[1,2,77,77],"b":0}"#),
+        (".a[4] += 9 | del(.a[-3]) | (.a[] | select(line > 0)) |= 77", r#"{"a":[77,77,null,9],"b":0}"#),
+        (".a[4].x = 9 | del(.a[-4]) | (.a[] | select(line > 0)) |= 77", r#"{"a":[77,77,null,{"x":9}],"b":0}"#),
+        ("with(.a; . += [9]) | del(.a[-2]) | (.a[] | select(line > 0)) |= 77", r#"{"a":[77,77,9],"b":0}"#),
+        ("with(.a; .[4] = 9) | del(.a[-3]) | (.a[] | select(line > 0)) |= 77", r#"{"a":[77,77,null,9],"b":0}"#),
+        (".a | . + [9] | del(.[-2]) | (.[] | select(line > 0)) |= 77", r#"[77,77,9]"#),
+        (".a *=+ [9] | (.a[] | select(line == 0)) |= 77", r#"{"a":[1,2,3,77],"b":0}"#),
+        (".a *=+ [9] | del(.a[-2]) | del(.a[] | select(line == 0))", r#"{"a":[1,2],"b":0}"#),
+        ("del(.a[1:]) | (.a | select(line == 0)) |= 77", r#"{"b":0,"a":77}"#),
+        ("del(.a[1:]) | (.a | select(line == 1)) = 77", r#"{"b":0,"a":null}"#),
+        ("del(.a[1:]) | .a = [7] | (.a | select(line == 0)) |= 77", r#"{"b":0,"a":77}"#),
+    ])
+}
+
+/// Which items are left is not known in each, so the write is refused. yq v4.53.3 selects by the
+/// lines the items had.
+#[test]
+#[rustfmt::skip]
+fn a_write_among_items_that_do_not_pair_up_is_refused_9854() -> Result<()> {
+    let doc = "a:\n  - 1\n  - [2, 3]\n  - 4\nb: 0\n";
+    for filter in [
+        "del(.a[1][0:1]) | (.a[] | select(line == 0)) |= 9", "del(.a[1][0:1]) | del(.a[] | select(line == 0))",
+        ".a *=n [9] | (.a[] | select(line == 0)) |= 9", ".a *=d [9] | del(.a[] | select(line == 0))",
+    ] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, doc, &["-o=json", "-I=0"])?;
+        assert_eq!((code, out.as_str()), (1, ""), "{filter}: {err}");
+        assert!(err.contains("cannot select what to write by line or column here"), "{filter}: {err}");
+    }
+    Ok(())
+}

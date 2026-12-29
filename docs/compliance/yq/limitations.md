@@ -7534,6 +7534,8 @@ Three narrower residuals of the same fix, each captured live from v4.53.3:
   Every other target still reads `0` in a `select` after an earlier write: one with a comma, `[]?`, an index, a slice, a variable or `getpath` in its pipe, or a step after `..`; and one whose condition moves before it reads (`select((.x | line) == 3)`).
   So does one over a document with an alias, one that selects the input itself, a key with `*` or `?` in its name or a member of a mapping with a repeated key, and one over a document of more than 65,536 nodes.
   So does any such write inside a `|=` or `with` (`.a |= (.[0] = 5 | (.[] | select(line == 0)) = 9)`), and one straight after a write of a style or comment can (`.b style="double" | (.a[] | select(line == 0)) = 9`).
+  So does a node that `from_yaml` or another decoder made under a key that an earlier write added (`.new = "- 1" | .new |= from_yaml`), where yq has the line in the decoded text.
+  A write is refused where the items of a sequence no longer pair up with those that were read: after a slice `del` inside a sequence (`del(.a[1][0:1])`), or `*=n` and `*=d` on a sequence.
   An anchor that no alias names does not matter.
   Each write that reads such a `0` loses data with exit code 0 ([#9854](https://github.com/rust-works/succinctly/issues/9854)): a condition that `0` meets takes every node, and any other condition drops the write.
   `.zz = 5 | del(.a, (.[] | select(line < 6)))` deletes every member, where yq keeps those from line 6 on; `.zz = 5 | (.s[0] | select(line == 0)) = 9` writes the item, which yq leaves; and `.zz = 5 | (.a[]? | select(line == 3)) = 9` writes nothing, where yq writes one item.

@@ -18017,6 +18017,7 @@ pub(crate) fn with_reindexed_document<R>(
 #[cfg(any(feature = "std", test))]
 mod update_pos {
     use super::super::eval::alias_identity;
+    use super::super::expr::MergeFlags;
     use super::{
         ambient_json_sourced, ambient_source_position, dom_roots, eval_each_owned,
         key_display_string, node_metadata_getter, stage_passes_input_through, strip_parens,
@@ -18668,6 +18669,58 @@ mod update_pos {
             path.iter().try_fold(self, Self::step_mut)
         }
 
+        /// Pads each sequence on the way down `path` up to the item it names: a write past the end
+        /// adds the items before it too, all without a position.
+        fn grow(&mut self, path: &[OwnedValue]) {
+            let mut cur = self;
+            for step in path {
+                if let (PosChildren::Seq(it), Some(i)) = (&mut cur.children, step.as_i64()) {
+                    if let Some(i) = usize::try_from(i).ok().filter(|&i| i < MAX_POS_NODES) {
+                        pad_seq(it, i + 1, false);
+                    }
+                }
+                let Some(next) = cur.step_mut(step) else {
+                    return;
+                };
+                cur = next;
+            }
+        }
+
+        /// Makes the tree name what `value`, the value of this node, holds (#9854). An entry of a
+        /// key that is gone goes, so that the key is a new one if it comes back. Items that do not
+        /// pair up with those of `value` are lost: an index would name another node.
+        fn mirror(&mut self, value: &OwnedValue) {
+            match (&mut self.children, value) {
+                (PosChildren::Seq(items), OwnedValue::Array(values))
+                    if items.len() == values.len() =>
+                {
+                    for (item, value) in items.iter_mut().zip(values.iter()) {
+                        item.mirror(value);
+                    }
+                }
+                (PosChildren::Map(entries), OwnedValue::Object(fields)) => {
+                    entries.retain(|(k, _, _)| k == "<<" || fields.contains_key(k.as_str()));
+                    // With a repeated or a merged key an entry may be of another value.
+                    if fields.has_shadows()
+                        || entries.len() > fields.len()
+                        || entries.iter().any(|(k, _, _)| k == "<<")
+                    {
+                        return;
+                    }
+                    for (k, _, child) in entries {
+                        if let Some(value) = fields.get(k.as_str()) {
+                            child.mirror(value);
+                        }
+                    }
+                }
+                (PosChildren::None | PosChildren::Truncated | PosChildren::Lost, _) => {}
+                (_, OwnedValue::Array(_) | OwnedValue::Object(_)) => {
+                    self.children = PosChildren::Lost;
+                }
+                _ => self.children = PosChildren::None,
+            }
+        }
+
         fn delete_paths(&mut self, mut paths: Vec<Vec<OwnedValue>>) {
             for p in &mut paths {
                 let _ = p.iter_mut().try_fold(&mut *self, |cur, step| {
@@ -18857,9 +18910,10 @@ mod update_pos {
         node: &mut PosNode,
         lhs: Option<&OwnedValue>,
         rhs: &OwnedValue,
-        (fresh, append, in_map): (bool, bool, bool),
+        (fresh, flags, in_map): (bool, MergeFlags, bool),
     ) {
         let is_c = |v: &OwnedValue| v.as_array().is_some() || v.as_object().is_some();
+        let append = flags.append_arrays;
         let mode = match (lhs, rhs) {
             (Some(OwnedValue::Array(_)), OwnedValue::Array(_)) if append => 1,
             (l, r) if !in_map && !l.is_some_and(is_c) && !is_c(r) => 0,
@@ -18867,8 +18921,24 @@ mod update_pos {
         };
         write_meta(node, (lhs, Some(rhs)), mode);
         let (PosChildren::Map(entries), Some(ro)) = (&mut node.children, rhs.as_object()) else {
-            if !matches!(node.children, PosChildren::Lost) {
-                node.children = fresh_children(fresh);
+            let arrays = lhs
+                .and_then(OwnedValue::as_array)
+                .zip(rhs.as_array())
+                .map(|(l, r)| l.len() + r.len());
+            match (&mut node.children, arrays) {
+                (PosChildren::Lost, _) => {}
+                // The items that were there stay, and the added ones have no position (#9854).
+                (PosChildren::Seq(it), Some(len)) if fresh && append && !flags.only_new => {
+                    if len > MAX_POS_NODES || !pad_seq(it, len, false) {
+                        node.children = PosChildren::Lost; // patchcov: coverage tolerate-line reason="defensive: MAX_POS_NODES cap or OOM guard"
+                    }
+                }
+                _ => {
+                    let kept = lhs.is_some_and(is_c)
+                        && (flags.only_new
+                            || (arrays.is_some() && (append || flags.deep_merge_arrays)));
+                    node.children = fresh_children(fresh && !kept);
+                }
             }
             return;
         };
@@ -18876,7 +18946,7 @@ mod update_pos {
         for (k, _, child) in &mut *entries {
             if let Some(rv) = ro.get(k.as_str()) {
                 let lv = lo.and_then(|m| m.get(k.as_str()));
-                sync_merge(child, lv, rv, (fresh, append, true));
+                sync_merge(child, lv, rv, (fresh, flags, true));
             }
         }
         if !fresh {
@@ -18942,6 +19012,9 @@ mod update_pos {
                     .flatten();
                 for p in ps {
                     clear_filled(node, io, &p);
+                    if fresh {
+                        node.grow(&p);
+                    }
                     if let Some(r) = rhs.as_ref() {
                         if let Some(n) = node.ensure_at_mut(&p, tok) {
                             assign_from_rhs(n, r, (owned_at(inp, &p), owned_at(out, &p)));
@@ -18980,6 +19053,7 @@ mod update_pos {
             Expr::Update { path, filter } => {
                 for p in tp(path, true) {
                     clear_filled(node, io, &p);
+                    node.grow(&p);
                     if let (Some(si), Some(so), Some(sn)) =
                         (owned_at(inp, &p), owned_at(out, &p), node.at_mut(&p))
                     {
@@ -19005,6 +19079,9 @@ mod update_pos {
                             continue;
                         }
                     }
+                    if fresh {
+                        node.grow(&p);
+                    }
                     if let (Some(si), Some(so), Some(sn)) =
                         (owned_at(inp, &p), owned_at(out, &p), node.at_mut(&p))
                     {
@@ -19013,8 +19090,8 @@ mod update_pos {
                         }
                         match (op, si, so) {
                             (AssignOp::Add, OwnedValue::Array(a), OwnedValue::Array(b)) => {
-                                if !fresh && b.len() > a.len() {
-                                    if matches!(sn.children, PosChildren::None) {
+                                if b.len() > a.len() {
+                                    if !fresh && matches!(sn.children, PosChildren::None) {
                                         sn.children = PosChildren::Seq(Vec::new());
                                     }
                                     if let PosChildren::Seq(it) = &mut sn.children {
@@ -19034,7 +19111,7 @@ mod update_pos {
                             }
                             (AssignOp::Mul(fl), _, _) => {
                                 if let Some(rv) = eval1(value, inp) {
-                                    sync_merge(sn, Some(si), &rv, (fresh, fl.append_arrays, false));
+                                    sync_merge(sn, Some(si), &rv, (fresh, *fl, false));
                                 }
                             }
                             (AssignOp::Sub, OwnedValue::Array(_), OwnedValue::Array(_)) => {
@@ -19067,7 +19144,7 @@ mod update_pos {
                     }
                 }
                 if let Some(rv) = eval1(right, inp) {
-                    let fl = (is_fresh_expr(right), flags.append_arrays, false);
+                    let fl = (is_fresh_expr(right), *flags, false);
                     sync_merge(node, lhs.as_deref(), &rv, fl);
                 }
             }
@@ -19152,6 +19229,7 @@ mod update_pos {
                 }
             }
         }
+        node.mirror(out);
     }
 
     #[cold]
