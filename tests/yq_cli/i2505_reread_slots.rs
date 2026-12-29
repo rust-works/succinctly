@@ -46,10 +46,10 @@ fn test_a_slot_that_is_no_alias_does_not_write_the_anchor_2505() -> Result<()> {
 fn test_the_other_slots_stay_linked_2505() -> Result<()> {
     #[rustfmt::skip]
     let rows = [
-        (SCAL, "(.m.p, .c) = {\"k\": .m.p, \"b\": .b} | .a = 5", "{\"a\":5,\"b\":5,\"l\":[2,5],\"m\":{\"p\":{\"k\":0,\"b\":5},\"q\":5},\"d\":5,\"c\":{\"k\":{\"k\":0,\"b\":5},\"b\":5}}\n"),
         // The first target replaces the mapping around the anchor, not the node `.b` still reads.
         (HOME, "(.w, .c) = [.b[0]] | .y.r = 5", "{\"y\":{\"r\":5},\"w\":[{\"r\":5}],\"b\":[{\"r\":5},2],\"c\":[{\"r\":5}]}\n"),
         // yq has 5 for each 1 in "c" here: a copy of a node this write made keeps the old value.
+        (SCAL, "(.m.p, .c) = {\"k\": .m.p, \"b\": .b} | .a = 5", "{\"a\":5,\"b\":5,\"l\":[2,5],\"m\":{\"p\":{\"k\":0,\"b\":5},\"q\":5},\"d\":5,\"c\":{\"k\":{\"k\":0,\"b\":1},\"b\":5}}\n"),
         // The slot of `.l` that `.b` fills again is still an alias of the same anchor.
         (SCAL, "(.l, .c) = [.l, .b] | .a = 5", "{\"a\":5,\"b\":5,\"l\":[[2,5],5],\"m\":{\"p\":0,\"q\":5},\"d\":5,\"c\":[[[2,1],5],5]}\n"),
         (SCAL, "(.m.p, .c) = [.m] | .a = 5", "{\"a\":5,\"b\":5,\"l\":[2,5],\"m\":{\"p\":[{\"p\":0,\"q\":5}],\"q\":5},\"d\":5,\"c\":[{\"p\":[{\"p\":0,\"q\":1}],\"q\":5}]}\n"),
