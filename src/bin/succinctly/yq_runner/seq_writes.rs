@@ -494,7 +494,7 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
                 let steps = if computed {
                     computed_del_steps(path, current?)?
                 } else {
-                    meta_path_from_value(path, doc)?
+                    meta_path_from_value(path, current.unwrap_or(doc))?
                 };
                 if !is_del && steps.is_empty() {
                     Some(Expr::Identity)

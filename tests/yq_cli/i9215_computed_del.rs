@@ -6,6 +6,7 @@ use anyhow::Result;
 const DOC: &str = "n: 1 # cn\nneg: -1\nix: [0, 2]\ns: k1\nd:\n  - a # ca\n  # hb\n  - \"b\" # cb\n  - 'c' # cc\n  - &x !foo {t: e} # ce\na:\n  n: 0\n  l:\n    - p # cp\n    - \"q\" # cq\nm:\n  k0: 1 # c0\n  k1: 2 # c1\n";
 const TAGGED: &str = "n: 0\nd: [!!null a, null, !!null b, !!bool c]\nz: !!null z1\n";
 const HEADS: &str = "# top\n\nn: 1\nd:\n  # h0\n  - x: 1 # x1\n    y: 2\n  # h1\n  - x: 3 # x3\n  # h2\n  - &a !foo {x: 5} # x5\nz: 1\n";
+const ITEMS: &str = "d:\n  - {v: a, k: [1], i: 0} # ca\n  - {v: b, k: [2], i: 0} # cb\n  - {v: c, k: [1], i: 0} # cc\n  - {v: d, k: [3], i: 0} # cd\n";
 
 #[test]
 fn a_del_at_a_computed_index_keeps_each_items_presentation_9215() -> Result<()> {
@@ -37,6 +38,7 @@ fn a_del_at_a_computed_index_keeps_each_items_presentation_9215() -> Result<()> 
         (HEADS, "del(.d[.n - 1])", "# top\n\nn: 1\nd:\n  # h1\n  - x: 3 # x3\n  # h2\n  - &a !foo {x: 5} # x5\nz: 1\n"),
         (HEADS, "del(.d[.n - 1].x, .d[.n])", "# top\n\nn: 1\nd:\n  # h0\n  - y: 2\n  # h2\n  - &a !foo {x: 5} # x5\nz: 1\n"),
         (HEADS, ".n = 0 | del(.d[.n]) | .z = 2", "# top\n\nn: 0\nd:\n  # h1\n  - x: 3 # x3\n  # h2\n  - &a !foo {x: 5} # x5\nz: 2\n"),
+        (ITEMS, ".d += [{\"v\":\"z\",\"k\":[1],\"i\":0}] | del(.d[-1] | select(.k[.i] == 1))", "d:\n  - {v: a, k: [1], i: 0} # ca\n  - {v: b, k: [2], i: 0} # cb\n  - {v: c, k: [1], i: 0} # cc\n  - {v: d, k: [3], i: 0} # cd\n"),
     ];
     for &(doc, filter, expected) in rows {
         let res = run_yq_stdin_with_stderr(filter, doc, &[])?;
