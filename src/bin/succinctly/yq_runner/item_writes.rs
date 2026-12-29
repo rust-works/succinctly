@@ -168,9 +168,10 @@ fn rewritten_stage(stage: &Expr, known: bool) -> Option<Expr> {
 /// `program` with each write behind a `select` by `line`, `column` or `key` of the item it is given
 /// as an `if`, or `None` where there is none (#9854). For an input without an alias or a merge
 /// key: a write to a node that others share is followed only as it is written. A write that a later
-/// stage reads the position or the presentation of is left alone too (of a chain of them by `line`,
-/// all but the last), and so is a program that
-/// writes presentation (`style=`), which is read by stages of its own (`select_bodies`).
+/// stage reads the position or the presentation of is left alone too, unless each later stage steps
+/// down, selects by [`is_condition`] or is such a write itself: the evaluator keeps the item's place
+/// for those. So is a program that writes presentation (`style=`), which is read by stages of its own
+/// (`select_bodies`).
 pub(super) fn writes_by_item(program: &Expr) -> Option<Expr> {
     if !asks_where(program)
         || jq::walk::any_subexpr(program, &mut |e| matches!(e, Expr::MetaAssign { .. }))
@@ -196,14 +197,27 @@ pub(super) fn writes_by_item(program: &Expr) -> Option<Expr> {
         rewritten.push(rewritten_stage(stage, known));
         known &= on_item || writes_literal;
     }
-    // An `if` passes its item on without its line and column, for a later rewritten write too.
-    let (mut read_after, mut position_after) = (false, false);
+    // What the stages after the one at hand do. `selects`: ask where the item stands in a `select`.
+    // `builds`: anything but steps, such `select`s and writes that are an `if`.
+    let (mut reads, mut selects, mut positions, mut builds) = (false, false, false, false);
     for (new, stage) in rewritten.iter_mut().zip(&stages).rev() {
-        if read_after || (position_after && matches!(new, Some(Expr::If { .. }))) {
+        let loses_place = if matches!(new, Some(Expr::If { .. })) {
+            builds && (selects || positions)
+        } else {
+            selects
+        };
+        if reads || loses_place {
             *new = None;
         }
-        read_after |= new.is_none() && reads_node(stage);
-        position_after |= jq::walk::uses_position_builtins(stage);
+        let is_select = condition_of(stage).is_some();
+        let asks = new.is_none() && reads_node(stage);
+        selects |= asks && is_select;
+        reads |= asks && !is_select;
+        positions |= jq::walk::uses_position_builtins(stage);
+        builds |= !is_select
+            && !is_step(stage)
+            && !matches!(stage, Expr::Identity)
+            && !matches!(new, Some(Expr::If { .. }));
     }
     if rewritten.iter().all(Option::is_none) {
         return None;

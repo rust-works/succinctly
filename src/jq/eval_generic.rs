@@ -30877,7 +30877,10 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
         reads_position || !owned_identity_pipe_applies(exprs),
         "owned_identity_pipe_applies is true for a pipe with no path-context stage (#3822)"
     );
-    if reads_position && owned_identity_pipe_applies(exprs) {
+    if reads_position
+        && (owned_identity_pipe_applies(exprs)
+            || (S::TAG == EvalTag::Yq && !needs_path && yq_steps_to_a_writing_if(exprs, cursor)))
+    {
         return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
     }
     // #9341: the streaming driver walks a `parent` prefix the fold below would lose.
@@ -41621,6 +41624,14 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
     // The pipe's remembered answer when the caller holds the `Expr::Pipe`
     // (#3886); a sub-slice is walked.
     let needs_path = needs_path.unwrap_or_else(|| tail.needs_path_context());
+    if S::TAG == EvalTag::Yq
+        && !needs_path
+        && matches!(exprs.first().map(strip_parens), Some(Expr::If { .. }))
+    {
+        if let Some(over_rest) = yq_writing_if_over_rest(exprs, cursor) {
+            return eval_each_generic::<S, V>(&over_rest, value, optional, cursor, sink);
+        }
+    }
     let jq_ext = S::TAG == EvalTag::Jq && (needs_path || tail_uses_jq_position_ext(&tail));
     if jq_ext {
         if let Some(flow) =
@@ -58326,6 +58337,62 @@ fn eval_each_pipe_flattened_yq<S: EvalSemantics, V: DocumentValue>(
         cursor,
         sink,
     )
+}
+
+/// `if C then A else B end | REST` as `if C then A | REST else B | REST end` (#9854), where a branch
+/// writes and `REST` reads where its node stands (`line`, `column`).
+///
+/// What an `if` hands on has no position once a branch wrote it. A write at the head of a pipe has
+/// one, which the owned identity route carries on, and so has the node a branch passes through.
+///
+/// `None` for any other pipe, and for one with a stage that yq may run over an empty list
+/// ([`yq_stage_can_reemit`]): a pipe of its own for each node would run it for each. Nor over a
+/// document with an alias, where what a write reached is noted per stage of the pipe.
+#[cold]
+#[inline(never)]
+fn yq_writing_if_over_rest<C: DocumentCursor>(exprs: &[Expr], cursor: Option<C>) -> Option<Expr> {
+    let (first, rest) = exprs.split_first()?;
+    let Expr::If {
+        cond,
+        then_branch,
+        else_branch,
+    } = strip_parens(first)
+    else {
+        return None;
+    };
+    let applies = reads_node_metadata(rest) & META_POS != 0
+        && (stage_may_write_pos(then_branch) || stage_may_write_pos(else_branch))
+        && !rest
+            .iter()
+            .any(|stage| yq_stage_can_reemit(stage) || yq_stage_built_once(stage))
+        && cursor.is_some_and(|c| !c.document_has_aliases())
+        && owned_identity_pipe_supported(exprs);
+    if !applies {
+        return None;
+    }
+    let over_rest = |branch: &Expr| {
+        let mut stages = owned_identity_body_stages(branch).to_vec();
+        stages.extend_from_slice(rest);
+        Box::new(Expr::pipe(stages))
+    };
+    Some(Expr::If {
+        cond: cond.clone(),
+        then_branch: over_rest(then_branch),
+        else_branch: over_rest(else_branch),
+    })
+}
+
+/// Whether the first stage of `exprs` that does more than step to a node or pass it on is an `if`
+/// that [`yq_writing_if_over_rest`] takes, which the streaming driver asks at each such node.
+#[cold]
+#[inline(never)]
+fn yq_steps_to_a_writing_if<C: DocumentCursor>(exprs: &[Expr], cursor: Option<C>) -> bool {
+    exprs
+        .iter()
+        .position(|stage| {
+            !path_context_is_navigational(stage) && !path_context_stage_preserves_node(stage)
+        })
+        .is_some_and(|at| yq_writing_if_over_rest(&exprs[at..], cursor).is_some())
 }
 
 /// Out-of-line fused-slice fold wrapper for [`eval_single_pipe_stages`] (ADR-0025).
