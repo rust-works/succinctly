@@ -90760,9 +90760,9 @@ pub fn set_yq_line_updates(program: &Expr, reads_yaml: bool) {
 /// `0`, as in yq, and the others stay on their own. The evaluator and the CLI's comment passes both
 /// ask this. Any other update runs as written, each position in its target being `0`.
 ///
-/// - The target is fields, at most one `[]`, and `select`s, or several of these in a `,` with or
-///   without `select`s after it. A condition is made of `line`, `column`, `.`, literals,
-///   comparisons, `and`, `or` and `not`.
+/// - The target is fields, `[]`, `[]?` and indexes, then `select`s and then fields, or several of
+///   these in a `,` with or without `select`s after it. A condition is made of `line`, `column`,
+///   `.`, literals, comparisons, `and`, `or` and `not`.
 /// - The right side is a literal, `. + LITERAL` (or `-`, `*`), or `=`, `+=`, `-=` and `*=` of a
 ///   literal to fields.
 #[doc(hidden)]
@@ -90785,18 +90785,21 @@ pub fn yq_update_selects_by_position(update: &Expr) -> bool {
     fn selection(stage: &&Expr) -> bool {
         matches!(stage, Expr::Builtin(Builtin::Select(cond)) if condition(cond))
     }
-    // How many `select`s `path` has after its steps. `None` if it has anything else.
+    fn field(stage: &&Expr) -> bool {
+        matches!(stage, Expr::Field(name) if !name.contains(['*', '?']))
+    }
+    // How many `select`s `path` has between its steps and the fields that may follow. `None` if it
+    // has anything else.
     fn selections(path: &Expr) -> Option<usize> {
         let mut stages = Vec::new();
         yq_flat_stages(path, &mut stages);
-        let fields = stages
-            .iter()
-            .take_while(|stage| matches!(stage, Expr::Field(name) if !name.contains(['*', '?'])));
-        let mut rest = &stages[fields.count()..];
-        if let [Expr::Iterate, selecting @ ..] = rest {
-            rest = selecting;
-        }
-        rest.iter().all(selection).then_some(rest.len())
+        let step = |stage: &&&Expr| {
+            field(stage) || matches!(stage, Expr::Iterate) || yq_steps_to_an_item(stage)
+        };
+        let steps = stages.iter().take_while(step).count();
+        let rest = &stages[steps..];
+        let count = rest.iter().take_while(|stage| selection(stage)).count();
+        rest[count..].iter().all(field).then_some(count)
     }
     fn target(path: &Expr) -> bool {
         let mut stages = Vec::new();
@@ -90852,6 +90855,25 @@ pub fn yq_update_selects_by_position(update: &Expr) -> bool {
     selects && LINE_UPDATES.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether `stage`, a step of a write's target, is an index, a `[]?` or a literal key in brackets
+/// (`.a["k"]`, which a `del` keeps apart from `.a.k`) after steps that are no more than those,
+/// fields and `[]` (#9854).
+fn yq_steps_to_an_item(stage: &Expr) -> bool {
+    match strip_parens(stage) {
+        Expr::Index { key: None, .. } => true,
+        Expr::Optional(inner) => matches!(**inner, Expr::Iterate),
+        stage => stage.literal_bracket_key().is_some_and(|(target, name)| {
+            let mut before = Vec::new();
+            yq_flat_stages(target, &mut before);
+            !name.contains(['*', '?'])
+                && before.iter().all(|step| {
+                    matches!(step, Expr::Identity | Expr::Field(_) | Expr::Iterate)
+                        || yq_steps_to_an_item(step)
+                })
+        }),
+    }
+}
+
 /// Whether the steps of `stages`, the target of a write, find each node they step to in `value`
 /// (#4712): the write then creates nothing on the way to a node that it does not select. A key
 /// that ends `stages` may be missing, as the write itself is to it. `grown` holds the mappings that
@@ -90903,9 +90925,9 @@ fn yq_steps_find_all(
 /// `0`: `del(.a[0]) | del(.a[] | select(line < 2))` would delete each element.
 ///
 /// `None`, to run as written, unless writing those paths is the same write: the positions of the
-/// whole document are known, it has no alias, the target only steps down by fields, `[]` and a
-/// last `..` (the comment passes follow no index after an earlier write) and selects on a node's
-/// own position, with at most one field after that, and each selected node is there,
+/// whole document are known, it has no alias, the target only steps down by fields, `[]`, indexes
+/// and a last `..` and selects on the position of a node or of one below it, with nothing but
+/// fields, `[]` and indexes after that, and each selected node is there,
 /// below the input, under a name that can be spelled as a literal. A node below another selected one is left out:
 /// yq writes it too, where the write above it has already replaced or removed it. The paths of a
 /// `,` (`.d, (.a[] | select(line == 3))`) are resolved together, unless one selects a node below one
@@ -90924,7 +90946,8 @@ fn resolve_yq_selected_target<V: DocumentValue>(
     fn reads_pos(e: &Expr) -> bool {
         expr_node_metadata_bits(e) & META_POS != 0
     }
-    // Whether each `line` and `column` of a condition is that of the node it is asked of.
+    // Whether each `line` and `column` of a condition is that of the node it is asked of, or of one
+    // that plain steps lead to from there, or of its key.
     fn asks_own_pos(cond: &Expr) -> bool {
         match strip_parens(cond) {
             cond if !reads_pos(cond) => true,
@@ -90933,9 +90956,24 @@ fn resolve_yq_selected_target<V: DocumentValue>(
             | Expr::Arithmetic { left, right, .. }
             | Expr::And(left, right)
             | Expr::Or(left, right) => asks_own_pos(left) && asks_own_pos(right),
-            Expr::Pipe(stages) => stages
-                .split_first()
-                .is_some_and(|(head, rest)| asks_own_pos(head) && !rest.iter().any(reads_pos)),
+            pipe @ Expr::Pipe(_) if !pipe.is_yq_dotless_sentinel() => {
+                let mut stages = Vec::new();
+                yq_flat_stages(pipe, &mut stages);
+                let step = |stage: &&&Expr| {
+                    matches!(
+                        stage,
+                        Expr::Identity
+                            | Expr::Field(_)
+                            | Expr::Iterate
+                            | Expr::Index { key: None, .. }
+                            | Expr::Builtin(Builtin::Key)
+                    )
+                };
+                let steps = stages.iter().take_while(step).count();
+                stages[steps..].split_first().is_some_and(|(head, rest)| {
+                    asks_own_pos(head) && !rest.iter().any(|stage| reads_pos(stage))
+                })
+            }
             _ => false,
         }
     }
@@ -90974,12 +91012,24 @@ fn resolve_yq_selected_target<V: DocumentValue>(
     let (selecting, rest) = stages.split_at(last + 1 + more.count());
     let mut descended = false;
     let mut joined = false;
-    let mut non_strict = !matches!(rest, [] | [Expr::Field(_)]);
+    let steps_on = |stage: &Expr| {
+        matches!(
+            stage,
+            Expr::Field(_) | Expr::Iterate | Expr::Index { key: None, .. }
+        )
+    };
+    let mut non_strict = !rest.iter().all(steps_on);
+    // Whether an error of the target is left for the write itself to raise.
+    let mut lenient = false;
     let resolvable = (!non_strict || has_lost)
         && selecting.iter().all(|stage| match stage {
             Expr::Identity => true,
             // Not after a `..`, below which a step gives parents after what is below them.
             Expr::Field(_) | Expr::Iterate => !descended,
+            stage if !descended && yq_steps_to_an_item(stage) => {
+                lenient = true;
+                owned_identity_pipe_supported(core::slice::from_ref(stage))
+            }
             Expr::Index { .. } | Expr::Slice { .. } | Expr::Optional(_)
                 if has_lost && !descended =>
             {
@@ -91028,6 +91078,26 @@ fn resolve_yq_selected_target<V: DocumentValue>(
         }
         _ => false,
     };
+    // Whether the steps after the selection can start at `node`, which the write then does not make
+    // into a container first.
+    let steps_from = |node: &OwnedValue| match rest.first() {
+        None => true,
+        Some(Expr::Field(_)) => matches!(node, OwnedValue::Object(_)),
+        Some(Expr::Index { .. }) => matches!(node, OwnedValue::Array(_)),
+        Some(_) => matches!(node, OwnedValue::Array(_) | OwnedValue::Object(_)),
+    };
+    // Whether what the write replaces, `rest` below `node`, is no container.
+    let writes_scalar = |node: &OwnedValue| {
+        let mut at = Some(node);
+        for step in rest {
+            at = match (at, step) {
+                (Some(OwnedValue::Object(fields)), Expr::Field(name)) => fields.get(name.as_str()),
+                (None, Expr::Field(_)) => None,
+                _ => return false,
+            };
+        }
+        !matches!(at, Some(OwnedValue::Array(_) | OwnedValue::Object(_)))
+    };
     let mut selected: Vec<Vec<OwnedValue>> = Vec::new();
     let flow = with_owned_identity_origin::<YqSemantics, V, _>(id, || {
         let _wp = has_lost.then(update_pos::enter_write_pos_check);
@@ -91040,8 +91110,8 @@ fn resolve_yq_selected_target<V: DocumentValue>(
                 let below = at.ancestors.get(id.ancestors.len()..).unwrap_or_default();
                 exact &= !below.is_empty()
                     && below.iter().all(&spelled)
-                    && (rest.is_empty() || matches!(*node, OwnedValue::Object(_)));
-                exact &= !scalars || !matches!(*node, OwnedValue::Array(_) | OwnedValue::Object(_));
+                    && steps_from(&node)
+                    && (!scalars || writes_scalar(&node));
                 let steps: Vec<OwnedValue> = below.iter().map(|(_, step)| step.clone()).collect();
                 // Parents come before what is below them, but for a `,`.
                 let covered = !joined
@@ -91062,7 +91132,7 @@ fn resolve_yq_selected_target<V: DocumentValue>(
             &control,
             Control::Error(e) if e.is_uncatchable_at_value_position()
         );
-        let declines = non_strict || joined;
+        let declines = non_strict || joined || lenient;
         if !declines || refusal {
             *escaped.borrow_mut() = Some(control);
             return Some(path.clone());
