@@ -872,6 +872,10 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
             program = spelled;
         }
     }
+    // #5828: before anything below asks what the program writes.
+    if let Some(in_turn) = union_of_writes_in_turn(&program.expr) {
+        program.expr = in_turn;
+    }
 
     // #8162: whether an empty XML input is a document in this run, decided before any is read.
     let xml_null_is_document = string_format == Some(TranscodedInput::Xml)

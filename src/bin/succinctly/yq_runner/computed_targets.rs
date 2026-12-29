@@ -4,6 +4,8 @@
 //! no `c` (`(.c | tag) = (.c | error(.))` exited 0 where yq raises `null`). A program that is only such
 //! an assignment is run with `.c |= .` before it, which creates what a write to `.c` itself would.
 //! Where `R` is a literal, creating `.c` is all yq does, and `.c |= .` is run in its place (#5828).
+//!
+//! [`union_of_writes_in_turn`] is the other program rewritten here: a union of two writes.
 
 use super::*;
 
@@ -165,4 +167,73 @@ pub(super) fn create_read_through_path(program: &Expr) -> Option<Expr> {
         return None;
     }
     Some(Expr::pipe(vec![creating_write(created), program.clone()]))
+}
+
+/// Whether `branch` writes to the node it is given, or is `.`, and answers that same node once.
+fn answers_its_node(branch: &Expr) -> bool {
+    match strip_parens(branch) {
+        Expr::Identity
+        | Expr::Assign { .. }
+        | Expr::Update { .. }
+        | Expr::CompoundAssign { .. }
+        | Expr::AlternativeAssign { .. }
+        | Expr::MetaAssign { .. } => true,
+        Expr::Builtin(Builtin::Del(target)) => deletes_below_its_node(target),
+        Expr::Pipe(stages) => stages.iter().all(answers_its_node),
+        _ => false,
+    }
+}
+
+/// Whether `del(target)` can only delete what is inside the node it is given. Deleting the node
+/// itself (`del(.)`, `del(..)`) ends a pipe, where yq's union still answers it.
+fn deletes_below_its_node(target: &Expr) -> bool {
+    if let Expr::Comma(targets) = strip_parens(target) {
+        return targets.iter().all(deletes_below_its_node);
+    }
+    let steps = |stage: &Expr| matches!(stage, Expr::Field(_) | Expr::Index { .. } | Expr::Iterate);
+    let mut stages = Vec::new();
+    flat_stages(target, &mut stages);
+    stages.first().is_some_and(|first| steps(first))
+        && stages
+            .iter()
+            .all(|stage| steps(stage) || matches!(stage, Expr::Builtin(Builtin::Select(_))))
+}
+
+/// The stages that run in turn for `W1, W2`, where each side [answers its node](answers_its_node)
+/// and at least one writes.
+fn union_in_turn(union: &Expr) -> Option<Vec<Expr>> {
+    let Expr::Comma(branches) = strip_parens(union) else {
+        return None;
+    };
+    // Of three branches yq answers the node twice.
+    let [first, second] = branches.as_slice() else {
+        return None;
+    };
+    if !answers_its_node(first) || !answers_its_node(second) {
+        return None;
+    }
+    let mut stages = Vec::new();
+    flat_stages(first, &mut stages);
+    flat_stages(second, &mut stages);
+    // A `.` passes the node on, which the stage beside it does already.
+    stages.retain(|stage| !matches!(stage, Expr::Identity));
+    (!stages.is_empty()).then(|| stages.into_iter().cloned().collect())
+}
+
+/// `W1 | W2` for a `program` that is, collects or starts with a union `W1, W2` of two writes to the
+/// document (#5828). yq writes to the document in place, so `W2` sees what `W1` wrote, and a union
+/// holds a node once: `.a = 1, .b = 2` is one document with both. The evaluator gives each branch a
+/// copy, and printed two documents with one write each, which `-i` wrote to the file.
+#[cold]
+#[inline(never)]
+pub(super) fn union_of_writes_in_turn(program: &Expr) -> Option<Expr> {
+    match strip_parens(program) {
+        Expr::Array(items) => Some(Expr::Array(Box::new(Expr::pipe(union_in_turn(items)?)))),
+        Expr::Pipe(stages) => {
+            let mut in_turn = union_in_turn(stages.first()?)?;
+            in_turn.extend(stages.iter().skip(1).cloned());
+            Some(Expr::pipe(in_turn))
+        }
+        union => union_in_turn(union).map(Expr::pipe),
+    }
 }
