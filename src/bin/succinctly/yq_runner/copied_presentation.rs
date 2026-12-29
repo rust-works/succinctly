@@ -791,7 +791,12 @@ fn written_nodes(
         return None;
     }
     let reads = Expr::pipe(reads.into_iter().cloned().collect());
-    expand_iterated_targets(&reads, doc, Some(nodes), false)?
+    // `.u[0, 1]` names its items without the document.
+    let sliced = jq::walk::any_subexpr(&reads, &mut |e| {
+        matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
+    });
+    expand_iterated_targets(&reads, doc, Some(nodes), false)
+        .or_else(|| (!sliced).then(|| static_del_paths(&reads)).flatten())?
         .iter()
         .map(|path| {
             let read = meta_path_of_path_steps(path).filter(|read| !read.is_empty())?;
@@ -1100,11 +1105,8 @@ fn propagate_built_copies(
             if owned_value_at(value, &path) != Some(held) || may_write_later(later, &path) {
                 continue;
             }
-            // `.u = [.u[] | .age += 1]`: the reconcile kept the item that stays in its place.
-            if slot.written.as_ref() == Some(&path) {
-                continue;
-            }
-            // A comment inside a flow collection cannot be written on its entry's line.
+            // A comment inside a flow collection cannot be written on its entry's line, unless the
+            // node comes from that collection (`.u = [.u[] | .age += 1]`), which holds it already.
             let in_flow = (0..steps.len()).any(|depth| {
                 comment_tree_at_path(tree, &steps[..depth])
                     .is_some_and(|around| around.style() == "flow")
@@ -1114,6 +1116,7 @@ fn propagate_built_copies(
                 collect_declared_anchors(None, kept, &mut declared);
             }
             let itself = matches!(&slot.fill, SlotFill::Read(read) if *read == steps);
+            let stays = (slot.written.as_ref()).is_some_and(|read| read.starts_with(&target_path));
             if itself || !declared.is_empty() {
                 if let Some(kept) = comment_tree_at_path_mut(tree, &steps) {
                     let block_entry = slot.unflow && !in_flow && !tree_has_anchor_or_alias(kept);
@@ -1124,7 +1127,7 @@ fn propagate_built_copies(
             }
             if let Some(slot) = comment_tree_at_path_or_create_mut(tree, &steps) {
                 *slot = node.clone();
-                if in_flow {
+                if in_flow && !stays {
                     slot.meta_mut().comment = None;
                 }
                 copied = true;

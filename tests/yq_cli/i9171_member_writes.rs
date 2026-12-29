@@ -77,6 +77,34 @@ fn members_that_write_at_other_places_9171() -> Result<()> {
     Ok(())
 }
 
+/// The items the construction keeps stand where others stood, or change to a value another held, so
+/// no item may be told by its value.
+#[test]
+fn members_written_over_their_source_keep_their_own_comments_9171() -> Result<()> {
+    const BLOCK: &str = "u:\n  - x: 5 # c0\n  - x: 2 # c1\n  - x: 9 # c2\n";
+    const FLOW: &str = "u: [\n  {x: 5}, # c0\n  {x: 2} # c1\n  ]\n";
+    #[rustfmt::skip]
+    let rows = [
+        (BLOCK, ".u = [.u[0,1] | .x -= 3]", "u:\n  - x: 2 # c0\n  - x: -1 # c1\n"),
+        (BLOCK, ".u = [.u[1,0] | .x -= 3]", "u:\n  - x: -1 # c1\n  - x: 2 # c0\n"),
+        (BLOCK, ".u = [.u[0,1] | .x = 9]", "u:\n  - x: 9 # c0\n  - x: 9 # c1\n"),
+        (BLOCK, ".u = [.u[] | select(.x < 9) | .x -= 3]", "u:\n  - x: 2 # c0\n  - x: -1 # c1\n"),
+        (BLOCK, ".u = [(.u[2] | .x = 2), (.u[1] | .x = 7)]", "u:\n  - x: 2 # c2\n  - x: 7 # c1\n"),
+        (BLOCK, ".u = [(.u[2] | .x = 5), (.u[1] | .x = 9)]", "u:\n  - x: 5 # c2\n  - x: 9 # c1\n"),
+        (BLOCK, ".u = [(.u[0] | .x = 9), (.u[1] | .x = 5)]", "u:\n  - x: 9 # c0\n  - x: 5 # c1\n"),
+        (BLOCK, ".u = [(.u[] | .x = 2), {\"k\": 1}]", "u:\n  - x: 2 # c0\n  - x: 2 # c1\n  - x: 2 # c2\n  - k: 1\n"),
+        (FLOW, ".u = [.u[0,1] | .x -= 3]", "u: [{x: 2} # c0\n, {x: -1} # c1\n]\n"),
+    ];
+    for (doc, filter, want) in rows {
+        assert_eq!(
+            run_yq_stdin(filter, doc, &[])?,
+            (want.to_string(), 0),
+            "{filter} on {doc:?}"
+        );
+    }
+    Ok(())
+}
+
 /// Each member is replayed on its own node, so there is no limit on how many there are.
 #[test]
 fn members_that_write_have_no_limit_9171() -> Result<()> {
