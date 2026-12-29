@@ -138,3 +138,73 @@ fn a_built_mapping_replaces_what_its_target_carried_2651() -> Result<()> {
         &[(".f = {\"k\": .d}", "d: \"s\" # dc\nf: {k: \"s\"}\n")],
     )
 }
+
+/// An entry rebuilt from itself is the node it was, so its aliases still resolve.
+#[test]
+fn a_mapping_rebuilt_from_its_own_entries_keeps_their_anchors_2651() -> Result<()> {
+    let want = "g:\n  k: &y old # oc\n  m: 2\nh: *y\n";
+    check(
+        "g:\n  k: &y old # oc\n  n: 1\nh: *y\n",
+        &[
+            (".g = {\"k\": .g.k, \"m\": 2}", want),
+            (".g.k as $x | .g = {\"k\": $x, \"m\": 2}", want),
+            // yq declares `&y` again under `e`.
+            (
+                "(.g, .e) = {\"k\": .g.k}",
+                "g:\n  k: &y old # oc\nh: *y\ne:\n  k: old # oc\n",
+            ),
+        ],
+    )?;
+    check(
+        "- n:\n    p: &y [1, 2] # pc\n  q: 1\n- *y\n",
+        &[(
+            ".[0] = {\"n\": .[0].n}",
+            "- n:\n    p: &y [1, 2] # pc\n- *y\n",
+        )],
+    )?;
+    check(
+        "g: &g\n  k: &y old # oc\n  n: 1\nh: *g\nz: *y\n",
+        &[(
+            ".g = {\"k\": .h.k, \"m\": 2}",
+            "g: &g\n  k: &y old # oc\n  m: 2\nh: *g\nz: *y\n",
+        )],
+    )?;
+    check(
+        "g:\n  k: {a: 1} # oc\n  n: 1\n",
+        &[(
+            ".g = {\"m\": 2, \"k\": .g.k}",
+            "g:\n  m: 2\n  k:\n    a: 1\n",
+        )],
+    )?;
+    let flow = "f: {a: 1, # x\n  b: 2}\n";
+    check(flow, &[(".f = {\"a\": .f.a, \"b\": .f.b}", flow)])
+}
+
+#[test]
+fn an_empty_target_loses_its_comment_only_when_it_is_filled_2651() -> Result<()> {
+    check(
+        "d: \"s\" # dc\nh: {} # ec\n",
+        &[
+            (
+                ".h = {\"k\": .d} | del(.h.k)",
+                "d: \"s\" # dc\nh: {} # ec\n",
+            ),
+            (".h = {\"k\": .d} | .h = {}", "d: \"s\" # dc\nh: {} # ec\n"),
+            (".h = {\"k\": .d} | .h = 5", "d: \"s\" # dc\nh: 5 # ec\n"),
+        ],
+    )?;
+    check(
+        "d: \"s\" # dc\ns: [] # sc\n",
+        &[
+            (
+                ".s = [{\"k\": .d}]",
+                "d: \"s\" # dc\ns:\n  - k: \"s\" # dc\n",
+            ),
+            (".s = [[.d]]", "d: \"s\" # dc\ns:\n  - - \"s\" # dc\n"),
+            (
+                ".s = [{\"k\": .d}] | del(.s[0])",
+                "d: \"s\" # dc\ns: [] # sc\n",
+            ),
+        ],
+    )
+}
