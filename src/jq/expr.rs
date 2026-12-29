@@ -600,9 +600,6 @@ pub enum NodePosChildren {
 pub struct NodePos {
     pub pos: (usize, usize),
     pub children: NodePosChildren,
-    /// On the root: the identity of the document that has each node where it was read, after only
-    /// writes that keep them there (#4712). `0` for none.
-    pub settled: u64,
     /// Source `(doc_token, node_and_meta, key_node)` for post-write child metadata (#4712).
     pub meta: (usize, Option<(usize, u8)>, Option<usize>),
     /// Bits 0..4: non-empty `[style, line_comment, head_comment, foot_comment]`; bit 4: copied.

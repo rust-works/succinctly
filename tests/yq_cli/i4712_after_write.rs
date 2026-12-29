@@ -104,16 +104,6 @@ fn an_update_selects_by_line_after_a_scalar_write_4712() -> Result<()> {
 fn an_update_outside_the_listed_shapes_runs_as_written_4712() -> Result<()> {
     let left = r#"[1,{"x":2,"y":3},[4,5],6]"#;
     check(JSON, DOC, &[
-        // What comes before is not a scalar written over a scalar.
-        (".new = 5 | (.a[] | select(line == 3)) |= 9 | .a", left),
-        (".m.q = 5 | (.a[] | select(line == 3)) |= 9 | .a", left),
-        (".b = null | (.a[] | select(line == 3)) |= 9 | .a", left),
-        (".b |= 5 | (.a[] | select(line == 3)) |= 9 | .a", left),
-        (".b = 5 | (.a[] | select(line == 7)) |= 9 | (.a[] | select(line == 3)) |= 9 | .a", r#"[1,{"x":2,"y":3},[4,5],9]"#),
-        (".b = 5 | select(.b == 5) | (.a[] | select(line == 3)) |= 9 | .a", left),
-        ("select(.b == 0) | .b = 5 | (.a[] | select(line == 3)) |= 9 | .a", left),
-        (". as $x | .b = 5 | (.a[] | select(line == 3)) |= 9 | .a", left),
-        (".b = 5 | . as $x | (.a[] | select(line == 3)) |= 9 | .a", left),
         // The right side.
         (".b = 5 | (.a[] | select(line == 7)) |= line | .a", left),
         (r#".b = 5 | (.a[] | select(line == 3)) |= {"z": 1} | .a"#, left),
@@ -181,8 +171,6 @@ fn a_write_selected_by_line_keeps_each_comment_on_its_node_4712() -> Result<()> 
 fn a_target_that_literal_paths_may_not_spell_runs_as_written_4712() -> Result<()> {
     let left = r#"[{"x":2,"y":3},[4,5],6]"#;
     check(JSON, DOC, &[
-        ("del(.a[0]) | (.a[] | select(line == 3)) |= 9 | .a", left),
-        ("del(.a[0]) | (.a[] | select(line == 7)) += 9 | .a", left),
         ("del(.a[0]) | del(.a[]? | select(line == 3)) | .a", left),
         ("del(.a[0]) | del((.a[], .b) | select(line == 3)) | .a", left),
         ("del(.a[0]) | del(.a[1:] | .[] | select(line == 5)) | .a", left),

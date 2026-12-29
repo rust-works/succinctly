@@ -1,0 +1,73 @@
+//! #9854: after a write that adds a key or an item, `|=`, `with` and the compound assignments read
+//! every `line` as `0`, so `select(line == 0)` took each node and any other condition took none.
+
+use anyhow::Result;
+
+use crate::run_yq_stdin_with_stderr;
+
+/// `a`'s members are on lines 3 and 4, `d` on 5, and `s`'s items on 7 and 8.
+const DOC: &str = "x: &k 1\na:\n  b: 1\n  c: 2\nd: 5\ns:\n  - 1\n  - 2\n";
+/// yq puts the items of `a` on lines 3, 5 and 6: a comment above an item belongs to it.
+const COMMENTS: &str = "# h\na:\n  # one\n  - 1 # c1\n  # two\n  - 2 # c2\n  - 3 # c3\nb: 0\n";
+
+fn check(flags: &[&str], doc: &str, rows: &[(&str, &str)]) -> Result<()> {
+    for (filter, want) in rows {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, doc, flags)?;
+        assert_eq!((code, out.trim_end()), (0, *want), "{filter}: {err}");
+    }
+    Ok(())
+}
+
+/// Captured from yq v4.53.3: an added node is on line `0`, and every other node keeps its own.
+#[test]
+#[rustfmt::skip]
+fn an_update_selects_by_line_after_any_write_9854() -> Result<()> {
+    check(&["-o=json", "-I=0"], DOC, &[
+        (".s += [9] | (.s[] | select(line == 0)) |= 7", r#"{"x":1,"a":{"b":1,"c":2},"d":5,"s":[1,2,7]}"#),
+        (".s += [9] | (.s[] | select(line != 0)) |= 7", r#"{"x":1,"a":{"b":1,"c":2},"d":5,"s":[7,7,9]}"#),
+        (".s += [9] | (.s[] | select(line == 0)) += 1", r#"{"x":1,"a":{"b":1,"c":2},"d":5,"s":[1,2,10]}"#),
+        (".s += [9] | with(.s[] | select(line == 0); . = 7)", r#"{"x":1,"a":{"b":1,"c":2},"d":5,"s":[1,2,7]}"#),
+        (".new = 5 | (.a[] | select(line == 0)) |= 9", r#"{"x":1,"a":{"b":1,"c":2},"d":5,"s":[1,2],"new":5}"#),
+        (".new = 5 | (.a[] | select(line == 4)) |= 9", r#"{"x":1,"a":{"b":1,"c":9},"d":5,"s":[1,2],"new":5}"#),
+        (".new = 5 | (.a[] | select(line == 4)) *= 3", r#"{"x":1,"a":{"b":1,"c":6},"d":5,"s":[1,2],"new":5}"#),
+        (".zz += 5 | (.[] | select(line == 0)) |= 7", r#"{"x":1,"a":{"b":1,"c":2},"d":5,"s":[1,2],"zz":7}"#),
+        (".zz += 5 | (.[] | select(line == 0)) |= . + 1", r#"{"x":1,"a":{"b":1,"c":2},"d":5,"s":[1,2],"zz":6}"#),
+        (r#".new = {"p": 1} | (.new[] | select(line == 0)) -= 3"#, r#"{"x":1,"a":{"b":1,"c":2},"d":5,"s":[1,2],"new":{"p":-2}}"#),
+        (".a.z = 1 | (.a[] | select(line < 4)) |= 9", r#"{"x":1,"a":{"b":9,"c":2,"z":9},"d":5,"s":[1,2]}"#),
+        (r#".a.b = {"q": 7} | (.a[] | select(line == 0)) |= 9"#, r#"{"x":1,"a":{"b":{"q":7},"c":2},"d":5,"s":[1,2]}"#),
+        (r#".a *= {"b": 3, "n": 4} | (.a[] | select(line == 0)) |= 9"#, r#"{"x":1,"a":{"b":3,"c":2,"n":9},"d":5,"s":[1,2]}"#),
+        (".a[] += 3 | (.a[] | select(line == 0)) |= 9", r#"{"x":1,"a":{"b":4,"c":5},"d":5,"s":[1,2]}"#),
+        (".d |= 6 | (.a[] | select(line == 0)) |= 9", r#"{"x":1,"a":{"b":1,"c":2},"d":6,"s":[1,2]}"#),
+        (".d = null | (.d | select(line == 5)) |= 9", r#"{"x":1,"a":{"b":1,"c":2},"d":9,"s":[1,2]}"#),
+        ("del(.s[0]) | (.s[] | select(line < 8)) |= 9", r#"{"x":1,"a":{"b":1,"c":2},"d":5,"s":[2]}"#),
+        ("del(.s[0]) | (.s[] | select(line == 8)) |= 9", r#"{"x":1,"a":{"b":1,"c":2},"d":5,"s":[9]}"#),
+        ("del(.a) | (.s[] | select(line > 7)) += 9", r#"{"x":1,"d":5,"s":[1,11]}"#),
+        ("with(.a; .n = 9 | del(.b)) | (.a[] | select(line < 4)) |= 7", r#"{"x":1,"a":{"c":2,"n":7},"d":5,"s":[1,2]}"#),
+        (".new = .a | (.a[] | select(line < 4)) |= 7", r#"{"x":1,"a":{"b":7,"c":2},"d":5,"s":[1,2],"new":{"b":1,"c":2}}"#),
+        (".d = 6 | (.a[] | select(line == 3)) |= . + 1 | (.a[] | select(line == 4)) |= . + 1", r#"{"x":1,"a":{"b":2,"c":3},"d":6,"s":[1,2]}"#),
+        (".d = 6 | select(.d == 6) | (.a[] | select(line == 3)) |= 9", r#"{"x":1,"a":{"b":9,"c":2},"d":6,"s":[1,2]}"#),
+        (".d = 6 | . as $x | (.a[] | select(line == 3)) |= 9", r#"{"x":1,"a":{"b":9,"c":2},"d":6,"s":[1,2]}"#),
+        (". as $x | .d = 6 | (.a[] | select(line == 3)) |= 9", r#"{"x":1,"a":{"b":9,"c":2},"d":6,"s":[1,2]}"#),
+        (".a | .z = 1 | (.[] | select(line == 0)) |= 9", r#"{"b":1,"c":2,"z":9}"#),
+        ("[.a.z = 1 | (.a[] | select(line == 0)) |= 9]", r#"[{"x":1,"a":{"b":1,"c":2,"z":9},"d":5,"s":[1,2]}]"#),
+        (".new = 5 | (.zz.y | select(line == 3)) |= 9", r#"{"x":1,"a":{"b":1,"c":2},"d":5,"s":[1,2],"new":5,"zz":{"y":null}}"#),
+        (".s += [1] | del(.s[] | select(line == 0) | select(. == 1))", r#"{"x":1,"a":{"b":1,"c":2},"d":5,"s":[1,2]}"#),
+        (".new = 5 | (.a[] | select(line > 0) | select(. == 1)) = 3", r#"{"x":1,"a":{"b":3,"c":2},"d":5,"s":[1,2],"new":5}"#),
+        (".new = 5 | (.a[] | select(line > 0) | select(. == 1)) |= 3", r#"{"x":1,"a":{"b":3,"c":2},"d":5,"s":[1,2],"new":5}"#),
+        (".s += [1] | (.s[] | select(line == 0) | select(. == 1)) += 6", r#"{"x":1,"a":{"b":1,"c":2},"d":5,"s":[1,2,7]}"#),
+    ])
+}
+
+/// The comments stay with their items. Captured from yq v4.53.3.
+#[test]
+#[rustfmt::skip]
+fn an_update_selected_by_line_keeps_the_comments_9854() -> Result<()> {
+    check(&[], COMMENTS, &[
+        (".a += [4] | (.a[] | select(line == 0)) |= 1", "# h\na:\n  # one\n  - 1 # c1\n  # two\n  - 2 # c2\n  - 3 # c3\n  - 1\nb: 0"),
+        (".a += [4] | (.a[] | select(line == 6)) += 1", "# h\na:\n  # one\n  - 1 # c1\n  # two\n  - 2 # c2\n  - 4 # c3\n  - 4\nb: 0"),
+        ("del(.a[0]) | (.a[] | select(line == 6)) |= 9", "# h\na:\n  # two\n  - 2 # c2\n  - 9 # c3\nb: 0"),
+        ("del(.a[0]) | (.a[] | select(line < 6)) += 9", "# h\na:\n  # two\n  - 11 # c2\n  - 3 # c3\nb: 0"),
+        ("del(.a[0]) | with(.a[] | select(line < 6); . = 9)", "# h\na:\n  # two\n  - 9 # c2\n  - 3 # c3\nb: 0"),
+        (".new = 4 | (.a[] | select(line == 6)) |= 1", "# h\na:\n  # one\n  - 1 # c1\n  # two\n  - 2 # c2\n  - 1 # c3\nb: 0\nnew: 4"),
+    ])
+}
