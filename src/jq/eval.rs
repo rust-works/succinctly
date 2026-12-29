@@ -70154,6 +70154,9 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         collapse_slices: true,
     };
     let mut targeted = alias_identity::redirect_paths_marked(paths, &result, update_redirect);
+    let descends_at_alias = body_on_document
+        && !merge_chain_on_doc
+        && keep_descents_at_aliases(&mut targeted, filter_expr, &result);
     let mut pre = alias_identity::active().then(|| result.clone());
     // #6087: yq updates the *nodes* a descent selects, so an outer node's update cannot move an inner
     // one out of reach: `(.. | select(tag == "!!map")) |= with_entries(.key |= "K_" + .)` renames every
@@ -70193,6 +70196,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let needs_document = body_on_document
         && (reads_on_document
             || replaces_members
+            || descends_at_alias
             || targeted.iter().any(|(target, alias)| {
                 body_needs_document(target, alias.is_some(), positioned, filter_expr, &result)
             }));
@@ -70239,6 +70243,23 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // discarded filter's error correctly via its own catch, not through
     // this flag.
     let scalar_noop = ScalarNoop::from(scalar_slice_noop).for_mode::<S>();
+
+    if S::TAG == EvalTag::Yq
+        && paths.len() > 1
+        && target_was_alias.contains(&true)
+        && alt_vivify_paths.is_empty()
+        && !yq_may_have_noop_write_target(path_expr)
+        && !any_subexpr(path_expr, &mut |e| {
+            matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
+        })
+    {
+        let named = (target_aliases.as_slice(), target_was_alias.as_slice());
+        match delete_descents_of_targets(&result, &paths, named, filter_expr, scalar_noop) {
+            Ok(Some(done)) => return QueryResult::Owned(done),
+            Ok(None) => {}
+            Err(escape) => return escape.into(),
+        }
+    }
 
     // #8935 / #8953: a yq `//` update target auto-creates its left-hand path(s) in left-to-right
     // order while evaluating the LHS. Redirect them through aliases against the pre-write
@@ -70418,6 +70439,13 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         target_was_alias.reverse();
         alias_targets.reverse();
     }
+    if descends_at_alias && paths.len() > 1 {
+        match eval_descent_in_each_item::<S>(&result, path_expr, filter_expr) {
+            Ok(Some(done)) => return QueryResult::Owned(done),
+            Ok(None) => {}
+            Err(escape) => return escape.into(),
+        }
+    }
     if body_on_document && !merge_chain_on_doc {
         match eval_update_body_for_all::<S>(&result, &paths, filter_expr) {
             Ok(Some(done)) => return QueryResult::Owned(done),
@@ -70437,6 +70465,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         if body_on_document
             && S::TAG == EvalTag::Yq
             && paths.len() > 1
+            && !descends_at_alias
             && !alias_operand::may_check_alias(filter_expr)
         {
             match alias_identity::eval_linear_body(&result, &paths, &target_aliases, filter_expr) {
@@ -70450,6 +70479,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         if body_on_document {
             let on_document = reads_on_document
                 || rewrites_members
+                || (descends_at_alias && target_was_alias[idx])
                 || body_needs_document(
                     &paths[idx],
                     target_was_alias[idx],
@@ -72077,6 +72107,250 @@ fn body_needs_document(
             && (!is_alias_sensitive_assign(body) || needs_path_context(body)))
             || body_reaches_through_alias(target, body, doc)
             || body_copies_an_alias(target, body, doc))
+}
+
+/// Whether a write of the update body `body` starts at a `..` or `...` from the node it runs on,
+/// behind nothing but `select`s (`(.. | select(tag == "!!int")) |= . + 1`).
+fn body_descends_from_target(body: &Expr) -> bool {
+    fn starts_with_descent(path: &Expr) -> bool {
+        let mut steps = Vec::new();
+        push_path_components(&mut steps, path);
+        let first = steps
+            .iter()
+            .map(|step| unwrap_path_component(step).0)
+            .find(|step| !matches!(step, Expr::Builtin(Builtin::Select(_))));
+        match first {
+            Some(Expr::Comma(branches)) => branches.iter().any(starts_with_descent),
+            first => first.is_some_and(is_descent),
+        }
+    }
+    match body {
+        Expr::Paren(inner) => body_descends_from_target(inner),
+        Expr::Pipe(stages) => stages.iter().any(body_descends_from_target),
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        }
+        | Expr::Alternative(then_branch, else_branch) => {
+            body_descends_from_target(then_branch) || body_descends_from_target(else_branch)
+        }
+        stage => written_path(stage).is_some_and(starts_with_descent),
+    }
+}
+
+/// Whether `body`, which [`body_runs_on_document`], descends from one of `targeted` that is an alias
+/// (#4223). yq's `..` yields that alias and stops there, so the body's writes are read from the alias's
+/// own position, where a descent stops too, and not from the anchor's node that the redirect put in
+/// its place. An explicit step (`.p = 9`) still goes through the alias to the anchor.
+///
+/// Not for a body with a `del` over several targets: it may take the later ones out of the list they
+/// are in, which only the run over each target's value keeps count of.
+#[inline(never)]
+fn keep_descents_at_aliases(
+    targeted: &mut [(Expr, Option<Expr>)],
+    body: &Expr,
+    doc: &OwnedValue,
+) -> bool {
+    let deletes = |body: &Expr| {
+        any_subexpr(body, &mut |e| {
+            matches!(e, Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_)))
+        })
+    };
+    if !alias_identity::active()
+        || !body_descends_from_target(body)
+        || (targeted.len() > 1 && deletes(body))
+    {
+        return false;
+    }
+    let mut any = false;
+    for (target, alias) in targeted {
+        if let Some(alias) = alias {
+            target.clone_from(alias);
+            any = true;
+        } else {
+            // An alias of an anchor outside the navigated subtree keeps its position.
+            any = any || yq_path_targets_alias(doc, target);
+        }
+    }
+    any
+}
+
+/// The literal that a `select` compares `tag` (`true`) or another read of the node itself with.
+fn own_test(step: &Expr) -> Option<(bool, &Expr)> {
+    let Expr::Builtin(Builtin::Select(cond)) = step else {
+        return None;
+    };
+    let Expr::Compare { op, left, right } = unwrap_paren(cond) else {
+        return None;
+    };
+    let by_tag = match unwrap_paren(left) {
+        Expr::Builtin(Builtin::Tag) => *op == CompareOp::Eq,
+        Expr::Identity | Expr::Builtin(Builtin::Type | Builtin::Kind) => false,
+        _ => return None,
+    };
+    let literal = unwrap_paren(right);
+    (matches!(op, CompareOp::Eq | CompareOp::Ne) && matches!(literal, Expr::Literal(_)))
+        .then_some((by_tag, literal))
+}
+
+/// `P |= del(.. | select(..))` over several targets of which one is an alias, as one `del` on the
+/// document (#4223). The `..` yields such a target and stops, so what goes is the alias and never the
+/// anchor's node, which is where the redirect had sent the `del`. One `del` also names every node
+/// before the first one leaves its list. `named`: the alias each target was redirected from, and
+/// whether it is one. `None` for any other body, or where a target at a time has to answer.
+#[inline(never)]
+fn delete_descents_of_targets(
+    doc: &OwnedValue,
+    targets: &[Expr],
+    named: (&[Option<Expr>], &[bool]),
+    body: &Expr,
+    scalar_noop: ScalarNoop,
+) -> Result<Option<OwnedValue>, EvalEscape> {
+    let Expr::Builtin(Builtin::Del(below)) = unwrap_paren(body) else {
+        return Ok(None);
+    };
+    let mut steps = Vec::new();
+    push_path_components(&mut steps, below);
+    let own_nodes = |step| is_descent(step) || own_test(step).is_some();
+    // A `select` before the descent may stop at a target whose own targets below it pass.
+    if !steps.first().is_some_and(is_descent) || !steps.iter().all(own_nodes) {
+        return Ok(None);
+    }
+    let table = alias_identity::checkpoint();
+    match delete_below_targets(doc, targets, named, below, scalar_noop) {
+        Ok(Some(out)) => Ok(Some(out)),
+        // An error is reported by the target that raises it.
+        Ok(None) | Err(EvalEscape::Error(_)) => {
+            alias_identity::restore_checkpoint(&table);
+            Ok(None)
+        }
+        Err(escape) => Err(escape),
+    }
+}
+
+/// The delete of [`delete_descents_of_targets`]. An alias named twice goes once. `None` for
+/// any other target named twice, and for a delete of the whole document.
+fn delete_below_targets(
+    doc: &OwnedValue,
+    targets: &[Expr],
+    (aliases, was_alias): (&[Option<Expr>], &[bool]),
+    below: &Expr,
+    scalar_noop: ScalarNoop,
+) -> Result<Option<OwnedValue>, EvalEscape> {
+    let mut out = doc.clone();
+    // yq creates every target first.
+    if vivify_absent_targets_in_order(&mut out, targets, scalar_noop)? {
+        alias_identity::mirror_after_write(doc, &mut out);
+    }
+    let (mut nodes, mut opened, mut seen) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
+    for ((target, alias), &is_alias) in targets.iter().zip(aliases).zip(was_alias) {
+        let at = alias.as_ref().unwrap_or(target);
+        let Some(steps) = alias_identity::concrete_steps(at, &out) else {
+            return Ok(None);
+        };
+        let Some(key) = alias_identity::position_key(&steps) else {
+            return Ok(None);
+        };
+        if !is_alias {
+            opened.insert(key.clone());
+        }
+        if seen.insert(key) {
+            nodes.push((at, steps));
+        } else if !is_alias {
+            return Ok(None);
+        }
+    }
+    // The descent from a target visits every target below it, but none below an alias.
+    nodes.retain(|(_, steps)| {
+        !(0..steps.len()).any(|len| {
+            alias_identity::position_key(&steps[..len]).is_some_and(|above| opened.contains(&above))
+        })
+    });
+    let mut dels: Vec<Expr> = nodes.iter().map(|(at, _)| path_below(at, below)).collect();
+    let del = if dels.len() == 1 {
+        dels.remove(0)
+    } else {
+        Expr::Comma(dels)
+    };
+    let mut gone = match resolve_del_path_branches::<YqSemantics>(&del, &out, false)? {
+        DelPaths::Branches(branches) => assemble_path_branches(branches),
+        DelPaths::Verbatim | DelPaths::Root => return Ok(None),
+    };
+    if gone.is_empty() {
+        return Ok(Some(out));
+    }
+    alias_identity::redirect_paths(&mut gone, &out, alias_identity::Redirect::SINGLE);
+    let before = out.clone();
+    let mut removed = Vec::new();
+    let out = delete_redirected_paths_recording(out, gone, &before, true, Some(&mut removed))?;
+    // The comments and anchors of what stays are matched by these.
+    yq_self_delete_log::record(removed);
+    Ok(Some(out))
+}
+
+/// The write `body` of `NAV[] |= body` over a list with aliases in it as one write to the document,
+/// `(NAV[] | .. | select(tag == "!!int")) |= . + 1` (#4223), so that a long list is walked once and
+/// not once per item. `None` where running the items one after another could differ: the items are
+/// different nodes, so only for more than one write, a `select` that reads more than the node it
+/// stands on, or a new value that reads one that may hold an alias.
+#[inline(never)]
+fn eval_descent_in_each_item<S: EvalSemantics>(
+    doc: &OwnedValue,
+    path_expr: &Expr,
+    body: &Expr,
+) -> Result<Option<OwnedValue>, EvalEscape> {
+    let stage = unwrap_paren(body);
+    let (path, reads_node) = match stage {
+        Expr::Assign { path, value } if reads_no_input(value) => (path, false),
+        Expr::CompoundAssign { path, value, .. } if reads_no_input(value) => (path, true),
+        Expr::Update { path, filter } if reads_nodes_plainly(filter) => (path, true),
+        _ => return Ok(None),
+    };
+    let (mut nav, mut steps) = (Vec::new(), Vec::new());
+    push_path_components(&mut nav, path_expr);
+    push_path_components(&mut steps, path);
+    let one_list = nav.split_last().is_some_and(|(last, above)| {
+        // A mapping may find its members through a `<<`.
+        let is_list = || {
+            alias_identity::concrete_steps(&rebuild_slice_steps(above.to_vec()), doc)
+                .and_then(|at| get_value_at_path(doc, &at))
+                .is_some_and(|node| matches!(node, OwnedValue::Array(_)))
+        };
+        matches!(last, Expr::Iterate)
+            && above.iter().all(alias_identity::is_static_nav_stage)
+            && (!alias_identity::merges_mappings() || is_list())
+    });
+    let mut scalars_only = false;
+    for step in &steps {
+        let step = unwrap_paren(step);
+        if is_descent(step) {
+            continue;
+        }
+        let Some((by_tag, literal)) = own_test(step) else {
+            return Ok(None);
+        };
+        scalars_only |= by_tag
+            && matches!(literal, Expr::Literal(Literal::String(tag))
+                if matches!(&**tag, "!!int" | "!!float" | "!!bool" | "!!str"));
+    }
+    if !one_list || (reads_node && !scalars_only) {
+        return Ok(None);
+    }
+    let Some(write) = stage_on_document(core::slice::from_ref(path_expr), None, stage) else {
+        return Ok(None);
+    };
+    let table = alias_identity::checkpoint();
+    let mut out = doc.clone();
+    match eval_doc_write::<S>(&mut out, &write, false) {
+        Ok(()) => Ok(Some(out)),
+        // A target at a time reports it.
+        Err(EvalEscape::Error(_)) => {
+            alias_identity::restore_checkpoint(&table);
+            Ok(None)
+        }
+        Err(escape) => Err(escape),
+    }
 }
 
 /// Whether `body` assigns a node below `target` that is an alias (#9410): `.refs |= (.[1] = .[0])`. The

@@ -1,0 +1,213 @@
+//! #4223: a `..` / `...` write inside `P |= (...)` or `with(P; ...)` stops at `P` itself where that is
+//! an alias, instead of changing the anchor's node. Every expected value was captured from yq v4.53.3.
+
+use anyhow::Result;
+
+use crate::run_yq_stdin;
+
+const DOC: &str = "\
+anchors: {base: &b {p: 1, q: 2}, copy: *b}\n\
+o: {a: *b, b: {c: *b, d: 5}}\n\
+s: [*b, 9, [*b, 7]]\n\
+n: &n 2\n\
+al: *n\n\
+";
+
+/// Bodies that leave the document as it is.
+const SAME: &[&str] = &[
+    r#"with(.anchors.copy; (.. | select(tag == "!!int")) |= . + 1)"#,
+    r#".anchors.copy |= ((.. | select(tag == "!!int")) |= . + 1)"#,
+    r#".anchors.copy |= ((.. | select(tag == "!!int")) += 1)"#,
+    r#"with(.anchors.copy; (... | select(tag == "!!int")) = 9)"#,
+    r#"with(.anchors.copy; (.. | select(has("p"))) = 5)"#,
+    r#"with(.anchors.copy; (.. | select(has("p")) | .p) = 5)"#,
+    r#"with(.anchors.copy; (select(.p == 1) | .. | select(tag == "!!int")) |= . + 1)"#,
+    "with(.al; (.. | select(. == 2)) |= 5)",
+    r#".o |= (.a |= ((.. | select(tag == "!!int")) |= . + 1))"#,
+];
+
+/// Bodies over one alias, and over several nodes of which some are aliases.
+const CHANGED: &[(&str, &str)] = &[
+    (
+        "with(.anchors.copy; (.. | .p) = 5)",
+        r#"{"anchors":{"base":{"p":5,"q":2},"copy":{"p":5,"q":2}},"o":{"a":{"p":5,"q":2},"b":{"c":{"p":5,"q":2},"d":5}},"s":[{"p":5,"q":2},9,[{"p":5,"q":2},7]],"n":2,"al":2}"#,
+    ),
+    (
+        r#"with(.anchors.copy; (.. | select(tag == "!!int"), .p) = 3)"#,
+        r#"{"anchors":{"base":{"p":3,"q":2},"copy":{"p":3,"q":2}},"o":{"a":{"p":3,"q":2},"b":{"c":{"p":3,"q":2},"d":5}},"s":[{"p":3,"q":2},9,[{"p":3,"q":2},7]],"n":2,"al":2}"#,
+    ),
+    (
+        r#"with(.anchors.copy; .p = 9 | (.. | select(tag == "!!int")) |= . + 1)"#,
+        r#"{"anchors":{"base":{"p":9,"q":2},"copy":{"p":9,"q":2}},"o":{"a":{"p":9,"q":2},"b":{"c":{"p":9,"q":2},"d":5}},"s":[{"p":9,"q":2},9,[{"p":9,"q":2},7]],"n":2,"al":2}"#,
+    ),
+    (
+        r#"with(.anchors.copy; .. = {"p": 3} | .p = 9)"#,
+        r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":9}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[{"p":1,"q":2},9,[{"p":1,"q":2},7]],"n":2,"al":2}"#,
+    ),
+    (
+        "with(.anchors.copy; del(..))",
+        r#"{"anchors":{"base":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[{"p":1,"q":2},9,[{"p":1,"q":2},7]],"n":2,"al":2}"#,
+    ),
+    (
+        r#"with(.o[]; (.. | select(tag == "!!int")) = 7)"#,
+        r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":7}},"s":[{"p":1,"q":2},9,[{"p":1,"q":2},7]],"n":2,"al":2}"#,
+    ),
+    (
+        r#"with(.s[]; (.. | select(tag == "!!int")) |= . + 1)"#,
+        r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[{"p":1,"q":2},10,[{"p":1,"q":2},8]],"n":2,"al":2}"#,
+    ),
+    (
+        r#"with(.anchors[]; (.. | select(tag == "!!int")) |= . + 1)"#,
+        r#"{"anchors":{"base":{"p":2,"q":3},"copy":{"p":2,"q":3}},"o":{"a":{"p":2,"q":3},"b":{"c":{"p":2,"q":3},"d":5}},"s":[{"p":2,"q":3},9,[{"p":2,"q":3},7]],"n":2,"al":2}"#,
+    ),
+    (
+        r#"(.s | ..) |= ((.. | select(tag == "!!int")) |= . + 1)"#,
+        r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[{"p":1,"q":2},11,[{"p":1,"q":2},10]],"n":2,"al":2}"#,
+    ),
+    (
+        r#".o | .[] |= ((.. | select(tag == "!!int")) |= . + 1)"#,
+        r#"{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":6}}"#,
+    ),
+];
+
+/// [`SAME`] in a document with a `<<`.
+const MERGED_SAME: &[&str] = &[
+    r#"with(.anchors.copy; (.. | select(tag == "!!int")) = 9)"#,
+    r#".anchors.copy |= ((.. | select(tag == "!!int")) |= . + 1)"#,
+    r#"with(.anchors.copy; del(.. | select(tag == "!!map")))"#,
+];
+
+/// [`CHANGED`] in a document with a `<<`.
+const MERGED: &[(&str, &str)] = &[
+    (
+        r#"with(.s[]; (.. | select(tag == "!!int")) |= . + 1)"#,
+        r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[{"p":1,"q":2},10,[{"p":1,"q":2},8]],"n":2,"al":2,"m":{"p":1,"q":2,"r":3}}"#,
+    ),
+    (
+        "with(.s[]; del(..))",
+        r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[],"n":2,"al":2,"m":{"p":1,"q":2,"r":3}}"#,
+    ),
+];
+
+const LINKED: &str = "\
+base: &b {p: 1, q: 2}\n\
+r: &r {log: none}\n\
+l: [{name: x, r: *r}, {name: y, r: *r}, *b, 3]\n\
+";
+
+/// A body with a `del` over several targets, which takes an alias away and never its anchor.
+const WITH_DEL: &[(&str, &str)] = &[
+    (
+        r#"with(.l[]; .r.log = .name | del(.. | select(. == "zz")))"#,
+        r#"{"base":{"p":1,"q":2,"r":{"log":null}},"r":{"log":"y"},"l":[{"name":"x","r":{"log":"y"}},{"name":"y","r":{"log":"y"}},{"p":1,"q":2,"r":{"log":null}},3]}"#,
+    ),
+    (
+        r#".l[0, 1] |= (.r.log = .name | del(.. | select(. == "zz")))"#,
+        r#"{"base":{"p":1,"q":2},"r":{"log":"x"},"l":[{"name":"x","r":{"log":"x"}},{"name":"y","r":{"log":"x"}},{"p":1,"q":2},3]}"#,
+    ),
+    (
+        r#"(.l | ..) |= del(.. | select(kind == "alias"))"#,
+        r#"{"base":{"p":1,"q":2},"r":{"log":"none"},"l":[{"name":"x"},{"name":"y"},3]}"#,
+    ),
+    (
+        "with(.l[]; del(..))",
+        r#"{"base":{"p":1,"q":2},"r":{"log":"none"},"l":[]}"#,
+    ),
+    (
+        "(.l | ..) |= del(..)",
+        r#"{"base":{"p":1,"q":2},"r":{"log":"none"}}"#,
+    ),
+    (
+        "with(.l[0, 1].r; del(..))",
+        r#"{"base":{"p":1,"q":2},"r":{"log":"none"},"l":[{"name":"x"},{"name":"y"},{"p":1,"q":2},3]}"#,
+    ),
+    (
+        "(.l[2], .l[0]) |= del(..)",
+        r#"{"base":{"p":1,"q":2},"r":{"log":"none"},"l":[{"name":"y","r":{"log":"none"}},3]}"#,
+    ),
+    (
+        r#".l[].r |= del(.. | select(kind == "alias"))"#,
+        r#"{"base":{"p":1,"q":2,"r":null},"r":{"log":"none"},"l":[{"name":"x"},{"name":"y"},{"p":1,"q":2,"r":null},3]}"#,
+    ),
+    (
+        r#"with(.l[]; del(.. | select(tag == "!!map")))"#,
+        r#"{"base":{"p":1,"q":2},"r":{"log":"none"},"l":[{"p":1,"q":2},3]}"#,
+    ),
+];
+
+const COMMENTED: &str = "\
+r: &r {log: none} # r\n\
+l:\n\
+\x20 - name: x # x\n\
+\x20   r: *r\n\
+\x20 - *r # gone\n\
+\x20 - &k name # k\n\
+\x20 - *k\n\
+\x20 - 3 # last\n\
+";
+
+const JSON: &[&str] = &["-o=json", "-I=0"];
+
+fn check(doc: &str, flags: &[&str], rows: &[(&str, &str)]) -> Result<()> {
+    for (filter, expected) in rows {
+        let (stdout, code) = run_yq_stdin(filter, doc, flags)?;
+        assert_eq!((stdout.trim_end(), code), (*expected, 0), "{filter}");
+    }
+    Ok(())
+}
+
+/// `filters` print what `.` prints.
+fn check_same(doc: &str, filters: &[&str]) -> Result<()> {
+    let (unchanged, _) = run_yq_stdin(".", doc, JSON)?;
+    for filter in filters {
+        check(doc, JSON, &[(filter, unchanged.trim_end())])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn descent_in_the_body_of_an_update_of_an_alias_stops_there_4223() -> Result<()> {
+    check_same(DOC, SAME)?;
+    let merging = format!("{DOC}m: {{<<: *b, r: 3}}\n");
+    check_same(&merging, MERGED_SAME)?;
+    check(&merging, JSON, MERGED)
+}
+
+#[test]
+fn descent_in_the_body_of_an_update_of_several_nodes_stops_at_the_aliases_4223() -> Result<()> {
+    check(DOC, JSON, CHANGED)?;
+    // The aliases and the anchor stay in the YAML.
+    let rows = &[
+        (
+            r#".o[] |= ((.. | select(tag == "!!int")) |= . + 1)"#,
+            "anchors: {base: &b {p: 1, q: 2}, copy: *b}\no: {a: *b, b: {c: *b, d: 6}}\ns: [*b, 9, [*b, 7]]\nn: &n 2\nal: *n",
+        ),
+        (
+            "with(.anchors.copy; .. = 5)",
+            "anchors: {base: &b {p: 1, q: 2}, copy: 5}\no: {a: *b, b: {c: *b, d: 5}}\ns: [*b, 9, [*b, 7]]\nn: &n 2\nal: *n",
+        ),
+    ];
+    check(DOC, &[], rows)
+}
+
+#[test]
+fn deletes_in_the_body_of_an_update_of_several_nodes_keep_their_order_4223() -> Result<()> {
+    check(LINKED, JSON, WITH_DEL)?;
+    // A `select` before the `..` can fail on a target and pass on one below it.
+    let rows = &[(
+        r#"(.m | ..) |= del(select(kind == "map") | ..)"#,
+        "n: &n 1\nm:\n  - *n\n  - 3",
+    )];
+    check("n: &n 1\nm:\n  - *n\n  - {}\n  - 3\n", &[], rows)?;
+    let rows = &[(
+        r#"(.m[] | ..) |= del(select(tag == "!!seq") | ..)"#,
+        r#"{"n":1,"m":[1,{},3]}"#,
+    )];
+    check("n: &n 1\nm: [*n, [4], {k: [5]}, 3]\n", JSON, rows)?;
+    // The comments stay with the items that do.
+    let rows = &[(
+        r#"with(.l[]; del(.. | select(kind == "alias")))"#,
+        "r: &r {log: none} # r\nl:\n  - name: x # x\n  - &k name # k\n  - 3 # last",
+    )];
+    check(COMMENTED, &[], rows)
+}
