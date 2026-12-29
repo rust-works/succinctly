@@ -19828,8 +19828,9 @@ fn reemit_key_union(keys: &Expr, errors: bool) -> bool {
 /// as a literal is: `.a as $v | select(false) | error($v)` raises `1` and `[1, 2] as $v |
 /// select(false) | {"k": $v}` is `{"k": [1, 2]}` in yq. Such a value records where it was bound
 /// ([`Tracked::node`]): a node of the document, or no position for a container that stands at
-/// none; a scalar from no node is already a literal, except a binding of `.` itself, which stays
-/// a snapshot and is told by [`Tracked::yq_var`] (#9161). A frozen value with no node is not a variable:
+/// none, as does a scalar from no node that is a stage of a union ([`YqScalarVar`], #8023); any
+/// other scalar from no node is already a literal, except a binding of `.` itself, which stays a
+/// snapshot and is told by [`Tracked::yq_var`] (#9161). A frozen value with no node is not a variable:
 /// a `file_index`, `filename` or `path` read in a write's right side resolves to one (#7154), and
 /// it reads the node, so it answers nothing over an empty context (`.k = (select(fi == 0) | fi)`
 /// writes `k: null` to the other files in yq).
@@ -128815,6 +128816,7 @@ struct LazyMarker<'a> {
 }
 
 /// Captured yq-mode origin metadata for a bound variable (#7154, #7180, #8495, ADR-0030 P3).
+#[derive(Clone)]
 struct YqVarOrigin {
     detached: bool,
     src: Option<Rc<NodeSource>>,
@@ -129024,7 +129026,7 @@ pub(crate) fn substitute_bound_var_from_with_yq_slot_and_doc<S: EvalSemantics>(
     let yq_origin = YqVarOrigin::capture_for::<S>();
     // #9022: a construction is no node of the document, which its unplaced node does not say.
     let yq_bind_slot = yq_bind_slot.or_else(|| {
-        // A scalar from such a source stays the literal it is.
+        // A scalar from such a source stays the literal it is ([`YqScalarVar`]).
         (S::TAG == EvalTag::Yq
             && matches!(bound, OwnedValue::Array(_) | OwnedValue::Object(_))
             && is_construction(bind_expr))
@@ -129036,6 +129038,22 @@ pub(crate) fn substitute_bound_var_from_with_yq_slot_and_doc<S: EvalSemantics>(
         }
         slot
     });
+    // #8023: a scalar bound from no node is the literal it is, except as a stage of a union.
+    if S::TAG == EvalTag::Yq
+        && !matches!(bound, OwnedValue::Array(_) | OwnedValue::Object(_))
+        && node.is_none()
+        && yq_bind_slot.is_none()
+        && yq_origin.as_ref().and_then(|o| o.src.as_ref()).is_none()
+        && !identity_passthrough(bind_expr, false)
+        && !crate::jq::parser::is_yq_key_context_var(var_name)
+    {
+        let scalar = YqScalarVar {
+            value: bound,
+            yq_origin,
+            built: core::cell::OnceCell::new(),
+        };
+        return scalar.substitute(body, var_name, yq_fallback_for::<S>(outer_doc));
+    }
     substitute_bound_var_at(
         bind_expr,
         body,
@@ -129453,6 +129471,94 @@ fn yq_fallback_for<S: EvalSemantics>(outer_doc: Option<YqOuterDoc>) -> YqOuterFa
 enum VarReplacement<'a> {
     Value(&'a OwnedValue, Option<&'a LazyMarker<'a>>),
     Expr(&'a Expr),
+    /// A yq scalar bound from no node (#8023): its literal, or its marker as a stage of a union.
+    YqScalar(&'a YqScalarVar<'a>),
+}
+
+/// A scalar a yq `as` bound from no node of the document (`5 as $v`, or `.n as $v` once a write
+/// has built the document anew), for [`VarReplacement::YqScalar`].
+///
+/// yq's `GET_VARIABLE` hands back the variable's own list whatever list it is given, so a `$v`
+/// branch of a union after a fan-out is one node, where a literal branch is one per node:
+/// `.a[] | ($v, 5)` over three members is one `$v` and three `5`. As a literal the two are the
+/// same expression, so there the variable is spliced as the marker a container gets (#8112), which
+/// the context-list walk answers once (`YqListStage::BoundVar`). A `$v` alone after a fan-out is
+/// the parser's (`yq_var_stage_once`, #6821), and one that is no stage (`. + $v`, `[$v]`) is read
+/// per node in yq as well, so both stay literals. So does every read in a path operand
+/// ([`yq_path_operand`]): the resolver reads a literal there as no node, as yq does, and raises
+/// for a marker that `parent` or `key` follows.
+struct YqScalarVar<'a> {
+    value: &'a OwnedValue,
+    yq_origin: Option<YqVarOrigin>,
+    /// The marker, built at the first union branch that reads the variable.
+    built: core::cell::OnceCell<Rc<Tracked>>,
+}
+
+impl YqScalarVar<'_> {
+    fn marker(&self) -> Expr {
+        let built = self.built.get_or_init(|| {
+            let node = super::eval_generic::unplaced_bind_origin();
+            LazyMarker::new(self.value, Origin::Untracked, Some(node))
+                .with_yq_origin(self.yq_origin.clone())
+                .get()
+        });
+        Expr::TrackedVar(Rc::clone(built))
+    }
+
+    fn substitute(&self, expr: &Expr, var_name: &str, yq_fallback: YqOuterFallback) -> Expr {
+        let replacement = VarReplacement::YqScalar(self);
+        substitute_var_core(expr, var_name, replacement, false, yq_fallback)
+    }
+
+    /// Substitute this variable in `stage`, a pipe stage [`holds_union_stage`] admits, or a branch
+    /// of its union: a bare `$var_name` that is a branch, or a stage of one, becomes the marker.
+    fn substitute_in_union(
+        &self,
+        stage: &Expr,
+        var_name: &str,
+        yq_fallback: YqOuterFallback,
+    ) -> Expr {
+        let inner = |stage: &Expr| self.substitute_in_union(stage, var_name, yq_fallback);
+        match stage {
+            Expr::Var(name) if name == var_name => self.marker(),
+            Expr::Paren(stage) => Expr::Paren(Box::new(inner(stage))),
+            Expr::Comma(branches) => Expr::Comma(branches.iter().map(inner).collect()),
+            Expr::Pipe(stages) => Expr::Pipe(stages.iter().map(inner).collect()),
+            Expr::Builtin(Builtin::WithDtf(layout, body)) => Expr::Builtin(Builtin::WithDtf(
+                Box::new(self.substitute(layout, var_name, yq_fallback)),
+                Box::new(inner(body)),
+            )),
+            other => self.substitute(other, var_name, yq_fallback),
+        }
+    }
+}
+
+/// The operand of `expr` that yq mode resolves to paths, not to values: what a write writes to
+/// (`explode(f)` is one, on [`MetaSlot`]), and the argument of `del`, of `sort_keys` and of the jq
+/// extension `path(f)`. `pick` takes paths in jq mode only.
+fn yq_path_operand(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::Assign { path, .. }
+        | Expr::Update { path, .. }
+        | Expr::CompoundAssign { path, .. }
+        | Expr::AlternativeAssign { path, .. }
+        | Expr::MetaAssign { target: path, .. }
+        | Expr::Builtin(Builtin::Del(path) | Builtin::Path(path) | Builtin::SortKeys(Some(path))) => {
+            Some(path)
+        }
+        _ => None,
+    }
+}
+
+/// Whether a pipe stage is a union, or holds one that yq runs over the list the stage is given: a
+/// nested pipe with a union among its stages, or a `with_dtf` whose body is such a stage.
+fn holds_union_stage(stage: &Expr) -> bool {
+    match unwrap_paren(stage) {
+        Expr::Comma(_) => true,
+        Expr::Pipe(stages) => stages.iter().any(holds_union_stage),
+        Expr::Builtin(Builtin::WithDtf(_, body)) => holds_union_stage(body),
+        _ => false,
+    }
 }
 
 impl VarReplacement<'_> {
@@ -129461,6 +129567,7 @@ impl VarReplacement<'_> {
             VarReplacement::Value(_, Some(marker)) => marker.expr(),
             VarReplacement::Value(value, None) => owned_to_expr(value),
             VarReplacement::Expr(expr) => expr.clone(),
+            VarReplacement::YqScalar(scalar) => owned_to_expr(scalar.value),
         }
     }
 }
@@ -129641,6 +129748,18 @@ fn substitute_var_core(
     splice: bool,
     yq_fallback: YqOuterFallback,
 ) -> Expr {
+    if let VarReplacement::YqScalar(scalar) = replacement {
+        if let Some(path) = yq_path_operand(expr) {
+            return map_subexprs(expr, &mut |sub| {
+                let by = if core::ptr::eq(sub, path) {
+                    VarReplacement::Value(scalar.value, None)
+                } else {
+                    replacement
+                };
+                substitute_var_core(sub, var_name, by, splice, yq_fallback)
+            });
+        }
+    }
     match expr {
         // #1371: opaque, in both directions. A `Shared` holds an argument the
         // caller had already fully substituted before the call ran, so there
@@ -129916,7 +130035,14 @@ fn substitute_var_core(
         Expr::Pipe(stages) => {
             let mut rebuilt: PipeStages = stages
                 .iter()
-                .map(|sub| substitute_var_core(sub, var_name, replacement, splice, yq_fallback))
+                .enumerate()
+                .map(|(at, sub)| match replacement {
+                    // #8023: a union after another stage may run over several nodes.
+                    VarReplacement::YqScalar(scalar) if at > 0 && holds_union_stage(sub) => {
+                        scalar.substitute_in_union(sub, var_name, yq_fallback)
+                    }
+                    _ => substitute_var_core(sub, var_name, replacement, splice, yq_fallback),
+                })
                 .collect();
             if (3..=crate::jq::expr::MAX_KEPT_TAIL_STAGES).contains(&stages.len()) {
                 // #5436: a pipe that reads a variable somewhere keeps the tails

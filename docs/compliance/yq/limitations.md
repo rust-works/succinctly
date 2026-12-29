@@ -1836,11 +1836,8 @@ yq's `envOperator` returns one new node for the nodes it is given, however many 
 So over several documents yq prints one value per document with no `---` between them, `--eval-all` prints one in all, `.x[] | env(X)` is one value and `select(false) | env(X)` is one value too.
 `succinctly yq` follows that in yq mode, through the context-list walk that owns an empty `{}` and through the parser rewrite that answers a `$name` stage once ([#6821](https://github.com/rust-works/succinctly/issues/6821)).
 `succinctly jq` reads its `env(VAR)` and `strenv(VAR)` extensions once per input, as jq reads every filter.
-Two things differ.
-- **A union branch in a write's right side.**
-  `.y = [.a[] | (env(X), env(X))]` over `a: [1, 2, 3]` writes two `hi` in yq and six here.
-  The owned-value evaluator that a write's right side takes reads a union branch per node; `.y = [.a[] | ({}, {})]` and a `$name` branch (`.y = [.a[] | ($v, $v)]`) differ too.
-  Outside a write the walk answers it as yq does (`[.a[] | (env(X), env(X))]` is two `hi`).
+A union branch is read once in a write's right side too: `.y = [.a[] | (env(X), env(X))]` over `a: [1, 2, 3]` writes two `hi` in both, since [#8111](https://github.com/rust-works/succinctly/issues/8111).
+One thing differs.
 - **An early exit over an endless prefix (`--jq-extensions`).**
   `limit(1; repeat(1) | env(X))` stops with `repeat: maximum iterations exceeded`, where it printed `"hi"` before this change.
   The stages before `env(X)` run to the end before it is read, as they do before a `$name` stage: `.n as $v | limit(1; repeat(1) | $v)` stops the same way.
@@ -1910,7 +1907,9 @@ Any other body is still read once per node, which answers the same.
   Since [#8111](https://github.com/rust-works/succinctly/issues/8111) a pipe the walk owns runs over the whole context list on the owned-value route too, which evaluates a value a stage built and a write's right side: `[1, 2, 3] | [.[] | (. + 1, 0)]`, `[with_dtf("2006"; .x[] | (. + 1, 0))]` and `.y = [.x[] | with_dtf("2006"; . + 1, 0)]` give `[2,3,4,0,0,0]` in both, and `.y = [.x[] | ({}, {})]` writes two `{}`, as in yq.
   A pipe that reads where a node stands (`key`, `path`, `parent`) is answered by the owned identity route, which runs it over the list too since [#8052](https://github.com/rust-works/succinctly/issues/8052): `.x | sort | [.[] | (key, 0)]` over `x: [1, 2, 3]` is `[0,1,2,0,0,0]` in both.
   Both routes still run once per value a pipe with an effect (`debug`, `stderr`, `halt`, `now`), and under `--jq-extensions` one that calls a `def` or holds a generator a `limit` around it must be able to stop (`repeat`, `range`, `recurse`, `while`, `until`, `limit`, `input`, `eval`).
-  A `$name` branch is read per node there as well ([#8023](https://github.com/rust-works/succinctly/issues/8023)): `.n = 7 | .n as $v | .y = [.a[] | ($v, $v)]` writes three `7`, one in yq.
+  A bare `$name` branch is read once there whatever the variable holds, since [#8023](https://github.com/rust-works/succinctly/issues/8023): `.n = 7 | .n as $v | .y = [.a[] | ($v, 1)]` over `a: [1, 2, 3]` writes `[7, 1, 1, 1]` in both, where a scalar bound from a built value was read per node.
+  With one of those effects beside it the branch is still read per node: `.n = 7 | .n as $v | [.a[] | ($v, now)] | length` is `2` in yq and `6` here.
+  So is one inside the argument of a `def` call under `--jq-extensions`, a form yq does not have.
 - **A layout that answers nothing over an empty context.**
   Since [#8075](https://github.com/rust-works/succinctly/issues/8075) a call over an empty context answers what its body answers there, under its layout's first answer, as in yq: `[.x[] | select(false) | with_dtf("2006"; "x" | tostring)]` is `["x"]` and `with_dtf("2006"; [now])` there is `[[]]` in both.
   yq reads the layout over that empty context too, so a layout that reads the node raises `could not get date time format: could not find layout for format_time` there, whatever the body: `select(false) | with_dtf(.fmt; "x")` and `select(false) | with_dtf(.fmt; .)` raise in yq and print nothing here.
