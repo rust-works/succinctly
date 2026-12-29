@@ -10995,11 +10995,10 @@ pub mod alias_identity {
                             ValueSource::Linked(AliasLink::Group(idx))
                         }),
                     BoundLink::Subtree(b) if !b.2 && b.0.is_empty() => {
-                        match bound_anchor(table, steps, bound) {
-                            // `$v // .c` and `select($v)` hand on another node, or none, for a
-                            // `null` or `false`; the variable alone is told in `source_of`.
-                            None if is_node && bound.is_truthy() => ValueSource::Copied,
-                            at => ValueSource::Read(at),
+                        if is_node {
+                            ValueSource::Copied
+                        } else {
+                            ValueSource::Read(bound_anchor(table, steps, bound))
                         }
                     }
                     BoundLink::Subtree(b) if !b.2 => ValueSource::Built,
@@ -11010,10 +11009,7 @@ pub mod alias_identity {
                 if is_scalar_var(rhs) {
                     ValueSource::Built
                 } else {
-                    match value_source(rhs, step.source_doc, &slots) {
-                        ValueSource::Read(None) if is_anchor_var(rhs) => ValueSource::Copied,
-                        source => source,
-                    }
+                    value_source(rhs, step.source_doc, &slots)
                 }
             };
             let (copy_rhs, source, arith_src) = match step.rebind {
@@ -11438,11 +11434,10 @@ pub mod alias_identity {
         .unwrap_or(BoundLink::Unknown)
     }
 
-    /// The position of the anchor a variable was bound to, where it still tells the node (#9135):
-    /// `None` where the variable is not the whole anchored node as the document was read, where a
-    /// `del` may have moved positions (it drops `pristine`), and where the position is an alias or
-    /// holds one by now. The variable's node is no alias in those cases either
-    /// ([`ValueSource::Copied`]).
+    /// The position of the anchor a variable's value was computed from, for an expression over it
+    /// (#9135): `None`, which leaves the table alone, where the value is not the whole anchored node
+    /// as the document was read, where a `del` may have moved positions (it drops `pristine`), and
+    /// where the position is an alias or holds one by now.
     #[cold]
     #[inline(never)]
     fn bound_anchor(
@@ -11464,15 +11459,6 @@ pub mod alias_identity {
             (YqBindStep::Index(idx), OwnedValue::Array(items)) => items.get(*idx),
             _ => None, // patchcov: coverage tolerate-line reason="unreachable in practice: the slot is read only when no write ran since the binding, which leaves it in place (#9039)"
         })
-    }
-
-    /// Whether `expr` is a variable alone that is bound to an anchored node (#9135).
-    fn is_anchor_var(expr: &Expr) -> bool {
-        matches!(unwrap_paren(expr), Expr::TrackedVar(marker) if matches!(
-            &marker.yq_bind_slot,
-            Some(YqBindSlot::Live(_, stamp))
-                if matches!(&stamp.link, BoundLink::Subtree(b) if !b.2 && b.0.is_empty())
-        ))
     }
 
     /// Whether `expr` is a variable alone that holds a scalar computed from a node: a write of it
@@ -11497,9 +11483,20 @@ pub mod alias_identity {
         match expr {
             Expr::Paren(inner) => value_source(inner, doc, slots),
             Expr::As { body, .. } => value_source(body, doc, slots),
-            Expr::Arithmetic { left, .. } | Expr::Alternative(left, _) => {
-                value_source(left, doc, slots)
-            }
+            Expr::Arithmetic { left, .. } => match value_source(left, doc, slots) {
+                ValueSource::Copied if left_is_handed_on(left, doc) != Some(true) => {
+                    ValueSource::Read(None)
+                }
+                source => source,
+            },
+            Expr::Alternative(left, right) => match value_source(left, doc, slots) {
+                ValueSource::Copied => match left_is_handed_on(left, doc) {
+                    Some(true) => ValueSource::Copied,
+                    Some(false) => value_source(right, doc, slots),
+                    None => ValueSource::Read(None),
+                },
+                source => source,
+            },
             Expr::Comma(parts) if parts.iter().any(|part| builds(part, doc, slots)) => {
                 ValueSource::Built
             }
@@ -11572,6 +11569,25 @@ pub mod alias_identity {
             | Expr::Not => ValueSource::Built,
             _ if super::alias_operand::is_built_alias_read(expr) => ValueSource::Built,
             _ => ValueSource::Read(concrete_steps(expr, doc)),
+        }
+    }
+
+    /// Whether yq's `//` or arithmetic hands on its `left` side, a copy of an anchor (#9135): the
+    /// other side's node is written where a `select` leaves nothing of the copy, or it is `null` or
+    /// `false`. `None` where the outputs of `left` cannot be told here.
+    #[cold]
+    #[inline(never)]
+    fn left_is_handed_on(left: &Expr, doc: &OwnedValue) -> Option<bool> {
+        let no_aliases = AliasTable::from_groups(Vec::new());
+        let reads = ProvReads {
+            ro: true,
+            open: true,
+        };
+        let ctx = (doc, &no_aliases, reads);
+        match eval_prov_many(left, ctx, (doc, &[]), 0, &mut false)?.as_slice() {
+            [] => Some(false),
+            [(value, _)] => Some(value.is_truthy()),
+            _ => None,
         }
     }
 
