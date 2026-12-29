@@ -624,22 +624,22 @@ pub(super) fn propagate_assign_copied_presentation(
                     tree,
                 );
             }
-        } else if let Some(mapped) = (stage == 0 && compound_op.is_none())
-            .then(|| {
-                map_as_construction(value_expr, pristine)
-                    .or_else(|| hoisted_as_construction(value_expr, pristine))
-            })
-            .flatten()
-            .filter(holds_nested_construction)
+        } else if let Some(mapped) = (stage == 0
+            && compound_op.is_none_or(|op| matches!(op, AssignOp::Add)))
+        .then(|| {
+            map_as_construction(value_expr, pristine)
+                .or_else(|| hoisted_as_construction(value_expr, pristine))
+        })
+        .flatten()
+        .filter(holds_nested_construction)
         {
-            copied_any |= propagate_built_copies(
-                &mapped,
-                &raw_targets,
-                value,
-                Some((pristine_value, pristine)),
-                &stages[1..],
-                tree,
-            );
+            let source = Some((pristine_value, pristine));
+            let later = &stages[1..];
+            copied_any |= if compound_op.is_some() {
+                propagate_added_copies(&mapped, &raw_targets, value, stage_val, source, later, tree)
+            } else {
+                propagate_built_copies(&mapped, &raw_targets, value, source, later, None, tree)
+            };
         } else if let Some(copy) = compound_op
             .is_none()
             .then(|| RebuiltCopy::of(value_expr))
@@ -655,47 +655,33 @@ pub(super) fn propagate_assign_copied_presentation(
                 let later = &stages[stage + 1..];
                 propagate_rebuilt_copy(&copy, &raw_targets, later, value, before, base, tree)
             });
-        } else if (compound_op.is_none() && holds_nested_construction(value_expr))
+        } else if (compound_op.is_none()
+            && (holds_nested_construction(value_expr)
+                || (stage == 0 && !lone && raw_targets.len() == 1 && lists_nodes(value_expr))))
             || (matches!(compound_op, Some(AssignOp::Add))
                 && matches!(strip_parens(value_expr), Expr::Array(_) | Expr::Object(_)))
         {
-            // `+=` takes the construction itself only where the target holds nothing (#2651).
-            let fresh: Vec<_> = raw_targets
-                .iter()
-                .filter(|steps| {
-                    compound_op.is_none()
-                        || stage_val.is_some_and(|v| {
-                            owned_value_at(v, &meta_path_of(steps)).is_none_or(OwnedValue::is_null)
-                        })
-                })
-                .cloned()
-                .collect();
             let source = (stage == 0).then_some((pristine_value, pristine));
-            copied_any |= propagate_built_copies(
-                value_expr,
-                &fresh,
-                value,
-                source,
-                &stages[stage + 1..],
-                tree,
-            );
-            if compound_op.is_some() {
-                copied_any |= propagate_merged_entries(
+            let later = &stages[stage + 1..];
+            copied_any |= if compound_op.is_some() {
+                propagate_added_copies(
                     value_expr,
                     &raw_targets,
                     value,
                     stage_val,
                     source,
-                    &stages[stage + 1..],
+                    later,
                     tree,
-                );
-            }
+                )
+            } else {
+                propagate_built_copies(value_expr, &raw_targets, value, source, later, None, tree)
+            };
         }
         if compound_op.is_none() {
             if let Some(built) =
-                stage_val.and_then(|held| self_merged_mapping(path_expr, value_expr, held))
+                stage_val.and_then(|held| self_added_construction(path_expr, value_expr, held))
             {
-                copied_any |= propagate_merged_entries(
+                copied_any |= propagate_added_copies(
                     built,
                     &raw_targets,
                     value,
@@ -744,8 +730,14 @@ pub(super) fn propagate_assign_copied_presentation(
     copied_any
 }
 
+/// Whether `expr` builds a sequence that is not made of literals alone. In a chain with a stage that
+/// is no append, [`propagate_appended_copy_presentation`] leaves one of plain reads (#9171).
+fn lists_nodes(expr: &Expr) -> bool {
+    matches!(strip_parens(expr), Expr::Array(_)) && !is_closed_literal(expr)
+}
+
 /// Whether `expr` builds a mapping, or a sequence that holds another construction, arithmetic or a
-/// member that writes (#9171). A sequence of plain reads (`[.b, .c]`) is
+/// member that writes (#9171). A sequence of plain reads (`[.b, .c]`) in a lone assignment is
 /// [`propagate_appended_copy_presentation`]'s.
 fn holds_nested_construction(expr: &Expr) -> bool {
     match strip_parens(expr) {
@@ -1076,6 +1068,9 @@ fn keep_entry_node(node: &mut CommentTree, at: &[TreeStep<'_>], unflow: Option<&
 ///
 /// A slot that no node fills (a literal, a nested construction) loses what the reconcile left there
 /// of the item that was at its place, its comment above all (#9171).
+///
+/// `held` is the document a `+=` found: a sequence there keeps its items, and those of the
+/// construction come after them (#9171).
 #[cold]
 #[inline(never)]
 fn propagate_built_copies(
@@ -1084,6 +1079,7 @@ fn propagate_built_copies(
     value: &OwnedValue,
     source: Option<(&OwnedValue, &CommentTree)>,
     later: &[CopyStage<'_>],
+    held: Option<&OwnedValue>,
     tree: &mut CommentTree,
 ) -> bool {
     if targets.is_empty() {
@@ -1100,6 +1096,13 @@ fn propagate_built_copies(
         false,
         &mut slots,
     );
+    // A member that writes to the sequence itself (`.b += [.b | del(.[0])]`) may change its length.
+    let resized = |target: &[TreeStep<'_>]| {
+        let target = meta_path_of(target);
+        let mut written = slots.iter().filter_map(|slot| slot.written.as_ref());
+        held.is_some() && written.any(|read| target.starts_with(read))
+    };
+    let targets: Vec<_> = targets.iter().filter(|target| !resized(target)).collect();
     // Every node is copied before a target is written, as `(.a, .b) = {"k": .a}` reads them.
     let nodes: Vec<_> = slots
         .into_iter()
@@ -1137,9 +1140,10 @@ fn propagate_built_copies(
     let mut copied = false;
     for target in targets {
         // An empty `{} # c` or `[] # c` that the query fills becomes a block collection without its
-        // comment, as in [`propagate_appended_copy_presentation`].
+        // comment, as in [`propagate_appended_copy_presentation`]. One that `+=` fills hands it on.
         let target_path = meta_path_of(target);
         let filled = source.is_some()
+            && held.is_none()
             && match (
                 owned_value_at(doc, &target_path),
                 owned_value_at(value, &target_path),
@@ -1160,8 +1164,15 @@ fn propagate_built_copies(
                 }
             }
         }
+        let first = match held.and_then(|held| owned_value_at(held, &target_path)) {
+            Some(OwnedValue::Array(items)) => items.len(),
+            _ => 0,
+        };
         for (slot, copy) in &nodes {
-            let steps: Vec<TreeStep<'_>> = target.iter().chain(&slot.at).copied().collect();
+            let mut steps: Vec<TreeStep<'_>> = target.iter().chain(&slot.at).copied().collect();
+            if let Some(TreeStep::Index(index)) = steps.get_mut(target.len()) {
+                *index += first;
+            }
             let path = meta_path_of(&steps);
             let Some((held, node)) = copy else {
                 if !may_write_later(later, &path) {
@@ -1209,9 +1220,9 @@ fn propagate_built_copies(
     copied
 }
 
-/// The mapping that `path = value` adds to a non-empty mapping of `doc`: the construction in
-/// `.g = .g + {"n": .d}`, which yq evaluates as `.g += {"n": .d}` (#2651).
-fn self_merged_mapping<'e>(path: &Expr, value: &'e Expr, doc: &OwnedValue) -> Option<&'e Expr> {
+/// The construction that `path = value` adds to a non-empty mapping or sequence of `doc`: that in
+/// `.g = .g + {"n": .d}`, which yq evaluates as `.g += {"n": .d}` (#2651, #9171).
+fn self_added_construction<'e>(path: &Expr, value: &'e Expr, doc: &OwnedValue) -> Option<&'e Expr> {
     let Expr::Arithmetic {
         op: ArithOp::Add,
         left,
@@ -1222,15 +1233,56 @@ fn self_merged_mapping<'e>(path: &Expr, value: &'e Expr, doc: &OwnedValue) -> Op
         return None;
     };
     let built = strip_parens(right);
-    if !matches!(built, Expr::Object(_)) || !same_static_node(path, left, doc) {
+    if !matches!(built, Expr::Array(_) | Expr::Object(_)) || !same_static_node(path, left, doc) {
         return None;
     }
     let resolved = resolve_static_steps(path, doc, true);
     let steps = static_nav_steps(resolved.as_ref().unwrap_or(path))?;
     match owned_value_at(doc, &meta_path_of(&steps)) {
         Some(OwnedValue::Object(held)) if !held.is_empty() => Some(built),
+        Some(OwnedValue::Array(held)) if !held.is_empty() => Some(built),
         _ => None,
     }
+}
+
+/// Whether no node of `tree` from the root to `steps` is an alias or holds a `<<` merge, through
+/// which the one at `steps` may belong to another node.
+fn reached_directly(tree: &CommentTree, steps: &[TreeStep<'_>]) -> bool {
+    (0..=steps.len()).all(|depth| {
+        comment_tree_at_path(tree, &steps[..depth])
+            .is_none_or(|node| node.alias_name().is_none() && node.meta().merge_record().is_none())
+    })
+}
+
+/// [`propagate_built_copies`] for `+=`, in the document `held` it found. A target that holds nothing
+/// takes the construction itself (#2651), a sequence takes the items of one after its own (#9171),
+/// and a mapping takes the entries of one ([`propagate_merged_entries`]).
+#[cold]
+#[inline(never)]
+fn propagate_added_copies(
+    built: &Expr,
+    targets: &[Vec<TreeStep<'_>>],
+    value: &OwnedValue,
+    held: Option<&OwnedValue>,
+    source: Option<(&OwnedValue, &CommentTree)>,
+    later: &[CopyStage<'_>],
+    tree: &mut CommentTree,
+) -> bool {
+    let Some(before) = held else {
+        return false;
+    };
+    let lists = matches!(strip_parens(built), Expr::Array(_));
+    let whole: Vec<_> = targets
+        .iter()
+        .filter(|steps| match owned_value_at(before, &meta_path_of(steps)) {
+            None => true,
+            Some(OwnedValue::Array(_)) => lists && reached_directly(tree, steps),
+            Some(other) => other.is_null(),
+        })
+        .cloned()
+        .collect();
+    let copied = propagate_built_copies(built, &whole, value, source, later, held, tree);
+    propagate_merged_entries(built, targets, value, held, source, later, tree) || copied
 }
 
 /// [`propagate_built_copies`] for a mapping added to the mapping a target already holds in `held`,
@@ -1264,11 +1316,7 @@ fn propagate_merged_entries(
                     owned_value_at(doc, &path),
                     Some(OwnedValue::Object(fields)) if !fields.has_shadows()
                 )
-            }) && (0..=steps.len()).all(|depth| {
-                comment_tree_at_path(tree, &steps[..depth]).is_none_or(|node| {
-                    node.alias_name().is_none() && node.meta().merge_record().is_none()
-                })
-            })
+            }) && reached_directly(tree, steps)
         })
         .cloned()
         .collect();
@@ -1288,7 +1336,7 @@ fn propagate_merged_entries(
             }
         }
     }
-    let copied = propagate_built_copies(built, &merged, value, source, later, tree);
+    let copied = propagate_built_copies(built, &merged, value, source, later, None, tree);
     for (steps, key) in &keys {
         if let Some(node) = comment_tree_at_path_mut(tree, steps) {
             let (head, foot) = (key.head_comment().to_vec(), key.foot_comment().to_vec());
