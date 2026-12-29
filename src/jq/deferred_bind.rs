@@ -538,7 +538,7 @@ fn walk(expr: &Expr, var: &str, st: State, piped: bool) -> Option<State> {
 /// Whether `stage` reads a node's structural position or cursor metadata in yq
 /// mode (#8743): any stage that can cause an enclosing pipe to enter
 /// `eval_owned_identity_pipe` when preceded by a non-navigational stage.
-fn reads_yq_position_or_metadata(stage: &Expr) -> bool {
+pub(super) fn reads_yq_position_or_metadata(stage: &Expr) -> bool {
     super::eval::needs_path_context(stage)
         || any_subexpr(stage, &mut |e| {
             matches!(

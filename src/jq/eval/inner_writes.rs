@@ -15,6 +15,7 @@ use super::{
     reads_parent, unwrap_paren, vec_with_capacity, without_missing_keys, Builtin, EvalSemantics,
     Expr, ObjectKey, OwnedValue, StringPart, YqSemantics,
 };
+use crate::jq::deferred_bind::reads_yq_position_or_metadata;
 use crate::jq::expr::{ArithOp, CompareOp, FormatType, Literal, MetaSlot};
 use crate::jq::parser::with_meta_stages;
 
@@ -261,8 +262,7 @@ impl Scope<'_> {
                 is_update: false,
             } if self.in_top
                 && is_meta_slot(*slot)
-                && (is_path(target)
-                    || (top && matches!(*slot, MetaSlot::Tag | MetaSlot::Style))) =>
+                && (is_path(target) || (top && takes_target(*slot, target))) =>
             {
                 let target_idx = self.earlier.len();
                 let res = self.lift_meta_assign::<S>(target, *slot, value, top, target_idx);
@@ -411,7 +411,8 @@ impl Scope<'_> {
             let (writes, rest) = found?;
             if writes.is_empty()
                 || (top
-                    && matches!(slot, MetaSlot::Tag | MetaSlot::Style | MetaSlot::Anchor)
+                    && (matches!(slot, MetaSlot::Tag | MetaSlot::Style | MetaSlot::Anchor)
+                        || !is_path(target))
                     && self.updates_shared(&writes, target))
                 || (check_create
                     && cur_doc.as_deref().is_some_and(|d| {
@@ -481,10 +482,11 @@ impl Scope<'_> {
         if top && slot == MetaSlot::Anchor {
             return Some(false);
         }
+        if !is_path(target) {
+            return self.hold_parts(target, doc);
+        }
         let place = Place::new(path, doc)?;
-        let length_sensitive = any_subexpr(target, &mut |e| {
-            matches!(e, Expr::Iterate) || from_the_end(e)
-        });
+        let length_sensitive = is_length_sensitive(target);
         let creates = !place.exists(doc);
         if creates && length_sensitive {
             return None;
@@ -495,6 +497,30 @@ impl Scope<'_> {
             length_sensitive,
         });
         Some(creates)
+    }
+
+    /// [`Self::hold_target`] for the paths of a comma, or for one narrowed by `select`. A `select` is
+    /// read before the write in yq and after it here, so nothing may be written where it reads.
+    fn hold_parts(&mut self, target: &Expr, doc: &OwnedValue) -> Option<bool> {
+        let mut parts = Vec::new();
+        if !push_target_parts(target, &mut parts) {
+            return None;
+        }
+        let mut creates = false;
+        for part in &parts {
+            let place = Place::new(path_below(&self.at, &part.read), doc)?;
+            if !place.exists(doc) {
+                return None;
+            }
+            creates |= !Place::new(path_below(&self.at, &part.path), doc)?.exists(doc);
+            self.earlier.push(Earlier {
+                place,
+                live: !part.narrowed,
+                length_sensitive: is_length_sensitive(&part.read),
+            });
+        }
+        // The checks on what the target creates look at one place.
+        (!creates || parts.len() == 1).then_some(creates)
     }
 
     /// Whether lifting a metadata write at `self.earlier[target_idx]` would alter an earlier read
@@ -709,9 +735,7 @@ impl Scope<'_> {
                     self.earlier.push(Earlier {
                         place,
                         live,
-                        length_sensitive: any_subexpr(expr, &mut |e| {
-                            matches!(e, Expr::Iterate) || from_the_end(e)
-                        }),
+                        length_sensitive: is_length_sensitive(expr),
                     });
                 }
                 Some(())
@@ -732,6 +756,77 @@ fn is_path(expr: &Expr) -> bool {
     let mut stages = Vec::new();
     flatten_stages(expr, &mut stages);
     stages.into_iter().all(is_step)
+}
+
+/// Whether which nodes `path` names depends on how long a list is.
+fn is_length_sensitive(path: &Expr) -> bool {
+    any_subexpr(path, &mut |e| matches!(e, Expr::Iterate) || from_the_end(e))
+}
+
+/// One path of a metadata write's target.
+struct TargetPart {
+    /// The path up to its first `select`, which holds all that the conditions read.
+    read: Expr,
+    /// The path without its `select`s.
+    path: Expr,
+    narrowed: bool,
+}
+
+/// The paths of `target`, a comma of keys, indexes, `[]` and `select`s. Answers `false` for any
+/// other target.
+fn push_target_parts(target: &Expr, out: &mut Vec<TargetPart>) -> bool {
+    if let Expr::Comma(items) = unwrap_paren(target) {
+        return items.iter().all(|item| push_target_parts(item, out));
+    }
+    let mut stages = Vec::new();
+    flatten_stages(target, &mut stages);
+    let walked = stages.iter().take_while(|stage| is_step(stage)).count();
+    let (read, later) = stages.split_at(walked);
+    if !later
+        .iter()
+        .all(|stage| is_step(stage) || selects_by_value(stage))
+    {
+        return false;
+    }
+    out.push(TargetPart {
+        read: flatten_components(cloned(read)),
+        path: flatten_components(
+            stages
+                .iter()
+                .copied()
+                .filter(|stage| is_step(stage))
+                .cloned()
+                .collect(),
+        ),
+        narrowed: !later.is_empty(),
+    });
+    true
+}
+
+/// Whether `stage` is a `select` that reads only the value of the node it is given.
+fn selects_by_value(stage: &Expr) -> bool {
+    let Expr::Builtin(Builtin::Select(cond)) = unwrap_paren(stage) else {
+        return false;
+    };
+    !reads_yq_position_or_metadata(cond)
+        && !any_subexpr(cond, &mut |e| {
+            write_target_path(e).is_some()
+                || matches!(
+                    e,
+                    Expr::MetaAssign { .. } | Expr::Builtin(Builtin::EvalExpr(..))
+                )
+        })
+}
+
+/// Whether a metadata write of `slot`, as a stage of the filter, may have a `target` that is not a
+/// path. yq finds the target of a tag, a style and an anchor after the right side, as such a stage
+/// does, and the target of a comment before it.
+fn takes_target(slot: MetaSlot, target: &Expr) -> bool {
+    match slot {
+        MetaSlot::Tag | MetaSlot::Style | MetaSlot::Anchor => true,
+        MetaSlot::Alias => false,
+        _ => push_target_parts(target, &mut Vec::new()),
+    }
 }
 
 /// Whether `expr` is `.`, or keys and indexes from the start only: one node, however long a list is.
