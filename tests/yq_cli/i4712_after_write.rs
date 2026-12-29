@@ -179,10 +179,9 @@ fn a_target_that_literal_paths_may_not_spell_runs_as_written_4712() -> Result<()
     check(JSON, KEYS, &[
         (".b = 2 | (.m[] | select(line == 2)) = 9 | .m", r#"{"a*":1,"ab":2,"1":3,"c":4}"#),
     ])?;
-    // The comment passes follow no index after a `del`, so they lose the first one here, as for a
-    // condition on the value: in yq the comments are `two`, `c2` and `c3`.
-    let shifted = "# h\na:\n  # one\n  - 2 # c1\n  # two\n  - 3 # c2\nb: 0";
-    check(&[], COMMENTS, &[("del(.a[0]) | del(.a[0] | select(line == 6))", shifted)])?;
+    // The comment passes look the index up in the document that the first `del` leaves (#9215).
+    let kept = "# h\na:\n  # two\n  - 2 # c2\n  - 3 # c3\nb: 0";
+    check(&[], COMMENTS, &[("del(.a[0]) | del(.a[0] | select(line == 6))", kept)])?;
     let aliased = ALIAS.trim_end();
     check(&[], ALIAS, &[(".b = 0 | (.a[] | select(line == 4)) = 9", aliased)])?;
     // More nodes than the positions of a document are kept for.

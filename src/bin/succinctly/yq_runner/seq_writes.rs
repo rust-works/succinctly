@@ -319,8 +319,8 @@ fn bound_pipe(stages: &[BoundStage<'_, Expr>], tail: Option<Expr>) -> Expr {
 }
 
 /// `expr` with each `del(PATH)` whose `PATH` depends on the data (`del(.d[] | select(. == "b"))`,
-/// #9193, `del(.d[.n])`, #9215) rewritten to the static paths it names. Without them nothing records
-/// which items went, and the items that stay would be matched to the document by position.
+/// #9193, `del(.d[.n])`, `del(.l[].d[0])`, #9215) rewritten to the static paths it names. Without them
+/// nothing records which items went, and the items that stay would be matched to the document by position.
 ///
 /// For the analysis of a write's presentation only: the evaluation runs `expr` as written. A path is
 /// resolved on `cursor`, behind the stages before it, so its condition may read a node's tag, style,
@@ -356,21 +356,25 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
     //
     // A computed bracket is `Computed`, whose paths [`computed_del_steps`] looks up afterwards. It is
     // taken on one known node only (yq may read the key of `.l[] | .a[.i]` once for all of them), and
-    // nothing may follow it that can drop the path of an index past the end.
+    // nothing may follow it that can drop the path of an index past the end. So is a plain index on
+    // each of `Items`, the nodes that `[]` gave (`.l[].a[0]`), but where a path has to stay on `one_node`.
     #[derive(Clone, Copy)]
     enum Reached<'d> {
         Node(&'d OwnedValue),
+        Items,
         Unknown,
         Computed,
     }
-    fn steps_down<'d>(path: &Expr, at: Reached<'d>) -> Option<Reached<'d>> {
+    fn steps_down<'d>(path: &Expr, at: Reached<'d>, one_node: bool) -> Option<Reached<'d>> {
         match path {
-            Expr::Paren(inner) | Expr::Optional(inner) => steps_down(inner, at),
-            Expr::Pipe(steps) => steps.iter().try_fold(at, |at, step| steps_down(step, at)),
+            Expr::Paren(inner) | Expr::Optional(inner) => steps_down(inner, at, one_node),
+            Expr::Pipe(steps) => steps
+                .iter()
+                .try_fold(at, |at, step| steps_down(step, at, one_node)),
             Expr::Comma(paths) => {
                 let mut reached = Reached::Unknown;
                 for path in paths {
-                    if matches!(steps_down(path, at)?, Reached::Computed) {
+                    if matches!(steps_down(path, at, one_node)?, Reached::Computed) {
                         reached = Reached::Computed;
                     }
                 }
@@ -382,6 +386,7 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
                     .get(name.as_str())
                     .map_or(Reached::Unknown, Reached::Node),
                 Reached::Computed => Reached::Computed,
+                Reached::Items => Reached::Items,
                 _ => Reached::Unknown,
             }),
             Expr::Index { idx, .. } => match at {
@@ -389,12 +394,17 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
                     let item = items.get(resolved_index(*idx, items.len())?)?;
                     Some(Reached::Node(item))
                 }
+                Reached::Items | Reached::Computed => Some(Reached::Computed),
                 _ => None,
             },
             Expr::IndexExpr { target, .. } => {
-                matches!(steps_down(target, at)?, Reached::Node(_)).then_some(Reached::Computed)
+                matches!(steps_down(target, at, one_node)?, Reached::Node(_))
+                    .then_some(Reached::Computed)
             }
             _ if matches!(at, Reached::Computed) => None,
+            Expr::Iterate if !one_node && matches!(at, Reached::Node(_) | Reached::Items) => {
+                Some(Reached::Items)
+            }
             Expr::Iterate | Expr::RecursiveDescent => Some(Reached::Unknown),
             Expr::Builtin(Builtin::Select(_)) => Some(at),
             _ => None,
@@ -483,6 +493,9 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
         .iter()
         .map(|&(var, stage)| (var, stage.clone()))
         .collect();
+    // With an alias, `[]` may give one node twice. Beside a copy or a stage that moves items, a `del` in
+    // several sequences is not replayed on the document that stage leaves (#9215).
+    let one_node = has_aliases || moves_a_sequence(expr) || may_copy_a_node(expr);
     // Whether no write comes before the stage, which then reads the document at the cursor.
     let mut unwritten = true;
     for (at, &(var, stage)) in stages.iter().enumerate() {
@@ -505,13 +518,16 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
             DataStage::Del(path) => (path, true),
             DataStage::Update(path, _) | DataStage::Assign(path, _) => (path, false),
         };
-        // Behind a write, a computed bracket is looked up in the document that the write leaves.
+        // Behind a write, a bracket is looked up in the document that the write leaves.
         // Not beside an alias, which the write is not followed through here.
         let left = if !first
             && is_del
             && !has_aliases
-            && jq::walk::any_subexpr(path, &mut |e| matches!(e, Expr::IndexExpr { .. }))
-        {
+            && jq::walk::any_subexpr(path, &mut |e| match e {
+                Expr::IndexExpr { .. } => true,
+                Expr::Index { .. } => !one_node,
+                _ => false,
+            }) {
             answers(bound_pipe(&out[..at], None))
                 .filter(|left| left.len() == 1)
                 .and_then(|mut left| left.pop())
@@ -519,7 +535,8 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
             None
         };
         let current = if first { Some(doc) } else { left.as_ref() };
-        let reached = steps_down(path, current.map_or(Reached::Unknown, Reached::Node))?;
+        let from = current.map_or(Reached::Unknown, Reached::Node);
+        let reached = steps_down(path, from, one_node)?;
         let computed = matches!(reached, Reached::Computed);
         if holds_write(path)
             || (has_aliases && (asks_about_the_node(path) || !is_del))
