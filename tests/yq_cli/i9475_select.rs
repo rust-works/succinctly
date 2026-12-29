@@ -45,6 +45,10 @@ const KEPT: &[Case] = &[
     ]),
     (ALIASED, &[], &[
         (r#"(.s[] | select(. == 6)) line_comment = (.n = 9 | "c")"#, "x: &x 3\ns: [*x, 6, # c\n]\nn: 9"),
+        // yq drops an `op=` on an alias, and the alias stays.
+        (r#"(.n | select(. == 5)) line_comment = (.s[0] += 1 | "c")"#, "x: &x 3\ns: [*x, 6]\nn: 5 # c"),
+        (r#"(.n, .s[1]) line_comment = (.s[0] += 1 | "c")"#, "x: &x 3\ns: [*x, 6, # c\n]\nn: 5 # c"),
+        (r#"(.n | select(. == 5)) line_comment = (.s[0] = 7 | "c")"#, "x: &x 3\ns: [7, 6]\nn: 5 # c"),
     ]),
     (COMMENTED, &[], &[
         (r#"(.s[] | select(. == 4)) line_comment = (.n = 9 | "c")"#, "n: 9 # n\ns: # s\n  - 4 # c\n  - 6 # c6"),
@@ -63,6 +67,7 @@ const STILL_DROPPED: &[Case] = &[
         (r#"(.i[] | select(tag == "!!map") | .v) line_comment = (.n = 9 | "c") | .n"#, "5"),
         (r#"(.s[] | select(parent | .[0] == 4)) line_comment = (.n = 9 | "c") | .n"#, "5"),
         (r#"(.s[-1] | select(. == 6)) line_comment = (.s[3] = 1 | "c") | .s"#, "[4,6]"),
+        (r#"(.n, .s[]) line_comment = (.s[3] = 1 | "c") | .s"#, "[4,6]"),
         (r#"(.n, .zz) line_comment = (.s[0] = 9 | "c") | .s"#, "[4,6]"),
         (r#"(.. | select(. == 4)) line_comment = (.n = 9 | "c") | .n"#, "5"),
         (r#"select((.s[] | select(. == 4)) line_comment = (.n = 9 | "c")) | .n"#, "5"),
@@ -70,6 +75,7 @@ const STILL_DROPPED: &[Case] = &[
     (ALIASED, &["-o=json", "-I=0"], &[
         (r#"(.s[] | select(. == 3)) line_comment = (.x = 9 | "c") | .x"#, "3"),
         (r#"(.s[] | select(. == 6)) anchor = (.n = 9 | "a") | .n"#, "5"),
+        (r#"(.n | select(. == 5)) line_comment = (.s[0] |= 7 | "c") | .s"#, "[3,6]"),
     ]),
 ];
 

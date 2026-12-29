@@ -411,7 +411,8 @@ impl Scope<'_> {
             let (writes, rest) = found?;
             if writes.is_empty()
                 || (top
-                    && matches!(slot, MetaSlot::Tag | MetaSlot::Style | MetaSlot::Anchor)
+                    && (matches!(slot, MetaSlot::Tag | MetaSlot::Style | MetaSlot::Anchor)
+                        || !is_path(target))
                     && self.updates_shared(&writes, target))
                 || (check_create
                     && cur_doc.as_deref().is_some_and(|d| {
