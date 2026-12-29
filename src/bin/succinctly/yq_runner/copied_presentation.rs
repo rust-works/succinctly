@@ -767,7 +767,7 @@ fn split_written_member(member: &Expr) -> Option<(Vec<&Expr>, Vec<&Expr>)> {
 /// Whether `stage` deletes static paths of its input, or writes a scalar literal or `. OP literal`
 /// to them, and so gives that one node back. Not where a path has a key that is no string
 /// (`.["1"] = 5`): the replay does not quote one it creates.
-fn writes_inside_node(stage: &Expr) -> bool {
+pub(super) fn writes_inside_node(stage: &Expr) -> bool {
     let inside = |path: &Expr| {
         static_nav_targets(path, false).is_some_and(|targets| {
             targets.iter().all(|steps| {
@@ -1398,7 +1398,7 @@ fn propagate_assign_entries_rhs(
 enum RebuiltCopy<'e> {
     /// A sequence, by `sort`, `reverse`, `unique`, a slice, a list of indexes or `-`.
     Items(SeqCopy<'e>),
-    /// Either one, by `omit`, `pick`, `del` and `with_entries` (#6933).
+    /// Either one, by `omit`, `pick`, `del`, `with_entries`, a scalar write, `+` or `*` (#6933).
     Members(MemberCopy<'e>),
 }
 
@@ -1446,11 +1446,16 @@ fn propagate_rebuilt_copy(
     (doc, nodes): (&OwnedValue, &CommentTree),
     tree: &mut CommentTree,
 ) -> Option<OwnedValue> {
-    let (built, node) = copy.rebuild(doc, nodes)?;
     let read = meta_path_of(copy.read());
+    let in_place = |steps: &[TreeStep<'_>]| meta_paths_overlap(&meta_path_of(steps), &read);
+    // Nothing is written then, and no later stage needs the value.
+    if later.is_empty() && raw_targets.iter().all(|steps| in_place(steps)) {
+        return None;
+    }
+    let (built, node) = copy.rebuild(doc, nodes)?;
     for path_steps in raw_targets {
         let at = meta_path_of(path_steps);
-        if meta_paths_overlap(&at, &read)
+        if in_place(path_steps)
             || !owned_value_at(value, &at).is_some_and(|held| values_align_eq(held, &built))
             || built_anew_later(later, &at)
         {
