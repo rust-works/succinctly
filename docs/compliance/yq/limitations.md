@@ -7536,6 +7536,8 @@ Three narrower residuals of the same fix, each captured live from v4.53.3:
   So does any such write inside a `|=` or `with` (`.a |= (.[0] = 5 | (.[] | select(line == 0)) = 9)`), and one straight after a write of a style or comment can (`.b style="double" | (.a[] | select(line == 0)) = 9`).
   So does a node that `from_yaml` or another decoder made under a key that an earlier write added (`.new = "- 1" | .new |= from_yaml`), where yq has the line in the decoded text.
   A write is refused where the items of a sequence no longer pair up with those that were read: after a `del` both past the end and from the end (`del(.a[5], .a[-1])`), or `*=n` and `*=d` on a sequence.
+  The same happens after a `del` that names one item twice (`del(.a[1], .a[1])`), and the index mix is judged over the whole `del`, so another sequence's positions can be lost with it.
+  A plain read of `line` over items in that state answers `0`, where yq gives their lines.
   An anchor that no alias names does not matter.
   Each write that reads such a `0` loses data with exit code 0 ([#9854](https://github.com/rust-works/succinctly/issues/9854)): a condition that `0` meets takes every node, and any other condition drops the write.
   `.zz = 5 | del(.a, (.[] | select(line < 6)))` deletes every member, where yq keeps those from line 6 on; `.zz = 5 | (.s[0] | select(line == 0)) = 9` writes the item, which yq leaves; and `.zz = 5 | (.a[]? | select(line == 3)) = 9` writes nothing, where yq writes one item.
