@@ -3203,6 +3203,37 @@ pub mod alias_identity {
                     .is_some_and(|k| self.followed_origs.0.borrow().iter().any(|e| e.0 == k))
         }
 
+        /// The [`position_key`]s of the sources that a mapping still merges and that give it no key
+        /// another of its sources has. A variable knows one source for each merged member, where a
+        /// key in several reads the first and falls back to the next (#9201).
+        fn sole_merge_sources(&self) -> HashSet<Vec<u8>> {
+            let mut sole: HashSet<Vec<u8>> = self
+                .merged_mappings
+                .iter()
+                .flat_map(|mm| &mm.slots)
+                .filter_map(|slot| match slot {
+                    MergedSlot::Merge(srcs) => Some(srcs),
+                    MergedSlot::Own(_) => None,
+                })
+                .flatten()
+                .filter_map(|src| position_key(src.path.as_deref()?))
+                .collect();
+            for m in &self.merged {
+                if m.fallbacks.is_empty() && m.write_home == m.render_home {
+                    continue;
+                }
+                for home in [&m.write_home, &m.render_home]
+                    .into_iter()
+                    .chain(&m.fallbacks)
+                {
+                    if let Some(key) = home.split_last().and_then(|(_, at)| position_key(at)) {
+                        sole.remove(&key);
+                    }
+                }
+            }
+            sole
+        }
+
         fn solo_alias_at(&self, path: &[OwnedValue]) -> bool {
             self.solo_anchors
                 .iter()
@@ -4358,6 +4389,23 @@ pub mod alias_identity {
                     new_solo_anchors.push((orig_def.clone(), kept, root_alias));
                 }
             }
+            // A `<<` source has no group, and the mappings that merge it may lie outside `resolved`:
+            // a followed one goes on as an anchor under the name the variable knows it by (#9201).
+            if !src.followed_origs.0.borrow().is_empty() {
+                let sole = self.sole_merge_sources();
+                for (orig, cur) in &self.orig_merge_sources {
+                    let Some(home) = strip_prefix(cur, &resolved) else {
+                        continue;
+                    };
+                    if position_key(cur).is_some_and(|key| sole.contains(&key))
+                        && src.is_followed(orig)
+                        && !new_orig_defs.contains(orig)
+                        && !new_solo_anchors.iter().any(|(d, _, _)| d == orig)
+                    {
+                        new_solo_anchors.push((orig.clone(), vec![home], false));
+                    }
+                }
+            }
             let mut new_external_groups = Vec::new();
             for members in &src.external_groups {
                 let kept: Vec<Vec<OwnedValue>> = members
@@ -4482,6 +4530,10 @@ pub mod alias_identity {
                 table.followed_origs = self.followed_origs.clone();
             }
             table.solo_anchors = new_solo_anchors;
+            // The sources above are named from this scope, where a followed name is another node's.
+            table
+                .orig_merge_sources
+                .retain(|(orig, _)| !src.is_followed(orig));
             if !table.merged.is_empty() {
                 table.lent = src
                     .lent
