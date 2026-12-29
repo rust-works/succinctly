@@ -18,10 +18,12 @@ enum Place {
 
 /// `SLICE as $var | WRITES | READ`, taken apart.
 struct BoundSliceRead {
-    /// The navigation to the sliced sequence.
-    base: Vec<OwnedValue>,
+    /// The navigation to the sliced sequence, or to each place `several` bound nodes lie below.
+    bases: Vec<Vec<OwnedValue>>,
+    /// True where `$var` may be bound to several nodes in turn (`.a[]`).
+    several: bool,
     targets: SafeAliasWriteTargets,
-    /// `SLICE as $var | WRITES`.
+    /// `SLICE as $var | WRITES`, or only `WRITES` for `several` nodes, which do not read `$var`.
     write: Expr,
     /// `SLICE as $var | READ`.
     read: Expr,
@@ -209,6 +211,112 @@ fn sliced_base(source: &Expr) -> Option<Vec<OwnedValue>> {
     Some(steps_to_owned_path(&steps))
 }
 
+/// Push onto `bases` the places that every node of `source`, run at `prefix`, lies at or below;
+/// `false` for a source that does more than step down (`.a[]`, `(.a, .b)`, `.a[1:][]`).
+fn bases_of_several(
+    source: &Expr,
+    prefix: &[OwnedValue],
+    bases: &mut Vec<Vec<OwnedValue>>,
+) -> bool {
+    let mut stages = Vec::new();
+    flatten_plain_pipe(source, &mut stages);
+    let mut at = prefix.to_vec();
+    for (idx, stage) in stages.iter().enumerate() {
+        if let Some(steps) = target_steps(stage) {
+            at = extend_path(&at, &steps);
+            continue;
+        }
+        let rest = &stages[idx + 1..];
+        return match strip_parens(stage) {
+            Expr::Comma(items) => items.iter().all(|item| bases_of_several(item, &at, bases)),
+            Expr::Optional(inner) => bases_of_several(inner, &at, bases),
+            // `.a[0, 1]` holds the `.a` it steps down from.
+            Expr::IndexExpr { target, key } => {
+                is_pure_expr(key) && bases_of_several(target, &at, bases)
+            }
+            _ => {
+                bases.push(at);
+                only_steps_down(stage)
+            }
+        } && rest.iter().all(|stage| only_steps_down(stage));
+    }
+    bases.push(at);
+    true
+}
+
+/// Whether every node `expr` answers is its input or below it. `select` is left out: read with no
+/// write, a node bound behind one is a copy with no place in the document.
+fn only_steps_down(expr: &Expr) -> bool {
+    match strip_parens(expr) {
+        Expr::Identity
+        | Expr::Field(_)
+        | Expr::Index { .. }
+        | Expr::Iterate
+        | Expr::Slice { .. }
+        | Expr::RecursiveDescent => true,
+        Expr::Optional(inner) => only_steps_down(inner),
+        Expr::Pipe(stages) => stages.iter().all(only_steps_down),
+        Expr::Comma(items) => items.iter().all(only_steps_down),
+        Expr::IndexExpr { target, key } => only_steps_down(target) && is_pure_expr(key),
+        Expr::SliceExpr { target, start, end } => {
+            only_steps_down(target)
+                && start.as_deref().is_none_or(is_pure_expr)
+                && end.as_deref().is_none_or(is_pure_expr)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `writes` is nothing but writes, whose values `value_ok` accepts, so that it answers the
+/// document once.
+fn is_only_writes(writes: &Expr, value_ok: &impl Fn(&Expr) -> bool) -> bool {
+    match strip_parens(writes) {
+        Expr::Pipe(stages) => stages.iter().all(|stage| is_only_writes(stage, value_ok)),
+        Expr::Identity | Expr::Builtin(Builtin::Del(_) | Builtin::SortKeys(_)) => true,
+        Expr::Update { filter, .. } if holds_write(filter) => is_only_writes(filter, value_ok),
+        Expr::Assign { value, .. }
+        | Expr::CompoundAssign { value, .. }
+        | Expr::AlternativeAssign { value, .. }
+        | Expr::MetaAssign { value, .. }
+        | Expr::Update { filter: value, .. } => value_ok(value),
+        _ => false,
+    }
+}
+
+/// Whether yq evaluates `value` without changing a node it reads, as `map_values`, `flatten`,
+/// `explode` and `split_doc` do: a builtin not known to leave its input alone is refused.
+fn leaves_what_it_reads(value: &Expr) -> bool {
+    !jq::walk::any_subexpr(value, &mut |e| {
+        matches!(e, Expr::Builtin(builtin) if !matches!(
+            builtin,
+            Builtin::Select(_)
+                | Builtin::Length
+                | Builtin::Tag
+                | Builtin::KeysUnsorted
+                | Builtin::Has(_)
+                | Builtin::Contains(_)
+                | Builtin::Test(_)
+                | Builtin::Split(_)
+                | Builtin::Join(_)
+                | Builtin::Upcase
+                | Builtin::Downcase
+                | Builtin::Trim
+        ))
+    })
+}
+
+/// Whether one of the paths `a` and `b` may lead to or below the other. Steps are apart only when
+/// they are different keys or different slots; `*` and `?` in a key are wildcards in yq.
+fn may_meet(a: &[OwnedValue], b: &[OwnedValue]) -> bool {
+    !a.iter().zip(b).any(|steps| match steps {
+        (OwnedValue::String(x), OwnedValue::String(y)) => {
+            x != y && ![x, y].iter().any(|key| key.as_str().contains(['*', '?']))
+        }
+        (OwnedValue::Int(x), OwnedValue::Int(y)) => x != y,
+        _ => false,
+    })
+}
+
 /// Static steps of a write or `del` target, including `.` (the current node inside `with`).
 fn target_steps(path: &Expr) -> Option<Vec<TreeStep<'_>>> {
     if matches!(strip_parens(path), Expr::Identity) {
@@ -333,7 +441,11 @@ fn try_split_bind(
     outer: &[(&Expr, &str)],
     literal_vars: &[&str],
 ) -> Option<BoundSliceRead> {
-    let base = sliced_base(source)?;
+    let mut bases: Vec<_> = sliced_base(source).into_iter().collect();
+    let several = bases.is_empty();
+    if several && !bases_of_several(source, &[], &mut bases) {
+        return None;
+    }
     let mut stages = Vec::new();
     flatten_plain_pipe(body, &mut stages);
     let only_slice = |s: &[&Expr]| {
@@ -381,12 +493,19 @@ fn try_split_bind(
         }
     };
     let targets = collect_write_targets(&writes)?;
-    let wrap = |inner: Expr| {
-        let mut built = Expr::As {
-            expr: Box::new(source.clone()),
-            var: var.to_string(),
-            body: Box::new(inner),
-        };
+    if several
+        && (!is_only_writes(&writes, &leaves_what_it_reads)
+            || writes_alias(&writes)
+            || jq::walk::any_subexpr(&writes, &mut |e| matches!(e, Expr::Var(v) if v == var)))
+    {
+        return None;
+    }
+    let bind = |inner: Expr| Expr::As {
+        expr: Box::new(source.clone()),
+        var: var.to_string(),
+        body: Box::new(inner),
+    };
+    let wrap = |mut built: Expr| {
         for &(outer_src, outer_var) in outer.iter().rev() {
             built = Expr::As {
                 expr: Box::new(outer_src.clone()),
@@ -397,10 +516,11 @@ fn try_split_bind(
         built
     };
     Some(BoundSliceRead {
-        base,
+        bases,
+        several,
         targets,
-        write: wrap(writes),
-        read: wrap(pipe_of(&read_stages)),
+        write: wrap(if several { writes } else { bind(writes) }),
+        read: wrap(bind(pipe_of(&read_stages))),
         always_once,
     })
 }
@@ -439,24 +559,42 @@ fn split_bound_slice_read(expr: &Expr) -> Option<BoundSliceRead> {
 /// Its elements are copies, which no write reaches; but an alias in one still names the document's
 /// own anchored node, so where the sequence holds an alias, no write may change, replace, remove or
 /// move an aliased anchor.
+///
+/// yq binds each of `several` nodes after the writes made for the one before it. So no write may
+/// reach or move any of them either, nor, where the document holds an alias, copy one it could
+/// write through later.
 fn slice_outlives_writes<W: AsRef<[u64]> + Clone>(
     split: &BoundSliceRead,
     cursor: YamlCursor<'_, W>,
 ) -> bool {
+    let clear_of = |targets: &SafeAliasWriteTargets, root: &[OwnedValue]| {
+        !targets.writes.iter().any(|w| may_meet(w, root))
+            && !targets
+                .dels
+                .iter()
+                .any(|d| path_invalidated_by_del(root, d))
+    };
+    if split.several && !split.bases.iter().all(|b| clear_of(&split.targets, b)) {
+        return false;
+    }
     if !cursor.index().has_aliases() {
         return true;
+    }
+    if split.several && !is_only_writes(&split.write, &is_closed_literal) {
+        return false;
     }
     let groups = collect_alias_groups(cursor);
     let (merged, merged_mappings) = succinctly::yaml::collect_merge_info(cursor);
     let overlaps =
         |p: &[OwnedValue], q: &[OwnedValue]| path_starts_with(p, q) || path_starts_with(q, p);
-    let mut roots: Vec<&[OwnedValue]> = vec![split.base.as_slice()];
+    let mut roots: Vec<&[OwnedValue]> = split.bases.iter().map(Vec::as_slice).collect();
+    let bound = roots.len();
     let mut idx = 0;
     while idx < roots.len() {
         let root = roots[idx];
         idx += 1;
         let mut add = |p| {
-            if !roots[1..].iter().any(|w| path_eq(w, p)) {
+            if !roots[bound..].iter().any(|w| path_eq(w, p)) {
                 roots.push(p);
             }
         };
@@ -481,11 +619,14 @@ fn slice_outlives_writes<W: AsRef<[u64]> + Clone>(
             }
         }
     }
-    if roots.len() == 1 {
+    if roots.len() == bound && !split.several {
         return true;
     }
     let targets = split.targets.redirect(&groups, &merged);
-    roots[1..].iter().all(|anchor| {
+    if split.several {
+        return roots.iter().all(|root| clear_of(&targets, root));
+    }
+    roots[bound..].iter().all(|anchor| {
         !targets.writes.iter().any(|w| overlaps(w, anchor))
             && !targets
                 .dels
@@ -503,6 +644,9 @@ fn slice_outlives_writes<W: AsRef<[u64]> + Clone>(
 ///
 /// `None` leaves the filter to the routes after this one: any other shape, a write that drops or
 /// fans out the document, or a write that an alias in the slice shows ([`slice_outlives_writes`]).
+///
+/// `.a[] as $s | .b = 1 | $s`, which binds several nodes, is read the same way where no write
+/// touches any of them. The writes then run once, not once for each node.
 #[cold]
 #[inline(never)]
 pub(super) fn evaluate_bound_slice_read<W: AsRef<[u64]> + Clone>(
@@ -525,14 +669,32 @@ pub(super) fn evaluate_bound_slice_read<W: AsRef<[u64]> + Clone>(
         )
     });
     let write_comments = has_raising_meta && is_alias_sensitive_assign(&split.write);
-    let written =
-        evaluate_yaml_cursor_in_document(cursor, &split.write, sink, write_comments, false, false)?;
+    // The writes for `several` nodes are tried once for them all: they do not read the variable, and
+    // the route below, which makes them for each node, is the one to report what they raise.
+    let mut trial = ErrorSink::silent();
+    let write_sink = if split.several {
+        &mut trial
+    } else {
+        &mut *sink
+    };
+    let written = evaluate_yaml_cursor_in_document(
+        cursor,
+        &split.write,
+        write_sink,
+        write_comments,
+        false,
+        false,
+    )?;
+    if trial.report_count() != 0 {
+        clear_last_dom_origins();
+        return Ok(None);
+    }
     if sink.report_count() != reports_start {
         return Ok(Some(Vec::new()));
     }
     // The origin filed for the written document is not the read's.
     clear_last_dom_origins();
-    if !split.always_once && written.len() != 1 {
+    if (split.several || !split.always_once) && written.len() != 1 {
         return Ok(None);
     }
     evaluate_yaml_cursor_in_document(
