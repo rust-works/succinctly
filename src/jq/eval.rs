@@ -8881,7 +8881,7 @@ pub mod alias_identity {
                 let (sub, origs) = b.1.as_ref()?;
                 return patch_origs(&tv.value, sub, &origs.as_ref()?.0.borrow());
             }
-            BoundLink::Unknown => return None,
+            BoundLink::Anchor | BoundLink::Unknown => return None,
         };
         live.0.borrow().clone()
     }
@@ -11002,7 +11002,10 @@ pub mod alias_identity {
                 if is_scalar_var(rhs) {
                     ValueSource::Built
                 } else {
-                    value_source(rhs, step.source_doc, &slots)
+                    match value_source(rhs, step.source_doc, &slots) {
+                        ValueSource::Read(None) if is_anchor_var(rhs) => ValueSource::Built,
+                        source => source,
+                    }
                 }
             };
             let (copy_rhs, source, arith_src) = match step.rebind {
@@ -11409,11 +11412,18 @@ pub mod alias_identity {
             out.retain(|(rel, _, _)| {
                 !table.is_rebuilt(&[path.as_slice(), rel.as_slice()].concat())
             });
-            // An anchor of the document as read is known to be no alias: once a write ran, an
-            // alias may have moved into the anchor's position (#9135).
-            let is_anchor =
-                || !table.wrote.get() && table.groups.iter().any(|(def, _)| *def == path);
-            (!out.is_empty() || is_anchor())
+            // A group is named by its anchor's own node, also after a write or a `del` moved it (a
+            // group whose anchor left has only aliases, and is an external one), so that node is no
+            // alias, unless a write put one there (#9135).
+            let is_anchor = || {
+                !table.is_rebuilt(&path)
+                    && table.groups.iter().any(|(def, _)| *def == path)
+                    && position_key(&path).is_some_and(|key| table.link_of(&key).is_none())
+            };
+            if out.is_empty() && table.wrote.get() {
+                return is_anchor().then_some(BoundLink::Anchor);
+            }
+            (!out.is_empty() || table.groups.iter().any(|(def, _)| *def == path))
                 .then(|| BoundLink::Subtree(Box::new((Rc::from(out), None, false))))
         })
         .flatten()
@@ -11446,6 +11456,22 @@ pub mod alias_identity {
             (YqBindStep::Index(idx), OwnedValue::Array(items)) => items.get(*idx),
             _ => None, // patchcov: coverage tolerate-line reason="unreachable in practice: the slot is read only when no write ran since the binding, which leaves it in place (#9039)"
         })
+    }
+
+    /// Whether `expr` is a variable alone that is bound to an anchored node (#9135). In yq it holds
+    /// a copy of the node, so a write of it puts no alias at the target, whatever was written since
+    /// the binding. An expression over it may hand on another node (`$v // .c`), so it is not one.
+    fn is_anchor_var(expr: &Expr) -> bool {
+        let Expr::TrackedVar(marker) = unwrap_paren(expr) else {
+            return false;
+        };
+        match &marker.yq_bind_slot {
+            Some(YqBindSlot::Live(_, stamp)) => match &stamp.link {
+                BoundLink::Subtree(b) => !b.2 && b.0.is_empty(),
+                link => matches!(link, BoundLink::Anchor),
+            },
+            _ => false,
+        }
     }
 
     /// Whether `expr` is a variable alone that holds a scalar computed from a node: a write of it

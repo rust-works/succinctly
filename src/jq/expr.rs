@@ -176,6 +176,10 @@ pub(crate) enum BoundLink {
     /// anchor bound before the filter's first write (#9135). The flag marks a followed subtree
     /// kept across scope rebasing or detachment (#9201).
     Subtree(Box<(Rc<[BoundAlias]>, Option<LiveOrigs>, bool)>),
+    /// An anchor bound after the filter's first write, with no alias inside it (#9135). Read as
+    /// `Unknown` everywhere but in a write of the variable alone, which copies the node.
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
+    Anchor,
     /// None: the variable is a value computed from the node there (`$v | length`, `$v[0:1]`,
     /// `($v | [.])`), so no write to that node reaches it and a write of the variable alone
     /// replaces an alias as a literal does, re-registering any internal aliases kept second. An
@@ -227,7 +231,7 @@ impl YqBindSlot {
             BoundLink::Alias(_) | BoundLink::Followed(_) => true,
             BoundLink::Subtree(b) => b.1.is_some(),
             BoundLink::Computed(b) => b.1.as_ref().is_some_and(|s| s.1.is_some()),
-            BoundLink::Unknown => false,
+            BoundLink::Anchor | BoundLink::Unknown => false,
         })
     }
 

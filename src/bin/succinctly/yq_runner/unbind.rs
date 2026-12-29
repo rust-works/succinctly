@@ -1106,7 +1106,7 @@ pub(super) struct UnbindState<'a, 'e> {
     pub(super) links: GroupLinks,
     /// Positions outside `alias_groups` that took an alias after an earlier write (#9135).
     pub(super) linked: Vec<Vec<MetaPathStep>>,
-    /// Whether any `del` stage has run, matching `alias_identity` dropping `pristine` (#9135).
+    /// Whether any `del` stage has run: a copy of an anchor bound before it is not followed (#9135).
     pub(super) has_del: bool,
     pub(super) bail_on_mutation: bool,
     pub(super) live_int_keys: Vec<Vec<OwnedValue>>,
@@ -1309,7 +1309,8 @@ impl<'e> UnbindState<'_, 'e> {
     /// Whether this write copies a node with no link to disjoint positions outside it, and the
     /// evaluator also detaches any alias target (#9039, #9135): a static read, a direct variable
     /// bound since the last write (`bound_at == mutated_paths.len()`), or a direct variable bound
-    /// to an anchor before the filter's first write (`bound_at == 0`, matching `bound_anchor`).
+    /// to an anchor at any time. The evaluator knows an anchor by its aliases, so one bound after a
+    /// write has to have some left; a group gains none back while its links are known.
     fn copies_unlinked(
         &self,
         value_expr: &Expr,
@@ -1329,10 +1330,11 @@ impl<'e> UnbindState<'_, 'e> {
             Expr::Var(name) => self.lookup(name).is_some_and(|binding| {
                 binding.direct_slot
                     && (binding.bound_at == self.mutated_paths.len()
-                        || (binding.bound_at == 0
-                            && !self.has_del
-                            && !self.was_mutated_since(0, source)
-                            && self.alias_groups.iter().any(|(anchor, _)| anchor == source)))
+                        || (!self.has_del
+                            && !self.was_mutated_since(binding.bound_at, source)
+                            && self.alias_groups.iter().any(|(anchor, aliases)| {
+                                anchor == source && (binding.bound_at == 0 || !aliases.is_empty())
+                            })))
             }),
             value => static_nav_steps(value).is_some(),
         }
