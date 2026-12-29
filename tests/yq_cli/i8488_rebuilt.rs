@@ -130,3 +130,58 @@ fn a_rebuilt_list_is_no_node_and_an_empty_stage_still_fills_it() -> Result<()> {
         ],
     )
 }
+
+/// Two mappings and two sequences in one element, for `*` and `+` inside the rebuilding stage.
+const OPERANDS: &str = concat!(
+    "a:\n",
+    "  - zero\n",
+    "  - l: {x: 1, k: 5} # cl\n",
+    "    r:\n",
+    "      # hn\n",
+    r#"      new: "3" # cn"#,
+    "\n",
+    "      k: !!str 6 # ck\n",
+    "      m: {z: 1}\n",
+    "    s: [1, 2]\n",
+    "    t:\n",
+    r#"      - "7" # c7"#,
+    "\n",
+);
+
+/// A `*` gives a key it adds line 0, where a `+` keeps the node of either side.
+#[test]
+fn an_operator_inside_the_rebuilding_stage() -> Result<()> {
+    check(
+        OPERANDS,
+        &[
+            (
+                ".a[1:] | map(.l * .r) | .[] | .new | [line, column]",
+                &["[0,0]"],
+            ),
+            (
+                ".a[1:] | [.[] | .l * .r] | .[] | .new | [line, column]",
+                &["[0,0]"],
+            ),
+            (
+                ".a[1:] | map(.l + .r) | .[] | .new | [line, column, style, line_comment, path]",
+                &[r#"[6,12,"double","cn",[0,"new"]]"#],
+            ),
+            (
+                ".a[1:] | map(.l + .r) | .[] | .k | [line, column, style, line_comment, path]",
+                &[r#"[7,10,"tagged","ck",[0,"k"]]"#],
+            ),
+            (
+                ".a[1:] | map(.l + .r) | .[] | .x | [line, column, path]",
+                &[r#"[3,12,[0,"x"]]"#],
+            ),
+            (
+                ".a[1:] | map(.s + .t) | .[] | .[] | [line, column, style, line_comment, path]",
+                &[
+                    r#"[9,9,"","",[0,0]]"#,
+                    r#"[9,12,"","",[0,1]]"#,
+                    r#"[11,9,"double","c7",[0,2]]"#,
+                ],
+            ),
+        ],
+    )
+}

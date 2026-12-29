@@ -91875,8 +91875,8 @@ fn finish_yq_alias_stage<V: DocumentValue>(
 ///
 /// It is where `rest` reads a node's metadata from the list `stage` makes
 /// (`.a[1:] | reverse | .[0] | line`), and where `filter(f)` itself does. A list made by any other
-/// stage, or holding a mapping the filter builds (#7243), keeps the route it had. So does a pipe
-/// with a write, whose positions come from the position tree (#9854).
+/// stage, or holding a `*` or a mapping the filter builds (#7243), keeps the route it had. So does
+/// a pipe with a write, whose positions come from the position tree (#9854).
 #[cold]
 #[inline(never)]
 fn yq_slice_stage_keeps_nodes<V: DocumentValue>(
@@ -91910,7 +91910,13 @@ fn yq_slice_stage_keeps_nodes<V: DocumentValue>(
         && !yq_writes(stage)
         && !update_order_is_seen(stage)
         && !crate::jq::walk::any_subexpr(stage, &mut |e| match e {
-            Expr::Object(_) => true,
+            // yq's `*` gives a key it adds line 0 and leaves an overwritten scalar the left side's
+            // line, where the slots of a merge name the right side's node.
+            Expr::Object(_)
+            | Expr::Arithmetic {
+                op: ArithOp::Mul(_),
+                ..
+            } => true,
             Expr::Builtin(B::Map(f) | B::SortBy(f) | B::UniqueBy(f) | B::GroupBy(f)) => {
                 yq_stage_may_fill_empty(f)
             }
