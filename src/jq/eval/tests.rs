@@ -20677,6 +20677,25 @@ fn test_fold_loop_var_projection_5519() {
         projection::<YqSemantics>("reduce .[] as $u (0; . + $u.score)"),
         None
     );
+    // #5505: a loop variable nothing reads needs nothing of its element in yq mode either, for one
+    // plain variable and a body that defines and calls nothing.
+    for program in [
+        "reduce .. as $u (0; . + 1)",
+        "reduce .. as $u (0; . + $v)",
+        "foreach .. as $u (0; . + 1)",
+        "foreach .. as $u (0; . + 1; [.])",
+    ] {
+        assert_eq!(projection::<YqSemantics>(program), names(&[]), "{program}");
+    }
+    for program in [
+        "reduce .. as $u (0; $u)",
+        "foreach .. as $u (0; . + 1; $u)",
+        "reduce .. as [$u] (0; . + 1)",
+        "reduce .. as {a: $u} (0; . + 1)",
+        "reduce .. as $u (0; def f: 1; . + f)",
+    ] {
+        assert_eq!(projection::<YqSemantics>(program), None, "{program}");
+    }
 }
 
 /// #5499: `$var.field` on an object that holds the field is that field's value alone, not a

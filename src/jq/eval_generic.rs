@@ -51748,6 +51748,12 @@ fn generic_item_into_owned<V: DocumentValue, S: EvalSemantics>(
 /// (measured, #5519). An element that is not an object of a [`DocumentCursor::PROJECTS_MEMBERS`]
 /// format takes the whole conversion.
 ///
+/// In yq mode the fold is handed `fields` only when nothing reads its loop variable (#5505), so a
+/// document node becomes a `null` no step sees: `.. as $n ireduce (0; . + 1)` copied every node's
+/// subtree, which is quadratic in the depth and exponential over nested aliases. Only for a format
+/// whose parser validated the whole document (YAML), so no error is lost. An item that is not a
+/// node (a buffered `map`) can still raise, and is converted.
+///
 /// Fallible like [`generic_item_into_owned`], and adjudicated by the same caller: the error goes
 /// out raw as a [`Control`], and [`drive_foreach_expr_generic`] hands it to `stop_with_escape` for
 /// `eval::reduce_forks`/`foreach_forks`, which own the `suppresses` decision (STYLE-0012).
@@ -51755,6 +51761,16 @@ fn fold_element_into_owned<V: DocumentValue, S: EvalSemantics>(
     item: GenericItem<V>,
     fields: &[String],
 ) -> Result<OwnedValue, Control> {
+    if S::TAG == EvalTag::Yq {
+        let is_node = matches!(
+            item,
+            GenericItem::OneCursor(_) | GenericItem::OneCursorValue(..)
+        );
+        if is_node && fields.is_empty() && !V::Cursor::HAS_DELIMITER_CHECKS {
+            return Ok(OwnedValue::Null);
+        }
+        return generic_item_into_owned::<_, S>(item);
+    }
     if let GenericItem::OneCursor(cursor) | GenericItem::OneCursorValue(cursor, _) = &item {
         if V::Cursor::PROJECTS_MEMBERS {
             let value = cursor.value();

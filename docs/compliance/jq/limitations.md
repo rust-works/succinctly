@@ -10923,6 +10923,7 @@ user who wants jq's rejection has `--validate` and `succinctly json validate`.
 When the update (and the extract) read `$u` only as `$u.field`, each element is converted to an object holding just those members, instead of to a value of its whole subtree.
 It is the deferred bind's rule (`.[] as $x | $x.d`, #3856) for the other binding construct.
 The projection is jq mode only, over JSON, and only for one plain `as $name` pattern whose variable the fold never reads in path position (`$u.a = 3`, `path($u.a)`), where the error text names the whole element.
+In yq mode the one element not converted is that of a loop variable nothing reads (`.. as $n ireduce (0; . + 1)`, [#5505](https://github.com/rust-works/succinctly/issues/5505)), over YAML, whose parser has validated the whole document by then, so nothing diverges.
 A bare `$u`, `$u[..]`, an array pattern, an object pattern with a computed key or a `?//` alternation convert the element whole, as before.
 [#5544](https://github.com/rust-works/succinctly/issues/5544) extended it to one object pattern whose keys are all literals (`as {score: $s}`, `as {$score}`, `as {"score": $s}`, `as {a: {b: $x}}`): the pattern binds names to members and never the element, so the keys it names are the members converted, a key's value is walked whole whatever its sub-pattern binds from it, and no read of the loop variable can see the rest.
 On the document below, `reduce .[] as {b: $b} (0; . + $b)` was `error` (as jq's) and now answers `5`, the same row as `. + $u.b`.
