@@ -790,6 +790,7 @@ fn resolve_pipeline_writes(
 /// it. Nothing else is evaluated: the stages before were run by this pass without the document's
 /// metadata, its variables or its side effects, so a right side that reads them could answer
 /// differently here than in the real evaluation (`($x // error("x"))`). `true` when it reported.
+/// An `env(NAME)` of an unset variable ([`raising_env_read`]) is raised as the bare `error(M)` is.
 ///
 /// #8180 widens what is asked, only when `faithful`: the stages up to the empty one read only
 /// values ([`jq::yq_keeps_empty_list`]), outside a binding's body, in a document without an alias,
@@ -822,13 +823,14 @@ fn raise_meta_writes_over_empty_list(
                 is_update: false,
                 ..
             } if *slot != MetaSlot::KeyName => {
-                let raise = (!passed_over
-                    && matches!(
-                        strip_parens(value),
-                        Expr::Error(Some(m)) if is_literal_message(m)
-                    ))
-                .then(|| EmptyRhsRaise::Error(strip_parens(value)))
-                .or_else(|| faithful.then_some(&**value).and_then(empty_list_rhs_raise));
+                let whatever_the_list = match strip_parens(value) {
+                    _ if passed_over => None,
+                    error @ Expr::Error(Some(m)) if is_literal_message(m) => Some(error),
+                    other => raising_env_read(other),
+                };
+                let raise = whatever_the_list
+                    .map(EmptyRhsRaise::Error)
+                    .or_else(|| faithful.then_some(&**value).and_then(empty_list_rhs_raise));
                 if let Some(raise) = raise {
                     found = Some(raise);
                     break;
@@ -939,6 +941,9 @@ pub(super) fn check_empty_list_meta_writes(
 /// Whether `rhs` over an empty list terminates without side effects and raises as in yq (#8180).
 fn empty_list_rhs_raise(rhs: &Expr) -> Option<EmptyRhsRaise<'_>> {
     let stripped = strip_parens(rhs);
+    if let Some(read) = raising_env_read(stripped) {
+        return Some(EmptyRhsRaise::Error(read));
+    }
     match stripped {
         Expr::Error(Some(message)) if is_constant_message(message) => {
             Some(EmptyRhsRaise::Error(stripped))
@@ -1014,6 +1019,35 @@ fn empty_list_rhs_raise(rhs: &Expr) -> Option<EmptyRhsRaise<'_>> {
                     .and_then(empty_list_rhs_raise)
             })
         }
+        _ => None,
+    }
+}
+
+/// The environment read that `rhs` surely evaluates and yq refuses, whatever the context list holds
+/// (#8180, [`jq::yq_env_read_raises`]): the read itself, one in a string (`"v\(env(X))"`), or one
+/// an operator or a pipe evaluates first (`(env(X) // "d")`) or after a literal (`("v" + env(X))`).
+fn raising_env_read(rhs: &Expr) -> Option<&Expr> {
+    match strip_parens(rhs) {
+        read if jq::yq_env_read_raises(read) => Some(read),
+        Expr::StringInterpolation(parts) => {
+            for part in parts {
+                let jq::StringPart::Expr(part) = part else {
+                    continue;
+                };
+                let read = raising_env_read(part);
+                if read.is_some() || !jq::yq_empty_rhs_harmless(part) {
+                    return read;
+                }
+            }
+            None
+        }
+        Expr::Alternative(left, _) => raising_env_read(left),
+        Expr::Pipe(stages) => stages.first().and_then(raising_env_read),
+        Expr::Arithmetic { left, right, .. } => raising_env_read(left).or_else(|| {
+            is_small_scalar(left)
+                .then_some(&**right)
+                .and_then(raising_env_read)
+        }),
         _ => None,
     }
 }
@@ -1288,16 +1322,19 @@ fn meta_rhs_nodes(
 /// raise), where nothing was evaluated here. `anchor` and `alias` check a name per target, so
 /// none is checked. A right side that reads the input is left as it was: yq reads it without
 /// creating what is absent (`.b` over `r: 5` is no node there), which this evaluation does not
-/// model. `true` when it reported.
+/// model. An `env(NAME)` yq refuses ([`raising_env_read`]) raises too (#8180). `true` when it
+/// reported.
 pub(super) fn raise_meta_assign_without_target(
     slot: WritableSlot,
     value: &Expr,
     current: &OwnedValue,
     sink: &mut ErrorSink,
 ) -> bool {
-    if !jq::reads_no_input_and_has_no_effect(value) {
-        return false;
-    }
+    let value = match raising_env_read(value) {
+        Some(read) => read,
+        None if jq::reads_no_input_and_has_no_effect(value) => value,
+        None => return false,
+    };
     let Some(s) = meta_rhs_text(current, value, AliasRead::default(), sink) else {
         return true;
     };
