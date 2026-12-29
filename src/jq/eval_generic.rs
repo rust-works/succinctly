@@ -18676,7 +18676,8 @@ mod update_pos {
         fn mirror(&mut self, value: &OwnedValue) {
             match (&mut self.children, value) {
                 (PosChildren::Seq(items), OwnedValue::Array(values))
-                    if items.len() <= values.len() && values.len() <= MAX_POS_NODES =>
+                    if items.len() == values.len()
+                        || (items.len() < values.len() && values.len() <= MAX_POS_NODES) =>
                 {
                     if !pad_seq(items, values.len(), false) {
                         self.children = PosChildren::Lost; // patchcov: coverage tolerate-line reason="defensive: OOM guard"
@@ -18686,6 +18687,9 @@ mod update_pos {
                         item.mirror(value);
                     }
                 }
+                // Past the cap the tree stays as it is: the document is not all in it (#4712).
+                (PosChildren::Seq(items), OwnedValue::Array(values))
+                    if items.len().max(values.len()) > MAX_POS_NODES => {}
                 (PosChildren::Map(entries), OwnedValue::Object(fields)) => {
                     entries.retain(|(k, _, _)| k == "<<" || fields.contains_key(k.as_str()));
                     // With a repeated or a merged key an entry may be of another value.
@@ -18957,7 +18961,7 @@ mod update_pos {
                 PosChildren::Seq(_) if arrays && fresh && append && !flags.only_new => {}
                 PosChildren::Seq(it) if kept && !it.is_empty() => node.children = PosChildren::Lost,
                 PosChildren::Map(es) if kept && !es.is_empty() => node.children = PosChildren::Lost,
-                PosChildren::Truncated if kept => node.children = PosChildren::Lost,
+                PosChildren::Truncated if kept => {}
                 _ => node.children = fresh_children(fresh),
             }
             return;

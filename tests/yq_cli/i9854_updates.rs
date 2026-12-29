@@ -141,3 +141,17 @@ fn a_write_among_items_that_do_not_pair_up_is_refused_9854() -> Result<()> {
     }
     Ok(())
 }
+
+/// A sequence of more items than positions are kept for: a write that selects by line runs as
+/// written, each line in its target being `0`, and is not refused. yq selects by the real lines.
+#[test]
+#[rustfmt::skip]
+fn a_write_over_a_large_sequence_runs_as_written_9854() -> Result<()> {
+    let doc = format!("a:\n{}", "  - 1\n".repeat(70_000));
+    check(&["-o=json", "-I=0"], &doc, &[
+        ("del(.a[0]) | (.a[] | select(line > 3)) |= 9 | .a[1:] | .[0]", "1"),
+        (".a += [2] | (.a[] | select(line > 3)) |= 9 | .a[5]", "1"),
+        ("del(.a[0]) | .a[0] | line", "3"),
+        (".a += [2] | .a[1] | line", "3"),
+    ])
+}
