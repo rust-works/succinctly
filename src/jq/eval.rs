@@ -69963,8 +69963,8 @@ fn read_by_member(value: &Expr, key: &str) -> Option<Expr> {
                 .iter()
                 .map(|part| match part {
                     StringPart::Literal(_) => Some(part.clone()),
-                    StringPart::Expr(inner) => {
-                        read_by_member(inner, key).map(|read| StringPart::Expr(Box::new(read)))
+                    StringPart::Expr(slot) => {
+                        slot_by_member(slot, key).map(|read| StringPart::Expr(Box::new(read)))
                     }
                 })
                 .collect::<Option<_>>()?,
@@ -69998,6 +69998,34 @@ fn read_by_member(value: &Expr, key: &str) -> Option<Expr> {
         }
         _ => return None,
     })
+}
+
+/// [`read_by_member`] for the slot of an interpolated string, which the yq parser stores as
+/// `E | to_string` (#6092). The `to_string` stays. `None` where `E` builds a list or a mapping,
+/// whose text depends on how its nodes are written.
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn slot_by_member(slot: &Expr, key: &str) -> Option<Expr> {
+    let Expr::Pipe(stages) = slot else {
+        return None;
+    };
+    let (Expr::Builtin(Builtin::ToString), read) = stages.split_last()? else {
+        return None;
+    };
+    let mut builds = |e: &Expr| {
+        matches!(
+            e,
+            Expr::Array(_) | Expr::Object(_) | Expr::Builtin(Builtin::Split(_))
+        )
+    };
+    if read.iter().any(|stage| any_subexpr(stage, &mut builds)) {
+        return None;
+    }
+    let read = read_by_member(&flatten_components(read.to_vec()), key)?;
+    Some(Expr::Pipe(
+        vec![read, Expr::Builtin(Builtin::ToString)].into(),
+    ))
 }
 
 /// The writes of `write`, a stage of `with_entries`, that lie below the entry's `.value`, each read
