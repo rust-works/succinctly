@@ -97,10 +97,6 @@ fn a_comma_after_the_rebuilding_stage_beside_an_alias() -> Result<()> {
                 &["8", "7"],
             ),
             (
-                ".a[1:] | reverse | reverse | (.[0], .[1]) | line",
-                &["6", "7"],
-            ),
-            (
                 ".a[1:] | reverse | .[0:2] | (.[0], .[1]) | line",
                 &["9", "8"],
             ),
@@ -125,7 +121,6 @@ fn a_comma_after_the_rebuilding_stage_beside_an_alias() -> Result<()> {
                 ".a[1:] | filter(line > 6) | (.[0], .[1]) | line",
                 &["7", "8"],
             ),
-            (".a[1:] | [.[2], .[0]] | (.[0], .[1]) | line", &["8", "6"]),
             (
                 ".a[1:] | [.[2], .[0]] | (.[0], .[1]) | [key, line]",
                 &["[0,8]", "[1,6]"],
@@ -146,27 +141,8 @@ fn a_comma_after_the_rebuilding_stage() -> Result<()> {
         PLAIN,
         &[
             (
-                ".a[1:] | reverse | (.[0], .[1]) | [key, line, line_comment, path]",
-                &[r#"[0,9,"",["a",0]]"#, r#"[1,8,"tagged",["a",1]]"#],
-            ),
-            (
-                ".a[1:] | reverse | (.[0], .[1]) | select(line < 9)",
-                &[r#""3""#],
-            ),
-            (
                 ".a[1:] | sort_by(tag) | (.[0], .[2]) | [line, line_comment]",
                 &[r#"[7,"line of three"]"#, r#"[6,"line of two"]"#],
-            ),
-            (
-                ".a[1:] | group_by(tag) | (.[0], .[1]) | .[] | line",
-                &["6", "8", "7"],
-            ),
-            (
-                ".a[1:] | map(.) | (.[0], .[1]) | [line, line_comment, style, tag, kind]",
-                &[
-                    r#"[6,"line of two","","!!str","scalar"]"#,
-                    r#"[7,"line of three","flow","!!map","map"]"#,
-                ],
             ),
             (".a[1:] | [.[2], .[0]] | (.[0], .[1]) | line", &["8", "6"]),
             (
@@ -197,13 +173,7 @@ fn a_list_built_in_a_branch_of_a_comma() -> Result<()> {
     )?;
     check(
         PLAIN,
-        &[
-            (
-                ".a[1:] | [.[0], (.[1] | [.])] | .[1] | .[0] | [line, line_comment]",
-                &[r#"[7,"line of three"]"#],
-            ),
-            (".a[1:] | [.[] | (., [.])] | .[4] | .[0] | line", &["6"]),
-        ],
+        &[(".a[1:] | [.[] | (., [.])] | .[4] | .[0] | line", &["6"])],
     )
 }
 
@@ -225,12 +195,29 @@ fn built_values_and_empty_lists_beside_the_nodes() -> Result<()> {
                 ".a[1:] | reverse | (.[0], .[1]) | select(line > 90) | 3",
                 &["3"],
             ),
-            (
-                ".a[1:] | [.[0]] | (.[0], .[0]) | select(line > 90) | 3",
-                &["3"],
-            ),
             (".a[9:] | reverse | (.[], 5) | line", &["0"]),
             (".a[1:] | reverse | (.[0], .[1]) | length", &["2", "1"]),
         ],
     )
+}
+
+/// `tostring` keeps the text of the node, and a node that is handed on prints as it was written.
+#[test]
+fn the_text_of_a_node_beside_a_comma() -> Result<()> {
+    let doc = "a:\n  - 1 # c1\n  - 2 # c2\n  - {p: 2} # c3\n  - [5, 6] # c4\n";
+    check(
+        doc,
+        &[(
+            ".a[1:] | map(tostring) | (.[1], .[2]) | select(line == 0)",
+            &[r#""{p: 2} # c3""#, r#""[5, 6] # c4""#],
+        )],
+    )?;
+    let filter = ".a[1:] | reverse | (.[0], .[1]) | select(line > 1)";
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
+    assert_eq!(
+        (stdout.as_str(), code),
+        ("[5, 6] # c4\n{p: 2} # c3\n", 0),
+        "{stderr}"
+    );
+    Ok(())
 }

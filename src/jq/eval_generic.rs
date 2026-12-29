@@ -50232,6 +50232,8 @@ fn try_yq_rebuilt_slice_union<S: EvalSemantics, V: DocumentValue>(
     if !(before || in_a_branch())
         || !owned_identity_pipe_supported(rest)
         || stages_read_origin_metadata(stages)
+        // `tostring` and the like write a node's own text, which this route does not hold.
+        || stages.iter().any(crate::jq::presentation_src::expr_encodes_yaml)
         || rest.iter().any(|stage| {
             yq_writes(stage)
                 || update_order_is_seen(stage)
@@ -75492,9 +75494,12 @@ fn eval_slice_array_nodes<S: EvalSemantics, V: DocumentValue>(
         || !owned_identity_pipe_supported(owned_identity_body_stages(inner))
         || yq_stage_may_fill_empty(inner)
         || (union
-            && after
-                .iter()
-                .any(|s| update_order_is_seen(s) || yq_pipe_generates_unbounded(s)))
+            && (crate::jq::presentation_src::expr_encodes_yaml(inner)
+                || after.iter().any(|s| {
+                    update_order_is_seen(s)
+                        || yq_pipe_generates_unbounded(s)
+                        || crate::jq::presentation_src::expr_encodes_yaml(s)
+                })))
     {
         return None;
     }
@@ -88172,10 +88177,17 @@ impl<V: DocumentValue> OwnedIdentityTail<'_, V> {
         }
     }
 
-    /// The tail for stages run apart from `after`, which this tail ends (#8488). A later write
-    /// takes its positions from the position tree (#9854), so it asks for no nodes.
-    fn pairs_before<S: EvalSemantics>(&self, after: &[Expr]) -> PairsKind {
-        if S::TAG != EvalTag::Yq || V::Cursor::HAS_DELIMITER_CHECKS {
+    /// The tail for stages of `pipe` run apart from `after`, which this tail ends (#8488). A later
+    /// write takes its positions from the position tree (#9854), so it asks for no nodes, and
+    /// neither does a pipe that writes a node's own text (`tostring`).
+    fn pairs_before<S: EvalSemantics>(&self, pipe: &[Expr], after: &[Expr]) -> PairsKind {
+        if S::TAG != EvalTag::Yq
+            || V::Cursor::HAS_DELIMITER_CHECKS
+            || pipe
+                .iter()
+                .chain(after)
+                .any(crate::jq::presentation_src::expr_encodes_yaml)
+        {
             return PairsKind::Plain;
         }
         match self {
@@ -88875,7 +88887,7 @@ fn eval_owned_identity_over_list<S: EvalSemantics, V: DocumentValue>(
     let context = if at == 0 {
         entries
     } else {
-        let kind = tail.pairs_before::<S>(&stages[at..]);
+        let kind = tail.pairs_before::<S>(&stages[..at], &stages[at..]);
         before = match collect_owned_identity_over_list::<S, V>(
             &stages[..at],
             entries,
@@ -88893,7 +88905,7 @@ fn eval_owned_identity_over_list<S: EvalSemantics, V: DocumentValue>(
             .iter()
             .all(crate::jq::eval::yq_stage_keeps_alias_target))
     .then(|| crate::jq::eval::enter_yq_alias_target(false));
-    let kind = tail.pairs_before::<S>(&stages[at + 1..]);
+    let kind = tail.pairs_before::<S>(&stages[..=at], &stages[at + 1..]);
     let mut united: Vec<(OwnedValue, OwnedIdentity<V>)> = Vec::new();
     for branch in branches {
         let mut flat: Vec<Expr> = Vec::new();
@@ -88991,7 +89003,7 @@ fn eval_yq_owned_id_comma_branch<S: EvalSemantics, V: DocumentValue>(
 ) -> Flow {
     let mut produced = false;
     let _followed = super::eval::alias_identity::FollowedSnap::enter_if(S::TAG == EvalTag::Yq);
-    let kind = tail.pairs_before::<S>(rest);
+    let kind = tail.pairs_before::<S>(core::slice::from_ref(branch), rest);
     let flow = eval_owned_identity_stages::<S, V>(
         owned_identity_body_stages(branch),
         Cow::Borrowed(value),
