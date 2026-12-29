@@ -234,6 +234,7 @@ pub(super) fn union_of_writes_in_turn(program: &Expr) -> Option<Expr> {
             in_turn.extend(stages.iter().skip(1).cloned());
             Some(Expr::pipe(in_turn))
         }
-        union => union_in_turn(union).map(Expr::pipe),
+        // `W, .` is `W` alone, which the parser splits where it is the whole program (#8140).
+        union => union_in_turn(union).map(|stages| jq::yq_as_whole_program(Expr::pipe(stages))),
     }
 }

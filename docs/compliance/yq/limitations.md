@@ -8677,6 +8677,7 @@ A comma of two writes to the document is one document with both, as in yq, which
 That holds for assignments, metadata writes, `del()` of something below the root and `.`, where the comma is the whole program, its first stage or all of an array that is the whole program.
 Under `--eval-all` the array form holds one item per document, as in yq, but each item has both writes, where yq leaves the second write out of an item it would have created a key in: `[.a = 5, .b = 6]` over `a: 1` is `- a: 5` in yq and has `b: 6` too here.
 Such a comma runs as the pipe `W1 | W2`, so it differs from yq where that pipe does.
+`(.a, .t | key) = "q", .u = 7` therefore writes `.a` and `.u` and leaves the key `t`, which yq renames; beside `.` the assignment is the whole program and renames it.
 A tag is set after the writes, so `.a tag = "!!str", .a -= 1` over `a: 1` writes `a: "0"`, where yq raises `strings cannot be subtracted` (the comma was refused here before).
 `.b = document_index, .a line_comment = "c"` is refused (`metadata assignment cannot depend on document_index/file_index/filename`), where yq writes both; with the metadata write first it matches.
 `line` and `column` read `0` after a metadata write, so `.a style = "double", .b = line` writes `b: 0`, where yq writes the line.

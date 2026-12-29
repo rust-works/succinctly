@@ -19949,6 +19949,15 @@ pub fn parse_yq_metadata_by_select(input: &str, extensions: bool) -> Result<Prog
     finish_program(parser).map_err(first_error)
 }
 
+/// `expr` as the parser leaves a yq program that is `expr` and nothing else (#5828): an assignment
+/// over a comma target that mixes value and key branches, split into its rename and its writes
+/// (#8140). For a caller that takes a program down to one of its writes after parsing it.
+#[doc(hidden)]
+#[must_use]
+pub fn yq_as_whole_program(expr: Expr) -> Expr {
+    yq_split_whole_program(expr)
+}
+
 /// Parse the whole of `parser`'s input as one program.
 fn finish_program(mut parser: Parser<'_>) -> Result<Program, Vec<ParseError>> {
     let result = parser.parse_program().and_then(|mut program| {

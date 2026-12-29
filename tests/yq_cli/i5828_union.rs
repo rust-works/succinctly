@@ -51,6 +51,24 @@ fn two_writes_in_a_union_are_one_document_5828() -> Result<()> {
     Ok(())
 }
 
+/// Beside `.` the assignment is the whole program, so its key branches rename as they do alone
+/// (#8140). They were dropped when the comma was taken down to it after parsing.
+#[test]
+fn a_key_rename_beside_the_document_5828() -> Result<()> {
+    const KEYS: &str = "# head\na: 1 # ca\n# above t\nt: 2 # ct\n# above u\nu: 3\n# foot\n";
+    const RENAMED: &str = "# head\na: q # ca\n# above t\nq: 2 # ct\n# above u\nu: 3\n# foot\n";
+    for filter in [
+        "(.a, .t | key) = \"q\"",
+        "(.a, .t | key) = \"q\", .",
+        "., (.a, .t | key) = \"q\"",
+        "(.a, .t | key) |= \"q\", .",
+        "., (.a, .t | key) |= \"q\"",
+    ] {
+        check(KEYS, filter, &[], RENAMED)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn two_writes_in_a_union_on_other_routes_5828() -> Result<()> {
     const TWO: &str = "a: 1\n---\nb: 2\n";
