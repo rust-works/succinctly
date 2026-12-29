@@ -2333,6 +2333,21 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         Ok(())
     }
 
+    /// The foot of a document whose own sequence is the result, reordered (#5053): the comments
+    /// below the sequence, which stay below it whichever item ends up last.
+    /// [`Self::stream_reordered_sequence_head`]'s counterpart, written once the items are.
+    pub fn stream_reordered_sequence_foot<Out: core::fmt::Write>(
+        &self,
+        out: &mut Out,
+    ) -> core::fmt::Result {
+        let self_ = self.resolve_bare_seq_item();
+        if self_.is_document_content() {
+            let _region = RegionGuard::enter(StreamRegion::TrailingContent);
+            self_.write_foot_comments_at(out, "", self_.bp_pos)?;
+        }
+        Ok(())
+    }
+
     /// The head of a scalar or null document whose result is the document's own node, as `map(.)`
     /// answers it (#7099): the verbatim header the first document carries and the comment block
     /// above the scalar, which yq keeps on top of the result. A later document has none (yq drops

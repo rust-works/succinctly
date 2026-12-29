@@ -151,8 +151,8 @@ fn test_what_a_streamed_sequence_still_does_not_write_6736() -> Result<()> {
     // yq prints the `# c0` on a bare `-` that holds the sequence, ahead of its first element.
     let (out, code) = run_yq_stdin("[.[0][]]", "- # c0\n  - 1\n  # z\n  - 2\n  # tail\n", &[])?;
     assert_eq!((out.as_str(), code), ("- 1\n# z\n- 2\n# tail\n", 0));
-    // yq prints the trailing `# e` after a reordered sequence of mappings.
+    // The trailing `# e` of a reordered sequence of mappings is printed since #5053, as in yq.
     let (out, code) = run_yq_stdin("reverse", "- k: 3\n# c\n- k: 1\n# e\n", &[])?;
-    assert_eq!((out.as_str(), code), ("# c\n- k: 1\n- k: 3\n", 0));
+    assert_eq!((out.as_str(), code), ("# c\n- k: 1\n- k: 3\n# e\n", 0));
     Ok(())
 }
