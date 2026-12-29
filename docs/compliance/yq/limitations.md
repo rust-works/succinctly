@@ -7570,7 +7570,8 @@ Three narrower residuals of the same fix, each captured live from v4.53.3:
   Not so where one path of the comma selects a node below one that another selects (`(.a, .a[]) | select(line < 5)`), or where a key before the last step of a path, or before a `select`, is missing: each `line` there is still `0`.
   Each is also still `0`, for `=` and `del` too, where a path ends in a missing key and a later one has a `[]` over the same mapping (`(.a.q, (.a[] | select(line == 3))) += 1`): in yq that `[]` also finds the key that the write adds.
   Every other target still reads `0` in a `select` after an earlier write: one with a slice, several indexes in one bracket (`.a[0, 2]`), a variable or `getpath` in its pipe, or a step after `..`; and one whose steps after the `select` cannot start at the node (`(.a[] | select(line == 3) | .x) = 9` over a scalar).
-  So does one with an index or a `[]?` in a path of a comma.
+  So does one with an index or a `[]?` in a path of a comma, or with a quoted number that indexes a sequence (`.a["0"]`), in the target or in the condition.
+  Where the steps after the `select` go through a `[]` over a node that is `null` or missing (`(.s[] | select(line > 5) | .v[]) = 9`), the write is refused with `Cannot iterate over null`, and with `[]?` nothing is created; yq makes the node `[]`.
   For `=` and `del`, a condition may also ask for the line of a node below or of the key (`select((.x | line) == 3)`, `select(key | line == 3)`); for the updates that still reads `0`.
   So does one over a document with an alias, one that selects the input itself, a key with `*` or `?` in its name or a member of a mapping with a repeated key, and one over a document of more than 65,536 nodes.
   So does any such write inside a `|=` or `with` (`.a |= (.[0] = 5 | (.[] | select(line == 0)) = 9)`), and one straight after a write of a style or comment can (`.b style="double" | (.a[] | select(line == 0)) = 9`).
@@ -7587,7 +7588,8 @@ Three narrower residuals of the same fix, each captured live from v4.53.3:
   Nothing is refused over an input that is not YAML, or with `-n`, where each line is `0` in yq too.
   Where a resolved target selects only some of the nodes, what yq creates on the way to the others is not created.
   In yq `(.a[] | .k | select(line == 2)) = 9` also gives each mapping in `a` without a `k` a `k: null`, `(.a[] | .k[] | select(line == 2)) = 9` turns each `k` that is null or missing into `[]`, and an index past the end of a sequence pads it.
-  Comments can still move to another item where two `del`s of items run in a pipe with a stage that is no write (`del(.a[0]) | del(.a[] | select(line == 6)) | select(.b == 0)`), or where the later one takes an index or a key in brackets (`del(.a[0]) | del(.a[0] | select(line == 6))`), as they do for a condition on the value.
+  Comments can still move to another item where two `del`s of items run in a pipe with a stage that is no write (`del(.a[0]) | del(.a[] | select(line == 6)) | select(.b == 0)`), as they do for a condition on the value.
+  So can they where a `del` after any earlier write takes an index or a key in brackets and then a `select` (`.b = 1 | del(.a[1] | select(line == 3))`).
 
 ### Standalone comments print on both routes now (#2795, #798)
 

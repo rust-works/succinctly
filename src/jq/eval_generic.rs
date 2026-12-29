@@ -90927,7 +90927,7 @@ fn yq_steps_find_all(
 /// `None`, to run as written, unless writing those paths is the same write: the positions of the
 /// whole document are known, it has no alias, the target only steps down by fields, `[]`, indexes
 /// and a last `..` and selects on the position of a node or of one below it, with nothing but
-/// fields, `[]` and indexes after that, and each selected node is there,
+/// such steps after that, and each selected node is there,
 /// below the input, under a name that can be spelled as a literal. A node below another selected one is left out:
 /// yq writes it too, where the write above it has already replaced or removed it. The paths of a
 /// `,` (`.d, (.a[] | select(line == 3))`) are resolved together, unless one selects a node below one
@@ -91013,10 +91013,7 @@ fn resolve_yq_selected_target<V: DocumentValue>(
     let mut descended = false;
     let mut joined = false;
     let steps_on = |stage: &Expr| {
-        matches!(
-            stage,
-            Expr::Field(_) | Expr::Iterate | Expr::Index { key: None, .. }
-        )
+        matches!(stage, Expr::Field(_) | Expr::Iterate) || yq_steps_to_an_item(stage)
     };
     let mut non_strict = !rest.iter().all(steps_on);
     // Whether an error of the target is left for the write itself to raise.
@@ -91082,7 +91079,7 @@ fn resolve_yq_selected_target<V: DocumentValue>(
     // into a container first.
     let steps_from = |node: &OwnedValue| match rest.first() {
         None => true,
-        Some(Expr::Field(_)) => matches!(node, OwnedValue::Object(_)),
+        Some(Expr::Field(_) | Expr::IndexExpr { .. }) => matches!(node, OwnedValue::Object(_)),
         Some(Expr::Index { .. }) => matches!(node, OwnedValue::Array(_)),
         Some(_) => matches!(node, OwnedValue::Array(_) | OwnedValue::Object(_)),
     };
