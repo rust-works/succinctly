@@ -19395,6 +19395,31 @@ mod update_pos {
         has_lost(cur)
     }
 
+    /// Whether one of `paths` ends at an alias or an anchor of the document at `base` (#9854).
+    pub(super) fn ends_at_shared<C: DocumentCursor>(
+        tree: &PosNode,
+        base: &C,
+        paths: &[Vec<OwnedValue>],
+    ) -> bool {
+        paths.iter().any(|path| {
+            let node = path.iter().try_fold(tree, PosNode::step);
+            node.and_then(|n| node_of(n, base))
+                .is_some_and(|c| c.is_alias() || c.anchor().is_some())
+        })
+    }
+
+    /// Whether a `del` of `paths`, in the order of the document, leaves an item of a sequence in
+    /// `value` after one that it takes (#9854).
+    pub(super) fn leaves_later_item(value: &OwnedValue, paths: &[Vec<OwnedValue>]) -> bool {
+        paths.iter().enumerate().any(|(at, path)| {
+            let Some((OwnedValue::Int(i), above)) = path.split_last() else {
+                return false;
+            };
+            let next = [above, &[OwnedValue::Int(i + 1)]].concat();
+            owned_at(value, &next).is_some() && paths.get(at + 1) != Some(&next)
+        })
+    }
+
     fn node_of<C: DocumentCursor>(n: &PosNode, base: &C) -> Option<C> {
         let (id, _) = n.meta.1.filter(|_| n.meta.0 == base.document_token())?;
         base.at_node_id(id)
@@ -20005,6 +20030,12 @@ mod update_pos {
         false
     }
     pub(super) fn reaches_shared<C>(_: &NodePos, _: &C, _: Anc<'_>) -> bool {
+        true
+    }
+    pub(super) fn ends_at_shared<C>(_: &NodePos, _: &C, _: &[Vec<OwnedValue>]) -> bool {
+        true
+    }
+    pub(super) fn leaves_later_item(_: &OwnedValue, _: &[Vec<OwnedValue>]) -> bool {
         true
     }
     pub(super) fn is_sourced_cursor<C: DocumentCursor>(_: &C) -> bool {
@@ -90840,7 +90871,7 @@ fn resolve_yq_write_path_meta<V: DocumentValue>(
         resolve_yq_write_path_expr(p, value, id, (optional, detached), escaped)
     };
     let select =
-        |p: &Expr, asked| resolve_yq_selected_target(p, value, id, (asked, false), escaped);
+        |p: &Expr, asked| resolve_yq_selected_target(p, value, id, (asked, false), raw, escaped);
     let check_lost = |p: &Expr| {
         has_lost
             .then(|| select(p, false))
@@ -90879,7 +90910,9 @@ fn resolve_yq_write_path_meta<V: DocumentValue>(
         Expr::Update { path, filter } if has_meta(path) => {
             let scalars = matches!(strip_parens(filter), Expr::Arithmetic { .. });
             update_selects()
-                .then(|| resolve_yq_selected_target(path, value, id, (false, scalars), escaped))
+                .then(|| {
+                    resolve_yq_selected_target(path, value, id, (false, scalars), raw, escaped)
+                })
                 .flatten()
                 .or_else(|| check_lost(path))
                 .map_or_else(|| resolve(path, true), |t| Ok(Some(t)))?
@@ -91248,7 +91281,8 @@ fn yq_selects_apart_from_aliases<V: DocumentValue>(
 /// `,` (`.d, (.a[] | select(line == 3))`) are resolved together, unless one selects a node below one
 /// that another selects, or has a key missing on the way (see [`yq_steps_find_all`]). `asked`: for
 /// `path(..)`, which is not to raise where nothing is selected. `scalars`: only where each node
-/// written is one, as arithmetic in a `|=` loses the positions below the node.
+/// written is one, as arithmetic in a `|=` loses the positions below the node. `write`: the write
+/// that `path` is the target of.
 #[cold]
 #[inline(never)]
 fn resolve_yq_selected_target<V: DocumentValue>(
@@ -91256,6 +91290,7 @@ fn resolve_yq_selected_target<V: DocumentValue>(
     value: &OwnedValue,
     id: &OwnedIdentity<V>,
     (asked, scalars): (bool, bool),
+    write: &Expr,
     escaped: &core::cell::RefCell<Option<Control>>,
 ) -> Option<Expr> {
     fn reads_pos(e: &Expr) -> bool {
@@ -91471,6 +91506,25 @@ fn resolve_yq_selected_target<V: DocumentValue>(
     }
     if !exact || (has_lost && (!no_aliases || non_strict)) {
         return None;
+    }
+    if let (Some(tree), Some(base), false) = (id.pos_tree.as_deref(), &id.base, no_aliases) {
+        let declines = match write {
+            // The comments of the items left are not moved with them, beside an alias.
+            Expr::Builtin(Builtin::Del(_)) => {
+                !rest.iter().all(|step| matches!(step, Expr::Field(_)))
+                    || (rest.is_empty() && update_pos::leaves_later_item(value, &selected))
+            }
+            // yq discards arithmetic on an alias, and shows that on an anchor at its aliases.
+            Expr::CompoundAssign { .. } | Expr::Update { .. } => {
+                any_subexpr(write, &mut |e| {
+                    matches!(e, Expr::CompoundAssign { .. } | Expr::Arithmetic { .. })
+                }) && update_pos::ends_at_shared(tree, base, &selected)
+            }
+            _ => false,
+        };
+        if declines {
+            return None;
+        }
     }
     if selected.is_empty() {
         if asked {

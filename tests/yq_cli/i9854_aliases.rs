@@ -47,15 +47,19 @@ fn a_write_selects_by_line_apart_from_the_aliases_9854() -> Result<()> {
     check(&[], COMMENTS, &[
         (".b = 5 | (.a[] | select(line == 4)) = 9", "k: &q 1 # k\na:\n  - *q # c1\n  - 9 # c2\n  # t\n  - 3 # c3\nb: 5"),
         (".a += [9] | del(.a[] | select(line == 0))", "k: &q 1 # k\na:\n  - *q # c1\n  - 2 # c2\n  # t\n  - 3 # c3\nb: 0"),
+        (".b = 5 | del(.a[] | select(line == 6))", "k: &q 1 # k\na:\n  - *q # c1\n  - 2 # c2\nb: 5"),
     ])
 }
 
 /// A copy of a node that an earlier write replaced can have the line of the old one: these run as
-/// written, where each `line` is `0`, and take nothing, as in yq.
+/// written, where each `line` is `0`, and take nothing, as in yq. So does arithmetic on an alias.
 #[test]
 #[rustfmt::skip]
 fn a_write_by_line_among_shared_nodes_takes_no_stale_line_9854() -> Result<()> {
     check(JSON, ALIAS, &[
+        (".zz = 5 | (.[] | select(line == 9)) += 1", r#"{"x":{"p":1,"q":2},"y":{"p":1,"q":2},"a":[1,2],"s":7,"t":7,"zz":5}"#),
+        (".zz = 5 | (.[] | select(line == 9)) |= . + 1", r#"{"x":{"p":1,"q":2},"y":{"p":1,"q":2},"a":[1,2],"s":7,"t":7,"zz":5}"#),
+        (".zz = 5 | with(.[] | select(line == 9); . += 1)", r#"{"x":{"p":1,"q":2},"y":{"p":1,"q":2},"a":[1,2],"s":7,"t":7,"zz":5}"#),
         (r#"with(.y; . = {"p": 1, "q": 2}) | del(.x[] | select(line == 4))"#, r#"{"x":{"p":1,"q":2},"y":{"p":1,"q":2},"a":[1,2],"s":7,"t":7}"#),
         (r#".x = {"p": 9} | del(.y[] | select(line > 0))"#, r#"{"x":{"p":9},"y":{"p":9},"a":[1,2],"s":7,"t":7}"#),
         (r#".x = {"p": 9} | del(.x | select(.p | line == 2))"#, r#"{"x":{"p":9},"y":{"p":9},"a":[1,2],"s":7,"t":7}"#),
@@ -74,4 +78,13 @@ fn a_write_by_line_among_shared_nodes_takes_no_stale_line_9854() -> Result<()> {
     check(JSON, NESTED, &[
         (r#".x = {"p": 9} | del(.z | select(.c.p | line == 1))"#, r#"{"x":{"p":9},"y":{"c":{"p":9}},"z":{"c":{"p":9}}}"#),
     ])
+}
+
+/// yq deletes the `2`. Beside an alias the comments of the items after it would stay behind, so the
+/// `del` runs as written, where each `line` is `0`.
+#[test]
+fn a_del_of_an_inner_item_by_line_beside_an_alias_takes_nothing_9854() -> Result<()> {
+    let want = COMMENTS.trim_end().replace("b: 0", "b: 5");
+    let row = (".b = 5 | del(.a[] | select(line == 4))", want.as_str());
+    check(&[], COMMENTS, &[row])
 }
