@@ -72090,7 +72090,8 @@ struct MergedBodyPlan {
     /// What the body reads, and the paths it writes through a list: a key that a merge hides shows
     /// where one of them names it.
     reads: Vec<Expr>,
-    /// The paths it deletes, for which the same holds with `late_delete` or several targets.
+    /// The paths it deletes, for which the same holds with `late_delete`, several targets, or a
+    /// second `del` beside one that uncovers a merged member.
     deleted: Vec<Expr>,
     /// Whether a `del` comes after a write, or goes below a member.
     late_delete: bool,
@@ -72103,8 +72104,8 @@ struct MergedBodyPlan {
 impl MergedBodyPlan {
     /// Whether a merge hides a key that the body reads or deletes. A step that is no plain key may
     /// name any of them.
-    fn sees_a_hidden_key(&self, fans_out: bool) -> bool {
-        let deletes = !self.deleted.is_empty() && (self.late_delete || fans_out);
+    fn sees_a_hidden_key(&self, several_deletes: bool) -> bool {
+        let deletes = !self.deleted.is_empty() && (self.late_delete || several_deletes);
         if self.reads.is_empty() && !deletes {
             return false;
         }
@@ -72311,13 +72312,16 @@ fn update_rewrites_merged_members(
         && plan.nested.is_empty()
         && targets.len() <= MAX_MERGED_BODY_COPIES
         && alias_identity::uncovers_a_merged_key(doc, targets, &plan.writes);
+    // The other `del` may take the key from the source, where another mapping shows its own (#6838).
+    let several_deletes =
+        fans_out || (uncovers && plan.writes.iter().filter(|(_, d)| *d).count() > 1);
     let needed = uncovers
         || plan.needs_doc
         || (plan.deletes && plan.write_count > 1)
         || (plan.in_place && fans_out);
     if !needed
         || !alias_identity::writes_merged_members(doc, targets, &plan.writes, uncovers)
-        || plan.sees_a_hidden_key(fans_out)
+        || plan.sees_a_hidden_key(several_deletes)
     {
         return false;
     }

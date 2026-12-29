@@ -12,6 +12,15 @@ const JSON: &[&str] = &["-o=json", "-I=0"];
 const WEB: &str = "base: &base {image: a, ports: 80, env: {p: 1}, t: [5, 6]}\nweb: {<<: *base, image: b, n: 0}\napi: {<<: *base, n: 1}\n";
 const LIST: &str = "base: &base {image: a, ports: 80}\nlist: [{<<: *base, image: b}, {<<: *base, image: c}, {<<: *base, n: 1}]\n";
 
+/// `v` has its own `x` before the `<<`, which yq keeps when `base` loses `x`.
+const SIBLING: &str =
+    "base: &base {x: 9, image: a}\nweb: {<<: *base, image: b}\nv: {x: 1, <<: *base}\n";
+/// The same for `image`.
+const SIBLING_IMAGE: &str =
+    "base: &base {x: 9, image: a}\nweb: {<<: *base, image: b}\nv: {image: c, <<: *base}\n";
+/// The mapping itself has such an `x`.
+const FIRST: &str = "base: &base {x: 9, image: a}\nweb: {x: 1, <<: *base, image: b}\n";
+
 /// (document, filter, stdout without its newline).
 #[rustfmt::skip]
 const ROWS: &[(&str, &str, &str)] = &[
@@ -33,6 +42,20 @@ const ROWS: &[(&str, &str, &str)] = &[
     (LIST, r#".list[] |= (select(.image == "b") | .ports = 1)"#, r#"{"base":{"image":"a","ports":1},"list":[{"ports":1,"image":"b"},{"ports":1,"image":"c"},{"image":"a","ports":1,"n":1}]}"#),
     (LIST, ".list[1] |= del(.image)", r#"{"base":{"image":"a","ports":80},"list":[{"ports":80,"image":"b"},{"image":"a","ports":80},{"image":"a","ports":80,"n":1}]}"#),
     (LIST, ".list[] |= del(.image)", r#"{"base":{"ports":80},"list":[{"ports":80},{"ports":80},{"ports":80,"n":1}]}"#),
+    (SIBLING, ".web |= del(.image)", r#"{"base":{"x":9,"image":"a"},"web":{"x":9,"image":"a"},"v":{"x":9,"image":"a"}}"#),
+    (SIBLING, ".web |= (del(.image) | .x = 3)", r#"{"base":{"x":3,"image":"a"},"web":{"x":3,"image":"a"},"v":{"x":3,"image":"a"}}"#),
+    (FIRST, ".web |= (.n = 1 | del(.image))", r#"{"base":{"x":9,"image":"a"},"web":{"x":9,"image":"a","n":1}}"#),
+    (FIRST, ".web |= (del(.image) | .x = 3)", r#"{"base":{"x":3,"image":"a"},"web":{"x":3,"image":"a"}}"#),
+];
+
+/// (document, filter, yq's stdout, ours): of two deleted keys, one stands before a `<<` somewhere, so the
+/// body stays with the run over the mapping's copy.
+#[rustfmt::skip]
+const STILL_DIVERGENT: &[(&str, &str, &str, &str)] = &[
+    (SIBLING, ".web |= (del(.image) | del(.x))", r#"{"base":{"image":"a"},"web":{"image":"a"},"v":{"x":1,"image":"a"}}"#, r#"{"base":{"x":9,"image":"a"},"web":{},"v":{"x":9,"image":"a"}}"#),
+    (SIBLING, ".web |= del(.image, .x)", r#"{"base":{"image":"a"},"web":{"image":"a"},"v":{"x":1,"image":"a"}}"#, r#"{"base":{"image":"a"},"web":{},"v":{"image":"a"}}"#),
+    (SIBLING_IMAGE, ".web |= (del(.image) | del(.image))", r#"{"base":{"x":9},"web":{"x":9},"v":{"image":"c","x":9}}"#, r#"{"base":{"x":9,"image":"a"},"web":{"x":9},"v":{"image":"a","x":9}}"#),
+    (FIRST, ".web |= (del(.image) | del(.x))", r#"{"base":{"image":"a"},"web":{"x":1,"image":"a"}}"#, r#"{"base":{"x":9,"image":"a"},"web":{}}"#),
 ];
 
 const BLOCK: &str = "base: &base {image: a, ports: 80} # b\nweb:\n  <<: *base\n  image: b # own\n  n: 0\napi:\n  <<: *base\n";
@@ -61,7 +84,18 @@ fn test_a_body_that_names_the_own_key_runs_on_the_source_6838() -> Result<()> {
     Ok(())
 }
 
-/// The merge keys stay, and nothing of the deleted key does.
+#[test]
+fn test_a_second_delete_of_a_key_before_a_merge_stays_on_the_copy_6838() -> Result<()> {
+    for (document, filter, yq, ours) in STILL_DIVERGENT {
+        let (stdout, code) = run_yq_stdin(filter, document, JSON)?;
+        assert_eq!((stdout.trim_end(), code), (*ours, 0), "{filter}");
+        assert_ne!(ours, yq, "{filter} now matches yq: move the row to ROWS");
+    }
+    Ok(())
+}
+
+/// The merge keys stay, and nothing of the deleted key does, where the member of the source is a plain
+/// scalar with no comment. Another one is written out (`limitations.md`).
 #[test]
 fn test_the_yaml_of_an_uncovered_member_6838() -> Result<()> {
     for (document, filter, want) in YAML_ROWS {
