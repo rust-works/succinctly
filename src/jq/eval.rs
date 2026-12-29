@@ -72213,7 +72213,8 @@ fn delete_descents_of_targets(
     let mut steps = Vec::new();
     push_path_components(&mut steps, below);
     let own_nodes = |step| is_descent(step) || own_test(step).is_some();
-    if !steps.iter().any(is_descent) || !steps.iter().all(own_nodes) {
+    // A `select` before the descent may stop at a target whose own targets below it pass.
+    if !steps.first().is_some_and(is_descent) || !steps.iter().all(own_nodes) {
         return Ok(None);
     }
     let table = alias_identity::checkpoint();
@@ -72228,8 +72229,8 @@ fn delete_descents_of_targets(
     }
 }
 
-/// The delete of [`delete_descents_of_targets`]. `None` for a target named twice, which yq deletes
-/// twice, and for a delete of the whole document.
+/// The delete of [`delete_descents_of_targets`]. An alias named twice goes once. `None` for
+/// any other target named twice, and for a delete of the whole document.
 fn delete_below_targets(
     doc: &OwnedValue,
     targets: &[Expr],

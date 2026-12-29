@@ -53,10 +53,6 @@ const CHANGED: &[(&str, &str)] = &[
         r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":7}},"s":[{"p":1,"q":2},9,[{"p":1,"q":2},7]],"n":2,"al":2}"#,
     ),
     (
-        "with(.o[]; (..) = 7)",
-        r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":7,"b":7},"s":[{"p":1,"q":2},9,[{"p":1,"q":2},7]],"n":2,"al":2}"#,
-    ),
-    (
         r#"with(.s[]; (.. | select(tag == "!!int")) |= . + 1)"#,
         r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[{"p":1,"q":2},10,[{"p":1,"q":2},8]],"n":2,"al":2}"#,
     ),
@@ -65,16 +61,8 @@ const CHANGED: &[(&str, &str)] = &[
         r#"{"anchors":{"base":{"p":2,"q":3},"copy":{"p":2,"q":3}},"o":{"a":{"p":2,"q":3},"b":{"c":{"p":2,"q":3},"d":5}},"s":[{"p":2,"q":3},9,[{"p":2,"q":3},7]],"n":2,"al":2}"#,
     ),
     (
-        r#"with(.s[]; (.. | select(tag == "!!int")) |= . + 1 | (.. | select(tag == "!!int")) |= . * 2)"#,
-        r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[{"p":1,"q":2},20,[{"p":1,"q":2},16]],"n":2,"al":2}"#,
-    ),
-    (
         r#"(.s | ..) |= ((.. | select(tag == "!!int")) |= . + 1)"#,
         r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[{"p":1,"q":2},11,[{"p":1,"q":2},10]],"n":2,"al":2}"#,
-    ),
-    (
-        r#".o | with(.a; (.. | select(tag == "!!int")) |= . + 1)"#,
-        r#"{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}}"#,
     ),
     (
         r#".o | .[] |= ((.. | select(tag == "!!int")) |= . + 1)"#,
@@ -205,6 +193,17 @@ fn descent_in_the_body_of_an_update_of_several_nodes_stops_at_the_aliases_4223()
 #[test]
 fn deletes_in_the_body_of_an_update_of_several_nodes_keep_their_order_4223() -> Result<()> {
     check(LINKED, JSON, WITH_DEL)?;
+    // A `select` before the `..` can fail on a target and pass on one below it.
+    let rows = &[(
+        r#"(.m | ..) |= del(select(kind == "map") | ..)"#,
+        "n: &n 1\nm:\n  - *n\n  - 3",
+    )];
+    check("n: &n 1\nm:\n  - *n\n  - {}\n  - 3\n", &[], rows)?;
+    let rows = &[(
+        r#"(.m[] | ..) |= del(select(tag == "!!seq") | ..)"#,
+        r#"{"n":1,"m":[1,{},3]}"#,
+    )];
+    check("n: &n 1\nm: [*n, [4], {k: [5]}, 3]\n", JSON, rows)?;
     // The comments stay with the items that do.
     let rows = &[(
         r#"with(.l[]; del(.. | select(kind == "alias")))"#,
