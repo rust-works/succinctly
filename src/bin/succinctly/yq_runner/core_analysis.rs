@@ -266,6 +266,30 @@ impl<'e> Rewrites<'e> {
             moved_writes: None,
         };
 
+        // #9215: `with(P; del(Q))` is read as `del(P | Q)`, where the nodes that go can be told.
+        // Not where a path reaches another node, through an alias or a `<<`.
+        if let Some((pristine_value, _)) = presentation_sync_ctx.filter(|_| {
+            need_comments
+                && !has_aliases
+                && rewrites.fold_write.is_none()
+                && !succinctly::yaml::may_hold_merge_keys(cursor)
+        }) {
+            if let Some(lifted) = lift_scoped_dels(expr, pristine_value) {
+                let resolved = resolve_data_dels(&lifted, cursor, pristine_value, false);
+                let read = resolved.as_ref().unwrap_or(&lifted);
+                if collect_write_targets_with_aliases_and_int_keys(
+                    read,
+                    Some(pristine_value),
+                    &[],
+                    int_keys_slice,
+                )
+                .is_some()
+                {
+                    rewrites.fold_write = Some(lifted);
+                }
+            }
+        }
+
         // A value operand that is computed but still names one node (`.b // 0`, `select(true)`) or
         // runs under `as` bindings (#5249, #8516, #8742) is resolved into static reads for staged
         // reconciliation and the core's three presentation passes. Resolved before `alias_identity`
@@ -303,7 +327,7 @@ impl<'e> Rewrites<'e> {
         rewrites
     }
 
-    /// The filter with a copying fold read as one write.
+    /// The filter with a copying fold read as one write, and a `del` in a `with` as one from the root.
     pub(super) fn written(&self) -> &Expr {
         self.fold_write.as_ref().unwrap_or(self.expr)
     }

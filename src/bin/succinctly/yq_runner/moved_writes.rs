@@ -194,6 +194,113 @@ fn below(node: &Expr, part: &Expr) -> Option<Expr> {
     retarget_write(part, &mut |path| Some(join_path(node, path)))
 }
 
+/// `expr` with each update that deletes below its target written as writes from the document (#9215).
+///
+/// `with(P; del(Q) | R = 1)` is `del(P | Q) | (P | R) = 1`, and so are `P |= del(Q)` and
+/// `P |= map(del(Q))`. The presentation passes follow a `del` by the path it names, and read an update
+/// as a write to all of `P`.
+///
+/// `None` where there is no such update, or none that can be written so: its body has a part that is no
+/// write, one that reads another node, or one that asks where a node stands or for its metadata. Nor for
+/// a `P` that is not there, which the update creates.
+#[cold]
+#[inline(never)]
+pub(super) fn lift_scoped_dels(expr: &Expr, root: &OwnedValue) -> Option<Expr> {
+    match expr {
+        Expr::Paren(inner) => Some(Expr::Paren(Box::new(lift_scoped_dels(inner, root)?))),
+        Expr::As { expr, var, body } => Some(Expr::As {
+            expr: expr.clone(),
+            var: var.clone(),
+            body: Box::new(lift_scoped_dels(body, root)?),
+        }),
+        Expr::Pipe(stages) => {
+            let lifted: Vec<Option<Expr>> = stages
+                .iter()
+                .map(|stage| lift_scoped_dels(stage, root))
+                .collect();
+            lifted.iter().any(Option::is_some).then(|| {
+                let written = lifted
+                    .into_iter()
+                    .zip(stages.iter())
+                    .map(|(lifted, stage)| lifted.unwrap_or_else(|| stage.clone()));
+                Expr::pipe(written.collect())
+            })
+        }
+        Expr::Update { path, filter } if may_move_items(filter) => {
+            if holds_write(path)
+                || [path, filter]
+                    .iter()
+                    .any(|e| reads_node_context(e) || rereads_differently(e))
+            {
+                return None;
+            }
+            let mut steps = Vec::new();
+            push_steps(path, &mut steps);
+            let selects = |step: &Expr| matches!(step, Expr::Builtin(Builtin::Select(_)));
+            let mut fixed = Vec::new();
+            let mut one_node = true;
+            for step in &steps {
+                if matches!(step, Expr::Iterate) || selects(step) {
+                    one_node = false;
+                } else if !static_path_steps(step, &mut fixed) {
+                    return None;
+                }
+            }
+            let node = one_node.then(|| read_owned_at(root, &fixed)).flatten();
+            if one_node && !matches!(node, Some(OwnedValue::Array(_) | OwnedValue::Object(_))) {
+                return None;
+            }
+            let (target, body) = match strip_parens(filter) {
+                Expr::Builtin(Builtin::Map(each)) => {
+                    if !matches!(node, Some(OwnedValue::Array(_))) {
+                        return None;
+                    }
+                    let items = Expr::pipe(vec![path.as_ref().clone(), Expr::Iterate]);
+                    (items, each.as_ref())
+                }
+                body => (path.as_ref().clone(), body),
+            };
+            let mut parts = Vec::new();
+            push_steps(body, &mut parts);
+            // A condition is asked once for all the parts.
+            if parts.len() > 1 && steps.iter().any(|step| selects(step)) {
+                return None;
+            }
+            let writes: Option<Vec<Expr>> = parts
+                .iter()
+                .map(|part| {
+                    if deletes_its_node(part) {
+                        return None;
+                    }
+                    written_path(part)?;
+                    let write = below(&target, part)?;
+                    Some(lift_scoped_dels(&write, root).unwrap_or(write))
+                })
+                .collect();
+            Some(Expr::pipe(writes?))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `part`, one part of the filter that updates a node, may delete that node or a slice of it
+/// (`del(.)`, `del(select(..))`, `del(..)`): a path that does not start with a step down.
+fn deletes_its_node(part: &Expr) -> bool {
+    let Expr::Builtin(Builtin::Del(path)) = part else {
+        return is_self_deleting_update_filter(part);
+    };
+    let mut branches = Vec::new();
+    push_branches(path, &mut branches);
+    branches.iter().any(|branch| {
+        let mut steps = Vec::new();
+        push_steps(branch, &mut steps);
+        !matches!(
+            steps.first(),
+            Some(Expr::Field(_) | Expr::Index { .. } | Expr::IndexExpr { .. } | Expr::Iterate)
+        )
+    })
+}
+
 /// Whether writes to `targets`, all static, do the same one after the other as they do at once.
 ///
 /// None may be at or below another, and no `del` may renumber the items another one goes through.
