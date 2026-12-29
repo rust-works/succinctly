@@ -12329,6 +12329,20 @@ pub mod alias_identity {
         })?
     }
 
+    /// Whether an anchor with aliases lies below the container at `steps` (#9455), or an alias there
+    /// has its anchor in a part of the document that is not at hand.
+    pub(crate) fn holds_anchor(steps: &[OwnedValue]) -> bool {
+        with_table(|table| {
+            table
+                .groups
+                .iter()
+                .map(|(anchor, _)| anchor)
+                .chain(table.external_groups.iter().flatten())
+                .any(|at| at.len() > steps.len() && at.starts_with(steps))
+        })
+        .unwrap_or(true)
+    }
+
     /// Whether the writes of `stages` (paths below each of `targets`, in the order the targets run)
     /// give one document whether each stage runs at every target or each target runs every stage
     /// (#9311). That holds where, every alias on the way read as its anchor's node, no two stages
@@ -69171,6 +69185,10 @@ const MAX_GUARDED_COPIES: usize = 16;
 /// - A write that reads its node, and several writes of an entry, copy the document once per member
 ///   that shares a node, so past [`MAX_GUARDED_COPIES`] of them the body keeps its run over the copy.
 /// - yq compares an alias itself, not the value it names: `select(.v == 1)` is false over `v: *one`.
+/// - A `with_entries` body whose writes read their entry (`.value.e.p = .key`) may come without a
+///   `select`. Each member then has writes of its own, from [`entry_writes`]. yq copies the mapping
+///   that holds the entries, so an anchor in it is no longer the node its aliases name: `None` there,
+///   and for a target on the far side of an alias, whose anchors are known by their own position.
 #[cfg(feature = "std")]
 #[cold]
 #[inline(never)]
@@ -69198,21 +69216,25 @@ fn guarded_member_updates<S: EvalSemantics>(
     let asked_at = pipe_of(guard.iter().copied());
     let way = pipe_of(guard.iter().chain(&nav).copied());
     let answer = pipe_of(guard.iter().chain(&nav).chain(&rest).copied());
-    if selects.is_empty() || !is_static_nav_stages(&rest) || (entries && answer != Expr::Identity) {
+    let below = if entries {
+        entry_writes(&writes, None)
+    } else {
+        Some(writes.iter().map(|write| (*write).clone()).collect())
+    };
+    let keyed = below.is_none();
+    let below = below.unwrap_or_default();
+    if (selects.is_empty() && !keyed)
+        || !is_static_nav_stages(&rest)
+        || (entries && answer != Expr::Identity)
+    {
         return None;
-    }
-    let mut below = Vec::new();
-    for write in writes {
-        if entries {
-            push_writes_below_value(write, &mut below)?;
-        } else {
-            below.push(write.clone());
-        }
     }
     let mut steps = Vec::new();
     push_path_components(&mut steps, target);
-    let sharing = alias_identity::sharing_members(&alias_identity::concrete_steps(target, doc)?);
+    let position = alias_identity::concrete_steps(target, doc)?;
+    let sharing = alias_identity::sharing_members(&position);
     if alias_identity::merges_mappings()
+        || (keyed && (alias_identity::holds_anchor(&position) || passes_an_alias(&position, doc)))
         || alias_identity::is_alias_at(doc, &steps)
         || matches!(&sharing, Some(members) if members.is_empty())
     {
@@ -69223,7 +69245,9 @@ fn guarded_member_updates<S: EvalSemantics>(
         OwnedValue::Array(items) if !entries => (0..items.len())
             .map(|at| OwnedValue::Int(at as i64))
             .collect(),
-        OwnedValue::Object(map) => map.keys().map(OwnedValue::string).collect(),
+        OwnedValue::Object(map) if !(keyed && map.has_shadows()) => {
+            map.keys().map(OwnedValue::string).collect()
+        }
         _ => return None,
     };
     if entries {
@@ -69257,6 +69281,7 @@ fn guarded_member_updates<S: EvalSemantics>(
         return None;
     }
     let (mut passing, mut failing, mut copies) = (Vec::new(), Vec::new(), 0);
+    let (mut by_entry, mut touched) = (Vec::new(), false);
     for (place, answer) in places.iter().zip(&answers) {
         let step = static_path_expr(&OwnedValue::array_from(vec![place.clone()]))?;
         let at = path_below(target, &step);
@@ -69282,16 +69307,35 @@ fn guarded_member_updates<S: EvalSemantics>(
             failing.push(at);
         } else {
             copies += usize::from(shares);
-            passing.push(path_below(&at, &way));
+            let at = path_below(&at, &way);
+            if keyed {
+                let (OwnedValue::Object(map), OwnedValue::String(key)) = (&container, place) else {
+                    return None;
+                };
+                // A key with a note is an alias, a tagged one or one that reads as another type.
+                if map.key_note(key).is_some() || !is_plain_key(key) {
+                    return None;
+                }
+                let own = entry_writes(&writes, Some(key.as_str()))?;
+                let refs: Vec<&Expr> = own.iter().collect();
+                touched = touched || writes_touch_shared_node(&at, &refs, doc);
+                by_entry.push(update_at(at.clone(), flatten_components(own)));
+            }
+            passing.push(at);
         }
+    }
+    if keyed && (!touched || by_entry.len() > MAX_GUARDED_COPIES) {
+        return None;
     }
     let copied = (entries && below.len() > 1) || below.iter().any(write_reads_its_node);
     if copies == 0 || (copied && copies > MAX_GUARDED_COPIES) {
         return None;
     }
-    let mut updates = Vec::new();
+    let mut updates = by_entry;
     if entries {
-        updates.push(update_at(comma_of(passing), flatten_components(below)));
+        if !keyed {
+            updates.push(update_at(comma_of(passing), flatten_components(below)));
+        }
     } else {
         // A stage of a `map` body runs over every member before the next one.
         for write in below {
@@ -69705,7 +69749,7 @@ fn writes_touch_shared_node(at: &Expr, writes: &[&Expr], doc: &OwnedValue) -> bo
 /// - `map(B)` writes at the members in order, and then maps to what `B` answers. `map_values(B)` is
 ///   `.[] |= B`, and the writes `with_entries` makes below `.value` are writes to the members.
 /// - A `select` ahead of the writes in `map`, `map_values` and `with_entries` says which members are
-///   written (#9455).
+///   written, and writes of `with_entries` that read `.key` are made one member at a time (#9455).
 /// - A read of a missing key ahead of a `select` adds the key ([`missing_key_updates`]).
 #[cfg(feature = "std")]
 fn update_as_document_updates<S: EvalSemantics>(
@@ -69721,9 +69765,10 @@ fn update_as_document_updates<S: EvalSemantics>(
         };
         // Each target of such a body costs a copy of the document.
         let copies = || match body {
-            Expr::Builtin(Builtin::Map(inner) | Builtin::WithEntries(inner)) => {
-                body_parts(inner).is_none()
-            }
+            Expr::Builtin(Builtin::Map(inner)) => body_parts(inner).is_none(),
+            Expr::Builtin(Builtin::WithEntries(inner)) => body_parts(inner)
+                .and_then(|parts| entry_writes(&parts.writes, None))
+                .is_none(),
             Expr::Builtin(Builtin::MapValues(inner)) => {
                 selected_read(inner).is_some() || guarded_writes(inner).is_some()
             }
@@ -69853,10 +69898,9 @@ fn update_as_document_updates<S: EvalSemantics>(
             {
                 return None;
             }
-            let mut writes = Vec::new();
-            for write in parts.writes {
-                push_writes_below_value(write, &mut writes)?;
-            }
+            let Some(writes) = entry_writes(&parts.writes, None) else {
+                return guarded_member_updates::<S>(target, inner, true, doc);
+            };
             let touched: Vec<&Expr> = writes.iter().collect();
             writes_touch_shared_node(&members, &touched, doc)
                 .then(|| vec![update_at(members, flatten_components(writes.clone()))])
@@ -69927,10 +69971,161 @@ fn targets_stand_apart(paths: &[Expr], doc: &OwnedValue) -> bool {
     keys.windows(2).all(|pair| !pair[1].starts_with(&pair[0]))
 }
 
-/// The writes of `write`, a stage of `with_entries`, that lie below the entry's `.value`, each read
-/// from that value (#9410). `None` for any other write, or one that reads more than a constant.
+/// Whether the node at `position` is an alias or is reached through one (#9455).
 #[cfg(feature = "std")]
-fn push_writes_below_value(write: &Expr, out: &mut Vec<Expr>) -> Option<()> {
+#[cold]
+#[inline(never)]
+fn passes_an_alias(position: &[OwnedValue], doc: &OwnedValue) -> bool {
+    let Some(path) = static_path_expr(&OwnedValue::array_from(position.to_vec())) else {
+        return true;
+    };
+    let mut steps = Vec::new();
+    push_path_components(&mut steps, &path);
+    (1..=steps.len()).any(|to| alias_identity::is_alias_at(doc, &steps[..to]))
+}
+
+/// The writes of a `with_entries` body as writes to the member at `key`, or to any member where
+/// `key` is `None` (#9455). `None` where one of them is not known to [`push_writes_below_value`].
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn entry_writes(writes: &[&Expr], key: Option<&str>) -> Option<Vec<Expr>> {
+    let mut below = Vec::new();
+    for write in writes {
+        push_writes_below_value(write, key, &mut below)?;
+    }
+    Some(below)
+}
+
+/// `value`, the right side of a write in a `with_entries` body, as the member at `key` reads it
+/// (#9455): `.key` is the text of the key and `.value.i` is `.i`. Known are these reads, constants,
+/// and sums, texts, lists and mappings of them, through builtins that answer from a text alone.
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn read_by_member(value: &Expr, key: &str) -> Option<Expr> {
+    fn of_a_text(stage: &Expr) -> bool {
+        match unwrap_paren(stage) {
+            Expr::Builtin(Builtin::Upcase | Builtin::Downcase | Builtin::Trim) => true,
+            Expr::Builtin(Builtin::Split(text) | Builtin::Test(text)) => {
+                matches!(unwrap_paren(text), Expr::Literal(_))
+            }
+            Expr::Builtin(Builtin::Sub(text, by)) => {
+                matches!(unwrap_paren(text), Expr::Literal(_))
+                    && matches!(unwrap_paren(by), Expr::Literal(_))
+            }
+            stage => alias_identity::is_static_nav_stage(stage),
+        }
+    }
+    if reads_no_input(value) {
+        return Some(value.clone());
+    }
+    if alias_identity::is_static_nav_stage(value) {
+        let mut steps = Vec::new();
+        push_path_components(&mut steps, value);
+        let plain = steps.iter().all(|step| match step {
+            Expr::Field(name) => is_plain_key(name),
+            Expr::Index { idx, key } => *idx >= 0 && key.is_none(),
+            _ => false,
+        });
+        return match &steps[..] {
+            [Expr::Field(name)] if name == "key" => {
+                Some(Expr::Literal(Literal::String(key.into())))
+            }
+            [Expr::Field(name), below @ ..] if plain && name == "value" && !below.is_empty() => {
+                Some(flatten_components(below.to_vec()))
+            }
+            _ => None,
+        };
+    }
+    Some(match value {
+        Expr::Paren(inner) => Expr::Paren(Box::new(read_by_member(inner, key)?)),
+        Expr::Array(inner) => Expr::Array(Box::new(read_by_member(inner, key)?)),
+        Expr::Arithmetic {
+            op: ArithOp::Add,
+            left,
+            right,
+            ..
+        } => Expr::arithmetic(
+            ArithOp::Add,
+            read_by_member(left, key)?,
+            read_by_member(right, key)?,
+        ),
+        Expr::StringInterpolation(parts) => Expr::StringInterpolation(
+            parts
+                .iter()
+                .map(|part| match part {
+                    StringPart::Literal(_) => Some(part.clone()),
+                    StringPart::Expr(slot) => {
+                        slot_by_member(slot, key).map(|read| StringPart::Expr(Box::new(read)))
+                    }
+                })
+                .collect::<Option<_>>()?,
+        ),
+        Expr::Object(entries) => Expr::Object(
+            entries
+                .iter()
+                .map(|entry| {
+                    let known = match &entry.key {
+                        ObjectKey::Literal(_) => true,
+                        ObjectKey::Expr(key) => reads_no_input(key),
+                        ObjectKey::Bare => false,
+                    };
+                    known.then_some(ObjectEntry {
+                        key: entry.key.clone(),
+                        value: read_by_member(&entry.value, key)?,
+                    })
+                })
+                .collect::<Option<_>>()?,
+        ),
+        Expr::Pipe(stages) if !stages.is_empty() => {
+            let is_nav = |stage: &&Expr| alias_identity::is_static_nav_stage(stage);
+            let at = stages.iter().take_while(is_nav).count().max(1);
+            let (read, then) = stages.split_at(at);
+            if !then.iter().all(of_a_text) {
+                return None;
+            }
+            let mut read = vec![read_by_member(&flatten_components(read.to_vec()), key)?];
+            read.extend_from_slice(then);
+            Expr::Pipe(read.into())
+        }
+        _ => return None,
+    })
+}
+
+/// [`read_by_member`] for the slot of an interpolated string, which the yq parser stores as
+/// `E | to_string` (#6092). The `to_string` stays. `None` where `E` builds a list or a mapping,
+/// whose text depends on how its nodes are written.
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn slot_by_member(slot: &Expr, key: &str) -> Option<Expr> {
+    let Expr::Pipe(stages) = slot else {
+        return None;
+    };
+    let (Expr::Builtin(Builtin::ToString), read) = stages.split_last()? else {
+        return None;
+    };
+    let mut builds = |e: &Expr| {
+        matches!(
+            e,
+            Expr::Array(_) | Expr::Object(_) | Expr::Builtin(Builtin::Split(_))
+        )
+    };
+    if read.iter().any(|stage| any_subexpr(stage, &mut builds)) {
+        return None;
+    }
+    let read = read_by_member(&flatten_components(read.to_vec()), key)?;
+    Some(Expr::Pipe(
+        vec![read, Expr::Builtin(Builtin::ToString)].into(),
+    ))
+}
+
+/// The writes of `write`, a stage of `with_entries`, that lie below the entry's `.value`, each read
+/// from that value (#9410). `None` for any other write, or one that reads more than a constant,
+/// unless `key` says which entry it is ([`read_by_member`], #9455).
+#[cfg(feature = "std")]
+fn push_writes_below_value(write: &Expr, key: Option<&str>, out: &mut Vec<Expr>) -> Option<()> {
     let mut steps = Vec::new();
     push_path_components(&mut steps, written_path(write)?);
     if !matches!(steps.first(), Some(Expr::Field(name)) if name == "value") {
@@ -69949,19 +70144,24 @@ fn push_writes_below_value(write: &Expr, out: &mut Vec<Expr>) -> Option<()> {
         return Some(());
     }
     let path = Box::new(flatten_components(steps));
+    let read = |value: &Expr| match key {
+        _ if reads_no_input(value) => Some(Box::new(value.clone())),
+        Some(key) => read_by_member(value, key).map(Box::new),
+        None => None,
+    };
     out.push(match write {
-        Expr::Assign { value, .. } if reads_no_input(value) => Expr::Assign {
+        Expr::Assign { value, .. } => Expr::Assign {
             path,
-            value: value.clone(),
+            value: read(value)?,
         },
-        Expr::CompoundAssign { op, value, .. } if reads_no_input(value) => Expr::CompoundAssign {
+        Expr::CompoundAssign { op, value, .. } => Expr::CompoundAssign {
             op: *op,
             path,
-            value: value.clone(),
+            value: read(value)?,
         },
-        Expr::AlternativeAssign { value, .. } if reads_no_input(value) => Expr::AlternativeAssign {
+        Expr::AlternativeAssign { value, .. } => Expr::AlternativeAssign {
             path,
-            value: value.clone(),
+            value: read(value)?,
         },
         Expr::Update { filter, .. } => Expr::Update {
             path,
