@@ -579,31 +579,64 @@ fn resolve_open_construction(
         tree,
         aliases: contains_alias_mark(tree),
     };
-    let mut opened = false;
+    let mut opened = Opened::default();
     let [spelled] = <[Expr; 1]>::try_from(spell_out_construction(built, doc, &mut opened)?).ok()?;
-    if !opened {
+    if !opened.any {
         // Only computed reads of one node were resolved, each checked as it was.
         return (spelled != *built).then_some(spelled);
     }
     // Asked of the write: only as a right side does `[.zz, .b]` leave the absent key out. Read by
     // itself it is `[null, 1]`, in yq too.
-    let write = |value: &Expr| {
-        let write = Expr::Assign {
-            path: Box::new(path.clone()),
-            value: Box::new(value.clone()),
-        };
-        let [written] = <[OwnedValue; 1]>::try_from(evaluate_input_quiet(root, &write)?).ok()?;
-        Some(written)
+    let write = Expr::Assign {
+        path: Box::new(path.clone()),
+        value: Box::new(value.clone()),
     };
-    let written = write(value)?;
-    let Some(built) = eval_static_rhs_owned(root, &spelled) else {
-        // Arithmetic is no static read.
-        return (write(&spelled)? == written).then_some(spelled);
-    };
+    let [written] = <[OwnedValue; 1]>::try_from(evaluate_input_quiet(root, &write)?).ok()?;
+    let built = spelled_value(&spelled, doc)?;
     targets
         .iter()
         .all(|target| owned_value_at(&written, &meta_path_of(target)) == Some(&built))
         .then_some(spelled)
+}
+
+/// The most slots [`resolve_open_construction`] spells out in a document without an alias, and from
+/// what a member builds in any: passes that read the result compare its slots with each other.
+const MAX_SPELLED_SLOTS: usize = 1000;
+
+/// What [`spell_out_construction`] did so far.
+#[derive(Default)]
+struct Opened {
+    /// A slot changed.
+    any: bool,
+    /// The reads, literals and sums spelled.
+    slots: usize,
+}
+
+/// The value of a spelled-out construction, each slot read in place: evaluating the construction
+/// itself settles every sum in it over the whole document (#9171).
+fn spelled_value(expr: &Expr, doc: SpelledFrom<'_>) -> Option<OwnedValue> {
+    match expr {
+        _ if is_closed_literal(expr) => eval_static_rhs_owned(doc.root, expr),
+        Expr::Array(inner) => comma_items(inner)
+            .into_iter()
+            .map(|item| spelled_value(item, doc))
+            .collect::<Option<Vec<_>>>()
+            .map(|items| OwnedValue::Array(items.into())),
+        Expr::Object(entries) => {
+            let mut map = IndexMap::with_capacity(entries.len());
+            for entry in entries {
+                let ObjectKey::Literal(key) = &entry.key else {
+                    return None;
+                };
+                map.insert(key.clone(), spelled_value(&entry.value, doc)?);
+            }
+            Some(OwnedValue::Object(map.into()))
+        }
+        Expr::Arithmetic { .. } => {
+            scalar_arithmetic_node(expr, doc.root, doc.tree).map(|(sum, _)| sum)
+        }
+        read => eval_static_rhs_owned(doc.root, read),
+    }
 }
 
 /// The document [`resolve_open_construction`] reads.
@@ -647,12 +680,12 @@ fn map_as_construction(value: &Expr, tree: &CommentTree) -> Option<Expr> {
 fn spell_out_construction(
     expr: &Expr,
     doc: SpelledFrom<'_>,
-    opened: &mut bool,
+    opened: &mut Opened,
 ) -> Option<Vec<Expr>> {
     match expr {
         Expr::Array(inner) => {
             // `[(.a, .b)]` fills two slots, which the passes do not look for under parentheses.
-            *opened |= array_literal_items(inner)
+            opened.any |= array_literal_items(inner)
                 .iter()
                 .any(|item| matches!(strip_parens(item), Expr::Comma(_)));
             let mut slots = Vec::new();
@@ -675,7 +708,7 @@ fn spell_out_construction(
                         if key.time_mark() != jq::TimeMark::Text && key_reads_as_non_string(key) {
                             return None;
                         }
-                        *opened = true;
+                        opened.any = true;
                         key.to_string()
                     }
                     ObjectKey::Expr(_) | ObjectKey::Bare => return None,
@@ -776,17 +809,22 @@ fn made_at(made: &Expr, nav: &[Expr]) -> Option<Expr> {
 
 /// The slots one member of a construction fills, each a static read, a literal, a construction or,
 /// in a document without an alias, scalar arithmetic on those reads.
-fn spell_out_member(item: &Expr, doc: SpelledFrom<'_>, opened: &mut bool) -> Option<Vec<Expr>> {
+fn spell_out_member(item: &Expr, doc: SpelledFrom<'_>, opened: &mut Opened) -> Option<Vec<Expr>> {
     let SpelledFrom {
         root,
         tree,
         aliases,
     } = doc;
-    if is_closed_literal(item) {
-        return Some(vec![item.clone()]);
-    }
-    if matches!(item, Expr::Array(_) | Expr::Object(_)) {
+    let closed = is_closed_literal(item);
+    if !closed && matches!(item, Expr::Array(_) | Expr::Object(_)) {
         return spell_out_construction(item, doc, opened);
+    }
+    opened.slots += 1;
+    if opened.slots > MAX_SPELLED_SLOTS && !aliases {
+        return None;
+    }
+    if closed {
+        return Some(vec![item.clone()]);
     }
     let holds = |steps: &[MetaPathStep]| owned_value_at(root, steps).is_some();
     if static_nav_steps(item).is_some_and(|steps| holds(&meta_path_of(&steps))) {
@@ -812,7 +850,8 @@ fn spell_out_member(item: &Expr, doc: SpelledFrom<'_>, opened: &mut bool) -> Opt
         }
     }
     if let Some((nodes, made)) = split_built_member(item) {
-        *opened = true;
+        opened.any = true;
+        opened.slots -= 1;
         let mut slots = Vec::new();
         for path in named(&nodes)? {
             let steps = meta_path_of_path_steps(&path)?;
@@ -831,13 +870,20 @@ fn spell_out_member(item: &Expr, doc: SpelledFrom<'_>, opened: &mut bool) -> Opt
                 return None;
             }
             slots.extend(spell_out_member(&made, doc, opened)?);
+            if opened.slots > MAX_SPELLED_SLOTS {
+                return None;
+            }
         }
         return Some(slots);
     }
     let Some(paths) = named(item) else {
         return resolve_rhs_member(item, root, tree).map(|read| vec![read]);
     };
-    *opened = true;
+    opened.any = true;
+    opened.slots += paths.len().saturating_sub(1);
+    if opened.slots > MAX_SPELLED_SLOTS && !aliases {
+        return None;
+    }
     let mut reads = Vec::with_capacity(paths.len());
     for path in &paths {
         let steps = meta_path_of_path_steps(path)?;
