@@ -300,6 +300,17 @@ pub(super) fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
             sort_keys,
         );
     }
+    // #6933: `.k = (.m | pick(["a"]) | to_yaml)`, the text made with the presentation of the value.
+    if let Some(written) = with_encoded_texts(cursor, expr)? {
+        return evaluate_yaml_cursor_in_document(
+            cursor,
+            &written,
+            sink,
+            need_comments,
+            strip_style,
+            sort_keys,
+        );
+    }
     // #6877: a reorder of a flow-style sequence, answered through its write form so the node keeps
     // the flow style and the comments yq keeps when it reorders it in place.
     if need_comments {
