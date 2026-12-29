@@ -44,9 +44,6 @@ fn selected_nodes_keep_their_presentation_after_a_write_9172() -> Result<()> {
 ((.a[], .b) | select(.x or .tags)) as $s | .c = 2 | $s => name: "web" # w\nport: 80\ntags: [b, "a"]\n{x: 1}
 .c as $n | (.a[] | select($n == 1)) as $s | .c = 2 | $s | .port => 80\n0x10\n80
 (.a[] | select(false)) as $s | .c = 2 | [$s] => []
-(.a | select(length > 1)) as $s | .a[0].name = "zz" | $s => - name: "web" # w\n  port: 80\n  tags: [b, "a"]\n- name: 'db' # d\n  port: 0x10\n- {name: x, port: 80} # fl
-(.a[1] | select(.name == "db")) as $s | del(.a[1]) | $s => name: 'db' # d\nport: 0x10
-(.a[1:] | select(length > 1)) as $s | .a[1] = 9 | $s => - name: 'db' # d\n  port: 0x10\n- {name: x, port: 80} # fl
 (.a[1] | select(.zz)) as $s | .c = 2 | [$s] => []
 "#,
     )?;
@@ -79,7 +76,6 @@ fn selected_nodes_answer_their_line_comments_and_style_9172() -> Result<()> {
 .a[] | select(.port == 80) as $s | $s | line => 3\n8
 select(.b) as $s | $s.a | line => 3
 (.a[1:][] | select(.port)) as $s | .c = 2 | $s | line => 6\n8
-(.a[0, 2] | select(.port)) as $s | $s.name | [line, style] => - 3\n- double\n- 8\n- ""
 (.a[1:] | select(length > 1)) as $s | .c = 2 | $s[1] | [line, line_comment] => - 8\n- fl
 (.a[] | select(.port) | select(.tags)) as $s | $s | select(line_comment == "") => name: "web" # w\nport: 80\ntags: [b, "a"]
 (.. | select(tag == "!!seq")) as $s | $s | [line, style] => - 3\n- ""\n- 5\n- flow
@@ -94,8 +90,9 @@ select(.b) as $s | $s.a | line => 3
     )
 }
 
-/// A value computed before the `select`, a write that reaches a selected node and a read of the
-/// written document take the route they did before.
+/// A value computed before the `select`, a read of a position (a slice's own index, the place of an
+/// absent node), a write that reaches a selected node, one beside a `select` that drops a document
+/// and a read of the written document take the route they did before.
 #[test]
 fn other_selected_bindings_keep_their_route_9172() -> Result<()> {
     check(
@@ -103,6 +100,13 @@ fn other_selected_bindings_keep_their_route_9172() -> Result<()> {
         r#"
 (.b.x + 1 | select(true)) as $s | [$s, ($s | path)] => - 2\n- - b\n  - x
 (.a | reverse | select(true)) as $s | $s | [path, line] => - - a\n- 0
+(.a[1:][] | select(line_comment == "fl")) as $s | [$s | key, $s | line] => - 1\n- 8
+(.a[1:][] | select(line > 4)) as $s | $s | [path, line] => - - a\n  - 0\n- 6\n- - a\n  - 1\n- 8
+(.a[1, 5] | select(true)) as $s | .c = 2 | $s | line => 6\n0
+(.a[7] | select(. == null)) as $s | $s | key => 7
+(.a[7] | select(. == null)) as $s | .c = ($s | key) | .c => 7
+(.a[7] | select(. == null)) as $s | del(.b) | $s | key => 7
+(.a[] | select(has("tags"))) as $s | .c = 2 | $s as $t | $t | [path, line_comment] => - - a\n  - 0\n- ""
 (.a[] | select(.port == 80)) as $s | .a[0].name = "zz" | $s.name => web\nx
 (.a[] | select(.port == 80)) as $s | .c = 2 | $s | parent | length => 3\n3
 (.a[] | select(.port == 80)) as $s | .c = $s.port | $s.name => web\nx

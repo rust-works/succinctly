@@ -196,17 +196,17 @@ fn is_plain_select(stage: &Expr) -> bool {
 /// The steps to the node `source` names, or to the sequence that `source` slices.
 ///
 /// `source` is a static navigation (`.`, `.a`, `.m`, `.a[1]`), optionally followed by one or more
-/// slices with literal or pure computed bounds (`.a[1:]`, `.a[$i:]`, `.a[1:][1:]`) or `select`s,
-/// which bind it or nothing; `None` for anything else.
+/// slices with literal or pure computed bounds (`.a[1:]`, `.a[$i:]`, `.a[1:][1:]`); `None` for
+/// anything else.
 fn sliced_base(source: &Expr) -> Option<Vec<OwnedValue>> {
     let mut stages = Vec::new();
     flatten_plain_pipe(source, &mut stages);
-    let stays = |stage: &Expr| is_slice_stage(stage) || is_plain_select(stage);
     let at = stages
         .iter()
-        .position(|stage| stays(stage))
+        .copied()
+        .position(is_slice_stage)
         .unwrap_or(stages.len());
-    if !stages[at..].iter().all(|stage| stays(stage)) {
+    if !stages[at..].iter().copied().all(is_slice_stage) {
         return None;
     }
     let mut steps = Vec::new();
@@ -501,6 +501,13 @@ fn try_split_bind(
             (pipe_of(&stages[..split]), stages[split..].to_vec(), false)
         }
     };
+    // Read with no write, a node behind a `select` prints as it was bound but may answer another
+    // position or metadata than yq does (`$s as $t | $t | path`); the route below has those right.
+    if jq::walk::contains_builtin(source, |b| matches!(b, Builtin::Select(_)))
+        && read_stages.iter().any(|stage| reads_node_context(stage))
+    {
+        return None;
+    }
     let targets = collect_write_targets(&writes)?;
     if several
         && (!is_only_writes(&writes, &leaves_what_it_reads)

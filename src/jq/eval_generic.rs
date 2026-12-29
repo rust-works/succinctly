@@ -38692,44 +38692,38 @@ fn yq_each_as_slice<S: EvalSemantics, V: DocumentValue>(
 /// node stood (`.b + 1`, `.k | length`, #9443). Any other source binds a document node, which the
 /// cursor route names itself (`.b | key` is the key's own node), or a value that stands nowhere.
 fn yq_bind_source_computes(source: &Expr) -> bool {
-    fn ends_in_computed(source: &Expr) -> bool {
-        match strip_parens(source) {
-            Expr::Pipe(stages) => {
-                stages.last().is_some_and(ends_in_computed)
-                    || stages.first().is_some_and(yq_stage_starts_with_to_entries)
-            }
-            stage => matches!(
-                owned_identity_rule(stage),
-                Some(
-                    OwnedIdentityRule::Keeps
-                        | OwnedIdentityRule::LeftOperand
-                        | OwnedIdentityRule::DetachesContainer
-                )
-            ),
+    match strip_parens(source) {
+        Expr::Pipe(stages) => {
+            stages.last().is_some_and(yq_bind_source_computes)
+                || stages.first().is_some_and(yq_stage_starts_with_to_entries)
         }
+        stage => matches!(
+            owned_identity_rule(stage),
+            Some(
+                OwnedIdentityRule::Keeps
+                    | OwnedIdentityRule::LeftOperand
+                    | OwnedIdentityRule::DetachesContainer
+            )
+        ),
     }
-    ends_in_computed(source) && !yq_bind_source_selects_nodes(source)
 }
 
 /// Whether a yq `as` source only steps to document nodes and selects among them
-/// (`.a[] | select(.k)`, #9172). `select` hands on the node it was given, so the cursor route
-/// names it, with the `line`, comments and style the identity route's copy has not.
-#[inline(never)]
+/// (`.a[] | select(.k)`, #9172). `select` hands on the node it was given. A slice, a computed key
+/// and a condition that reads its position are left out: the cursor route may bind a copy there.
 fn yq_bind_source_selects_nodes(source: &Expr) -> bool {
     match strip_parens(source) {
         Expr::Identity
         | Expr::Field(_)
         | Expr::Index { .. }
         | Expr::Iterate
-        | Expr::Slice { .. }
         | Expr::RecursiveDescent => true,
         Expr::Optional(inner) => yq_bind_source_selects_nodes(inner),
-        Expr::IndexExpr { target, .. } | Expr::SliceExpr { target, .. } => {
-            yq_bind_source_selects_nodes(target)
-        }
         Expr::Pipe(stages) => stages.iter().all(yq_bind_source_selects_nodes),
         Expr::Comma(items) => items.iter().all(yq_bind_source_selects_nodes),
-        Expr::Builtin(Builtin::Select(cond)) => !stage_may_write_pos(cond),
+        Expr::Builtin(Builtin::Select(cond)) => {
+            !stage_may_write_pos(cond) && !needs_path_context(cond)
+        }
         _ => false,
     }
 }
@@ -38748,7 +38742,10 @@ fn yq_bind_source_makes(source: &Expr) -> bool {
 /// body stays on the cursor route, where it reads the document's own nodes.
 ///
 /// `None` leaves the bind to [`each_as_generic`]: a body that reads no position, a source the
-/// identity route does not run, and one that yielded nothing, which has no effect to repeat.
+/// identity route does not run, and one that yielded nothing, which has no effect to repeat. So does
+/// a source that only selects nodes, unless the body reads `key`, `path` or `parent`: the cursor
+/// route names the node, with the `line`, comments and style this route's copy has not (#9172), but
+/// not where an absent node (`.a[7]`) would stand.
 #[cold]
 #[inline(never)]
 fn yq_each_as_computed<S: EvalSemantics, V: DocumentValue>(
@@ -38762,7 +38759,8 @@ fn yq_each_as_computed<S: EvalSemantics, V: DocumentValue>(
 ) -> Option<Flow> {
     if !(yq_bind_source_computes(source)
         || (yq_bind_source_makes(source) && expr_reads_any_node_metadata(body)))
-        || !(needs_path_context(body) || expr_reads_any_yq_node_getter(body))
+        || !(needs_path_context(body)
+            || (expr_reads_any_yq_node_getter(body) && !yq_bind_source_selects_nodes(source)))
         || !super::eval::as_body_reads_var_for::<S>(body, var).reads
         || !owned_identity_pipe_supported_in::<S>(owned_identity_body_stages(source))
         || super::eval::walk_body_may_have_effects(source)
