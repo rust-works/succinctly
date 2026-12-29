@@ -990,6 +990,17 @@ fn removed_from(stage: &ChainStage<'_>) -> Option<Vec<PathStep>> {
     }
 }
 
+/// Whether one of two paths may name the other's node, or one around or inside it.
+/// [`PathStep::Each`] and negative array indices match any sibling step at their depth (#7236).
+fn may_share_a_node(p: &[PathStep], q: &[PathStep]) -> bool {
+    p.iter().zip(q).all(|(a, b)| {
+        a == b
+            || matches!(a, PathStep::Each)
+            || matches!(b, PathStep::Each)
+            || matches!((a, b), (PathStep::Index(i), PathStep::Index(j)) if *i < 0 || *j < 0)
+    })
+}
+
 /// The stages of `expr` when a later one writes at or below a path an earlier one wrote
 /// (`.a = 5 | .a = [9]`, #7231), or when it both copies a node and `del`s one (#8612), which [`reconcile_presentation`] cannot see from the document and
 /// the final value alone: yq writes each stage onto the node the stage before left, and a node an
@@ -1057,16 +1068,7 @@ pub(super) fn chained_write_stages<'e>(
         break;
     }
     // A later write at, above or below a node an earlier one wrote, or one an earlier copy read,
-    // or a later copy reading a node an earlier write touched (#7231, #2505). `PathStep::Each`
-    // and negative array indices match any sibling step at their depth (#7236).
-    let related = |p: &[PathStep], q: &[PathStep]| {
-        p.iter().zip(q).all(|(a, b)| {
-            a == b
-                || matches!(a, PathStep::Each)
-                || matches!(b, PathStep::Each)
-                || matches!((a, b), (PathStep::Index(i), PathStep::Index(j)) if *i < 0 || *j < 0)
-        })
-    };
+    // or a later copy reading a node an earlier write touched (#7231, #2505).
     let touched: Vec<(usize, &[PathStep], bool)> = stages
         .iter()
         .enumerate()
@@ -1100,7 +1102,8 @@ pub(super) fn chained_write_stages<'e>(
         };
         touched.iter().any(|(earlier, p, is_write)| {
             *earlier < later
-                && (related(written, p) || (*is_write && read.is_some_and(|r| related(r, p))))
+                && (may_share_a_node(written, p)
+                    || (*is_write && read.is_some_and(|r| may_share_a_node(r, p))))
         })
     });
     // The whole-query reconcile maps slots through a `del` only while the sequence comes out as long
@@ -3561,8 +3564,9 @@ pub(super) fn assign_reads_tree_by_shape(expr: &Expr) -> bool {
 ///
 /// No pass over these writes tells a field the document's tree has no entry for from one with an
 /// empty node: literal writes to a plain path (including iterating/filtering paths), `del`,
-/// `+=`/`-=` of a literal, and `|=` of `. OP literal` for `OP` in `+ - / %`. Others do: copies,
-/// `*=`/`*` merges, multi-stage chains and `,` branches.
+/// `+=`/`-=` of a literal, `|=` of `. OP literal` for `OP` in `+ - / %`, `|=` of a string transform
+/// (`upcase`, `sub(..)`), and the pipes [`writes_scalars_apart`] names. Others do: copies, `*=`/`*`
+/// merges, other multi-stage chains and `,` branches.
 pub(super) fn uses_sparse_presentation(expr: &Expr) -> bool {
     let plain_path = |p: &Expr| {
         !holds_write(p) && !jq::walk::any_subexpr(p, &mut |e| matches!(e, Expr::Comma(_)))
@@ -3585,17 +3589,56 @@ pub(super) fn uses_sparse_presentation(expr: &Expr) -> bool {
             path,
             value,
         } => plain_path(path) && plain_literal(value),
-        Expr::Update { path, filter } if plain_path(path) => matches!(
-            strip_parens(filter),
-            Expr::Arithmetic {
-                op: ArithOp::Add | ArithOp::Sub | ArithOp::Div | ArithOp::Mod,
-                left,
-                right,
-                ..
-            } if matches!(strip_parens(left), Expr::Identity) && plain_literal(right)
-        ),
+        Expr::Update { path, filter } if plain_path(path) => {
+            matches!(
+                strip_parens(filter),
+                Expr::Arithmetic {
+                    op: ArithOp::Add | ArithOp::Sub | ArithOp::Div | ArithOp::Mod,
+                    left,
+                    right,
+                    ..
+                } if matches!(strip_parens(left), Expr::Identity) && plain_literal(right)
+            ) || is_scalar_transform(filter, true)
+        }
+        Expr::Pipe(_) => writes_scalars_apart(expr),
         _ => false,
     }
+}
+
+/// Whether `expr` is a pipe of `=` and `|=` of scalar literals to static paths, no two of which may
+/// share a node (`.a = 1 | .b.c = "x"`, `.[].a = 1 | .[].b = 2`) (#6955).
+///
+/// [`chained_write_stages`] replays none of these, so they are reconciled once, as a lone write is.
+/// A replay edits a copy of the document's tree in place, and tells an absent entry from an empty
+/// one. A path counted from the end or by a spelled key needs the document, and is declined.
+fn writes_scalars_apart(expr: &Expr) -> bool {
+    let mut stages = Vec::new();
+    flatten_plain_pipe(expr, &mut stages);
+    let mut written: Vec<Vec<PathStep>> = Vec::with_capacity(stages.len());
+    for stage in stages {
+        let (Expr::Assign { path, value }
+        | Expr::Update {
+            path,
+            filter: value,
+        }) = strip_parens(stage)
+        else {
+            return false;
+        };
+        let mut steps = Vec::new();
+        if !matches!(strip_parens(value), Expr::Literal(_))
+            || !static_path_steps_each(path, true, &mut steps)
+            || steps.iter().any(|step| match step {
+                PathStep::Index(i) => *i < 0,
+                PathStep::Spelled(..) => true,
+                PathStep::Key(_) | PathStep::Each => false,
+            })
+            || written.iter().any(|held| may_share_a_node(held, &steps))
+        {
+            return false;
+        }
+        written.push(steps);
+    }
+    true
 }
 
 /// [`assert_value_tree_depth`] for every node of `value`, `depth` being the level of its root:

@@ -209,14 +209,15 @@ both.
   shows that the bridge is the identity on it (no spelled scalar, typed key, repeated key or merge, no alias
   in the document, and no JSON-sourced input). Not measured when it landed: the issue's DHAT run, before #6880,
   puts the second copy at about 75 of 436 MiB. A write that changes every record still copies every record.
-- **The snapshot is sparse for a literal write (#6955).** A record with one thing to say kept an entry in the
-  snapshot for every field. For one `=` or `|=` of a literal to one static path (`.[0].zzz = 1`) the snapshot
-  (`to_owned_with_comments_sparse`) leaves out the scalar fields that say nothing, whose key says nothing
-  either. The reconciled tree is unchanged, node for node, because `reconcile_presentation` reads the snapshot
-  by key. Other writes keep the entries: arithmetic (`.a += 1`) and copies look up the node at a path and take
-  an absent one for a new target, and a chain is reconciled in place. By arithmetic on the container sizes
-  (not yet measured) this is about 1 KiB for each `navigation` record, whose top level has nine silent fields
-  of ten. The reconciled tree, the other half, still has an entry per field.
+- **The snapshot and the reconciled tree are sparse for simple writes (#6955).** A record with one thing to
+  say kept an entry for every field, in both trees. For the writes `uses_sparse_presentation` names, the
+  snapshot (`to_owned_with_comments_sparse`) and the reconciled tree (`reconcile_presentation_sparse`) leave
+  out the scalar fields that say nothing, whose key says nothing either. They are one `=` or `|=` of a
+  literal, `del`, `+=`/`-=` of a literal, `|=` arithmetic or a string transform (`|= upcase`), and a pipe of
+  scalar literals to static paths that cannot share a node (`.a = 1 | .b.c = 2`). Other writes keep the
+  entries: copies and merges take an absent node for a new target, and a chain that writes one node twice is
+  replayed in place on a copy of the snapshot. What stays in each tree is an entry for each field that says
+  something, with its cloned key and an 80-byte `NodeMeta`; the snapshot also keeps one for each collection.
 
 ## Problem Statement
 
