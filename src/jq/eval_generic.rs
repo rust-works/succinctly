@@ -29576,6 +29576,8 @@ pub(crate) fn update_body_can_be_placed(body: &Expr) -> bool {
         && !crate::jq::walk::any_subexpr(body, &mut |e| {
             matches!(e, Expr::Builtin(Builtin::SplitDoc))
         })
+        // The positions in such a target are not resolved in there (#9854).
+        && !crate::jq::walk::any_subexpr(body, &mut yq_selects_by_key_and_position)
         && owned_identity_pipe_supported(owned_identity_body_stages(body))
 }
 
@@ -83387,14 +83389,14 @@ fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
             Expr::Assign { path, value }
             | Expr::CompoundAssign { path, value, .. }
             | Expr::AlternativeAssign { path, value } => {
-                if needs_path_context(path)
+                if (needs_path_context(path) && !yq_selects_by_key_and_position(stage))
                     || (needs_path_context(value) && !owned_identity_stage_resolvable(value))
                 {
                     return false;
                 }
             }
             Expr::Update { path, .. } => {
-                if needs_path_context(path) {
+                if needs_path_context(path) && !yq_selects_by_key_and_position(stage) {
                     return false;
                 }
             }
@@ -90762,19 +90764,27 @@ pub fn set_yq_line_updates(program: &Expr, reads_yaml: bool) {
 ///
 /// - The target is fields, `[]`, `[]?` and indexes, then `select`s and then fields, or several of
 ///   these in a `,` with or without `select`s after it. A condition is made of `line`, `column`,
-///   `.`, literals, comparisons, `and`, `or` and `not`.
+///   `key`, `.`, literals, comparisons, `and`, `or` and `not`.
 /// - The right side is a literal, `. + LITERAL` (or `-`, `*`), or `=`, `+=`, `-=` and `*=` of a
 ///   literal to fields.
 #[doc(hidden)]
 #[cold]
 #[inline(never)]
 pub fn yq_update_selects_by_position(update: &Expr) -> bool {
+    yq_update_may_select_by_position(update)
+        && LINE_UPDATES.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// [`yq_update_selects_by_position`] as far as `update` itself says, in any run.
+#[cold]
+#[inline(never)]
+fn yq_update_may_select_by_position(update: &Expr) -> bool {
     fn condition(cond: &Expr) -> bool {
         match strip_parens(cond) {
             Expr::Literal(_)
             | Expr::Identity
             | Expr::Not
-            | Expr::Builtin(Builtin::Line | Builtin::Column) => true,
+            | Expr::Builtin(Builtin::Line | Builtin::Column | Builtin::Key) => true,
             Expr::Compare { left, right, .. } | Expr::And(left, right) | Expr::Or(left, right) => {
                 condition(left) && condition(right)
             }
@@ -90834,7 +90844,7 @@ pub fn yq_update_selects_by_position(update: &Expr) -> bool {
             _ => false,
         }
     }
-    let selects = match strip_parens(update) {
+    match strip_parens(update) {
         Expr::Update { path, filter } => {
             let computes = matches!(strip_parens(filter),
                 Expr::Arithmetic {
@@ -90851,8 +90861,41 @@ pub fn yq_update_selects_by_position(update: &Expr) -> bool {
             value,
         } => is_non_null_literal(value) && target(path),
         _ => false,
+    }
+}
+
+/// Whether `stage` is a `=`, `|=` or compound assignment whose target reads `key` (or `path`,
+/// `parent`) and `line` or `column`, all of it in `select`s between plain steps (#9854).
+/// [`resolve_yq_selected_target`] then answers both from the position, so the owned identity pipe
+/// takes the stage. Where it declines, the target is evaluated as written, as without that pipe.
+/// Not where the right side reads `key` or the like too, which is left to the route it had.
+#[inline(never)]
+fn yq_selects_by_key_and_position(stage: &Expr) -> bool {
+    fn steps_and_selects(path: &Expr) -> bool {
+        match strip_parens(path) {
+            Expr::Identity | Expr::Field(_) | Expr::Iterate | Expr::Builtin(Builtin::Select(_)) => {
+                true
+            }
+            Expr::Comma(paths) => paths.iter().all(steps_and_selects),
+            pipe @ Expr::Pipe(stages) => {
+                !pipe.is_yq_dotless_sentinel() && stages.iter().all(steps_and_selects)
+            }
+            step => yq_steps_to_an_item(step),
+        }
+    }
+    let stage = strip_parens(stage);
+    let (Expr::Assign { path, .. } | Expr::Update { path, .. } | Expr::CompoundAssign { path, .. }) =
+        stage
+    else {
+        return false;
     };
-    selects && LINE_UPDATES.load(core::sync::atomic::Ordering::Relaxed)
+    needs_path_context(path)
+        && expr_node_metadata_bits(path) & META_POS != 0
+        && steps_and_selects(path)
+        && match stage {
+            Expr::Assign { value, .. } => !needs_path_context(value),
+            update => yq_update_may_select_by_position(update),
+        }
 }
 
 /// Whether `stage`, a step of a write's target, is an index, a `[]?` or a literal key in brackets
@@ -90947,7 +90990,7 @@ fn resolve_yq_selected_target<V: DocumentValue>(
         expr_node_metadata_bits(e) & META_POS != 0
     }
     // Whether each `line` and `column` of a condition is that of the node it is asked of, or of one
-    // that plain steps lead to from there.
+    // that plain steps lead to from there, or of the key of either.
     fn asks_own_pos(cond: &Expr) -> bool {
         match strip_parens(cond) {
             cond if !reads_pos(cond) => true,
@@ -90969,7 +91012,9 @@ fn resolve_yq_selected_target<V: DocumentValue>(
                     )
                 };
                 let steps = stages.iter().take_while(step).count();
-                stages[steps..].split_first().is_some_and(|(head, rest)| {
+                let of_key = matches!(stages.get(steps), Some(Expr::Builtin(Builtin::Key)));
+                let asked = &stages[steps + usize::from(of_key)..];
+                asked.split_first().is_some_and(|(head, rest)| {
                     asks_own_pos(head) && !rest.iter().any(|stage| reads_pos(stage))
                 })
             }

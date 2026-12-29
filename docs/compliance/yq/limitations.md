@@ -7574,7 +7574,7 @@ Three narrower residuals of the same fix, each captured live from v4.53.3:
   There is no `load` or `eval` anywhere in the program.
   Its target is a path of fields, `[]`, `[]?` and indexes, then one or more `select`s and then any fields, and no mapping on the way to a selected node has a repeated key.
   Or it is several such paths in a comma, with a `select` in at least one of them or after the comma.
-  Each condition is made of `line`, `column`, `.`, literals, comparisons, `and`, `or` and `not`.
+  Each condition is made of `line`, `column`, `key`, `.`, literals, comparisons, `and`, `or` and `not`.
   Its right side is a literal that is not `null`; or, for `|=` over scalars only, `.` plus, minus or times such a literal; or, for `with` and `|=`, `=`, `+=`, `-=` and `*=` of such literals to fields.
   The run does not read with `--eval-all`, and the document has no alias and no `<<`.
   Over an input that is not YAML, whose nodes have no line in yq, such an update runs as written too.
@@ -7584,8 +7584,8 @@ Three narrower residuals of the same fix, each captured live from v4.53.3:
   Every other target still reads `0` in a `select` after an earlier write: one with a slice, several indexes in one bracket (`.a[0, 2]`), a variable or `getpath` in its pipe, or a step after `..`; and one whose steps after the `select` cannot start at the node (`(.a[] | select(line == 3) | .x) = 9` over a scalar).
   So does one with an index or a `[]?` in a path of a comma, or with a quoted number that indexes a sequence (`.a["0"]`), in the target or in the condition.
   Where the steps after the `select` go through a `[]` over a node that is `null` or missing (`(.s[] | select(line > 5) | .v[]) = 9`), the write is refused with `Cannot iterate over null`, and with `[]?` nothing is created; yq makes the node `[]`.
-  For `=` and `del`, a condition may also ask for the line of a node below (`select((.x | line) == 3)`); for the updates that still reads `0`.
-  So does each `line` in the target of a `=` or an update that also reads `key` (`(.m[] | select(key == "k" and line == 0)) = 9`, `(.m[] | select(key | line == 3)) = 9`); a `del` with such a condition selects by line.
+  For `=` and `del`, a condition may also ask for the line of a node below (`select((.x | line) == 3)`), and may read `path` or `parent` beside `line`; for the updates each `line` is then still `0`.
+  So is each `line` that is read behind a `parent` (`select(parent | line == 3)`), for `=` and `del` too, and each in a target that reads `key`, `path` or `parent` where the right side of the write reads one of them as well (`(.m[] | select(key == "k" and line == 0)) |= key`).
   So does one over a document with an alias, one that selects the input itself, a key with `*` or `?` in its name or a member of a mapping with a repeated key, and one over a document of more than 65,536 nodes.
   So does any such write inside a `|=` or `with` (`.a |= (.[0] = 5 | (.[] | select(line == 0)) = 9)`), and one straight after a write of a style or comment can (`.b style="double" | (.a[] | select(line == 0)) = 9`).
   So does a node that `from_yaml` or another decoder made under a key that an earlier write added (`.new = "- 1" | .new |= from_yaml`), where yq has the line in the decoded text.
