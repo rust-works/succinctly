@@ -214,6 +214,37 @@ fn a_fold_element_is_projected_to_the_members_it_reads_5519() {
     assert!(elements(index.root(bad).value(), None)[0].is_err());
 }
 
+/// #5505: a yq fold whose loop variable nothing reads is handed a `null` in place of a YAML node,
+/// alias and scalar included. A JSON node is converted whole, as its text is not validated up front,
+/// and so is an item that is not a node.
+#[test]
+fn a_yq_fold_element_nothing_reads_is_not_converted_5505() {
+    fn unread<V: DocumentValue>(root: V) -> Vec<Option<String>> {
+        let mut out = Vec::new();
+        let mut rest = root.as_array().expect("an array root");
+        while let Some((cursor, next)) = rest.uncons_cursor() {
+            let owned =
+                fold_element_into_owned::<V, YqSemantics>(GenericItem::OneCursor(cursor), &[]);
+            out.push(owned.ok().map(|v| v.to_json()));
+            rest = next;
+        }
+        let computed = GenericItem::<V>::Owned(OwnedValue::Int(7));
+        let owned = fold_element_into_owned::<V, YqSemantics>(computed, &[]);
+        assert_eq!(owned.ok(), Some(OwnedValue::Int(7)));
+        out
+    }
+    let yaml = b"- &k {a: 1}\n- *k\n- [1]\n- 5\n";
+    let index = crate::yaml::YamlIndex::build_yq(yaml).unwrap();
+    let top = index.root(yaml).first_child().expect("a document");
+    let null = || Some("null".to_string());
+    assert_eq!(unread(top.value()), [null(), null(), null(), null()]);
+
+    let json = br#"[{"a":1},{"a":}]"#;
+    let index = JsonIndex::build(json);
+    let whole = unread(index.root(json).value());
+    assert_eq!(whole, [Some(r#"{"a":1}"#.to_string()), None]);
+}
+
 /// #2783: the generic evaluator collects a `{...}` holding a bare entry the way
 /// yq's `COLLECT_OBJECT` does -- the twin of `eval`'s
 /// `yq_bare_object_entries_collect_like_collect_object_2783`.

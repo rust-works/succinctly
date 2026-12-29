@@ -139533,13 +139533,20 @@ pub(crate) const MAX_PROJECTED_FIELDS: usize = 8;
 /// Over-approximate in the safe direction, like [`mentions_var`]: a nested binder of the same name
 /// counts as a read of this one, which can only decline a projection or keep a field that was not
 /// needed. A fold naming more than [`MAX_PROJECTED_FIELDS`] fields declines too.
+///
+/// Yq mode projects no fields (a YAML mapping's members are not what a projection would list:
+/// merge keys, aliases, tags) and answers only `Some` of no field, for a loop variable the fold
+/// never reads ([`fold_leaves_loop_var_unread`], #5505).
 pub(crate) fn fold_loop_var_projection<S: EvalSemantics>(
     patterns: &[Pattern],
     update: &Expr,
     extract: Option<&Expr>,
     retry: FoldDirectRetry,
 ) -> Option<Vec<String>> {
-    if S::TAG != EvalTag::Jq || retry.marks {
+    if S::TAG == EvalTag::Yq {
+        return fold_leaves_loop_var_unread(patterns, update, extract).then(Vec::new);
+    }
+    if retry.marks {
         return None;
     }
     let name = match patterns {
@@ -139563,6 +139570,22 @@ pub(crate) fn fold_loop_var_projection<S: EvalSemantics>(
         }
     }
     (fields.len() <= MAX_PROJECTED_FIELDS).then_some(fields)
+}
+
+/// Whether a yq-mode fold binds one plain `as $name` and neither UPDATE nor EXTRACT can read it
+/// (#5505): both are inert ([`fold_operand_is_inert`]), so no step splices the element's value in.
+fn fold_leaves_loop_var_unread(
+    patterns: &[Pattern],
+    update: &Expr,
+    extract: Option<&Expr>,
+) -> bool {
+    let [Pattern::Var(name)] = patterns else {
+        return false;
+    };
+    let names = core::slice::from_ref(name);
+    core::iter::once(update)
+        .chain(extract)
+        .all(|body| fold_operand_is_inert(body, names))
 }
 
 /// The keys of an object destructuring pattern when every one is a literal, in order and without
