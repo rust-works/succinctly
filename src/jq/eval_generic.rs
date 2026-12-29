@@ -19004,7 +19004,7 @@ mod update_pos {
                 }
                 Demand::Continue
             });
-            for p in ps.iter_mut() {
+            for p in &mut ps {
                 int_steps(p, inp);
             }
             alias_identity::expand_paths(&mut ps, at_root, s);
@@ -19066,7 +19066,7 @@ mod update_pos {
                         .iter()
                         .filter_map(|i| i.as_array().map(<[OwnedValue]>::to_vec))
                         .collect();
-                    for p in ps.iter_mut() {
+                    for p in &mut ps {
                         int_steps(p, inp);
                     }
                     alias_identity::expand_paths(&mut ps, at_root, false);
