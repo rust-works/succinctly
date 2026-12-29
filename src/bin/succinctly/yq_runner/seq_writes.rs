@@ -239,9 +239,47 @@ fn eval_prefix_as_seq_with_tree_at_depth<W: AsRef<[u64]> + Clone>(
     }
 }
 
+/// The path `found`, one answer of `path(..[K])` with a computed `K`, as steps down `doc` (#9215).
+///
+/// `None` where `doc` holds no such node: a `del` pads a sequence for an index past its end. Nor for a
+/// key that is not plainly a string's, since the answer does not say whether `1` is a number there, or
+/// that a static path would read as a wildcard.
+fn computed_del_steps(found: &OwnedValue, doc: &OwnedValue) -> Option<Vec<MetaPathStep>> {
+    let OwnedValue::Array(steps) = found else {
+        return None;
+    };
+    let mut node = doc;
+    let mut named = Vec::with_capacity(steps.len());
+    for step in steps {
+        let (step, child) = match (step, node) {
+            (OwnedValue::String(key), OwnedValue::Object(map)) => {
+                let key = key.as_str();
+                if key.contains(['*', '?'])
+                    || jq::yq_parse_int64(key).is_some()
+                    || !matches!(resolve_plain_yq(key), ResolvedScalar::Str)
+                {
+                    return None;
+                }
+                (MetaPathStep::Key(key.to_string()), map.get(key)?)
+            }
+            (
+                OwnedValue::Int(idx) | OwnedValue::NumberLiteral(NumberRepr::Int(idx), _),
+                OwnedValue::Array(items),
+            ) => {
+                let idx = resolved_index(*idx, items.len())?;
+                (MetaPathStep::Index(idx), items.get(idx)?)
+            }
+            _ => return None,
+        };
+        named.push(step);
+        node = child;
+    }
+    Some(named)
+}
+
 /// `expr` with each `del(PATH)` whose `PATH` depends on the data (`del(.d[] | select(. == "b"))`,
-/// #9193) rewritten to the static paths it names. Without them nothing records which items went, and
-/// the items that stay would be matched to the document by position.
+/// #9193, `del(.d[.n])`, #9215) rewritten to the static paths it names. Without them nothing records
+/// which items went, and the items that stay would be matched to the document by position.
 ///
 /// For the analysis of a write's presentation only: the evaluation runs `expr` as written. A path is
 /// resolved on `cursor`, behind the stages before it, so its condition may read a node's tag, style,
@@ -270,27 +308,36 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
     // `path` names what `del` deletes only for steps down the document and conditions on them. A
     // literal or an `env(..)` beside them has no parent, and stops yq's `del`; an index past the end
     // makes `del` pad the sequence, whatever a later `select` says. So an index is taken only on the
-    // way down from the document as read, and where it is there. `None` for any other path.
+    // way down from a document at hand, and where it is there. `None` for any other path.
+    //
+    // A computed bracket is `Computed`, whose paths [`computed_del_steps`] looks up afterwards. It is
+    // taken on one known node only (yq may read the key of `.l[] | .a[.i]` once for all of them), and
+    // nothing may follow it that can drop the path of an index past the end.
     #[derive(Clone, Copy)]
     enum Reached<'d> {
         Node(&'d OwnedValue),
         Unknown,
+        Computed,
     }
     fn steps_down<'d>(path: &Expr, at: Reached<'d>) -> Option<Reached<'d>> {
         match path {
             Expr::Paren(inner) | Expr::Optional(inner) => steps_down(inner, at),
             Expr::Pipe(steps) => steps.iter().try_fold(at, |at, step| steps_down(step, at)),
             Expr::Comma(paths) => {
+                let mut reached = Reached::Unknown;
                 for path in paths {
-                    steps_down(path, at)?;
+                    if matches!(steps_down(path, at)?, Reached::Computed) {
+                        reached = Reached::Computed;
+                    }
                 }
-                Some(Reached::Unknown)
+                Some(reached)
             }
             Expr::Identity => Some(at),
             Expr::Field(name) => Some(match at {
                 Reached::Node(OwnedValue::Object(map)) => map
                     .get(name.as_str())
                     .map_or(Reached::Unknown, Reached::Node),
+                Reached::Computed => Reached::Computed,
                 _ => Reached::Unknown,
             }),
             Expr::Index { idx, .. } => match at {
@@ -300,6 +347,10 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
                 }
                 _ => None,
             },
+            Expr::IndexExpr { target, .. } => {
+                matches!(steps_down(target, at)?, Reached::Node(_)).then_some(Reached::Computed)
+            }
+            _ if matches!(at, Reached::Computed) => None,
             Expr::Iterate | Expr::RecursiveDescent => Some(Reached::Unknown),
             Expr::Builtin(Builtin::Select(_)) => Some(at),
             _ => None,
@@ -364,14 +415,29 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
             DataStage::Del(path) => (path, true),
             DataStage::Update(path, _) | DataStage::Assign(path, _) => (path, false),
         };
-        let from = if at == 0 {
-            Reached::Node(doc)
+        // Behind a write, a computed bracket is looked up in the document that the write leaves.
+        // Not beside an alias, which the write is not followed through here.
+        let left = if at > 0
+            && is_del
+            && !has_aliases
+            && jq::walk::any_subexpr(path, &mut |e| matches!(e, Expr::IndexExpr { .. }))
+        {
+            match jq::with_stderr_muted(|| {
+                eval_with_cursor_using::<YqSemantics, _>(&Expr::pipe(out[..at].to_vec()), cursor)
+                    .collect_owned_with_escape::<YqSemantics>()
+            }) {
+                Ok((mut left, None)) if left.len() == 1 => left.pop(),
+                _ => None,
+            }
         } else {
-            Reached::Unknown
+            None
         };
+        let current = if at == 0 { Some(doc) } else { left.as_ref() };
+        let reached = steps_down(path, current.map_or(Reached::Unknown, Reached::Node))?;
+        let computed = matches!(reached, Reached::Computed);
         if holds_write(path)
-            || steps_down(path, from).is_none()
             || (has_aliases && (asks_about_the_node(path) || !is_del))
+            || (computed && (!is_del || rereads_differently(path)))
         {
             return None;
         }
@@ -425,7 +491,11 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
         let mut named = paths
             .iter()
             .map(|path| {
-                let steps = meta_path_from_value(path, doc)?;
+                let steps = if computed {
+                    computed_del_steps(path, current?)?
+                } else {
+                    meta_path_from_value(path, doc)?
+                };
                 if !is_del && steps.is_empty() {
                     Some(Expr::Identity)
                 } else {
@@ -433,6 +503,9 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
                 }
             })
             .collect::<Option<Vec<_>>>()?;
+        if computed && named.is_empty() {
+            return None;
+        }
         out[at] = if named.is_empty() {
             Expr::Identity
         } else {
