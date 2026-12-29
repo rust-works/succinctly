@@ -242,11 +242,11 @@ impl<'a> ResultTexts<'a> {
     }
 }
 
-/// Whether `expr` is a fan-out whose JSON results [`ResultTexts`] can write one by one: field
-/// reads, `[]` (at least one) and pure `select(PRED)` filters (after an iteration), optionally
-/// ending in a non-empty `{...}` of literal non-merge keys or a non-empty `[...]` over field
-/// reads, literals, `.` and other such constructions. Each result is built from one node and
-/// does not depend on the other nodes of the list yq evaluates a stage over.
+/// Whether `expr` is a fan-out whose results [`ResultTexts`] can write one by one: static steps
+/// ([`is_static_step`]), `[]` (at least one) and pure `select(PRED)` filters (after an iteration),
+/// optionally ending in a field read, a non-empty `{...}` of literal non-merge keys or a non-empty
+/// `[...]` over static paths, literals, `.` and other such constructions. Each result is built
+/// from one node and does not depend on the other nodes of the list yq evaluates a stage over.
 pub(super) fn streams_json_results(expr: &Expr) -> bool {
     let mut stages = Vec::new();
     flatten_plain_pipe(expr, &mut stages);
@@ -255,7 +255,7 @@ pub(super) fn streams_json_results(expr: &Expr) -> bool {
         for stage in prefix {
             match strip_parens(stage) {
                 Expr::Iterate => saw_iterate = true,
-                Expr::Field(_) => {}
+                step if is_static_step(step) => {}
                 Expr::Builtin(Builtin::Select(cond)) if saw_iterate && is_pure_predicate(cond) => {}
                 _ => return false,
             }
@@ -267,6 +267,20 @@ pub(super) fn streams_json_results(expr: &Expr) -> bool {
             built => saw_iterate && is_value_of_reads(built),
         }
     })
+}
+
+/// Whether `expr` is `.name` or `.[n]` with a plain integer: a step that reads one node of the
+/// one it is given, so that the node before it is the only thing its answer depends on.
+fn is_static_step(expr: &Expr) -> bool {
+    matches!(
+        strip_parens(expr),
+        Expr::Field(_) | Expr::Index { key: None, .. }
+    )
+}
+
+/// Whether `steps` is a non-empty pipe of [`is_static_step`]s.
+fn is_static_path(steps: &[Expr]) -> bool {
+    !steps.is_empty() && steps.iter().all(is_static_step)
 }
 
 /// Whether `expr` is a non-empty `{...}` of literal non-merge keys or a non-empty `[...]` over
@@ -294,22 +308,17 @@ fn is_read_list(expr: &Expr) -> bool {
     }
 }
 
-/// Whether `expr` is a field path, literal, `.`, or a nested object/array of the same.
+/// Whether `expr` is a static path, literal, `.`, or a nested object/array of the same.
 fn is_read_value(expr: &Expr) -> bool {
     match strip_parens(expr) {
-        Expr::Identity | Expr::Field(_) | Expr::Literal(_) => true,
-        Expr::Pipe(steps) => {
-            !steps.is_empty()
-                && steps
-                    .iter()
-                    .all(|step| matches!(strip_parens(step), Expr::Field(_)))
-        }
-        value => is_value_of_reads(value),
+        Expr::Identity | Expr::Literal(_) => true,
+        Expr::Pipe(steps) => is_static_path(steps),
+        value => is_static_step(value) || is_value_of_reads(value),
     }
 }
 
 /// Whether `expr` is a pure, single-valued predicate over the current node: comparisons,
-/// `and`/`or`, `not`, literals, `.` and field paths.
+/// `and`/`or`, `not`, literals, `.` and static paths.
 fn is_pure_predicate(expr: &Expr) -> bool {
     match strip_parens(expr) {
         Expr::Compare { left, right, .. } => {
@@ -322,7 +331,7 @@ fn is_pure_predicate(expr: &Expr) -> bool {
             !steps.is_empty()
                 && steps
                     .iter()
-                    .all(|step| matches!(strip_parens(step), Expr::Field(_) | Expr::Not))
+                    .all(|step| is_static_step(step) || matches!(strip_parens(step), Expr::Not))
         }
         leaf => is_predicate_operand(leaf),
     }
@@ -330,15 +339,10 @@ fn is_pure_predicate(expr: &Expr) -> bool {
 
 fn is_predicate_operand(expr: &Expr) -> bool {
     match strip_parens(expr) {
-        Expr::Identity | Expr::Field(_) | Expr::Literal(_) => true,
+        Expr::Identity | Expr::Literal(_) => true,
         Expr::Negate(inner) => matches!(strip_parens(inner), Expr::Literal(_)),
-        Expr::Pipe(steps) => {
-            !steps.is_empty()
-                && steps
-                    .iter()
-                    .all(|step| matches!(strip_parens(step), Expr::Field(_)))
-        }
-        _ => false,
+        Expr::Pipe(steps) => is_static_path(steps),
+        step => is_static_step(step),
     }
 }
 
@@ -372,6 +376,12 @@ mod tests {
             ".users[] | select(.a == .b.c) | .name",
             ".users[] | select(.a == -1) | .name",
             ".users[] | select(.a.b == 1) | .name",
+            ".[0].users[] | {\"n\": .name}",
+            ".users[] | {\"n\": .name, \"t\": .tags[0], \"z\": .a[-1].b[2].c}",
+            ".users[] | [.tags[0], .[1]]",
+            ".users[].tags[0][]",
+            ".users[] | .tags[0] | {\"n\": .name}",
+            ".users[] | select(.tags[0] == \"a\" and (.a[1].b | not)) | {\"n\": .name}",
         ] {
             assert!(streams_json_results(&yq(program)), "{program}");
         }
@@ -384,6 +394,10 @@ mod tests {
             ".users[] | {\"<<\": .name}",
             ".users[] | {(.k): .name}",
             ".users[] | {\"n\": .tags[]}",
+            ".users[] | {\"n\": .tags[1:]}",
+            ".users[] | {\"n\": .tags[.i]}",
+            ".users[] | .tags[0]",
+            ".users[0] | {\"n\": .name}",
             ".users[] | [.tags[]]",
             ".users[] | {\"n\": (.name | length)}",
             ".users[] | {\"n\": key}",
@@ -473,6 +487,12 @@ mod tests {
             "\"1\": \"a\"\n",
         );
         y(false, a, ".u[] | [.n, .a]", "- \"a\"\n- 0x1f\n");
+        y(
+            false,
+            "u: [{t: [\"a\", {n: 0x1f}]}]\n",
+            ".u[] | {\"n\": .t[0], \"m\": .t[-1].n}",
+            "n: \"a\"\nm: 0x1f\n",
+        );
         y(false, "u: [{n: &x !!str \"a\"}]\n", ".u[] | .n", "a\n");
         y(true, "u: [{a: 1, b: 2} # fc\n]\n", ".u[]", "a: 1\nb: 2\n");
         y(
@@ -549,6 +569,7 @@ mod tests {
             ("u: [!!int 1.5]\n", ".u[]"),
             ("u: [18446744073709551615]\n", ".u[]"),
             ("u: [{n: .nan}]\n", ".u[] | [.n, 1]"),
+            ("u: [{n: [1, 2]}, {n: [1]}]\n", ".u[] | [.n[-2]]"),
         ] {
             assert_eq!(written(input, prog), None, "{input} | {prog}");
         }
