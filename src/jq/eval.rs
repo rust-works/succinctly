@@ -69668,7 +69668,9 @@ fn update_as_document_updates<S: EvalSemantics>(
             (shared
                 || guarded_values_share::<S>(&members, inner, doc)
                 || update_as_document_updates::<S>(&members, inner, doc).is_some())
-            .then(|| vec![update_at(members, (**inner).clone())])
+            // Grouped, as the parser leaves the body of a `|=`: yq runs the members from the last to the
+            // first, and `eval_update_impl` tells that by the group.
+            .then(|| vec![update_at(members, Expr::Paren(inner.clone()))])
         }
         Expr::Builtin(Builtin::Map(inner)) => {
             let Some(BodyParts { nav, writes, rest }) = body_parts(inner) else {

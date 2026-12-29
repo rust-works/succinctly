@@ -34,6 +34,24 @@ fn a_select_in_a_map_values_body_writes_to_the_shared_node_9455() -> Result<()> 
     check(rows)
 }
 
+/// The members are written from the last to the first, as those of `.m[] |= ..` are.
+#[test]
+fn the_members_of_a_map_values_body_run_from_the_last_9455() -> Result<()> {
+    let doc = "x: &x {p: 1}\nm: {a: {n: 1, k: s, x: *x}, b: {n: 2, k: s, x: *x}}\n";
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        (r#".m |= map_values(select(.k == "s") | .x.p = .n | .x = {"p": 9})"#, r#"{"x":{"p":1},"m":{"a":{"n":1,"k":"s","x":{"p":9}},"b":{"n":2,"k":"s","x":{"p":9}}}}"#),
+        (r#".m |= map_values(select(.k == "s") | .x.p = .n)"#, r#"{"x":{"p":1},"m":{"a":{"n":1,"k":"s","x":{"p":1}},"b":{"n":2,"k":"s","x":{"p":1}}}}"#),
+        (".m |= map_values(select(.x.p == 1) | .x.p = 2 | .hit = 1)", r#"{"x":{"p":2},"m":{"a":{"n":1,"k":"s","x":{"p":2}},"b":{"n":2,"k":"s","x":{"p":2},"hit":1}}}"#),
+        (".m |= map_values(.x.p = .n)", r#"{"x":{"p":1},"m":{"a":{"n":1,"k":"s","x":{"p":1}},"b":{"n":2,"k":"s","x":{"p":1}}}}"#),
+    ];
+    for (filter, out) in rows {
+        let (stdout, code) = run_yq_stdin(filter, doc, &["-o=json", "-I=0"])?;
+        assert_eq!((stdout.trim_end(), code), (*out, 0), "{filter}");
+    }
+    Ok(())
+}
+
 #[test]
 fn a_select_that_asks_for_a_text_writes_to_the_shared_node_9455() -> Result<()> {
     #[rustfmt::skip]
