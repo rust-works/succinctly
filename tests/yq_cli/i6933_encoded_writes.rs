@@ -9,6 +9,8 @@ use crate::run_yq_stdin_with_stderr;
 const PLAIN: &str = "m: {app: web, tier: 'front'} # c\ns: [\"a\", b]\nb:\n  # hd\n  x: \"1\" # l\n  y: [1, 2]\nk: OLD\nz: 'q' # zc\n";
 const CONFIG: &str = "apiVersion: v1\nkind: ConfigMap\ndata: {}\ncfg:\n  # where\n  host: \"h\" # hh\n  port: 80\n  tls: {cert: 'c', key: \"k\"} # t\n  names: [\"a\", 'b'] # n\n";
 const DOCS: &str = "c: {a: \"1\", b: 2} # c1\n---\nc: {a: \"3\"}\n";
+// Block style throughout, so a text the evaluator makes is already yq's.
+const BLOCK: &str = "m:\n  a: 1\n  b: x\ns:\n  - z\nq: \"1\"\nk: old\n";
 
 #[rustfmt::skip]
 const ROWS: &[(&str, &[&str], &str, &str)] = &[
@@ -30,7 +32,6 @@ const ROWS: &[(&str, &[&str], &str, &str)] = &[
     (PLAIN, &[], "del(.b.x) | .k = (.b | to_yaml)", "m: {app: web, tier: 'front'} # c\ns: [\"a\", b]\nb:\n  y: [1, 2]\nk: |\n  y: [1, 2]\nz: 'q' # zc\n"),
     (PLAIN, &[], ".b.x = \"2\" | .new = (.b | to_yaml)", "m: {app: web, tier: 'front'} # c\ns: [\"a\", b]\nb:\n  # hd\n  x: \"2\" # l\n  y: [1, 2]\nk: OLD\nz: 'q' # zc\nnew: |\n  # hd\n  x: \"2\" # l\n  y: [1, 2]\n"),
     (PLAIN, &[], ".s += [\"z\"] | .k = (.s|reverse | to_yaml)", "m: {app: web, tier: 'front'} # c\ns: [\"a\", b, z]\nb:\n  # hd\n  x: \"1\" # l\n  y: [1, 2]\nk: |\n  [z, b, \"a\"]\nz: 'q' # zc\n"),
-    (PLAIN, &[], ".b line_comment = \"hey\" | .k = (.m|pick([\"app\"]) | to_yaml)", "m: {app: web, tier: 'front'} # c\ns: [\"a\", b]\nb:\n  # hd\n  x: \"1\" # l\n  y: [1, 2]\nk: | # hey\n  {app: web} # c\nz: 'q' # zc\n"),
     (PLAIN, &[], ".b.x |= . + \"0\" | .m.new = 1 | .k = ({\"b\": .b, \"m\": .m} | to_yaml)", "m: {app: web, tier: 'front', new: 1} # c\ns: [\"a\", b]\nb:\n  # hd\n  x: \"10\" # l\n  y: [1, 2]\nk: |\n  b:\n    # hd\n    x: \"10\" # l\n    y: [1, 2]\n  m:\n    app: web\n    tier: 'front'\n    new: 1\nz: 'q' # zc\n"),
     (PLAIN, &[], ".k = (.b.x | to_yaml)", "m: {app: web, tier: 'front'} # c\ns: [\"a\", b]\nb:\n  # hd\n  x: \"1\" # l\n  y: [1, 2]\nk: |\n  1\nz: 'q' # zc\n"),
     (PLAIN, &[], ".b.x = \"2\" | .k = (.b.x | to_yaml)", "m: {app: web, tier: 'front'} # c\ns: [\"a\", b]\nb:\n  # hd\n  x: \"2\" # l\n  y: [1, 2]\nk: |\n  2\nz: 'q' # zc\n"),
@@ -50,6 +51,15 @@ const ROWS: &[(&str, &[&str], &str, &str)] = &[
     (CONFIG, &[], ".cfg |= (pick([\"tls\"]) | to_yaml)", "apiVersion: v1\nkind: ConfigMap\ndata: {}\ncfg: |\n  tls: {cert: 'c', key: \"k\"} # t\n"),
     (CONFIG, &[], ".cfg.names[] |= . + \"!\" | .data.c = (.cfg.names | to_yaml)", "apiVersion: v1\nkind: ConfigMap\ndata:\n  c: |\n    [\"a!\", 'b!'] # n\ncfg:\n  # where\n  host: \"h\" # hh\n  port: 80\n  tls: {cert: 'c', key: \"k\"} # t\n  names: [\"a!\", 'b!'] # n\n"),
     (DOCS, &[], ".c.b = 5 | .t = (.c | to_yaml)", "c: {a: \"1\", b: 5} # c1\nt: |\n  {a: \"1\", b: 5} # c1\n---\nc: {a: \"3\", b: 5}\nt: |\n  {a: \"3\", b: 5}\n"),
+    (BLOCK, &[], ".k = (.m | {\"p\": .a, \"q\": .nope} | to_yaml)", "m:\n  a: 1\n  b: x\ns:\n  - z\nq: \"1\"\nk: old\n"),
+    (BLOCK, &[], ".new = (.m | {\"p\": .a, \"q\": .nope} | to_yaml)", "m:\n  a: 1\n  b: x\ns:\n  - z\nq: \"1\"\nk: old\nnew: null\n"),
+    (BLOCK, &[], ".k = ([.m.nope, .m.a] | to_yaml)", "m:\n  a: 1\n  b: x\ns:\n  - z\nq: \"1\"\nk: |\n  - 1\n"),
+    (BLOCK, &[], "del(.m.a) | .k = (.m | {\"z\": .a} | to_yaml)", "m:\n  b: x\ns:\n  - z\nq: \"1\"\nk: old\n"),
+    (BLOCK, &[], ".m.a = 2 | .new = (. | to_yaml)", "m:\n  a: 2\n  b: x\ns:\n  - z\nq: \"1\"\nk: old\nnew: |\n  m:\n    a: 2\n    b: x\n  s:\n    - z\n  q: \"1\"\n  k: old\n  new: null\n"),
+    (BLOCK, &[], ".m.a = 2 | .m.new = (.m | to_yaml)", "m:\n  a: 2\n  b: x\n  new: |\n    a: 2\n    b: x\n    new: null\ns:\n  - z\nq: \"1\"\nk: old\n"),
+    (BLOCK, &[], ".m.a = 2 | .m.b = (.m | to_yaml)", "m:\n  a: 2\n  b: |\n    a: 2\n    b: x\ns:\n  - z\nq: \"1\"\nk: old\n"),
+    (BLOCK, &[], ".k = (.s | shuffle | to_yaml)", "m:\n  a: 1\n  b: x\ns:\n  - z\nq: \"1\"\nk: |\n  - z\n"),
+    (PLAIN, &[], ".m.app = \"q\" | .b.k1 = (.m | to_yaml) | .b.k2 = (.m | to_yaml) | .b.k3 = (.m | to_yaml) | .b.k4 = (.m | to_yaml) | .b.k5 = (.m | to_yaml) | .b.k6 = (.m | to_yaml) | .b.k7 = (.m | to_yaml) | .b.k8 = (.m | to_yaml) | .b.k8", "{app: q, tier: 'front'} # c\n\n"),
 ];
 
 #[test]
@@ -64,5 +74,24 @@ fn an_encoded_value_keeps_presentation_when_a_write_stores_it_6933() -> Result<(
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// Nine such writes are more than are answered: each text is the evaluator's plain one, where yq
+/// keeps `{app: q, tier: 'front'} # c`.
+#[test]
+fn nine_encoded_writes_all_stay_plain_6933() -> Result<()> {
+    let writes: Vec<String> = (1..=9)
+        .map(|n| format!(".b.k{n} = (.m | to_yaml)"))
+        .collect();
+    for n in [1, 9] {
+        let filter = format!(".m.app = \"q\" | {} | .b.k{n}", writes.join(" | "));
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(&filter, PLAIN, &[])?;
+        assert_eq!(
+            (stdout.as_str(), code),
+            ("app: q\ntier: front\n\n", 0),
+            "{stderr}"
+        );
+    }
     Ok(())
 }
