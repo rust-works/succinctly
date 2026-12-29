@@ -210,6 +210,8 @@ use meta_targets::*;
 mod computed_targets;
 use computed_targets::*;
 
+mod item_writes;
+
 mod map_meta;
 use map_meta::*;
 

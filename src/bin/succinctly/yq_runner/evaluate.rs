@@ -149,6 +149,18 @@ pub(super) fn evaluate_yaml_direct_keeping(
     }
     let bytes: &[u8] = streamed.as_deref().unwrap_or(&source[..len]);
     let root = index.root(bytes);
+    // #9854: such a write selects by where its item stands. Every line of another format is `0` in
+    // yq. The tail write is then the rewritten program's, as above.
+    let by_item = ((transcoded_input().is_none() || !jq::walk::uses_position_builtins(expr))
+        && !index.has_aliases()
+        && !succinctly::yaml::may_hold_merge_keys(root))
+    .then(|| item_writes::writes_by_item(expr))
+    .flatten();
+    let _item_tail_write = by_item
+        .as_ref()
+        .filter(|_| split.is_none())
+        .map(jq::enter_yq_tail_write_scope);
+    let expr = by_item.as_ref().unwrap_or(expr);
 
     // YAML documents are wrapped in a sequence at the root
     let (docs, num_docs) = match root.value() {

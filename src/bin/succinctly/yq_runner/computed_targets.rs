@@ -11,7 +11,7 @@ use super::*;
 
 /// The stages of `expr`, out of their parentheses and nested pipes. A pipe of one stage, which the
 /// parser builds to mark a bracket, stays as it is.
-fn flat_stages<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+pub(super) fn flat_stages<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
     match strip_parens(expr) {
         Expr::Pipe(stages) if stages.len() > 1 => {
             for stage in stages {
@@ -61,7 +61,7 @@ fn answers_any_node(stage: &Expr) -> bool {
         )
 }
 
-fn is_plain_field(stage: &Expr) -> bool {
+pub(super) fn is_plain_field(stage: &Expr) -> bool {
     matches!(stage, Expr::Field(name) if !name.contains(['*', '?']))
 }
 
