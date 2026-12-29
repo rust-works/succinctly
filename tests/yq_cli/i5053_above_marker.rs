@@ -54,14 +54,14 @@ const ROUTE_ROWS: &[(&str, &str, &str)] = &[
     ("- 1\n  # c\n---\n- 2\n", "- 1\n# c\n---\n- 2\n", "- 9\n# c\n---\n- 9\n"),
 ];
 
-/// `(doc, expected of `.` and `-P .`)`: an item of node properties alone takes no foot, and the comment
-/// stays below it.
+/// `(doc, expected of `.`, expected of `-P .`)`: an item of node properties alone takes no foot, and the
+/// comment stays below it. `-P` prints an empty `!!str` item as `""`.
 #[rustfmt::skip]
-const PROPERTY_ROWS: &[(&str, &str)] = &[
-    ("k:\n  - 1\n  - !!str\n    # c\n---\nz: 1\n", "k:\n  - 1\n  - !!str\n# c\n---\nz: 1\n"),
-    ("k:\n  - 1\n  - !!str\n  # c\n---\nz: 1\n", "k:\n  - 1\n  - !!str\n# c\n---\nz: 1\n"),
-    ("k:\n  - 1\n  - &a\n\n    # c\n\n---\nz: 1\n", "k:\n  - 1\n  - &a\n# c\n---\nz: 1\n"),
-    ("k:\n  - - 1\n    - !!str\n    # c\n---\nz: 1\n", "k:\n  - - 1\n    - !!str\n# c\n---\nz: 1\n"),
+const PROPERTY_ROWS: &[(&str, &str, &str)] = &[
+    ("k:\n  - 1\n  - !!str\n    # c\n---\nz: 1\n", "k:\n  - 1\n  - !!str\n# c\n---\nz: 1\n", "k:\n  - 1\n  - \"\"\n# c\n---\nz: 1\n"),
+    ("k:\n  - 1\n  - !!str\n  # c\n---\nz: 1\n", "k:\n  - 1\n  - !!str\n# c\n---\nz: 1\n", "k:\n  - 1\n  - \"\"\n# c\n---\nz: 1\n"),
+    ("k:\n  - 1\n  - &a\n\n    # c\n\n---\nz: 1\n", "k:\n  - 1\n  - &a\n# c\n---\nz: 1\n", "k:\n  - 1\n  - &a\n# c\n---\nz: 1\n"),
+    ("k:\n  - - 1\n    - !!str\n    # c\n---\nz: 1\n", "k:\n  - - 1\n    - !!str\n# c\n---\nz: 1\n", "k:\n  - - 1\n    - \"\"\n# c\n---\nz: 1\n"),
 ];
 
 /// `(doc, filter, expected of `-o=json -I=0`)`.
@@ -101,9 +101,9 @@ fn block_above_a_marker_is_placed_as_yq_places_it_5053() -> Result<()> {
 
 #[test]
 fn block_above_a_marker_after_a_property_only_item_5053() -> Result<()> {
-    for &(doc, expected) in PROPERTY_ROWS {
+    for &(doc, expected, expected_pretty) in PROPERTY_ROWS {
         check(doc, ".", &[], expected)?;
-        check(doc, ".", &["-P"], expected)?;
+        check(doc, ".", &["-P"], expected_pretty)?;
     }
     Ok(())
 }

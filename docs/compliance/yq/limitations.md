@@ -7775,6 +7775,7 @@ Divergences, each classified by `scripts/yq-comment-oracle-fuzz.py`:
   An indented block directly above a `---` or `...` marker is the foot of the node above it, whatever its column, and one at column 0 is the document's, as in yq: `a:` / `  k: 1` / `    # c` / `---` prints `  # c` below `k`, and `a:` / `- x` / `# c` / `---` keeps `# c` at column 0 (`tests/yq_cli/i5053_above_marker.rs`).
   A later line of such a run that is further left than the innermost block is the foot of the key that holds the block at its column.
   Not reproduced there: such a later line at the column of no open block (the outermost key's foot in yq, the document's here), a run of three or more columns, and a block below an item of node properties alone or indented deeper than a key written as a block sequence (`? - 1` / `: 3`), which yq gives to the enclosing key and which stays the document's foot here.
+  A comment right below an item of node properties alone still prints above that item when a blank line separates it from the marker, or at the end of the input (`k:` / `  - 1` / `  - !!str` / `  # c`), where yq prints it below.
   Also different: comments below a last key with no value (`steps:` / `# - uses: a` / blank / `# note`) are the document's foot in yq, with the blank line kept, and stay the key's foot here.
   Moving them would lose them wherever the document's foot is not carried (`.a style = "flow" | with_entries(.)`, `[reverse]`).
   Not reproduced: a navigated sequence item's comment lines after a write (`.z = 2 | .items[1]`).
