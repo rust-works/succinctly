@@ -23,7 +23,8 @@ use succinctly::jq::eval_generic::{
     KEY_STYLE_PLAIN_MERGE, KEY_STYLE_STRING,
 };
 use succinctly::jq::{
-    yq_lower_omit_keys_meta, yq_omit_sequence_index, EvalSemantics, YqScalarNode, YqSemantics,
+    yq_array_sub_indices, yq_lower_omit_keys_meta, yq_omit_sequence_index, EvalSemantics,
+    YqScalarNode, YqSemantics,
 };
 use succinctly::jq::{
     ArithOp, AssignOp, Builtin, EvalError, KeyNote, KeyNotes, Literal, LoadKind, MergeFlags,
@@ -2981,6 +2982,8 @@ fn arithmetic_pair(
             merge_flags(op),
             depth + 1,
         )?
+    } else if *op == ArithOp::Sub {
+        subtracted_tree(l, r, &result).unwrap_or_else(CommentTree::empty)
     } else if matches!(result, OwnedValue::Array(_) | OwnedValue::Object(_)) {
         CommentTree::empty()
     } else {
@@ -5212,6 +5215,8 @@ fn trace_at_depth(
                 } else {
                     merged
                 }
+            } else if *op == ArithOp::Sub {
+                subtracted_tree(&l, &r, &result).unwrap_or_else(CommentTree::empty)
             } else {
                 CommentTree::empty()
             };
@@ -6662,6 +6667,28 @@ fn merged_container_tag(
     } else {
         left.map(str::to_string)
     }
+}
+
+/// The tree of the sequence `left - right` (#6933): yq takes the items out of a copy of the left
+/// node, so that node keeps its anchor, tag, flow style and comments and each item left keeps its
+/// own. `None` where the operands are not two sequences.
+fn subtracted_tree(
+    left: &ResultWithComments,
+    right: &ResultWithComments,
+    result: &OwnedValue,
+) -> Option<CommentTree> {
+    let items = left.0.as_array()?;
+    let kept = yq_array_sub_indices(items, right.0.as_array()?);
+    let mut meta = left.1.meta().clone();
+    if kept.is_empty() && meta.style != "flow" {
+        // A block sequence left with no item prints as `[]`, without the comment of its key's line.
+        meta.style = "flow";
+        meta.comment = None;
+    }
+    (result.as_array()?.len() == kept.len()).then(|| {
+        let children = kept.iter().map(|&i| left.1.at_index(i).clone());
+        CommentTree::array(meta, children.collect())
+    })
 }
 
 fn merge_tree(
