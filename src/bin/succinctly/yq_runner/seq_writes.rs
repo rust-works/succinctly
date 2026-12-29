@@ -277,6 +277,47 @@ fn computed_del_steps(found: &OwnedValue, doc: &OwnedValue) -> Option<Vec<MetaPa
     Some(named)
 }
 
+/// A stage of a write chain, or the source that an `as` in the chain binds to the variable named.
+type BoundStage<'e, E> = (Option<&'e str>, E);
+
+/// The stages of `expr` in turn, each `SRC as $v | BODY` as its binding and then the stages of `BODY`.
+fn bound_stages<'e>(expr: &'e Expr, out: &mut Vec<BoundStage<'e, &'e Expr>>) {
+    let mut stages = Vec::new();
+    flatten_pipe_stages(expr, &mut stages);
+    for stage in stages {
+        if let Expr::As { expr, var, body } = stage {
+            out.push((Some(var.as_str()), expr.as_ref()));
+            bound_stages(body, out);
+        } else {
+            out.push((None, stage));
+        }
+    }
+}
+
+/// The pipe of `stages`, and of `tail` behind them, without the bindings that nothing in it reads.
+fn bound_pipe(stages: &[BoundStage<'_, Expr>], tail: Option<Expr>) -> Expr {
+    // Last stage first.
+    let mut pipe: Vec<Expr> = tail.into_iter().collect();
+    for (var, stage) in stages.iter().rev() {
+        if let Some(var) = *var {
+            let mut reads = |e: &Expr| matches!(e, Expr::Var(name) if name.as_str() == var);
+            if pipe.iter().any(|e| jq::walk::any_subexpr(e, &mut reads)) {
+                pipe.reverse();
+                let body = Expr::pipe(std::mem::take(&mut pipe));
+                pipe.push(Expr::As {
+                    expr: Box::new(stage.clone()),
+                    var: var.to_string(),
+                    body: Box::new(body),
+                });
+            }
+        } else {
+            pipe.push(stage.clone());
+        }
+    }
+    pipe.reverse();
+    Expr::pipe(pipe)
+}
+
 /// `expr` with each `del(PATH)` whose `PATH` depends on the data (`del(.d[] | select(. == "b"))`,
 /// #9193, `del(.d[.n])`, #9215) rewritten to the static paths it names. Without them nothing records
 /// which items went, and the items that stay would be matched to the document by position.
@@ -287,6 +328,9 @@ fn computed_del_steps(found: &OwnedValue, doc: &OwnedValue) -> Option<Vec<MetaPa
 /// writes, and where the paths cannot be told: the caller then analyses `expr` itself. Nor where the
 /// document `has_aliases` and a condition asks about the node (`kind == "scalar"`): `path` answers
 /// for the node an alias names, and the `del` for the alias.
+///
+/// A path may read the variables of the `as` bindings around the stages (`.n as $i | del(.d[$i])`),
+/// each bound to one value. A binding that only such paths read is left out of the answer.
 pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
     expr: &Expr,
     cursor: YamlCursor<'_, W>,
@@ -394,11 +438,33 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
         }
     }
     let mut stages = Vec::new();
-    flatten_pipe_stages(expr, &mut stages);
-    let last = stages
+    bound_stages(expr, &mut stages);
+    if !stages
         .iter()
-        .rposition(|stage| data_stage(stage).is_some())?;
-    if !stages.iter().all(|stage| is_write_chain(stage))
+        .any(|(var, stage)| var.is_none() && data_stage(stage).is_some())
+    {
+        return None;
+    }
+    // Asked again, a source has to give the value that the run binds.
+    let binds_the_same = |source: &Expr| {
+        !holds_write(source)
+            && !jq::walk::contains_builtin(source, |b| {
+                matches!(
+                    b,
+                    Builtin::Shuffle | Builtin::Now | Builtin::Load(..) | Builtin::EvalExpr(..)
+                )
+            })
+    };
+    let has_binds = stages.iter().any(|(var, _)| var.is_some());
+    // A name bound twice may be read behind the parentheses that end the second binding.
+    let bound_twice = stages.iter().enumerate().any(|(at, (var, _))| {
+        var.is_some() && stages[..at].iter().any(|(earlier, _)| earlier == var)
+    });
+    if bound_twice
+        || !stages.iter().all(|(var, stage)| match var {
+            Some(_) => binds_the_same(stage),
+            None => is_write_chain(stage),
+        })
         || condition_has_effect(expr)
         || jq::walk::any_subexpr(expr, &mut |e| {
             matches!(e, Expr::FuncCall { .. } | Expr::FuncDef { .. })
@@ -406,9 +472,33 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
     {
         return None;
     }
-    let mut out: Vec<Expr> = stages.iter().map(|stage| (*stage).clone()).collect();
-    for at in 0..=last {
-        let Some(kind) = data_stage(stages[at]) else {
+    let answers = |query: Expr| match jq::with_stderr_muted(|| {
+        eval_with_cursor_using::<YqSemantics, _>(&query, cursor)
+            .collect_owned_with_escape::<YqSemantics>()
+    }) {
+        Ok((values, None)) => Some(values),
+        _ => None,
+    };
+    let mut out: Vec<BoundStage<'_, Expr>> = stages
+        .iter()
+        .map(|&(var, stage)| (var, stage.clone()))
+        .collect();
+    // Whether no write comes before the stage, which then reads the document at the cursor.
+    let mut unwritten = true;
+    for (at, &(var, stage)) in stages.iter().enumerate() {
+        let first = unwritten;
+        unwritten &= var.is_some();
+        if var.is_some() {
+            // The stages behind it run once for each value it binds.
+            if static_nav_steps(stage).is_none()
+                && ((has_aliases && !first)
+                    || answers(bound_pipe(&out[..at], Some(stage.clone())))?.len() != 1)
+            {
+                return None;
+            }
+            continue;
+        }
+        let Some(kind) = data_stage(stage) else {
             continue;
         };
         let (path, is_del) = match kind {
@@ -417,38 +507,39 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
         };
         // Behind a write, a computed bracket is looked up in the document that the write leaves.
         // Not beside an alias, which the write is not followed through here.
-        let left = if at > 0
+        let left = if !first
             && is_del
             && !has_aliases
             && jq::walk::any_subexpr(path, &mut |e| matches!(e, Expr::IndexExpr { .. }))
         {
-            match jq::with_stderr_muted(|| {
-                eval_with_cursor_using::<YqSemantics, _>(&Expr::pipe(out[..at].to_vec()), cursor)
-                    .collect_owned_with_escape::<YqSemantics>()
-            }) {
-                Ok((mut left, None)) if left.len() == 1 => left.pop(),
-                _ => None,
-            }
+            answers(bound_pipe(&out[..at], None))
+                .filter(|left| left.len() == 1)
+                .and_then(|mut left| left.pop())
         } else {
             None
         };
-        let current = if at == 0 { Some(doc) } else { left.as_ref() };
+        let current = if first { Some(doc) } else { left.as_ref() };
         let reached = steps_down(path, current.map_or(Reached::Unknown, Reached::Node))?;
         let computed = matches!(reached, Reached::Computed);
         if holds_write(path)
             || (has_aliases && (asks_about_the_node(path) || !is_del))
             || (computed && (!is_del || rereads_differently(path)))
+            // Below a binding, the `del` may run on a document that has lost where a node stood.
+            || (has_binds
+                && ((has_aliases && !first)
+                    || asks_about_the_node(path)
+                    || reads_node_context(path)))
         {
             return None;
         }
         // Parentheses say that the write resolves a `line` of its target after an earlier write, as
         // `=` and `del` do, and a `|=` only where the evaluator does too (#4712).
-        let reads_position = at > 0
+        let reads_position = !first
             && jq::walk::contains_builtin(path, |builtin| {
                 matches!(builtin, Builtin::Line | Builtin::Column)
             });
         let resolves = !matches!(kind, DataStage::Update(..))
-            || (jq::yq_update_selects_by_position(stages[at])
+            || (jq::yq_update_selects_by_position(stage)
                 && !succinctly::yaml::may_hold_merge_keys(cursor));
         // The stages before it as already resolved, which delete the same nodes.
         let ask = |path: Expr| {
@@ -459,11 +550,10 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
             } else {
                 strip_parens(&path).clone()
             };
-            let mut asked = out[..at].to_vec();
-            asked.push(Expr::Builtin(Builtin::Path(Box::new(path))));
-            match jq::with_stderr_muted(|| {
-                eval_with_cursor_using::<YqSemantics, _>(&Expr::pipe(asked), cursor)
-            }) {
+            let path = Expr::Builtin(Builtin::Path(Box::new(path)));
+            let asked = bound_pipe(&out[..at], Some(path));
+            match jq::with_stderr_muted(|| eval_with_cursor_using::<YqSemantics, _>(&asked, cursor))
+            {
                 GenericResult::Owned(path) => Some(vec![path]),
                 GenericResult::ManyOwned(paths) => Some(paths),
                 GenericResult::None => Some(Vec::new()),
@@ -506,7 +596,7 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
         if computed && named.is_empty() {
             return None;
         }
-        out[at] = if named.is_empty() {
+        out[at].1 = if named.is_empty() {
             Expr::Identity
         } else {
             let target = if named.len() == 1 {
@@ -527,11 +617,7 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
             }
         };
     }
-    Some(if out.len() == 1 {
-        out.pop()?
-    } else {
-        Expr::Pipe(out.into())
-    })
+    Some(bound_pipe(&out, None))
 }
 
 /// Resolve a dynamic single-index `del(.[EXPR])` at the head of a slice/sequence write tail
