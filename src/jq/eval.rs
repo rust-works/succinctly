@@ -69094,7 +69094,8 @@ const MAX_GUARDED_COPIES: usize = 16;
 /// - yq compares an alias itself, not the value it names: `select(.v == 1)` is false over `v: *one`.
 /// - A `with_entries` body whose writes read their entry (`.value.e.p = .key`) may come without a
 ///   `select`. Each member then has writes of its own, from [`entry_writes`]. yq copies the mapping
-///   that holds the entries, so an anchor in it is no longer the node its aliases name: `None` there.
+///   that holds the entries, so an anchor in it is no longer the node its aliases name: `None` there,
+///   and for a target on the far side of an alias, whose anchors are known by their own position.
 #[cfg(feature = "std")]
 #[cold]
 #[inline(never)]
@@ -69140,7 +69141,7 @@ fn guarded_member_updates<S: EvalSemantics>(
     let position = alias_identity::concrete_steps(target, doc)?;
     let sharing = alias_identity::sharing_members(&position);
     if alias_identity::merges_mappings()
-        || (keyed && alias_identity::holds_anchor(&position))
+        || (keyed && (alias_identity::holds_anchor(&position) || passes_an_alias(&position, doc)))
         || alias_identity::is_alias_at(doc, &steps)
         || matches!(&sharing, Some(members) if members.is_empty())
     {
@@ -69875,6 +69876,19 @@ fn targets_stand_apart(paths: &[Expr], doc: &OwnedValue) -> bool {
     }
     keys.sort_unstable();
     keys.windows(2).all(|pair| !pair[1].starts_with(&pair[0]))
+}
+
+/// Whether the node at `position` is an alias or is reached through one (#9455).
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn passes_an_alias(position: &[OwnedValue], doc: &OwnedValue) -> bool {
+    let Some(path) = static_path_expr(&OwnedValue::array_from(position.to_vec())) else {
+        return true;
+    };
+    let mut steps = Vec::new();
+    push_path_components(&mut steps, &path);
+    (1..=steps.len()).any(|to| alias_identity::is_alias_at(doc, &steps[..to]))
 }
 
 /// The writes of a `with_entries` body as writes to the member at `key`, or to any member where

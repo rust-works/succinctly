@@ -57,14 +57,18 @@ fn the_aliases_stay_aliases_9455() -> Result<()> {
     Ok(())
 }
 
-/// An anchor inside the mapping is copied with it, so its aliases no longer follow it, and a write
-/// beside the aliases reaches no shared node.
+/// An anchor inside the mapping is copied with it, so its aliases no longer follow it, also where the
+/// mapping is reached through an alias. A write beside the aliases reaches no shared node.
 #[test]
 fn a_body_that_reaches_no_shared_node_keeps_its_answer_9455() -> Result<()> {
     #[rustfmt::skip]
     let rows: &[(&str, &str, &str)] = &[
         ("s:\n  web: {e: &x {p: 1}}\n  api: {e: *x}\n", ".s |= with_entries(.value.e.N = .key)", r#"{"s":{"web":{"e":{"p":1,"N":"web"}},"api":{"e":{"p":1,"N":"api"}}}}"#),
         ("x: &x {p: 1}\ns:\n  web: {i: w, e: *x}\n  api: {e: *x}\n", ".s |= with_entries(.value.N = .key)", r#"{"x":{"p":1},"s":{"web":{"i":"w","e":{"p":1},"N":"web"},"api":{"e":{"p":1},"N":"api"}}}"#),
+        ("x: &x\n  s:\n    web: {e: &e {p: 1}}\n    api: {e: *e}\ny: *x\n", ".y.s |= with_entries(.value.e.N = .key)", r#"{"x":{"s":{"web":{"e":{"p":1,"N":"web"}},"api":{"e":{"p":1,"N":"api"}}}},"y":{"s":{"web":{"e":{"p":1,"N":"web"}},"api":{"e":{"p":1,"N":"api"}}}}}"#),
+        ("x: &x\n  s:\n    web: {e: &e {p: 1}}\n    api: {e: *e}\ny: *x\n", ".y?.s |= with_entries(.value.e.N = .key)", r#"{"x":{"s":{"web":{"e":{"p":1,"N":"web"}},"api":{"e":{"p":1,"N":"api"}}}},"y":{"s":{"web":{"e":{"p":1,"N":"web"}},"api":{"e":{"p":1,"N":"api"}}}}}"#),
+        ("x: &x\n  s:\n    web: {e: &e {p: 1}}\n    api: {e: *e}\ny: *x\n", ".x.s |= with_entries(.value.e.N = .key)", r#"{"x":{"s":{"web":{"e":{"p":1,"N":"web"}},"api":{"e":{"p":1,"N":"api"}}}},"y":{"s":{"web":{"e":{"p":1,"N":"web"}},"api":{"e":{"p":1,"N":"api"}}}}}"#),
+        ("x: &x\n  s:\n    web: {e: &e {p: 1}}\n    api: {e: *e}\ny: *x\n", r#".y.s |= with_entries(select(.key != "zz") | .value.e.N = .key)"#, r#"{"x":{"s":{"web":{"e":{"p":1,"N":"web"}},"api":{"e":{"p":1,"N":"api"}}}},"y":{"s":{"web":{"e":{"p":1,"N":"web"}},"api":{"e":{"p":1,"N":"api"}}}}}"#),
         ("k: &k foo\nx: &x {p: 1}\ns: {*k : {e: *x}, b: {}}\n", ".s |= with_entries(.value.N = .key)", r#"{"k":"foo","x":{"p":1},"s":{"foo":{"e":{"p":1},"N":"foo"},"b":{"N":"b"}}}"#),
     ];
     for (doc, filter, out) in rows {
