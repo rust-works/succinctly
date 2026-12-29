@@ -2384,6 +2384,9 @@ fn fit_copy_to_value(node: &mut CommentTree, value: &OwnedValue) {
 /// slot, and each stage's of a pipe of appends (`.a += .c | .a += .b`). The stages may share a
 /// target, but no target may lie inside another and no stage may read a node a stage writes, so
 /// every read is the node as the document had it.
+///
+/// Beside a stage of another kind (`.a += .c | .x = 1`) the appends of a read are placed on their own
+/// ([`appends_beside_writes`], #9171). The answer is `false` then: it says nothing of the other stage.
 pub(super) fn propagate_appended_copy_presentation(
     expr: &Expr,
     value: &OwnedValue,
@@ -2391,30 +2394,140 @@ pub(super) fn propagate_appended_copy_presentation(
     pristine: &CommentTree,
     tree: &mut CommentTree,
 ) -> bool {
+    let stages: Vec<&Expr> = match strip_parens(expr) {
+        Expr::Pipe(parts) => parts.iter().map(strip_parens).collect(),
+        lone => vec![lone],
+    };
+    let several = stages.len() > 1;
     let mut applied = false;
     propagate_appended_copy_presentation_inner(
-        expr,
+        stages,
         value,
         pristine_value,
         pristine,
         tree,
         &mut applied,
     );
+    if several && !applied {
+        if let Some(appends) = appends_beside_writes(expr, pristine_value, pristine) {
+            propagate_appended_copy_presentation_inner(
+                appends,
+                value,
+                pristine_value,
+                pristine,
+                tree,
+                &mut false,
+            );
+        }
+    }
     applied
 }
 
+/// The stages of the pipe `expr` that append one node of the document to a sequence it holds
+/// (`.a += .c`, `.a = .a + .c`), where each other stage is a write or a `del` that leaves those
+/// sequences alone and writes no node a later append reads: what they append is then the document's
+/// node, after the items the document's sequence has (#9171). `None` where there is none, where a
+/// stage does not say what it writes, and in a document with an anchor or an alias, through which a
+/// write may reach another node.
+#[cold]
+#[inline(never)]
+fn appends_beside_writes<'e>(
+    expr: &'e Expr,
+    doc: &OwnedValue,
+    nodes: &CommentTree,
+) -> Option<Vec<&'e Expr>> {
+    let mut stages = Vec::new();
+    flatten_plain_pipe(expr, &mut stages);
+    // Each append with its position, target and read, and the position and region of each write.
+    let mut appends = Vec::new();
+    let mut writes: Vec<(usize, Vec<MetaPathStep>)> = Vec::new();
+    for (at, stage) in stages.into_iter().map(strip_parens).enumerate() {
+        if matches!(stage, Expr::Identity) {
+            continue;
+        }
+        if let Some((target, read)) = appended_read(stage, doc) {
+            appends.push((at, stage, target, read));
+            continue;
+        }
+        if has_unfollowed_write(stage) {
+            return None;
+        }
+        let path = match stage {
+            Expr::Assign { path, .. }
+            | Expr::CompoundAssign { path, .. }
+            | Expr::AlternativeAssign { path, .. }
+            | Expr::Update { path, .. }
+            | Expr::Builtin(Builtin::Del(path)) => path.as_ref(),
+            _ => return None,
+        };
+        // Up to the first index: a write to an item may take it out and move those after it.
+        writes.extend(write_regions(path, None)?.iter().map(|(steps, _)| {
+            let mut region = meta_path_of(steps);
+            let keys = region
+                .iter()
+                .take_while(|step| matches!(step, MetaPathStep::Key(_)))
+                .count();
+            region.truncate(keys);
+            (at, region)
+        }));
+    }
+    if appends.is_empty() || writes.is_empty() || tree_has_anchor_or_alias(nodes) {
+        return None;
+    }
+    // The text of a mis-tagged scalar is dropped after this pass where a write put it.
+    let apart = appends.iter().all(|(at, _, target, read)| {
+        let (target, source) = (meta_path_of(target), meta_path_of(read));
+        writes.iter().all(|(when, region)| {
+            !same_node_or_under(region, &target)
+                && (when > at || !same_node_or_under(region, &source))
+        }) && !comment_tree_at_path(nodes, read).is_some_and(tree_has_any_mistagged_spelling)
+    });
+    apart.then(|| appends.into_iter().map(|(_, stage, ..)| stage).collect())
+}
+
+/// The sequence of `doc` that `stage` appends one node to, and the node it reads.
+fn appended_read<'e>(
+    stage: &'e Expr,
+    doc: &OwnedValue,
+) -> Option<(Vec<TreeStep<'e>>, Vec<TreeStep<'e>>)> {
+    let (path, read) = match stage {
+        Expr::CompoundAssign {
+            path,
+            op: AssignOp::Add,
+            value,
+        } => (path.as_ref(), value.as_ref()),
+        Expr::Assign { path, value } => match strip_parens(value) {
+            Expr::Arithmetic {
+                op: ArithOp::Add,
+                left,
+                right,
+                ..
+            } if same_static_node(path, left, doc) => (path.as_ref(), right.as_ref()),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if resolve_static_steps(path, doc, true).is_some()
+        || resolve_static_steps(read, doc, true).is_some()
+    {
+        return None;
+    }
+    let (target, read) = (static_nav_steps(path)?, static_nav_steps(read)?);
+    let grows = matches!(
+        owned_value_at(doc, &meta_path_of(&target)),
+        Some(OwnedValue::Array(_))
+    ) && owned_value_at(doc, &meta_path_of(&read)).is_some_and(|node| !node.is_null());
+    grows.then_some((target, read))
+}
+
 fn propagate_appended_copy_presentation_inner(
-    expr: &Expr,
+    mut stages: Vec<&Expr>,
     value: &OwnedValue,
     pristine_value: &OwnedValue,
     pristine: &CommentTree,
     tree: &mut CommentTree,
     applied: &mut bool,
 ) {
-    let mut stages: Vec<&Expr> = match strip_parens(expr) {
-        Expr::Pipe(parts) => parts.iter().map(strip_parens).collect(),
-        lone => vec![lone],
-    };
     let lone = stages.len() == 1;
     while stages.len() > 1
         && matches!(
