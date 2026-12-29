@@ -636,7 +636,8 @@ pub(super) fn propagate_assign_copied_presentation(
             };
             stage_traced = base.and_then(|base| {
                 let before = (pristine_value, pristine);
-                propagate_rebuilt_copy(&copy, &raw_targets, value, before, base, tree)
+                let later = &stages[stage + 1..];
+                propagate_rebuilt_copy(&copy, &raw_targets, later, value, before, base, tree)
             });
         } else if (compound_op.is_none() && holds_nested_construction(value_expr))
             || (matches!(compound_op, Some(AssignOp::Add))
@@ -985,12 +986,14 @@ fn propagate_assign_entries_rhs(
 
 /// Write the nodes of a sequence rebuilt from another one (`.k = (.d | sort)`, `.k = .d[1:]`,
 /// `.k = .d - [5]`, #6933) onto each target that holds it, and answer its value. A target the read
-/// overlaps (`.d = (.d | sort)`) is the reconcile's, which keeps the anchors below it.
+/// overlaps (`.d = (.d | sort)`) is the reconcile's, which keeps the anchors below it. One that a
+/// stage of `later` builds anew from literals has lost these nodes, even where the values are equal.
 #[cold]
 #[inline(never)]
 fn propagate_rebuilt_copy(
     copy: &SeqCopy<'_>,
     raw_targets: &[Vec<TreeStep<'_>>],
+    later: &[CopyStage<'_>],
     value: &OwnedValue,
     (pristine_value, pristine): (&OwnedValue, &CommentTree),
     (doc, nodes): (&OwnedValue, &CommentTree),
@@ -1002,6 +1005,7 @@ fn propagate_rebuilt_copy(
         let at = meta_path_of(path_steps);
         if meta_paths_overlap(&at, &read)
             || !owned_value_at(value, &at).is_some_and(|held| values_align_eq(held, &built))
+            || built_anew_later(later, &at)
         {
             continue;
         }
@@ -1012,6 +1016,33 @@ fn propagate_rebuilt_copy(
         } // patchcov: coverage tolerate-line reason="unreachable: the value at the target exists (checked above), and the tree stops short of it only at a leaf, which the lookup grows (#6933)"
     }
     Some(built)
+}
+
+/// Whether one of the stages `later` writes a value made of literals (`["a", "b"]`, `["a", .c]`,
+/// `{"k": .c}`) onto the node at `at` or one around it. A write below it (`.k[0] = "a"`) or one of
+/// the nodes it holds (`.k |= map(.)`) leaves the others.
+fn built_anew_later(later: &[CopyStage<'_>], at: &[MetaPathStep]) -> bool {
+    fn builds(rhs: &Expr) -> bool {
+        is_closed_literal(rhs)
+            || match strip_parens(rhs) {
+                Expr::Object(_) => true,
+                Expr::Array(items) => comma_items(items).into_iter().any(builds),
+                _ => false,
+            }
+    }
+    later.iter().any(|stage| {
+        let (CopyStage::Assign(path, rhs) | CopyStage::Update(path, rhs)) = stage else {
+            return false;
+        };
+        builds(rhs)
+            && write_regions(path, None).is_none_or(|regions| {
+                regions.iter().any(|(steps, exact)| {
+                    let around = meta_path_of(steps);
+                    // `.k[] = 1` starts at `.k` and writes only below it.
+                    around.len() < at.len() + usize::from(*exact) && same_node_or_under(&around, at)
+                })
+            })
+    })
 }
 
 fn is_mul_expr(expr: &Expr) -> bool {

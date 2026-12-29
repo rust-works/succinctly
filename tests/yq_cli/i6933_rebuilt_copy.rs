@@ -3,7 +3,8 @@
 //! style and comment of the source where yq reorders the source's own node, and the quoting, style
 //! and comments of every item.
 //!
-//! Every expected output was captured live from pinned yq v4.53.3.
+//! Every expected output in `ROWS` was captured live from pinned yq v4.53.3. `PLAIN` pins the
+//! recorded differences (docs/compliance/yq/limitations.md), where yq keeps the presentation too.
 
 use anyhow::Result;
 
@@ -17,8 +18,19 @@ const FLOWS: &str = "m: {g: [2, 1], h: [\"y\", 'x']} # mc\nb:\n  - 'q' # qc\n  -
 const ANCHORS: &str = "l: &x [\"b\", 'a'] # lc\nal: *x\nz: 1\n";
 const NULLS: &str = "l: [~, \"b\", null] # lc\nz: 1\n";
 
+const SORTED: &str = "l:\n  - \"a\" # c\n  - b\nk: 1\n";
+const DEEP: &str = "l:\n  - \"a\" # c\n  - b\nm:\n  k: 1\n";
+
+/// Document, flags, filter and whole output.
+type Row = (
+    &'static str,
+    &'static [&'static str],
+    &'static str,
+    &'static str,
+);
+
 #[rustfmt::skip]
-const ROWS: &[(&str, &[&str], &str, &str)] = &[
+const ROWS: &[Row] = &[
     (FLOW, &[], ".new = (.l | sort)", "l: [3, \"a\", 'b'] # lc\nk: old # kc\nz: 1\nnew: [3, \"a\", 'b'] # lc\n"),
     (FLOW, &[], ".new = (.l | reverse)", "l: [3, \"a\", 'b'] # lc\nk: old # kc\nz: 1\nnew: ['b', \"a\", 3] # lc\n"),
     (FLOW, &[], ".new = (.l | unique)", "l: [3, \"a\", 'b'] # lc\nk: old # kc\nz: 1\nnew: [3, \"a\", 'b'] # lc\n"),
@@ -79,16 +91,46 @@ const ROWS: &[(&str, &[&str], &str, &str)] = &[
     (NULLS, &[], ".new = (.l | reverse)", "l: [~, \"b\", null] # lc\nz: 1\nnew: [null, \"b\", ~] # lc\n"),
     (NULLS, &[], ".new = .l[:2]", "l: [~, \"b\", null] # lc\nz: 1\nnew:\n  - ~\n  - \"b\"\n"),
     (FLOW, &["-P"], ".k = (.l | reverse)", "l:\n  - 3\n  - a\n  - b\nk: # lc\n  - b\n  - a\n  - 3\nz: 1 # lc\n"),
+    (FLOW, &[], ".new = (.l | map(select(. != \"a\")))", "l: [3, \"a\", 'b'] # lc\nk: old # kc\nz: 1\nnew: [3, 'b']\n"),
+    (SORTED, &[], ".k = (.l | sort) | .k = [\"a\", \"b\"]", "l:\n  - \"a\" # c\n  - b\nk:\n  - a\n  - b\n"),
+    (SORTED, &[], ".k = (.l | sort) | .k |= [\"a\", \"b\"]", "l:\n  - \"a\" # c\n  - b\nk:\n  - a\n  - b\n"),
+    (SORTED, &[], ".k = (.l | sort) | .k = [\"a\", .l[1]]", "l:\n  - \"a\" # c\n  - b\nk:\n  - a\n  - b\n"),
+    (SORTED, &[], ".k = (.l | sort) | .k |= [\"a\", .[1]]", "l:\n  - \"a\" # c\n  - b\nk:\n  - a\n  - b\n"),
+    (SORTED, &[], ".k = (.l | sort) | .k |= map(.)", "l:\n  - \"a\" # c\n  - b\nk:\n  - \"a\" # c\n  - b\n"),
+    (SORTED, &[], ".k = (.l | sort) | .k |= .[0:]", "l:\n  - \"a\" # c\n  - b\nk:\n  - \"a\" # c\n  - b\n"),
+    (SORTED, &[], ".k = (.l | sort) | .k[0] = \"a\"", "l:\n  - \"a\" # c\n  - b\nk:\n  - \"a\" # c\n  - b\n"),
+    (SORTED, &[], ".k = (.l | sort) | .z = [\"a\", \"b\"]", "l:\n  - \"a\" # c\n  - b\nk:\n  - \"a\" # c\n  - b\nz:\n  - a\n  - b\n"),
+    (DEEP, &[], ".m.k = (.l | sort) | .m = {\"k\": [\"a\", \"b\"]}", "l:\n  - \"a\" # c\n  - b\nm:\n  k:\n    - a\n    - b\n"),
+    (DEEP, &[], ".m.k = (.l | sort) | .m |= {\"k\": [\"a\", \"b\"]}", "l:\n  - \"a\" # c\n  - b\nm:\n  k:\n    - a\n    - b\n"),
+    (DEEP, &[], ".m.k = (.l | sort) | .m[] = [\"a\", \"b\"]", "l:\n  - \"a\" # c\n  - b\nm:\n  k:\n    - a\n    - b\n"),
+];
+
+#[rustfmt::skip]
+const PLAIN: &[Row] = &[
+    (ANCHORS, &[], ".new = (.al | [.[1]])", "l: &x [\"b\", 'a'] # lc\nal: *x\nz: 1\nnew:\n  - a\n"),
+    (NULLS, &[], ".new = (.l | sort)", "l: [~, \"b\", null] # lc\nz: 1\nnew:\n  - null\n  - ~\n  - b\n"),
+    (FLOW, &[], ".new = (.l | map(select(. != \"a\")) | reverse)", "l: [3, \"a\", 'b'] # lc\nk: old # kc\nz: 1\nnew:\n  - b\n  - 3\n"),
+    (FLOW, &[], ".new = (.l - [\"a\"] | sort)", "l: [3, \"a\", 'b'] # lc\nk: old # kc\nz: 1\nnew:\n  - 3\n  - b\n"),
+    (FLOW, &[], ".z |= 2 | .new = (.l | reverse)", "l: [3, \"a\", 'b'] # lc\nk: old # kc\nz: 2\nnew:\n  - b\n  - a\n  - 3\n"),
 ];
 
 #[test]
 fn a_rebuilt_sequence_written_elsewhere_keeps_presentation_6933() -> Result<()> {
+    check(ROWS)
+}
+
+#[test]
+fn a_rebuilt_sequence_the_copy_does_not_follow_is_plain_6933() -> Result<()> {
+    check(PLAIN)
+}
+
+fn check(rows: &[Row]) -> Result<()> {
     let mut wrong = Vec::new();
-    for (doc, flags, filter, expected) in ROWS {
+    for (doc, flags, filter, expected) in rows {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, flags)?;
         if (stdout.as_str(), code) != (*expected, 0) {
             wrong.push(format!(
-                "{flags:?} {filter} over {doc:?}\n  yq:   {expected:?}\n  ours: {stdout:?} ({code}) {stderr}"
+                "{flags:?} {filter} over {doc:?}\n  expected: {expected:?}\n  ours:     {stdout:?} ({code}) {stderr}"
             ));
         }
     }
