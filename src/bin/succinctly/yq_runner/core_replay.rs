@@ -223,7 +223,7 @@ pub(super) fn carry_leading_presentation<W: AsRef<[u64]> + Clone>(
     let pipes_header = !scalar_root
         && (DocumentCursor::document_has_standalone_comments(&cursor)
             || DocumentCursor::prints_header_marker(&cursor))
-        && reshape_presentation::pipes_the_document_node(expr);
+        && reshape_presentation::pipes_the_document_node(expr, true);
     if !cursor.index().after_bom()
         && !FRONT_MATTER_AFTER_BOM.load(std::sync::atomic::Ordering::Relaxed)
         && docs[0].1.meta().preamble().is_none()
@@ -284,11 +284,15 @@ fn carry_document_foot<W: AsRef<[u64]> + Clone>(
     expr: &Expr,
 ) {
     let (value, tree) = result;
+    let container_root = matches!(
+        cursor.value(),
+        YamlValue::Mapping(_) | YamlValue::Sequence(_)
+    );
     if !matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
         || !tree.meta().foot_comment().is_empty()
         || !DocumentCursor::is_document_content(&cursor)
         || !DocumentCursor::document_has_standalone_comments(&cursor)
-        || !reshape_presentation::keeps_document_foot(expr)
+        || !reshape_presentation::keeps_document_foot(expr, container_root)
     {
         return;
     }
