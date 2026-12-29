@@ -1131,8 +1131,12 @@ fn built_anew_later(later: &[CopyStage<'_>], at: &[MetaPathStep]) -> bool {
             CopyStage::Assign(path, rhs) | CopyStage::Update(path, rhs) => (*path, *rhs),
             CopyStage::AddSub(..) => return false,
             CopyStage::Del(steps) => {
-                return meta_path_of_path_steps(steps)
-                    .is_none_or(|gone| gone.len() <= at.len() && same_node_or_under(&gone, at));
+                // An index from the end may name any item: the steps before it decide.
+                let named: Vec<_> = steps
+                    .iter()
+                    .map_while(|step| meta_path_of_path_steps(std::slice::from_ref(step))?.pop())
+                    .collect();
+                return steps.len() <= at.len() && same_node_or_under(&named, at);
             }
         };
         builds(rhs)

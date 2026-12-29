@@ -20,6 +20,7 @@ const TYPED: &str =
     "m: {1: \"a\", x: 3, true: 't'} # mc\nd: {x: 3, s: {1: \"a\", \"1\": 'b'}} # dc\n";
 const ANCHOR: &str = "m: &x {x: 1, y: \"two\"} # mc\na: *x\nn: {x: 1, y: &q \"two\"} # nc\nr: *q\n";
 const SAME: &str = "o: {x: 1, y: &q \"two\", z: 'z'} # oc\nr: *q\n";
+const ITEMS: &str = "s: [\"b\", 'a'] # sc\nm: {x: 1, y: \"two\"} # mc\nz: [{q: 1, r: 2}]\n";
 
 /// Document, filter and whole output.
 type Row = (&'static str, &'static str, &'static str);
@@ -84,6 +85,8 @@ const ROWS: &[Row] = &[
     (ANCHOR, ".k = (.m | omit([\"x\"]))", "m: &x {x: 1, y: \"two\"} # mc\na: *x\nn: {x: 1, y: &q \"two\"} # nc\nr: *q\nk: {y: \"two\"} # mc\n"),
     (ANCHOR, ".k = (.n | omit([\"y\"]))", "m: &x {x: 1, y: \"two\"} # mc\na: *x\nn: {x: 1, y: &q \"two\"} # nc\nr: *q\nk: {x: 1} # nc\n"),
     (SAME, ".o = (.o | omit([\"x\"]))", "o: {y: &q \"two\", z: 'z'} # oc\nr: *q\n"),
+    (ITEMS, ".k = (.s | sort) | del(.z[-1].q)", "s: [\"b\", 'a'] # sc\nm: {x: 1, y: \"two\"} # mc\nz: [{r: 2}]\nk: ['a', \"b\"] # sc\n"),
+    (ITEMS, ".k = (.m | omit([\"x\"])) | del(.z[-1].q)", "s: [\"b\", 'a'] # sc\nm: {x: 1, y: \"two\"} # mc\nz: [{r: 2}]\nk: {y: \"two\"} # mc\n"),
 ];
 
 /// A read through an alias, an anchor inside the copy, a literal written over the copy, a copy into the
