@@ -5,6 +5,7 @@
 use crate::run_yq_stdin;
 use anyhow::Result;
 
+const PLAIN: &str = "b: &b\n  d: 1 # dc\n  e: 2\nc: *b # cc\nc2: *b\n";
 const DOC: &str = "b: &b\n  d: 1 # dc\n  e: 2 # ec\nc: *b # cc\nc2: *b # c2c\nm:\n  r: 1 # rc\n";
 const REAL: &str =
     "x-base: &base\n  image: alpine # img\n  tty: true\nservices:\n  web: *base # front\n  api: *base\n";
@@ -84,5 +85,22 @@ fn test_9135_a_write_through_the_group_reaches_the_copy() -> Result<()> {
         (".x = 5 | .c as $v | .c2 = $v | del(.b.e) | del(.c)", "b: &b\n  d: 1 # dc\nc2: *b # cc\nm:\n  r: 1 # rc\nx: 5\n"),
         (".x = 5 | .c as $v | .c2 = $v | .c |= 7 | .b.d = 9", "b: &b\n  d: 9 # dc\n  e: 2 # ec\nc: 7 # cc\nc2: *b # cc\nm:\n  r: 1 # rc\nx: 5\n"),
         (".c as $v | .c2 = $v | .c = 7 | .c2.d += 1", "b: &b\n  d: 2 # dc\n  e: 2 # ec\nc: 7 # cc\nc2: *b # cc\nm:\n  r: 1 # rc\n"),
+    ])
+}
+
+/// The write reaches the anchor through the alias that was put back, however it was taken away.
+#[test]
+#[rustfmt::skip]
+fn test_9135_a_write_below_an_alias_put_back_keeps_it() -> Result<()> {
+    check(PLAIN, &[
+        (".c as $v | del(.c) | .c = $v | .c.d = 9", "b: &b\n  d: 9 # dc\n  e: 2\nc2: *b\nc: *b # cc\n"),
+        (".c as $v | del(.c) | .c = $v | .c.d += 1", "b: &b\n  d: 2 # dc\n  e: 2\nc2: *b\nc: *b # cc\n"),
+        (".c as $v | del(.c) | .c = $v | .c.d |= . + 1", "b: &b\n  d: 2 # dc\n  e: 2\nc2: *b\nc: *b # cc\n"),
+        (".c as $v | del(.c) | .c = $v | del(.c.d)", "b: &b\n  e: 2\nc2: *b\nc: *b # cc\n"),
+        (".c as $v | del(.c) | .c = $v | with(.c; .d = 9)", "b: &b\n  d: 9 # dc\n  e: 2\nc2: *b\nc: *b # cc\n"),
+        (".x = 5 | .c as $v | .c = 5 | .c = $v | .c.d = 9", "b: &b\n  d: 9 # dc\n  e: 2\nc: *b # cc\nc2: *b\nx: 5\n"),
+        (".c as $v | .x = 5 | .c = 5 | .c = $v | .c.d = 9", "b: &b\n  d: 9 # dc\n  e: 2\nc: *b # cc\nc2: *b\nx: 5\n"),
+        (".c2 as $x | .x = 5 | .c = 5 | .c = $x | .c.e = 4", "b: &b\n  d: 1 # dc\n  e: 4\nc: *b # cc\nc2: *b\nx: 5\n"),
+        (".c2 as $x | .x = 5 | .c = 5 | .c = $x | .c2 = 1 | .c.e = 4", "b: &b\n  d: 1 # dc\n  e: 4\nc: *b # cc\nc2: 1\nx: 5\n"),
     ])
 }

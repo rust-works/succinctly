@@ -1121,6 +1121,9 @@ pub(super) struct UnbindState<'a, 'e> {
     /// Copies of a pristine alias, which [`Self::replace_aliases`] moves to `pristine_copies` once a
     /// later stage replaces or deletes that alias (#9135).
     pub(super) alias_copies: Vec<PristineVarCopy>,
+    /// Whether a stage wrote below an alias in `pristine_copies`, which the evaluator does to its
+    /// anchor: `cur_doc` and `mutated_paths` say nothing of that, so the chain is given up (#9135).
+    pub(super) wrote_through_copy: bool,
 }
 
 impl<'e> UnbindState<'_, 'e> {
@@ -1616,6 +1619,11 @@ impl<'e> UnbindState<'_, 'e> {
     }
 
     fn note_mutation(&mut self, written: &[MetaPathStep]) {
+        self.wrote_through_copy |= self.pristine_copies.iter().any(|copy| {
+            copy.anchor.is_some()
+                && written.len() > copy.target.len()
+                && written.starts_with(&copy.target)
+        });
         self.mutated_paths.push(written.to_vec());
         self.pristine_copies
             .retain(|copy| !meta_paths_overlap(&copy.target, written));
@@ -2476,6 +2484,14 @@ impl<'e> UnbindState<'_, 'e> {
                 if rebinds {
                     self.rebind_targets(&target_meta_paths, &Rebound::Built);
                 }
+                // An update in place may write below the alias itself (`with(.c; .d = 9)`).
+                self.wrote_through_copy |= !replaces
+                    && self.pristine_copies.iter().any(|copy| {
+                        copy.anchor.is_some()
+                            && target_meta_paths
+                                .iter()
+                                .any(|target| meta_paths_overlap(target, &copy.target))
+                    });
                 for target in &target_meta_paths {
                     self.note_mutation(target);
                 }
@@ -2606,8 +2622,12 @@ fn unbound_assign_chain(
         pristine_copies: Vec::new(),
         pending_unlinked_copies: Vec::new(),
         alias_copies: Vec::new(),
+        wrote_through_copy: false,
     };
     state.walk(expr)?;
+    if state.wrote_through_copy {
+        return None;
+    }
     let wrote_below_linked = state.linked.iter().any(|linked| {
         state
             .mutated_paths
