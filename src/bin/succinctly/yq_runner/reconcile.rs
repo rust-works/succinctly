@@ -1924,16 +1924,122 @@ fn safe_del_paths(path: &Expr) -> Option<Vec<Vec<PathStep>>> {
     (!conflict).then_some(paths)
 }
 
+/// The steps of `path` where it is a static path to a node below the root (#5431).
+fn steps_below_root(path: &Expr) -> Option<Vec<PathStep>> {
+    let mut steps = Vec::new();
+    (static_path_steps(path, &mut steps) && !steps.is_empty()).then_some(steps)
+}
+
+/// Whether an index of `steps` counts from the end of its sequence (`.arr[-1]`).
+fn counts_from_end(steps: &[PathStep]) -> bool {
+    steps
+        .iter()
+        .any(|step| matches!(step, PathStep::Index(at) if *at < 0))
+}
+
 /// Whether `stage` is `P = P2`, a copy of one node of the document to another place (#5431).
 fn copies_node(stage: &Expr) -> bool {
-    let is_below_root = |path: &Expr| {
-        let mut steps = Vec::new();
-        static_path_steps(path, &mut steps) && !steps.is_empty()
-    };
     matches!(
         strip_parens(stage),
-        Expr::Assign { path, value } if is_below_root(path) && is_below_root(value)
+        Expr::Assign { path, value }
+            if steps_below_root(path).is_some() && steps_below_root(value).is_some()
     )
+}
+
+/// Whether `stage` adds nodes of the document to the node at `P`: `P += P2`, `P += [P2, LITERAL]`,
+/// `P = P + P2`, `P = P + [P2]` or `P = [P2] + P` (#5431). Neither `P` nor `P2` is the root.
+fn adds_nodes(stage: &Expr) -> bool {
+    // The copy pass reads no item of a list by an index from the end (`[.arr[-1]]`).
+    let is_item = |item: &Expr| {
+        matches!(strip_parens(item), Expr::Literal(_))
+            || steps_below_root(item).is_some_and(|steps| !counts_from_end(&steps))
+    };
+    let is_list = |added: &Expr| {
+        matches!(
+            strip_parens(added),
+            Expr::Array(items)
+                if !is_closed_literal(items) && array_literal_items(items).into_iter().all(is_item)
+        )
+    };
+    let is_added = |added: &Expr| steps_below_root(added).is_some() || is_list(added);
+    match strip_parens(stage) {
+        Expr::CompoundAssign {
+            path,
+            op: AssignOp::Add,
+            value,
+        } => steps_below_root(path).is_some() && is_added(value),
+        Expr::Assign { path, value } => steps_below_root(path).is_some_and(|written| {
+            let reads = |side: &Expr| steps_below_root(side).is_some_and(|read| read == written);
+            matches!(
+                arith_parts(value),
+                Some((ArithOp::Add, left, right))
+                    if (reads(left) && is_added(right)) || (is_list(left) && reads(right))
+            )
+        }),
+        _ => false,
+    }
+}
+
+/// Whether reconciling `stage` on its own, over the document `doc` it finds, keeps the presentation
+/// of the nodes it adds, where it is one that [`adds_nodes`] names (#5431). It does not where:
+///
+/// - `P` is absent or `null`, but for a plain `P += P2`, which is read as a copy;
+/// - a mapping is added to a mapping, whose replaced members can keep their old comments;
+/// - a list put before `P` names an absent node, which leaves its items out of step.
+fn adds_cleanly(stage: &Expr, doc: &OwnedValue) -> bool {
+    if !adds_nodes(stage) {
+        return true;
+    }
+    let (path, left, right) = match strip_parens(stage) {
+        Expr::CompoundAssign { path, value, .. } => (path.as_ref(), None, value.as_ref()),
+        Expr::Assign { path, value } => match arith_parts(value) {
+            Some((_, left, right)) => (path.as_ref(), Some(left), right),
+            None => return true,
+        },
+        _ => return true,
+    };
+    let node = |read: &Expr| steps_below_root(read).and_then(|steps| read_owned_at(doc, &steps));
+    let held = node(path);
+    if held.is_none_or(OwnedValue::is_null) {
+        return left.is_none()
+            && steps_below_root(right).is_some_and(|steps| !counts_from_end(&steps));
+    }
+    let is_mapping = |value: Option<&OwnedValue>| matches!(value, Some(OwnedValue::Object(_)));
+    let names_absent = |list: &Expr| {
+        matches!(
+            strip_parens(list),
+            Expr::Array(items) if array_literal_items(items).into_iter().any(|item| {
+                !matches!(strip_parens(item), Expr::Literal(_)) && node(item).is_none()
+            })
+        )
+    };
+    let merges = is_mapping(held) && is_mapping(node(right));
+    !merges && !left.is_some_and(names_absent)
+}
+
+/// Whether each of `stages` that adds nodes [`adds_cleanly`] to the document the stages before it
+/// leave: an earlier one may have moved another node to the same path (#5431).
+#[cold]
+#[inline(never)]
+fn all_add_cleanly(stages: &[&Expr], pristine: &OwnedValue) -> bool {
+    let Some(last) = stages.iter().rposition(|stage| adds_nodes(stage)) else {
+        return true;
+    };
+    let mut doc = std::borrow::Cow::Borrowed(pristine);
+    for (at, stage) in stages[..=last].iter().enumerate() {
+        if !adds_cleanly(stage, &doc) {
+            return false;
+        }
+        if at < last {
+            let Some(Ok([next])) =
+                evaluate_input_quiet(&doc, stage).map(<[OwnedValue; 1]>::try_from)
+            else {
+                return false;
+            };
+            doc = std::borrow::Cow::Owned(next);
+        }
+    }
+    true
 }
 
 /// Whether `stage` is one of the writes after which each item of an array is still an item, so
@@ -1947,6 +2053,7 @@ fn copies_node(stage: &Expr) -> bool {
 /// - `P op= LITERAL` and `Q[] op= LITERAL`, `Q[] |= . op LITERAL`;
 /// - `P -= [LITERALS]`, `P |= . - [LITERALS]` and `P = P - [LITERALS]`;
 /// - `P = LITERAL` with a sequence or mapping, and `P = P2`, neither of them the root;
+/// - `P += P2`, `P = P + P2` and the same with a list of nodes ([`adds_nodes`]);
 /// - `Q[] = LITERAL` and `Q[] |= LITERAL` with a scalar literal;
 /// - `del(P)`, plus pure `map(select(..))`/`filter(..)`, scalar transforms and `map` key writes.
 ///
@@ -2032,6 +2139,7 @@ pub(super) fn keeps_items(stage: &Expr) -> bool {
             if steps_of(path).is_some() {
                 is_scalar_literal(value)
                     || (matches!(op, AssignOp::Add | AssignOp::Sub) && is_array_literal(value))
+                    || adds_nodes(stage)
             } else {
                 is_scalar_literal(value) && fan_out_write_steps(stage).is_some()
             }
@@ -2042,6 +2150,7 @@ pub(super) fn keeps_items(stage: &Expr) -> bool {
         Expr::Assign { path, value } => steps_of(path).is_some_and(|written| {
             resizes(value, &written)
                 || copies_node(stage)
+                || adds_nodes(stage)
                 || (!written.is_empty()
                     && matches!(strip_parens(value), Expr::Array(_) | Expr::Object(_))
                     && is_closed_literal(value))
@@ -2133,7 +2242,8 @@ fn may_del_int_key(stage: &Expr, int_keys: &[Vec<OwnedValue>]) -> bool {
 /// nothing but stages that [`keeps_items`] names, an earlier write of `P` itself or through its
 /// `[]` does too, where the document holds an array at `P`, and so does such a write or
 /// a `del` inside `P` before or after a stage that moved its items (`.arr |= reverse | .arr[0] = "z"`,
-/// `.arr |= .[1:] | .arr += ["n"]`).
+/// `.arr |= .[1:] | .arr += ["n"]`), or a stage that adds nodes, which may be such items, anywhere
+/// (`.arr |= reverse | .n += .arr`).
 #[inline(never)]
 pub(super) fn array_rewrite_pipe<'e>(
     expr: &'e Expr,
@@ -2203,7 +2313,10 @@ pub(super) fn array_rewrite_pipe<'e>(
     }
     // `int_keys` does not say which key of a copy is an integer.
     let is_del = |stage: &&Expr| matches!(strip_parens(stage), Expr::Builtin(Builtin::Del(_)));
-    if !int_keys.is_empty() && stages.iter().any(|s| copies_node(s)) && stages.iter().any(is_del) {
+    if !int_keys.is_empty()
+        && stages.iter().any(|s| copies_node(s) || adds_nodes(s))
+        && stages.iter().any(is_del)
+    {
         return None;
     }
     let writes_items = |stage: &Expr, path: &[PathStep]| {
@@ -2230,12 +2343,15 @@ pub(super) fn array_rewrite_pipe<'e>(
             || moves.iter().any(|(i, path)| {
                 holds_array(path)
                     && stages.iter().enumerate().any(|(at, stage)| {
-                        at != *i && (writes_inside(stage, path) || writes_items(stage, path))
+                        at != *i
+                            && (writes_inside(stage, path)
+                                || writes_items(stage, path)
+                                || adds_nodes(stage))
                     })
             }))
             && !stages.iter().any(|stage| may_del_int_key(stage, int_keys))
     };
-    (rewritten || moved()).then_some(stages)
+    ((rewritten || moved()) && all_add_cleanly(&stages, pristine)).then_some(stages)
 }
 
 /// Build presentation trees for the `offset` elements prepended by `left` in `P = left + P` or
