@@ -1404,6 +1404,7 @@ pub(super) fn navigation_construction(expr: &Expr) -> bool {
                     entry(e)
                         || comma_arith_branches(e)
                             .is_some_and(|branches| branches.iter().all(entry))
+                        || iterated_arithmetic(e, &entry)
                 })
         }
         _ => false,
@@ -1474,6 +1475,129 @@ fn comma_arith_branches(expr: &Expr) -> Option<Vec<Expr>> {
         Expr::Arithmetic { .. } | Expr::Pipe(_)
     );
     (computed && fans_out(expr)).then(|| expand(expr)).flatten()
+}
+
+/// Split `.a[].b | TAIL` into the reads that pass through at least one `[]` and the stages after
+/// them (#9171).
+fn iterated_reads(expr: &Expr) -> Option<(Vec<&Expr>, Vec<&Expr>)> {
+    let mut reads = Vec::new();
+    flatten_pipe(expr, &mut reads);
+    let end = reads
+        .iter()
+        .position(|stage| !matches!(stage, Expr::Iterate) && !static_path(stage))
+        .unwrap_or(reads.len());
+    let tail = reads.split_off(end);
+    reads
+        .iter()
+        .any(|stage| matches!(stage, Expr::Iterate))
+        .then_some((reads, tail))
+}
+
+/// Whether `expr` computes one value from each node an iteration names (#9171): `.a[] + X`, or
+/// `.a[] | STAGE` where the stage holds arithmetic. `entry` says which operands and stages are
+/// replayed. A stage without arithmetic keeps its nodes on the route it has.
+fn iterated_arithmetic(expr: &Expr, entry: &dyn Fn(&Expr) -> bool) -> bool {
+    if let Expr::Arithmetic {
+        op, left, right, ..
+    } = unwrap_paren_expr(expr)
+    {
+        // The left operand first: `entry(right)` has already been asked by the caller where the left
+        // does not iterate, and asking again at each level of `[1 + [1 + ...]]` is exponential.
+        return plain_op(op)
+            && (iterated_reads(left).is_some_and(|(_, tail)| tail.is_empty())
+                || iterated_arithmetic(left, entry))
+            && entry(right);
+    }
+    let Some((_, tail)) = iterated_reads(expr).filter(|(_, tail)| !tail.is_empty()) else {
+        return false;
+    };
+    let tail = Expr::pipe(tail.into_iter().cloned().collect());
+    succinctly::jq::walk::any_subexpr(&tail, &mut |e| matches!(e, Expr::Arithmetic { .. }))
+        && entry(&tail)
+}
+
+/// The nodes the reads of [`iterated_reads`] land on, in document order. An absent node or a
+/// `null` has no members; iterating any other scalar is for the plain route to answer.
+fn iterated_nodes<C: DocumentCursor>(reads: &[&Expr], root: &C) -> Option<Vec<Landed<C>>> {
+    let mut nodes = vec![Landed {
+        node: Some(*root),
+        element: false,
+    }];
+    for &step in reads {
+        let mut next = Vec::with_capacity(nodes.len());
+        for at in nodes {
+            if !matches!(step, Expr::Iterate) {
+                next.push(land(step, at)?);
+                continue;
+            }
+            let Some(node) = at.node else {
+                continue;
+            };
+            let value = node.value();
+            if let Some(elements) = value.as_array() {
+                next.extend(elements.collect_cursors().into_iter().map(|c| Landed {
+                    node: Some(c),
+                    element: true,
+                }));
+            } else if let Some(mut fields) = value.as_object() {
+                while let Some((_, member, rest)) = fields.uncons_cursors() {
+                    next.push(Landed {
+                        node: Some(member),
+                        element: false,
+                    });
+                    fields = rest;
+                }
+            } else if !value.is_null() {
+                return None;
+            }
+        }
+        nodes = next;
+    }
+    Some(nodes)
+}
+
+/// The results of an expression for which [`iterated_arithmetic`] holds, each from the node it is
+/// computed on. As in yq, a node the left operand does not find gives no result, unless it finds
+/// none at all, which the plain route answers. `None` too for
+/// a document with no presentation to keep, whose nodes are not read a second time.
+fn iterated_pairs<C: DocumentCursor>(
+    expr: &Expr,
+    root: &C,
+    depth: usize,
+) -> Option<Vec<ResultWithComments>> {
+    if depth >= MAX_VALUE_TREE_DEPTH || !root.document_may_hold_presentation() {
+        return None;
+    }
+    if let Expr::Arithmetic {
+        op, left, right, ..
+    } = unwrap_paren_expr(expr)
+    {
+        let (right, right_absent) = entry_pair_opt(right, root, depth + 1)?;
+        let lefts = match iterated_reads(left) {
+            Some((reads, tail)) if tail.is_empty() => iterated_nodes(&reads, root)?
+                .iter()
+                .filter(|at| at.node.is_some())
+                .map(landed_pair)
+                .collect::<Option<Vec<_>>>()?,
+            _ => iterated_pairs(left, root, depth + 1)?,
+        };
+        if lefts.is_empty() || (right_absent && *op != ArithOp::Add) {
+            return None;
+        }
+        if right_absent {
+            return Some(lefts);
+        }
+        return lefts
+            .iter()
+            .map(|left| arithmetic_pair(op, left, &right, depth))
+            .collect();
+    }
+    let (reads, tail) = iterated_reads(expr)?;
+    let tail = Expr::pipe(tail.into_iter().cloned().collect());
+    iterated_nodes(&reads, root)?
+        .iter()
+        .map(|at| entry_pair(&tail, at.node.as_ref()?, depth + 1))
+        .collect()
 }
 
 /// Classify a static read or literal-slice path (#9171): `Some(true)` ends in a slice,
@@ -2709,6 +2833,47 @@ fn entry_pair<C: DocumentCursor>(e: &Expr, root: &C, depth: usize) -> Option<Res
     entry_pair_opt(e, root, depth).map(|(pair, _)| pair)
 }
 
+/// `l OP r` over two operands that are both there, with the presentation yq computes it with.
+fn arithmetic_pair(
+    op: &ArithOp,
+    l: &ResultWithComments,
+    r: &ResultWithComments,
+    depth: usize,
+) -> Option<ResultWithComments> {
+    let sum = Expr::arithmetic(
+        *op,
+        Expr::tracked_value(l.0.clone()),
+        Expr::tracked_value(r.0.clone()),
+    );
+    let result = evaluated(&sum, &OwnedValue::Null)?;
+    let null_left = op.yq_null_left_copies_right() && l.0.is_null();
+    let mut tree = if null_left {
+        // `null + x` and `null - x` are `x`, node and all; `null * x` is the left node.
+        r.1.clone()
+    } else if is_scalar(&l.0) && is_scalar(&r.0) {
+        CommentTree::leaf(arithmetic_scalar_meta(op, l, r))
+    } else if matches!(op, ArithOp::Add | ArithOp::Mul(_)) {
+        merge_tree(
+            l,
+            r,
+            &result,
+            matches!(op, ArithOp::Mul(_)),
+            merge_flags(op),
+            depth + 1,
+        )?
+    } else if matches!(result, OwnedValue::Array(_) | OwnedValue::Object(_)) {
+        CommentTree::empty()
+    } else {
+        // A number computed from a node keeps the node's comment and style.
+        CommentTree::leaf(l.1.meta().clone())
+    };
+    if !null_left && is_scalar(&l.0) && is_scalar(&result) {
+        let tag = arithmetic_tag(op, l.1.meta(), r.1.meta(), &l.0, &result);
+        *tree.meta_mut() = tree.meta().with_tag(tag);
+    }
+    Some((result, tree))
+}
+
 /// [`entry_pair`], also reporting whether the entry read an absent mapping key (an empty operand
 /// under yq's read-only arithmetic context, so `+` returns the other operand untouched:
 /// `[.m + .z]` is `- {x: 1}`, #7070).
@@ -2740,38 +2905,7 @@ fn entry_pair_opt<C: DocumentCursor>(
                 (true, false) if *op == ArithOp::Add => return Some((r, false)),
                 _ => return None,
             }
-            let sum = Expr::arithmetic(
-                *op,
-                Expr::tracked_value(l.0.clone()),
-                Expr::tracked_value(r.0.clone()),
-            );
-            let result = evaluated(&sum, &OwnedValue::Null)?;
-            let null_left = op.yq_null_left_copies_right() && l.0.is_null();
-            let mut tree = if null_left {
-                // `null + x` and `null - x` are `x`, node and all; `null * x` is the left node.
-                r.1.clone()
-            } else if is_scalar(&l.0) && is_scalar(&r.0) {
-                CommentTree::leaf(arithmetic_scalar_meta(op, &l, &r))
-            } else if matches!(op, ArithOp::Add | ArithOp::Mul(_)) {
-                merge_tree(
-                    &l,
-                    &r,
-                    &result,
-                    matches!(op, ArithOp::Mul(_)),
-                    merge_flags(op),
-                    depth + 1,
-                )?
-            } else if matches!(result, OwnedValue::Array(_) | OwnedValue::Object(_)) {
-                CommentTree::empty()
-            } else {
-                // A number computed from a node keeps the node's comment and style.
-                CommentTree::leaf(l.1.meta().clone())
-            };
-            if !null_left && is_scalar(&l.0) && is_scalar(&result) {
-                let tag = arithmetic_tag(op, l.1.meta(), r.1.meta(), &l.0, &result);
-                *tree.meta_mut() = tree.meta().with_tag(tag);
-            }
-            Some(((result, tree), false))
+            Some((arithmetic_pair(op, &l, &r, depth)?, false))
         }
         Expr::Pipe(parts) => {
             if matches!(parts.last(), Some(Expr::Builtin(Builtin::Length))) {
@@ -2853,7 +2987,14 @@ fn entry_pair_opt<C: DocumentCursor>(
         Expr::Builtin(Builtin::ToEntries) => Some((node_entries_pair(root, &[], depth)?, false)),
         _ if is_closed_literal(e) => Some((closed_literal_pair(e)?, false)),
         _ if static_path(e) => {
-            let at = land(e, start())?;
+            let mut from = start();
+            // `.a[] | . + 1`: the node itself, whose standalone comments are its own when it is an
+            // element of a sequence.
+            from.element = matches!(e, Expr::Identity)
+                && root
+                    .document_parent()
+                    .is_some_and(|parent| parent.value().as_array().is_some());
+            let at = land(e, from)?;
             let absent = at.node.is_none() && !at.element;
             Some((landed_pair(&at)?, absent))
         }
@@ -2938,6 +3079,11 @@ fn construct<C: DocumentCursor>(expr: &Expr, root: &C, depth: usize) -> Option<R
                 if let Some(branches) = comma_arith_branches(operand) {
                     for branch in &branches {
                         let (v, t) = entry(branch)?;
+                        values.push(v);
+                        trees.push(t);
+                    }
+                } else if iterated_arithmetic(operand, &|_| true) {
+                    for (v, t) in iterated_pairs(operand, root, depth + 1)? {
                         values.push(v);
                         trees.push(t);
                     }
