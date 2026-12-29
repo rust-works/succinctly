@@ -6522,7 +6522,12 @@ Written that way it is still a plain block sequence when the source is read thro
 A source that holds a mis-tagged scalar follows the [#9215](https://github.com/rust-works/succinctly/issues/9215) rules for rebuilt sequences instead, and is plain where they do not apply (in a document with an anchor or alias, for one).
 It is plain as well where the steps start from a subtraction (`.k = (.a - ["x"] | sort)`, though `.k = (.a | . - ["x"] | sort)` is followed) or hold a `map` before or after another step (`.k = (.a | map(select(. != "x")) | reverse)`), and where an earlier stage is a `|=` other than `|= .` (`.z |= 2 | .k = (.a | sort)`).
 It may also be plain when a later stage writes into the target (`.k = (.a | sort) | .k[0] = 1`).
-So is a mapping that `omit` or `del` leaves (`.k = (.m | omit(["x"]))`).
+So is one that a later stage builds from a literal (`.k = (.a | sort) | .k = ["a", "b"]`), where yq keeps the style and comment of the node.
+A mapping or sequence that `omit` or `del` leaves and that is written to another node (`.k = (.m | omit(["x"]))`, `.k = (.m | del(.x))`, `.k = (.m | del(.a.b) | omit(["y"]))`) keeps them as yq does too.
+The source has to be read by a static path below the root, and the target must lie outside it (`.m.k = (.m | omit(["x"]))` is plain, while `.m = (.m | omit(["x"]))` keeps its nodes as any write in place does).
+It is still plain when the source is a scalar, is read through an alias, repeats a key or holds a mis-tagged scalar, when the `del` path is not static (`.k = (.m | del(.[] | select(. == 1)))`), and after an earlier `|=` other than `|= .`.
+After such a copy made by `del`, a later stage of the same pipe that writes another rebuilt node is plain too (`.k = (.m | del(.x)) | .n = (.a | sort)`).
+A member that is an alias or declares an anchor prints its value alone, and a merged mapping prints its merged members.
 A sequence that `-` takes items from still prints as a block with none of them where the subtraction stands inside an interpolation or a nested encoder (`"\(.a - ["x"])"`), is followed by `sort` or `reverse`, or yields several results that are not collected (`.c[] - ["a"]`).
 A mapping built with a key read from the document (`{(.s): .n}`, `{.s: .n}`) keeps that key's quoting, explicit tag, and anchor, places its line comment on the key line for a block collection value or on an uncommented scalar value, and keeps the value's presentation (including collections, anchors, aliases, and absent `null`), as yq does.
 It does so when the filter is that mapping (or pipes it into further supported stages), every key and value is a supported read, literal, or construction, and every computed key is a non-alias, non-block scalar string with no head or foot comment.
