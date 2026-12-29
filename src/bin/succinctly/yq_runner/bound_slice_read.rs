@@ -114,6 +114,7 @@ fn reads_only_the_slice(expr: &Expr, var: &str, literal_vars: &[&str], at: Place
             | Builtin::Join(f)
             | Builtin::Pick(f)
             | Builtin::Omit(f) => run(f).map(|_| Place::Derived),
+            // yq's `keys` parses as `KeysUnsorted`.
             Builtin::Key
             | Builtin::PathNoArg
             | Builtin::Line
@@ -128,7 +129,7 @@ fn reads_only_the_slice(expr: &Expr, var: &str, literal_vars: &[&str], at: Place
             | Builtin::HeadComment
             | Builtin::FootComment
             | Builtin::Length
-            | Builtin::Keys
+            | Builtin::KeysUnsorted
             | Builtin::Reverse
             | Builtin::Sort
             | Builtin::Unique
