@@ -1035,7 +1035,16 @@ fn raising_env_read(rhs: &Expr) -> Option<&Expr> {
                     continue;
                 };
                 let read = raising_env_read(part);
-                if read.is_some() || !jq::yq_empty_rhs_harmless(part) {
+                // The parser spells a yq slot `\(E)` as `E | to_string` (#6092), which raises
+                // nothing of its own.
+                let slot: &Expr = match strip_parens(part) {
+                    Expr::Pipe(stages) => match &stages[..] {
+                        [slot, Expr::Builtin(Builtin::ToString)] => slot,
+                        _ => part,
+                    },
+                    _ => part,
+                };
+                if read.is_some() || !jq::yq_empty_rhs_harmless(slot) {
                     return read;
                 }
             }

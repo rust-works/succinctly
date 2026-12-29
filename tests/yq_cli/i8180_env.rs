@@ -34,17 +34,26 @@ fn run(filter: &str, file: &Path, args: &[&str]) -> Result<(String, String, i32)
     ))
 }
 
-fn assert_raises(filter: &str, input: &str, args: &[&str], message: &str) -> Result<()> {
+/// Runs `filter` over `input` and adds a line to `failures` unless it raises `message`, prints
+/// nothing and leaves the file as it was.
+fn check_raises(
+    failures: &mut Vec<String>,
+    filter: &str,
+    input: &str,
+    args: &[&str],
+    message: &str,
+) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("in.yaml");
     std::fs::write(&file, input)?;
     let (stdout, stderr, code) = run(filter, &file, args)?;
-    assert_eq!(
-        (stdout.as_str(), stderr.trim_end(), code),
-        ("", format!("Error: {message}").as_str(), 1),
-        "{filter} {args:?}"
-    );
-    assert_eq!(std::fs::read_to_string(&file)?, input, "{filter} {args:?}");
+    let after = std::fs::read_to_string(&file)?;
+    let expected = format!("Error: {message}");
+    if (stdout.as_str(), stderr.trim_end(), code, after.as_str()) != ("", &*expected, 1, input) {
+        failures.push(format!(
+            "{filter} {args:?}: exit {code}, stdout {stdout:?}, stderr {stderr:?}, file {after:?}"
+        ));
+    }
     Ok(())
 }
 
@@ -62,11 +71,12 @@ const RIGHT_SIDES: &[(&str, &str)] = &[
 
 #[test]
 fn an_unset_env_in_a_metadata_write_over_no_node_raises_8180() -> Result<()> {
+    let mut failures = Vec::new();
     for (rhs, message) in RIGHT_SIDES {
         for write in ["select(.z) | .b", "(select(.z) | .b)", ".zz[].k"] {
             for args in [&[][..], &["-i"][..], &["--eval-all"][..]] {
                 let filter = format!("{write} line_comment = {rhs}");
-                assert_raises(&filter, TWO, args, message)?;
+                check_raises(&mut failures, &filter, TWO, args, message)?;
             }
         }
     }
@@ -80,8 +90,9 @@ fn an_unset_env_in_a_metadata_write_over_no_node_raises_8180() -> Result<()> {
         "alias",
     ] {
         let filter = format!("select(.kind == \"X\") | .b {slot} = env(T8180_UNSET)");
-        assert_raises(&filter, TWO, &["-i"], UNSET)?;
+        check_raises(&mut failures, &filter, TWO, &["-i"], UNSET)?;
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }
 
@@ -89,6 +100,7 @@ fn an_unset_env_in_a_metadata_write_over_no_node_raises_8180() -> Result<()> {
 /// drops comments.
 #[test]
 fn an_unset_env_raises_behind_and_before_other_stages_8180() -> Result<()> {
+    let mut failures = Vec::new();
     for filter in [
         "select(.z) | .b line_comment = strenv(T8180_SET) | .v line_comment = env(T8180_UNSET)",
         "select(.z) | .b line_comment = env(T8180_SET) | .v line_comment = env(T8180_UNSET)",
@@ -101,14 +113,21 @@ fn an_unset_env_raises_behind_and_before_other_stages_8180() -> Result<()> {
         "select(.v == strenv(T8180_SET)) | .b line_comment = env(T8180_UNSET)",
         ".b as $x | select(.z) | .b line_comment = env(T8180_UNSET)",
     ] {
-        assert_raises(filter, TWO, &[], UNSET)?;
+        check_raises(&mut failures, filter, TWO, &[], UNSET)?;
     }
     for read in ["env(T8180_SET)", "strenv(T8180_SET)"] {
         for write in ["select(.z) | .b", "(select(.z) | .b)"] {
             let filter = format!("{write} line_comment = {read}");
-            assert_raises(&filter, TWO, &["--security-disable-env-ops"], DISABLED)?;
+            check_raises(
+                &mut failures,
+                &filter,
+                TWO,
+                &["--security-disable-env-ops"],
+                DISABLED,
+            )?;
         }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }
 
@@ -116,6 +135,7 @@ fn an_unset_env_raises_behind_and_before_other_stages_8180() -> Result<()> {
 /// rename, a value write, and a read that no node or operand reaches.
 #[test]
 fn a_write_yq_answers_over_no_node_still_answers_8180() -> Result<()> {
+    let mut failures = Vec::new();
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("in.yaml");
     std::fs::write(&file, TWO)?;
@@ -135,11 +155,12 @@ fn a_write_yq_answers_over_no_node_still_answers_8180() -> Result<()> {
         ("(select(.z) | .b) line_comment |= env(T8180_UNSET)", TWO),
     ] {
         let (stdout, stderr, code) = run(filter, &file, &[])?;
-        assert_eq!(
-            (stdout.as_str(), stderr.as_str(), code),
-            (expected, "", 0),
-            "{filter}"
-        );
+        if (stdout.as_str(), stderr.as_str(), code) != (expected, "", 0) {
+            failures.push(format!(
+                "{filter}: exit {code}, stdout {stdout:?}, stderr {stderr:?}"
+            ));
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }
