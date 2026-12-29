@@ -4358,6 +4358,21 @@ pub mod alias_identity {
                     new_solo_anchors.push((orig_def.clone(), kept, root_alias));
                 }
             }
+            // A `<<` source has no group, and the mappings that merge it may lie outside `resolved`:
+            // a followed one goes on as an anchor under the name the variable knows it by (#9201).
+            if !src.followed_origs.0.borrow().is_empty() {
+                for (orig, cur) in &src.orig_merge_sources {
+                    let Some(home) = strip_prefix(cur, &resolved) else {
+                        continue;
+                    };
+                    if src.is_followed(orig)
+                        && !new_orig_defs.contains(orig)
+                        && !new_solo_anchors.iter().any(|(d, _, _)| d == orig)
+                    {
+                        new_solo_anchors.push((orig.clone(), vec![home], false));
+                    }
+                }
+            }
             let mut new_external_groups = Vec::new();
             for members in &src.external_groups {
                 let kept: Vec<Vec<OwnedValue>> = members
@@ -4482,6 +4497,10 @@ pub mod alias_identity {
                 table.followed_origs = self.followed_origs.clone();
             }
             table.solo_anchors = new_solo_anchors;
+            // The sources above are named from this scope, where a followed name is another node's.
+            table
+                .orig_merge_sources
+                .retain(|(orig, _)| !src.is_followed(orig));
             if !table.merged.is_empty() {
                 table.lent = src
                     .lent
