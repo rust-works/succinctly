@@ -2470,31 +2470,64 @@ pub(crate) mod yq_pathless_noop {
     }
 }
 
-/// The steps of a resolved yq write path whose key was a bool, a null or a float (`.m[true]`), one
-/// bit per step counted from the leaf (`0` is the last step): the [`Expr::Field`] of `true` reads
-/// the same as that of `"true"`, so a write that creates the key notes it as [`KeyNote::Plain`]
+/// The steps of a resolved yq write path whose key was a bool, a null or a float (`.m[true]`), and
+/// those whose key was a string that reads as one (`.m[.s]`), one bit per step counted from the leaf
+/// (`0` is the last step): the [`Expr::Field`] of `true` reads the same as that of `"true"`, so a
+/// write that creates the key notes it as [`KeyNote::Plain`] or [`KeyNote::Str`]
 /// ([`with_plain_notes`], #4136). Counting from the leaf survives a prefix put in front of the path
 /// and an alias redirect. A step more than 128 from the leaf is not recorded and keeps the note
 /// [`insert_field`] gives it.
 #[derive(Clone, Copy, Debug, Default)]
-struct PlainSteps(u128);
+struct PlainSteps {
+    plain: u128,
+    string: u128,
+}
 
 impl PlainSteps {
-    const NONE: Self = Self(0);
+    const NONE: Self = Self {
+        plain: 0,
+        string: 0,
+    };
 
     fn is_empty(self) -> bool {
-        self.0 == 0
+        self.plain == 0 && self.string == 0
     }
 
-    fn set(&mut self, from_end: usize) {
+    fn bit(from_end: usize) -> u128 {
         if from_end < 128 {
-            self.0 |= 1u128 << from_end;
+            1u128 << from_end
+        } else {
+            0
         }
     }
 
-    fn get(self, from_end: usize) -> bool {
-        from_end < 128 && (self.0 >> from_end) & 1 != 0
+    /// The note of the key that the step `from_end` creates, or `None` where nothing is known.
+    fn get(self, from_end: usize) -> Option<KeyNote> {
+        let bit = Self::bit(from_end);
+        if self.plain & bit != 0 {
+            Some(KeyNote::Plain)
+        } else {
+            (self.string & bit != 0).then_some(KeyNote::Str)
+        }
     }
+}
+
+/// Whether the string `s` that the bracket expression `key` of a yq write gave is one that a plain
+/// key of that text is not (#4136).
+///
+/// The mark says so, and so does an expression whose last stage makes strings. Any other text may
+/// be a plain date, a plain bool or null key that `keys` read (#2802), or the bracket `[~]`, which
+/// the parser gives as the bare literal `"~"`.
+fn yq_write_key_is_string(key: &Expr, s: &SharableString) -> bool {
+    fn makes_a_string(key: &Expr) -> bool {
+        match unwrap_paren(key) {
+            Expr::Pipe(stages) => stages.last().is_some_and(makes_a_string),
+            Expr::StringInterpolation(_) | Expr::Format(_) => true,
+            stage => matches!(stage, Expr::Builtin(_)) && expr_produces_string(stage),
+        }
+    }
+    super::eval_generic::key_text_may_mislead(s)
+        && (s.time_mark() == super::value::TimeMark::Text || makes_a_string(key))
 }
 
 /// Whether `insert_field` is writing along a static path with no `IndexExpr` or `getpath`, so a
@@ -2558,6 +2591,18 @@ fn path_has_only_static_fields(path_expr: &Expr) -> bool {
 #[inline]
 fn enter_static_field_keys<S: EvalSemantics>(path_expr: &Expr) -> yq_static_field_keys::Guard {
     yq_static_field_keys::enter(S::TAG == EvalTag::Yq && path_has_only_static_fields(path_expr))
+}
+
+/// [`enter_static_field_keys`] for [`owned_assign_step`], which creates the last step of `path`
+/// alone: `string_key` is whether that is a key that is a string (#4136).
+#[inline]
+fn enter_owned_step_keys<S: EvalSemantics>(
+    path: &Expr,
+    string_key: bool,
+) -> yq_static_field_keys::Guard {
+    yq_static_field_keys::enter(
+        S::TAG == EvalTag::Yq && (string_key || path_has_only_static_fields(path)),
+    )
 }
 
 /// Marks a `SharableString` with `TimeMark::Text` in yq mode when its text reads as another YAML
@@ -37173,7 +37218,7 @@ fn owned_assign_step<S: EvalSemantics>(
     // `.i += 1` loop ~6% of its instructions.
     match owned_assign_single_step::<S>(path, state) {
         SingleStep::Unclosed => None,
-        SingleStep::Step(mut key) => {
+        SingleStep::Step(mut key, string_key) => {
             let old = owned_write_child::<S>(&mut key, state)?;
             let yq_shape = yq_write_shape(&key, state);
             // #5273: `+` onto a container the slot holds, with the slot's own handle, so the
@@ -37193,7 +37238,7 @@ fn owned_assign_step<S: EvalSemantics>(
                 return Some(owned_grow::<S>(owned_slot_mut(&key, state)?, right));
             }
             let new_value = owned_assign_new_value::<S>(expr, rhs, old, yq_shape)?;
-            let _static_keys = enter_static_field_keys::<S>(path);
+            let _static_keys = enter_owned_step_keys::<S>(path, string_key);
             Some(match key {
                 StepKey::Field(name) => set_field::<S>(state, name.into_owned(), new_value)
                     .map_err(|_| unreachable_owned_assign_write()),
@@ -37203,7 +37248,7 @@ fn owned_assign_step<S: EvalSemantics>(
         }
         SingleStep::Chain => {
             let mut steps = Vec::new();
-            owned_assign_path_steps::<S>(path, &mut steps, state)?;
+            let string_key = owned_assign_path_steps::<S>(path, &mut steps, state)?;
             if steps.is_empty() {
                 return None;
             }
@@ -37247,7 +37292,7 @@ fn owned_assign_step<S: EvalSemantics>(
                 for step in parents {
                     slot = owned_slot_mut(step, slot)?;
                 }
-                let _static_keys = enter_static_field_keys::<S>(path);
+                let _static_keys = enter_owned_step_keys::<S>(path, string_key);
                 return Some(match last {
                     StepKey::Field(name) => set_field::<S>(slot, name.to_string(), new_value)
                         .map_err(|_| unreachable_owned_assign_write()),
@@ -37560,8 +37605,9 @@ impl StepKey<'_> {
 /// What [`owned_assign_single_step`] found at the head of a path.
 enum SingleStep<'e> {
     /// `.name`, `.[n]` or `.[K]` with a closed `K`, under any parens or
-    /// one-stage pipe: the one step the write names.
-    Step(StepKey<'e>),
+    /// one-stage pipe: the one step the write names, and whether it is a computed key that
+    /// [`yq_write_key_is_string`].
+    Step(StepKey<'e>, bool),
     /// A single `.[K]` whose `K` is not closed: the assignment declines.
     Unclosed,
     /// Not a single step; [`owned_assign_path_steps`] walks it.
@@ -37581,9 +37627,12 @@ fn owned_assign_single_step<'p, S: EvalSemantics>(
             _ => SingleStep::Chain,
         },
         Expr::IndexExpr { target, key } if matches!(target.as_ref(), Expr::Identity) => {
-            owned_key_step::<S>(key, state).map_or(SingleStep::Unclosed, SingleStep::Step)
+            match owned_key_step::<S>(key, state) {
+                Some((step, string_key)) => SingleStep::Step(step, string_key),
+                None => SingleStep::Unclosed,
+            }
         }
-        _ => static_step(path).map_or(SingleStep::Chain, SingleStep::Step),
+        _ => static_step(path).map_or(SingleStep::Chain, |step| SingleStep::Step(step, false)),
     }
 }
 
@@ -37601,38 +37650,48 @@ fn static_step(path: &Expr) -> Option<StepKey<'_>> {
 /// evaluated on: a key that reads `.` (#5263) reads that, so in `(.a | .[K])`
 /// the stage `.[K]` reads `.a`, and in `.a[K]` the key reads the value `.a[K]`
 /// starts from, as jq runs an index key on its target's input.
+///
+/// The answer is whether the last step is a static field or a computed key that
+/// [`yq_write_key_is_string`].
 fn owned_assign_path_steps<'e, S: EvalSemantics>(
     path: &'e Expr,
     steps: &mut Vec<StepKey<'e>>,
     at: &OwnedValue,
-) -> Option<()> {
+) -> Option<bool> {
     match path {
-        Expr::Identity => Some(()),
+        Expr::Identity => Some(false),
         Expr::Paren(inner) => owned_assign_path_steps::<S>(inner, steps, at),
         Expr::Pipe(stages) => {
             // Each stage starts from the value the steps so far reach; that is
             // only worth walking down to when a key reads it.
             let descend = stages.iter().any(path_has_state_key);
             let mut stage_input = at;
+            let mut string_key = false;
             for stage in stages {
                 let before = steps.len();
-                owned_assign_path_steps::<S>(stage, steps, stage_input)?;
+                let stage_string_key = owned_assign_path_steps::<S>(stage, steps, stage_input)?;
+                if steps.len() > before {
+                    string_key = stage_string_key;
+                }
                 if descend {
                     for step in &steps[before..] {
                         stage_input = owned_assign_step_child(step, stage_input)?;
                     }
                 }
             }
-            Some(())
+            Some(string_key)
         }
         Expr::IndexExpr { target, key } => {
             owned_assign_path_steps::<S>(target, steps, at)?;
-            steps.push(owned_key_step::<S>(key, at)?);
-            Some(())
+            let (step, string_key) = owned_key_step::<S>(key, at)?;
+            steps.push(step);
+            Some(string_key)
         }
         _ => {
-            steps.push(static_step(path)?);
-            Some(())
+            let step = static_step(path)?;
+            let string_key = matches!(step, StepKey::Field(_));
+            steps.push(step);
+            Some(string_key)
         }
     }
 }
@@ -38028,16 +38087,24 @@ pub(crate) fn is_canonical_int_text(n: i64, text: &str) -> bool {
 /// The step a `.[K]` key names: the string or integer-spelled number `K` is
 /// when it is closed, or else the one it evaluates to on `at`, the value the
 /// key's stage starts from ([`owned_assign_operand`], #5263): jq runs an index
-/// key as a subexpression on its target's input.
-fn owned_key_step<S: EvalSemantics>(key: &Expr, at: &OwnedValue) -> Option<StepKey<'static>> {
+/// key as a subexpression on its target's input. With it, whether it is a key that
+/// [`yq_write_key_is_string`].
+fn owned_key_step<S: EvalSemantics>(
+    key: &Expr,
+    at: &OwnedValue,
+) -> Option<(StepKey<'static>, bool)> {
     match owned_assign_operand::<S>(key, at)? {
-        OwnedValue::String(name) => Some(StepKey::Field(Cow::Owned(name.into_string()))),
+        OwnedValue::String(name) => {
+            let string_key = S::TAG == EvalTag::Yq && yq_write_key_is_string(key, &name);
+            Some((StepKey::Field(Cow::Owned(name.into_string())), string_key))
+        }
         key => {
             let whole_float = || match S::TAG {
                 EvalTag::Jq => whole_float_key(&key),
                 _ => None,
             };
-            Some(StepKey::Index(integral_key(&key).or_else(whole_float)?))
+            let idx = integral_key(&key).or_else(whole_float)?;
+            Some((StepKey::Index(idx), false))
         }
     }
 }
@@ -69994,7 +70061,8 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         match resolved {
             Ok(paths) => {
                 // #4136: the routes below know a step only by its text, so a key that is a bool, a
-                // null or a float is created here, as the sequential route creates every target.
+                // null or a float, or a string that reads as one, is created here, as the sequential
+                // route creates every target.
                 if is_yq
                     && (plains.iter().any(|plain| !plain.is_empty())
                         || alt_vivify_paths.iter().any(|vp| !vp.plain.is_empty()))
@@ -70749,7 +70817,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 }
 
 /// Creates the targets `paths` of a yq `|=` and the `//` left sides `alt`, in source order, before
-/// its filter runs, noting the keys whose step was a bool, a null or a float (`plains`) as such
+/// its filter runs, noting the keys whose step's type is known (`plains`) as such
 /// (#4136). yq creates them all before it runs the filter, too.
 #[cold]
 #[inline(never)]
@@ -79980,7 +80048,8 @@ impl MappingIndexSteps {
             Expr::Pipe(steps) => steps,
             single => core::slice::from_ref(single),
         };
-        note_plain_keys(root, steps, &self.created);
+        let created = self.created.iter().map(|&at| (at, KeyNote::Plain));
+        note_created_keys(root, steps, created);
     }
 }
 
@@ -80006,24 +80075,28 @@ fn yq_step_slot<'e>(at: &OwnedValue, step: &'e Expr) -> Option<StepKey<'e>> {
     })
 }
 
-/// Notes the keys the steps `created` of `steps` name in `root` as no strings (#6547).
+/// Gives the keys that the steps `created` of `steps` name in `root` their notes (#6547).
 #[cold]
 #[inline(never)]
-fn note_plain_keys(root: &mut OwnedValue, steps: &[Expr], created: &[usize]) {
-    for &at in created {
+fn note_created_keys(
+    root: &mut OwnedValue,
+    steps: &[Expr],
+    created: impl IntoIterator<Item = (usize, KeyNote)>,
+) {
+    for (at, note) in created {
         let parent = steps[..at].iter().try_fold(&mut *root, |value, step| {
             owned_slot_mut(&yq_step_slot(value, step)?, value)
         });
         if let (Some(OwnedValue::Object(map)), Expr::Field(name)) =
             (parent, unwrap_path_component(&steps[at]).0)
         {
-            map.set_key_note(name, Some(KeyNote::Plain));
+            map.set_key_note(name, Some(note));
         }
     }
 }
 
-/// Runs `write`, which writes along `path`, and notes the keys it created at the steps `plain`
-/// names as no strings (#4136). A key `root` already has keeps the note it has.
+/// Runs `write`, which writes along `path`, and gives the keys it created at the steps `plain`
+/// names their notes (#4136). A key `root` already has keeps the note it has.
 fn with_plain_notes<S: EvalSemantics, T, E>(
     root: &mut OwnedValue,
     path: &Expr,
@@ -80043,12 +80116,12 @@ fn with_plain_notes<S: EvalSemantics, T, E>(
             (StepKey::Index(slot), OwnedValue::Array(items)) => items.get(slot as usize),
             _ => None,
         });
-        if at.is_none() && plain.get(steps.len() - 1 - i) {
-            created.push(i);
+        if at.is_none() {
+            created.extend(plain.get(steps.len() - 1 - i).map(|note| (i, note)));
         }
     }
     let written = write(root)?;
-    note_plain_keys(root, &steps, &created);
+    note_created_keys(root, &steps, created);
     Ok(written)
 }
 
@@ -90928,10 +91001,37 @@ impl Snapshot {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BindPath(Rc<PathPrefix>);
 
-/// Whether a path step's key was a bool, a null or a float ([`PlainSteps`], #4136). It says how a
-/// write spells the key and not which node the step reaches, so any two are equal.
+/// What a path step's key was beyond its text ([`PlainSteps`], #4136). It says how a write spells
+/// the key and not which node the step reaches, so any two are equal.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct PlainKey(bool);
+pub(crate) enum PlainKey {
+    /// Not known, or not a key.
+    Unknown,
+    /// A bool, a null or a float.
+    Plain,
+    /// A string.
+    Str,
+}
+
+impl PlainKey {
+    /// What the step `component` is, for the key `k` that the bracket expression `key` gave.
+    fn of_computed(key: &Expr, k: &OwnedValue, component: &Expr) -> Self {
+        let Expr::Field(name) = component else {
+            return Self::Unknown;
+        };
+        let known = super::eval_generic::key_text_may_mislead(name)
+            && match k {
+                OwnedValue::String(s) => yq_write_key_is_string(key, s),
+                OwnedValue::Array(_) | OwnedValue::Object(_) => false,
+                _ => true,
+            };
+        match k {
+            _ if !known => Self::Unknown,
+            OwnedValue::String(_) => Self::Str,
+            _ => Self::Plain,
+        }
+    }
+}
 
 impl PartialEq for PlainKey {
     fn eq(&self, _: &Self) -> bool {
@@ -90951,7 +91051,7 @@ pub(crate) enum PathPrefix {
         /// what keeps `assert_value_tree_depth` O(1) per node in
         /// `resolve_recursive_descent_sink`/`resolve_recurse_sink`.
         depth: usize,
-        /// Set only in a yq write target.
+        /// Read only in a yq write target.
         plain: PlainKey,
     },
 }
@@ -91015,7 +91115,7 @@ impl PathPrefix {
 
     /// O(1): one `Rc::clone` (refcount bump) plus one new allocation.
     fn extend(parent: &Rc<Self>, component: Expr) -> Rc<Self> {
-        Self::extend_plain(parent, component, PlainKey(false))
+        Self::extend_plain(parent, component, PlainKey::Unknown)
     }
 
     fn extend_plain(parent: &Rc<Self>, component: Expr, plain: PlainKey) -> Rc<Self> {
@@ -91027,7 +91127,18 @@ impl PathPrefix {
         })
     }
 
-    /// Which steps of the path [`assemble_path_prefix`] makes of this chain are plain keys.
+    /// [`extend_many`](Self::extend_many) for the steps a filter spells out, whose fields are
+    /// strings (#4136).
+    fn extend_static(parent: &Rc<Self>, components: impl IntoIterator<Item = Expr>) -> Rc<Self> {
+        components
+            .into_iter()
+            .fold(Rc::clone(parent), |acc, component| {
+                Self::extend_plain(&acc, component, PlainKey::Str)
+            })
+    }
+
+    /// Which steps of the path [`assemble_path_prefix`] makes of this chain are plain keys, and
+    /// which are strings that [`insert_field`] would not know for one.
     fn plain_steps(&self) -> PlainSteps {
         /// How many steps [`push_path_components`] makes of an assembled component.
         fn steps_of(component: &Expr) -> usize {
@@ -91038,6 +91149,15 @@ impl PathPrefix {
                 _ => 1,
             }
         }
+        fn needs_note(component: &Expr) -> bool {
+            matches!(
+                unwrap_path_component(component).0,
+                Expr::Field(name)
+                    if super::eval_generic::path_key_note(name) == Some(KeyNote::Text)
+            )
+        }
+        // A wholly static path has its strings noted by `insert_field`.
+        let note_strings = !yq_static_field_keys::active();
         let mut out = PlainSteps::NONE;
         let mut from_end = 0;
         let mut cur = self;
@@ -91048,8 +91168,12 @@ impl PathPrefix {
             ..
         } = cur
         {
-            if plain.0 {
-                out.set(from_end);
+            match plain {
+                PlainKey::Plain => out.plain |= PlainSteps::bit(from_end),
+                PlainKey::Str if note_strings && needs_note(component) => {
+                    out.string |= PlainSteps::bit(from_end);
+                }
+                PlainKey::Str | PlainKey::Unknown => {}
             }
             from_end += steps_of(component);
             cur = parent;
@@ -91057,7 +91181,7 @@ impl PathPrefix {
         out
     }
 
-    /// `base` extended by every component of `chain`, each still a plain key if it was one.
+    /// `base` extended by every component of `chain`, each still known for what it was.
     fn join(base: &Rc<Self>, chain: &Self) -> Rc<Self> {
         let mut steps = vec_with_capacity(chain.depth());
         let mut cur = chain;
@@ -98076,7 +98200,7 @@ fn resolve_leaf_bounded<'a, S: EvalSemantics>(
                 let mut components = Vec::new();
                 push_path_components(&mut components, expr);
                 Ok(vec![PathBranch::new(
-                    PathPrefix::from_components(components),
+                    PathPrefix::extend_static(&PathPrefix::root(), components),
                     Cow::Owned(values.pop().expect("len checked")),
                     true,
                 )])
@@ -120285,16 +120409,11 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
                     PathBranch::yq_var_noop(next_value.into_owned(), *branch_yq_var_noop)
                 }
             } else {
-                let plain_step = S::TAG == EvalTag::Yq
-                    && for_write
-                    && !matches!(
-                        k,
-                        OwnedValue::String(_) | OwnedValue::Array(_) | OwnedValue::Object(_)
-                    )
-                    && matches!(
-                        &component,
-                        Expr::Field(name) if super::eval_generic::key_text_may_mislead(name)
-                    );
+                let plain = if S::TAG == EvalTag::Yq && for_write {
+                    PlainKey::of_computed(key, k, &component)
+                } else {
+                    PlainKey::Unknown
+                };
                 let path = PathPrefix::extend_plain(
                     components,
                     if optional {
@@ -120302,7 +120421,7 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
                     } else {
                         component
                     },
-                    PlainKey(plain_step),
+                    plain,
                 );
                 // Untracked non-var targets were rejected above.
                 PathBranch::new(path, next_value, true).with_absolute_path(*branch_absolute_path)
@@ -121846,7 +121965,7 @@ fn apply_static_tail_one<'a, S: EvalSemantics>(
     // static suffix, not document depth, so this doesn't reopen an O(d²)
     // hole; it's a small, honest constant-factor trade against the
     // amortized `Vec` growth this replaces.
-    let path = PathPrefix::extend_many(&prefix, by_position.iter().cloned());
+    let path = PathPrefix::extend_static(&prefix, by_position.iter().cloned());
     Ok(Some(PathBranch {
         path,
         value: end,
@@ -122362,7 +122481,7 @@ fn resolve_seq_from_seed<'a, S: EvalSemantics>(
         // `resolve_seq_stage` performs at its own `extend_many(&prefix, ..)`
         // sites.
         let branch = PathBranch::passthrough(
-            PathPrefix::extend_many(
+            PathPrefix::extend_static(
                 &seed.path,
                 yq_static_components_by_position::<S>(&seed.value, &flat).into_owned(),
             ),
@@ -127753,7 +127872,19 @@ fn resolve_dynamic_indexes_sink_with<S: EvalSemantics>(
     sink: &mut dyn FnMut(Expr, PlainSteps) -> Demand,
 ) -> Result<(), EvalEscape> {
     if !needs_path_prepass(expr) {
-        sink(expr.clone(), PlainSteps::NONE);
+        // #4136: a member of a target that computes keys elsewhere (`(.m[.k], .m["null"]) = 1`).
+        // Where the whole target is static, `yq_static_field_keys` says the same.
+        let plain = if S::TAG == EvalTag::Yq
+            && yq_write_target.is_write()
+            && !yq_static_field_keys::active()
+        {
+            let mut steps = Vec::new();
+            push_path_components(&mut steps, expr);
+            PathPrefix::extend_static(&PathPrefix::root(), steps).plain_steps()
+        } else {
+            PlainSteps::NONE
+        };
+        sink(expr.clone(), plain);
         return Ok(());
     }
 
