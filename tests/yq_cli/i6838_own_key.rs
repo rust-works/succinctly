@@ -48,14 +48,16 @@ const ROWS: &[(&str, &str, &str)] = &[
     (FIRST, ".web |= (del(.image) | .x = 3)", r#"{"base":{"x":3,"image":"a"},"web":{"x":3,"image":"a"}}"#),
 ];
 
-/// (document, filter, yq's stdout, ours): of two deleted keys, one stands before a `<<` somewhere, so the
-/// body stays with the run over the mapping's copy.
+/// (document, filter, yq's stdout, ours): of two deleted keys, one stands before a `<<` somewhere. The
+/// mapping there loses its own `x` with that of `base`, as after `del(.base.x)`, and a body that would
+/// newly run on the source for naming `image` stays with the run over the mapping's copy.
 #[rustfmt::skip]
 const STILL_DIVERGENT: &[(&str, &str, &str, &str)] = &[
-    (SIBLING, ".web |= (del(.image) | del(.x))", r#"{"base":{"image":"a"},"web":{"image":"a"},"v":{"x":1,"image":"a"}}"#, r#"{"base":{"x":9,"image":"a"},"web":{},"v":{"x":9,"image":"a"}}"#),
+    (SIBLING, ".web |= (del(.image) | del(.x))", r#"{"base":{"image":"a"},"web":{"image":"a"},"v":{"x":1,"image":"a"}}"#, r#"{"base":{"image":"a"},"web":{"image":"a"},"v":{"image":"a"}}"#),
     (SIBLING, ".web |= del(.image, .x)", r#"{"base":{"image":"a"},"web":{"image":"a"},"v":{"x":1,"image":"a"}}"#, r#"{"base":{"image":"a"},"web":{},"v":{"image":"a"}}"#),
+    (SIBLING, ".web |= (del(.x) | .n = .image)", r#"{"base":{"image":"a"},"web":{"image":"b","n":"b"},"v":{"x":1,"image":"a"}}"#, r#"{"base":{"x":9,"image":"a"},"web":{"image":"b","n":"b"},"v":{"x":9,"image":"a"}}"#),
     (SIBLING_IMAGE, ".web |= (del(.image) | del(.image))", r#"{"base":{"x":9},"web":{"x":9},"v":{"image":"c","x":9}}"#, r#"{"base":{"x":9,"image":"a"},"web":{"x":9},"v":{"image":"a","x":9}}"#),
-    (FIRST, ".web |= (del(.image) | del(.x))", r#"{"base":{"image":"a"},"web":{"x":1,"image":"a"}}"#, r#"{"base":{"x":9,"image":"a"},"web":{}}"#),
+    (FIRST, ".web |= (del(.image) | del(.x))", r#"{"base":{"image":"a"},"web":{"x":1,"image":"a"}}"#, r#"{"base":{"image":"a"},"web":{"image":"a"}}"#),
 ];
 
 const BLOCK: &str = "base: &base {image: a, ports: 80} # b\nweb:\n  <<: *base\n  image: b # own\n  n: 0\napi:\n  <<: *base\n";
@@ -85,7 +87,7 @@ fn test_a_body_that_names_the_own_key_runs_on_the_source_6838() -> Result<()> {
 }
 
 #[test]
-fn test_a_second_delete_of_a_key_before_a_merge_stays_on_the_copy_6838() -> Result<()> {
+fn test_a_second_delete_of_a_key_before_a_merge_6838() -> Result<()> {
     for (document, filter, yq, ours) in STILL_DIVERGENT {
         let (stdout, code) = run_yq_stdin(filter, document, JSON)?;
         assert_eq!((stdout.trim_end(), code), (*ours, 0), "{filter}");

@@ -72090,8 +72090,8 @@ struct MergedBodyPlan {
     /// What the body reads, and the paths it writes through a list: a key that a merge hides shows
     /// where one of them names it.
     reads: Vec<Expr>,
-    /// The paths it deletes, for which the same holds with `late_delete`, several targets, or a
-    /// second `del` beside one that uncovers a merged member.
+    /// The paths it deletes, for which the same holds with `late_delete` or where the caller
+    /// asks for it.
     deleted: Vec<Expr>,
     /// Whether a `del` comes after a write, or goes below a member.
     late_delete: bool,
@@ -72103,9 +72103,10 @@ struct MergedBodyPlan {
 
 impl MergedBodyPlan {
     /// Whether a merge hides a key that the body reads or deletes. A step that is no plain key may
-    /// name any of them.
-    fn sees_a_hidden_key(&self, several_deletes: bool) -> bool {
-        let deletes = !self.deleted.is_empty() && (self.late_delete || several_deletes);
+    /// name any of them. `checks_deleted`: whether the deleted keys count without a `late_delete`;
+    /// `allows_own`: whether an own key that yq picks too does not ([`alias_identity::merges_hide_a_key`]).
+    fn sees_a_hidden_key(&self, checks_deleted: bool, allows_own: bool) -> bool {
+        let deletes = !self.deleted.is_empty() && (self.late_delete || checks_deleted);
         if self.reads.is_empty() && !deletes {
             return false;
         }
@@ -72117,7 +72118,7 @@ impl MergedBodyPlan {
         };
         alias_identity::merges_hide_a_key(
             &|key| names(own.as_deref(), key) || names(nested.as_deref(), key),
-            &|key| own.is_some() && !names(nested.as_deref(), key),
+            &|key| allows_own && own.is_some() && !names(nested.as_deref(), key),
         )
     }
 }
@@ -72307,23 +72308,28 @@ fn update_rewrites_merged_members(
         return false;
     }
     let fans_out = targets.len() > 1;
-    // The keys of a nested `|=` are only checked next to other reads, so it is left out here.
-    let uncovers = plan.deletes
-        && plan.nested.is_empty()
-        && targets.len() <= MAX_MERGED_BODY_COPIES
-        && alias_identity::uncovers_a_merged_key(doc, targets, &plan.writes);
-    // The other `del` may take the key from the source, where another mapping shows its own (#6838).
-    let several_deletes =
-        fans_out || (uncovers && plan.writes.iter().filter(|(_, d)| *d).count() > 1);
-    let needed = uncovers
-        || plan.needs_doc
-        || (plan.deletes && plan.write_count > 1)
-        || (plan.in_place && fans_out);
-    if !needed
-        || !alias_identity::writes_merged_members(doc, targets, &plan.writes, uncovers)
-        || plan.sees_a_hidden_key(several_deletes)
-    {
-        return false;
+    let needed =
+        plan.needs_doc || (plan.deletes && plan.write_count > 1) || (plan.in_place && fans_out);
+    let no_key_is_hidden = needed
+        && alias_identity::writes_merged_members(doc, targets, &plan.writes, false)
+        && !plan.sees_a_hidden_key(fans_out, false);
+    if !no_key_is_hidden {
+        // The keys of a nested `|=` are only checked next to other reads, so it is left out here.
+        let uncovers = plan.deletes
+            && plan.nested.is_empty()
+            && targets.len() <= MAX_MERGED_BODY_COPIES
+            && alias_identity::uncovers_a_merged_key(doc, targets, &plan.writes);
+        // A `del` beside the one that uncovers a member may take a key from the source, and another
+        // mapping then lose its own.
+        let deletes = plan.writes.iter().filter(|(_, deletes)| *deletes).count();
+        let checks_deleted = fans_out || deletes > usize::from(uncovers);
+        let needed = needed || uncovers;
+        if !needed
+            || !alias_identity::writes_merged_members(doc, targets, &plan.writes, uncovers)
+            || plan.sees_a_hidden_key(checks_deleted, true)
+        {
+            return false;
+        }
     }
     if targets.len() <= MAX_MERGED_BODY_COPIES {
         return true;
