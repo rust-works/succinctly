@@ -8078,7 +8078,19 @@ pub mod alias_identity {
         dst: &[OwnedValue],
         src: &[OwnedValue],
         out: &mut Vec<BoundAlias>,
-        depth: usize,
+    ) {
+        expand_path_aliases(tbl, dst, src, out, &mut Vec::new());
+    }
+
+    /// [`extract_path_aliases`] below the nodes in `open`, which are being expanded already. A node
+    /// that holds an alias of itself (`.a = .l` over `a: &x 1` / `l: [*x]`) is not expanded again
+    /// inside itself: each level would list every alias once more for each of those above it (#2505).
+    fn expand_path_aliases(
+        tbl: &AliasTable,
+        dst: &[OwnedValue],
+        src: &[OwnedValue],
+        out: &mut Vec<BoundAlias>,
+        open: &mut Vec<Vec<OwnedValue>>,
     ) {
         let mut res = src.to_vec();
         for _ in 0..tbl.hop_bound() {
@@ -8089,6 +8101,10 @@ pub mod alias_identity {
                 None => break,
             }
         }
+        if open.contains(&res) {
+            return;
+        }
+        open.push(res.clone());
         let g_iter = tbl
             .groups
             .iter()
@@ -8102,8 +8118,8 @@ pub mod alias_identity {
             for pos in ms.iter().filter(|pos| path_starts_with(pos, &res)) {
                 let full = [dst, &pos[res.len()..]].concat();
                 push_uniq(out, (full.clone(), orig.clone(), false));
-                if depth < 8 && pos != home {
-                    extract_path_aliases(tbl, &full, home, out, depth + 1);
+                if open.len() <= 8 && pos != home {
+                    expand_path_aliases(tbl, &full, home, out, open);
                 }
             }
         }
@@ -8118,6 +8134,7 @@ pub mod alias_identity {
                 }
             }
         }
+        open.pop();
     }
 
     fn collect_copied(
@@ -8161,7 +8178,7 @@ pub mod alias_identity {
             }
             _ if is_static_nav_stage(expr) || matches!(unwrap_paren(expr), Expr::Identity) => {
                 if let Some(steps) = resolve_nav_steps(expr, pre) {
-                    extract_path_aliases(tbl, dst, &steps, out, 0);
+                    extract_path_aliases(tbl, dst, &steps, out);
                 }
             }
             _ => {}
@@ -8256,7 +8273,7 @@ pub mod alias_identity {
                     return false;
                 };
                 if let Some((_, base)) = cur_alias.and_then(|o| tbl.live_for_orig(o)) {
-                    extract_path_aliases(tbl, dst, &[base, nav.as_slice()].concat(), out, 0);
+                    extract_path_aliases(tbl, dst, &[base, nav.as_slice()].concat(), out);
                 } else if cur_alias.is_none() {
                     for (r, o, m) in cur_inner
                         .iter()
@@ -8336,7 +8353,7 @@ pub mod alias_identity {
 
     fn nested_aliases_at(tbl: &AliasTable, base: &[OwnedValue]) -> crate::jq::expr::NestedAliases {
         let mut sub = Vec::new();
-        extract_path_aliases(tbl, &[], base, &mut sub, 0);
+        extract_path_aliases(tbl, &[], base, &mut sub);
         sub.retain(|(p, _, _)| !p.is_empty());
         (!sub.is_empty()).then(|| Rc::from(sub))
     }
@@ -8397,7 +8414,7 @@ pub mod alias_identity {
                     push_uniq(&mut out, (p.clone(), orig.clone(), *m));
                     if let Some(base) = (!*m).then(|| tbl.live_anchor_path(orig)).flatten() {
                         let n = out.len();
-                        extract_path_aliases(tbl, p, base, &mut out, 0);
+                        extract_path_aliases(tbl, p, base, &mut out);
                         changed |= out.len() != n;
                     }
                 }
@@ -8421,7 +8438,7 @@ pub mod alias_identity {
             BoundLink::Alias(b) if active() => {
                 with_table(|tbl| {
                     if let Some(base) = tbl.live_anchor_path(&b.0) {
-                        extract_path_aliases(tbl, &[], &[base, steps].concat(), &mut out, 0);
+                        extract_path_aliases(tbl, &[], &[base, steps].concat(), &mut out);
                     }
                 });
                 return stamp_descended(out);
@@ -11021,7 +11038,10 @@ pub mod alias_identity {
         step: &SeverStep<'_>,
     ) -> Option<Vec<LinkedPosition>> {
         let doc = step.target_doc;
-        if !is_open_construction(value, doc) || has_merged_nodes(table) {
+        if !is_open_construction(value, doc)
+            || has_merged_nodes(table)
+            || meets_anchor(table, target)
+        {
             return None;
         }
         let held = aliases_at(table, &[]);
@@ -11152,7 +11172,7 @@ pub mod alias_identity {
                 }
             }
             let mut out = Vec::new();
-            extract_path_aliases(table, &[], &path, &mut out, 0);
+            extract_path_aliases(table, &[], &path, &mut out);
             out.retain(|(rel, _, _)| {
                 !table.is_rebuilt(&[path.as_slice(), rel.as_slice()].concat())
             });
@@ -13948,7 +13968,8 @@ pub mod alias_identity {
         /// The write has one target, so it read the document as it stands here: the slots only the
         /// document can tell (`.[]`, `//`, a computed key, a comma in parentheses) may be named
         /// (#2505). For a later one of several targets yq reads the right side again, and an equal
-        /// value may then come from another node.
+        /// value may then come from another node. Nor may the target meet an anchor
+        /// ([`meets_anchor`]).
         open: bool,
     }
 
@@ -14010,6 +14031,19 @@ pub mod alias_identity {
     /// Whether `tbl` tracks a mapping that merges another one, whose members [`PL`] cannot name.
     fn has_merged_nodes(tbl: &AliasTable) -> bool {
         !(tbl.merged.is_empty() && tbl.merged_mappings.is_empty() && tbl.external_merged.is_empty())
+    }
+
+    /// Whether `at` is, holds or lies below a node with aliases (#2505). An alias linked there could
+    /// be one inside the node it names.
+    fn meets_anchor(tbl: &AliasTable, at: &[OwnedValue]) -> bool {
+        let homes = tbl.groups.iter().map(|(home, _)| home);
+        let external = tbl
+            .external_groups
+            .iter()
+            .filter_map(|members| members.first());
+        homes
+            .chain(external)
+            .any(|home| path_starts_with(at, home) || path_starts_with(home, at))
     }
 
     /// `v | .[]`: each item with the aliases at and below it (#2505). The aliases of `v` are read
@@ -14597,7 +14631,7 @@ pub mod alias_identity {
             }
         }
         // Not for a step of a multi-target write (`rm`), nor for an update's own targets.
-        let open = root && rm.is_none() && dsts.len() == 1;
+        let open = root && rm.is_none() && dsts.len() == 1 && !meets_anchor(&tbl, &dsts[0]);
         let reads = ProvReads { ro, open };
         let checked = open && any_subexpr(ex, &mut counts);
         let root_res = if root && !dsts.is_empty() {

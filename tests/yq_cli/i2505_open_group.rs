@@ -101,3 +101,29 @@ fn test_open_constructions_at_several_targets_link_nothing_2505() -> Result<()> 
     }
     Ok(())
 }
+
+/// An anchor that is given aliases of itself, which overflows yq's stack, is read once and not once
+/// for each alias at every level: with four of them the first form never returned.
+#[test]
+fn test_anchor_holding_its_own_aliases_is_copied_2505() -> Result<()> {
+    for count in [4, 8] {
+        let input = format!("a: &x {{r: 1}}\nl: [{}]\n", vec!["*x"; count].join(", "));
+        let spelled: Vec<String> = (0..count).map(|at| format!(".l[{at}]")).collect();
+        let spelled = format!("[{}]", spelled.join(", "));
+        for value in [spelled.as_str(), ".l", "[.l[]]"] {
+            for (write, read) in [
+                (".a = ", ".c = .a | .c"),
+                (".a = ", ".c = [.a] | .c[0]"),
+                (".a = ", ".a as $v | .c = $v | .c"),
+                (".c = ", ".a = .c | .d = .a | .d"),
+                (".a.all = ", ".c = .a | .c.all"),
+                (".a.all += ", ".c = .a | .c.all"),
+            ] {
+                let filter = format!("{write}{value} | {read} | length");
+                let got = run_yq_stdin(&filter, &input, &JSON)?;
+                assert_eq!(got, (format!("{count}\n"), 0), "{filter}");
+            }
+        }
+    }
+    Ok(())
+}
