@@ -7556,6 +7556,7 @@ Three narrower residuals of the same fix, each captured live from v4.53.3:
   Over an input that is not YAML, whose nodes have no line in yq, such an update runs as written too.
   For each of these writes, `=` and `del` among them, the paths of a comma (`del(.a, (.[] | select(line < 6)))`) are resolved together, and each `line` is the node's own (Part of [#4712](https://github.com/rust-works/succinctly/issues/4712)).
   Not so where one path of the comma selects a node below one that another selects (`(.a, .a[]) | select(line < 5)`), or where a key before the last step of a path, or before a `select`, is missing: each `line` there is still `0`.
+  Each is also still `0`, for `=` and `del` too, where a path ends in a missing key and a later one has a `[]` over the same mapping (`(.a.q, (.a[] | select(line == 3))) += 1`): in yq that `[]` also finds the key that the write adds.
   Every other target still reads `0` in a `select` after an earlier write: one with `[]?`, an index, a slice, a variable or `getpath` in its pipe, or a step after `..`; and one whose condition moves before it reads (`select((.x | line) == 3)`).
   So does one over a document with an alias, one that selects the input itself, a key with `*` or `?` in its name or a member of a mapping with a repeated key, and one over a document of more than 65,536 nodes.
   So does any such write inside a `|=` or `with` (`.a |= (.[0] = 5 | (.[] | select(line == 0)) = 9)`), and one straight after a write of a style or comment can (`.b style="double" | (.a[] | select(line == 0)) = 9`).

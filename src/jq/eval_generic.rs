@@ -90854,8 +90854,13 @@ pub fn yq_update_selects_by_position(update: &Expr) -> bool {
 
 /// Whether the steps of `stages`, the target of a write, find each node they step to in `value`
 /// (#4712): the write then creates nothing on the way to a node that it does not select. A key
-/// that ends `stages` may be missing, as the write itself is to it.
-fn yq_steps_find_all(stages: &[&Expr], value: &OwnedValue) -> bool {
+/// that ends `stages` may be missing, as the write itself is to it. `grown` holds the mappings that
+/// get such a key: in yq a `[]` later in the same `,` also steps to it, so that is `false` too.
+fn yq_steps_find_all(
+    stages: &[&Expr],
+    value: &OwnedValue,
+    grown: &mut alloc::collections::BTreeSet<*const OwnedValue>,
+) -> bool {
     let Some((first, rest)) = stages.split_first() else {
         return true;
     };
@@ -90864,23 +90869,31 @@ fn yq_steps_find_all(stages: &[&Expr], value: &OwnedValue) -> bool {
             let mut stages = Vec::new();
             yq_flat_stages(path, &mut stages);
             stages.extend_from_slice(rest);
-            yq_steps_find_all(&stages, value)
+            yq_steps_find_all(&stages, value, grown)
         }),
-        (Expr::Identity | Expr::Builtin(Builtin::Select(_)), _) => yq_steps_find_all(rest, value),
+        (Expr::Identity | Expr::Builtin(Builtin::Select(_)), _) => {
+            yq_steps_find_all(rest, value, grown)
+        }
         // Only selections come after it.
         (Expr::RecursiveDescent, _) => true,
         (Expr::Field(name), OwnedValue::Object(map))
             if !map.has_shadows() && !name.contains(['*', '?']) =>
         {
-            map.get(name.as_str())
-                .map_or(rest.is_empty(), |child| yq_steps_find_all(rest, child))
+            if let Some(child) = map.get(name.as_str()) {
+                return yq_steps_find_all(rest, child, grown);
+            }
+            grown.insert(core::ptr::from_ref(value));
+            rest.is_empty()
         }
-        (Expr::Iterate, OwnedValue::Array(items)) => {
-            items.iter().all(|child| yq_steps_find_all(rest, child))
+        (Expr::Iterate, OwnedValue::Array(items)) => items
+            .iter()
+            .all(|child| yq_steps_find_all(rest, child, grown)),
+        (Expr::Iterate, OwnedValue::Object(_)) if grown.contains(&core::ptr::from_ref(value)) => {
+            false
         }
-        (Expr::Iterate, OwnedValue::Object(map)) if !map.has_shadows() => {
-            map.values().all(|child| yq_steps_find_all(rest, child))
-        }
+        (Expr::Iterate, OwnedValue::Object(map)) if !map.has_shadows() => map
+            .values()
+            .all(|child| yq_steps_find_all(rest, child, grown)),
         _ => false,
     }
 }
@@ -90996,7 +91009,12 @@ fn resolve_yq_selected_target<V: DocumentValue>(
     if !resolvable {
         return None;
     }
-    let mut exact = !joined || yq_steps_find_all(&selecting.iter().collect::<Vec<_>>(), value);
+    let mut exact = !joined
+        || yq_steps_find_all(
+            &selecting.iter().collect::<Vec<_>>(),
+            value,
+            &mut alloc::collections::BTreeSet::new(),
+        );
     let spelled = |(parent, step): &(Rc<OwnedValue>, OwnedValue)| match (&**parent, step) {
         (OwnedValue::Array(items), OwnedValue::Int(i)) => {
             usize::try_from(*i).is_ok_and(|i| i < items.len())

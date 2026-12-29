@@ -44,6 +44,7 @@ fn each_path_of_a_comma_selects_by_line_4712() -> Result<()> {
         (".s += [4] | (.d, (.s[] | select(line == 0))) |= 9", r#"{"x":1,"a":{"b":1,"c":2},"d":9,"s":[1,2,3,9]}"#),
         (".s += [4] | del(.zz, (.s[] | select(line == 0)))", r#"{"x":1,"a":{"b":1,"c":2},"d":5,"s":[1,2,3]}"#),
         ("del(.s[0]) | (.d, (.s[] | select(line == 9))) += 1", r#"{"x":1,"a":{"b":1,"c":2},"d":6,"s":[2,4]}"#),
+        (r#".zz = {"k": 1} | ((.zz[] | select(line == 0)), .zz.q) += 1"#, r#"{"x":1,"a":{"b":1,"c":2},"d":5,"s":[1,2,3],"zz":{"k":2,"q":1}}"#),
         (".s |= reverse | (.d, (.a[] | select(line == 4))) = 9", r#"{"x":1,"a":{"b":1,"c":9},"d":9,"s":[3,2,1]}"#),
         (".s |= reverse | (.d, (.a[] | select(line == 4))) |= 9", r#"{"x":1,"a":{"b":1,"c":9},"d":9,"s":[3,2,1]}"#),
     ])
@@ -62,7 +63,8 @@ fn a_comma_selected_by_line_keeps_the_comments_4712() -> Result<()> {
     ])
 }
 
-/// Where a step creates what it misses, or one path is below another, the write runs as written.
+/// Where a step creates what it misses, one path is below another, or a `[]` comes after a path that
+/// adds a key to the same mapping, the write runs as written.
 /// Captured from yq v4.53.3.
 #[test]
 #[rustfmt::skip]
@@ -72,5 +74,10 @@ fn a_comma_that_literal_paths_may_not_spell_runs_as_written_4712() -> Result<()>
         (".zz = 5 | (.d, (.yy.k | select(line == 3))) |= 9", r#"{"x":1,"a":{"b":1,"c":2},"d":9,"s":[1,2,3],"zz":5,"yy":{"k":null}}"#),
         (".zz = 5 | (.a, (.a[] | select(line == 3))) = 9", r#"{"x":1,"a":9,"d":5,"s":[1,2,3],"zz":5}"#),
         (".zz = 5 | (.a, (.a[] | select(line == 3))) |= 9", r#"{"x":1,"a":9,"d":5,"s":[1,2,3],"zz":5}"#),
+        (r#".zz = {"k": 1} | (.zz.q, (.zz[] | select(line == 0))) += 1"#, r#"{"x":1,"a":{"b":1,"c":2},"d":5,"s":[1,2,3],"zz":{"k":2,"q":2}}"#),
+        (r#".zz = {"k": 1} | (.zz.q, (.zz[] | select(line == 0))) |= . + 1"#, r#"{"x":1,"a":{"b":1,"c":2},"d":5,"s":[1,2,3],"zz":{"k":2,"q":2}}"#),
+        (r#".zz = {"k": 1} | (.zz.q, (.zz[] | select(line == 0))) -= 1"#, r#"{"x":1,"a":{"b":1,"c":2},"d":5,"s":[1,2,3],"zz":{"k":0,"q":0}}"#),
+        (r#".zz = {"k": 1} | (.zz | (.q, (.[] | select(line == 0)))) += 1"#, r#"{"x":1,"a":{"b":1,"c":2},"d":5,"s":[1,2,3],"zz":{"k":2,"q":2}}"#),
+        (r#".zz = {"k": 1} | with((.zz.q, (.zz[] | select(line == 0))); . += 1)"#, r#"{"x":1,"a":{"b":1,"c":2},"d":5,"s":[1,2,3],"zz":{"k":2,"q":2}}"#),
     ])
 }
