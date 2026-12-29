@@ -623,6 +623,30 @@ pub(super) fn propagate_assign_copied_presentation(
                     tree,
                 );
             }
+        } else if (compound_op.is_none() && holds_nested_construction(value_expr))
+            || (matches!(compound_op, Some(AssignOp::Add))
+                && matches!(strip_parens(value_expr), Expr::Array(_) | Expr::Object(_)))
+        {
+            // `+=` takes the construction itself only where the target holds nothing (#2651).
+            let fresh: Vec<_> = raw_targets
+                .iter()
+                .filter(|steps| {
+                    compound_op.is_none()
+                        || stage_val.is_some_and(|v| {
+                            owned_value_at(v, &meta_path_of(steps)).is_none_or(OwnedValue::is_null)
+                        })
+                })
+                .cloned()
+                .collect();
+            let source = (stage == 0).then_some((pristine_value, pristine));
+            copied_any |= propagate_built_copies(
+                value_expr,
+                &fresh,
+                value,
+                source,
+                &stages[stage + 1..],
+                tree,
+            );
         }
         if stage + 1 < stage_count {
             let track_alias = doc_has_aliases && cur_value.is_some();
@@ -660,6 +684,241 @@ pub(super) fn propagate_assign_copied_presentation(
         }
     }
     copied_any
+}
+
+/// Whether `expr` builds a mapping, or a sequence that holds another construction. A sequence of
+/// plain reads (`[.b, .c]`) is [`propagate_appended_copy_presentation`]'s.
+fn holds_nested_construction(expr: &Expr) -> bool {
+    match strip_parens(expr) {
+        Expr::Object(_) => true,
+        Expr::Array(items) => comma_items(items)
+            .into_iter()
+            .any(|item| matches!(strip_parens(item), Expr::Array(_) | Expr::Object(_))),
+        _ => false,
+    }
+}
+
+/// A slot of a construction that a static read fills (#2651).
+struct BuiltSlot<'e> {
+    /// Its steps under the constructed value.
+    at: Vec<TreeStep<'e>>,
+    /// The node it reads.
+    read: Vec<TreeStep<'e>>,
+    /// It is not in the first entry of the mappings around it, up to the nearest sequence: yq
+    /// writes a flow mapping there in block style.
+    unflow: bool,
+}
+
+/// Collect the slots of the construction `expr` onto `out`. Answers how `expr` fills a slot of the
+/// construction around it: `Some(true)` with one value, `Some(false)` with none (a read of a node
+/// `doc` lacks), `None` when that is not known. A mapping that repeats a key or computes one has no
+/// slots, since yq merges the entries that meet there.
+fn built_slots<'e>(
+    expr: &'e Expr,
+    doc: &OwnedValue,
+    at: &mut Vec<TreeStep<'e>>,
+    unflow: bool,
+    out: &mut Vec<BuiltSlot<'e>>,
+) -> Option<bool> {
+    match strip_parens(expr) {
+        Expr::Literal(_) => Some(true),
+        Expr::Array(items) => {
+            let mut index = 0;
+            for item in comma_items(items) {
+                at.push(TreeStep::Index(index));
+                let filled = built_slots(item, doc, at, false, out);
+                at.pop();
+                match filled {
+                    Some(true) => index += 1,
+                    Some(false) => {}
+                    // The items after it are at places that cannot be told.
+                    None => break,
+                }
+            }
+            Some(true)
+        }
+        Expr::Object(entries) => {
+            let mut keys: Vec<&'e str> = Vec::with_capacity(entries.len());
+            for entry in entries {
+                match &entry.key {
+                    ObjectKey::Literal(key) if !keys.contains(&key.as_str()) => keys.push(key),
+                    _ => return None,
+                }
+            }
+            let mut known = true;
+            for (i, (key, entry)) in keys.into_iter().zip(entries).enumerate() {
+                at.push(TreeStep::Key(key));
+                let filled = built_slots(&entry.value, doc, at, unflow || i > 0, out);
+                at.pop();
+                known &= filled == Some(true);
+            }
+            known.then_some(true)
+        }
+        read => {
+            let read = static_nav_steps(read).filter(|read| !read.is_empty())?;
+            if owned_value_at(doc, &meta_path_of(&read)).is_none() {
+                return Some(false);
+            }
+            out.push(BuiltSlot {
+                at: at.clone(),
+                read,
+                unflow,
+            });
+            Some(true)
+        }
+    }
+}
+
+/// Whether one of the stages `later` may write the node at `at`, around it or inside it.
+fn may_write_later(later: &[CopyStage<'_>], at: &[MetaPathStep]) -> bool {
+    later.iter().any(|stage| {
+        let path = match stage {
+            CopyStage::Update(_, filter) if matches!(strip_parens(filter), Expr::Identity) => {
+                return false;
+            }
+            CopyStage::Assign(path, _)
+            | CopyStage::AddSub(_, path, _)
+            | CopyStage::Update(path, _) => *path,
+            CopyStage::Del(steps) => {
+                return meta_path_of_path_steps(steps)
+                    .is_none_or(|path| same_node_or_under(&path, at));
+            }
+        };
+        write_regions(path, None).is_none_or(|regions| {
+            regions
+                .iter()
+                .any(|(steps, _)| same_node_or_under(&meta_path_of(steps), at))
+        })
+    })
+}
+
+/// Leave `node` in the slot at `at` with its marks, comment and style, as the entry of a new
+/// mapping: the comments around the old entry were its key's, which yq does not copy. `unflow` is
+/// its value when yq writes a flow mapping there in block style.
+fn keep_entry_node(node: &mut CommentTree, at: &[TreeStep<'_>], unflow: Option<&OwnedValue>) {
+    if !matches!(at.last(), Some(TreeStep::Key(_))) {
+        return;
+    }
+    let meta = node.meta();
+    if !meta.head_comment().is_empty() || !meta.foot_comment().is_empty() {
+        *node.meta_mut() = meta.with_head_foot(Vec::new(), Vec::new());
+    }
+    if let Some(value) = unflow {
+        reshape_presentation::as_mapping_entry(1, value, node);
+    }
+}
+
+/// Give each slot a construction fills from a document node (`.e = {"k": .b}`, `.e = [{"k": .b}]`)
+/// that node's comment, quoting, tag and flow style (#2651), as yq's construction holds a copy of
+/// the node. `source` is the document the reads saw, or `None` to read the finished one.
+///
+/// A slot is left as the reconcile made it unless it still holds the value its node had, and when a
+/// later stage may write it. One that reads itself (`.g = {"k": .g.k}`) is the node it was, and one
+/// that declares an anchor is what its aliases need, so both are kept ([`keep_entry_node`]). A copy
+/// carries no anchor or alias mark: [`propagate_assign_alias_marks`] decides those.
+#[cold]
+#[inline(never)]
+fn propagate_built_copies(
+    built: &Expr,
+    targets: &[Vec<TreeStep<'_>>],
+    value: &OwnedValue,
+    source: Option<(&OwnedValue, &CommentTree)>,
+    later: &[CopyStage<'_>],
+    tree: &mut CommentTree,
+) -> bool {
+    if targets.is_empty() {
+        return false;
+    }
+    let doc = source.map_or(value, |(doc, _)| doc);
+    let mut slots = Vec::new();
+    built_slots(built, doc, &mut Vec::new(), false, &mut slots);
+    // Every node is copied before a target is written, as `(.a, .b) = {"k": .a}` reads them.
+    let nodes: Vec<_> = slots
+        .into_iter()
+        .filter_map(|slot| {
+            let held = owned_value_at(doc, &meta_path_of(&slot.read))?;
+            let from = source.map_or(&*tree, |(_, nodes)| nodes);
+            let mut node = copy_source(tree_node_at(from, &slot.read), &slot.read);
+            if tree_has_any_mistagged_spelling(&node) {
+                return None;
+            }
+            let is_alias = node.alias_name().is_some();
+            strip_anchor_marks(&mut node);
+            fit_copy_to_value(&mut node, held);
+            if matches!(slot.at.last(), Some(TreeStep::Key(_))) {
+                // An alias is written as its name, so the style under it is its anchor's.
+                let position = usize::from(slot.unflow && !is_alias);
+                reshape_presentation::as_mapping_entry(position, held, &mut node);
+            } else if matches!(slot.read.last(), Some(TreeStep::Key(_))) {
+                // `copy_source` made these the item's own head and foot.
+                let meta = node.meta();
+                if !meta.value_head().is_empty() || !meta.value_foot().is_empty() {
+                    let meta = meta.with_value_head(Vec::new()).with_value_foot(Vec::new());
+                    *node.meta_mut() = meta;
+                }
+            }
+            Some((slot, held, node))
+        })
+        .collect();
+    let mut copied = false;
+    for target in targets {
+        // An empty `{} # c` or `[] # c` that the query fills becomes a block collection without its
+        // comment, as in [`propagate_appended_copy_presentation`].
+        let target_path = meta_path_of(target);
+        let filled = source.is_some()
+            && match (
+                owned_value_at(doc, &target_path),
+                owned_value_at(value, &target_path),
+            ) {
+                (Some(OwnedValue::Object(old)), Some(OwnedValue::Object(new))) => {
+                    old.is_empty() && !new.is_empty()
+                }
+                (Some(OwnedValue::Array(old)), Some(OwnedValue::Array(new))) => {
+                    old.is_empty() && !new.is_empty()
+                }
+                _ => false,
+            };
+        if filled && !nodes.is_empty() {
+            if let Some(node) = comment_tree_at_path_mut(tree, target) {
+                if node.style() == "flow" {
+                    node.meta_mut().style = "";
+                    node.meta_mut().comment = None;
+                }
+            }
+        }
+        for (slot, held, node) in &nodes {
+            let steps: Vec<TreeStep<'_>> = target.iter().chain(&slot.at).copied().collect();
+            let path = meta_path_of(&steps);
+            if owned_value_at(value, &path) != Some(*held) || may_write_later(later, &path) {
+                continue;
+            }
+            // A comment inside a flow collection cannot be written on its entry's line.
+            let in_flow = (0..steps.len()).any(|depth| {
+                comment_tree_at_path(tree, &steps[..depth])
+                    .is_some_and(|around| around.style() == "flow")
+            });
+            let mut declared = DeclaredAnchorMeta::new();
+            if let Some(kept) = comment_tree_at_path(tree, &steps) {
+                collect_declared_anchors(None, kept, &mut declared);
+            }
+            if steps == slot.read || !declared.is_empty() {
+                if let Some(kept) = comment_tree_at_path_mut(tree, &steps) {
+                    let block_entry = slot.unflow && !in_flow && !tree_has_anchor_or_alias(kept);
+                    keep_entry_node(kept, &slot.at, block_entry.then_some(*held));
+                    copied = true;
+                }
+                continue;
+            }
+            if let Some(slot) = comment_tree_at_path_or_create_mut(tree, &steps) {
+                *slot = node.clone();
+                if in_flow {
+                    slot.meta_mut().comment = None;
+                }
+                copied = true;
+            }
+        }
+    }
+    copied
 }
 
 /// Replay an assignment whose right side builds an entry or key list (`.r = (to_entries |

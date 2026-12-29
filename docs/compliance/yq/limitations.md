@@ -358,6 +358,11 @@ Plain `=` copies (including iterated `.c[] = .b`, filtered `(.c[] | select(...))
 Still plain where yq prints `*x`, each listed on #5249 (the residual of #2505): a right side that names several nodes through something other than a comma of static reads (rule 4(b) below for the shapes that change the value), and a compound assignment other than `+=`/`-=` into an empty, sequence or mapping target (`.c += .b` over scalar or container aliases, containers holding aliases, constructions, and pipe stages such as `.c += .b | .d = 1` keeps them since #5249; concatenating a sequence alias onto an existing sequence flattens `[0] + [1]` here and stays plain).
 Since [#5249](https://github.com/rust-works/succinctly/issues/5249) the source's trailing comment and flow style are copied too (`.c = .b` on `b: *x # bc` is `c: *x # bc`, on `b: [*x]` it is `c: [*x]`), and so is everything under a copied container (each item's and field's comment and style).
 This is `propagate_assign_copied_presentation`, and it is not specific to aliases: `.c = .b` on `b: [1, 2] # t` copies the comment and the flow style of a document with no alias in it.
+Since [#2651](https://github.com/rust-works/succinctly/issues/2651) a mapping built on the right of `=`, a construction nested in another, and a construction added to an absent or `null` target with `+=` do the same for each static read in them (`.e = {"k": .b}`, `.b as $x | .e = {"k": $x}`, `.e = [{"k": .b}]`, `.e += [.b]`), with or without an alias in the document.
+An entry of such a construction still prints without its node's comment and quoting when the mapping repeats a key or computes one (`{(.d): .d}`), when a later stage writes at, above or below the entry (`.e = {"k": .d} | .e.k = "s"`), when the node holds a mis-tagged scalar, and when the target is the document root (`. = {"k": .b}`).
+An entry rebuilt from itself keeps its anchor (`.g = {"k": .g.k, "m": 2}`), and so does one that declares an anchor and is given an equal value from another node, which therefore keeps its old comment and quoting.
+A flow mapping that declares or holds an anchor or alias and is rebuilt after the first entry stays in flow style (`.g = {"m": 2, "k": .g.k}` over `k: &y {a: 1}`), where yq writes it in block style.
+In a flow target the line comment of an entry copied from another node is dropped (`.f = {"k": .d}` over `f: {k: o}` is `f: {k: "s"}`), where yq writes it and breaks the line inside the braces.
 The source's comment wins when it has one, and the target's own comment stays when it has none, as in yq.
 The node's own style is flow when either node is flow, and otherwise the source's unless the target was a non-empty container of the same kind, which keeps the style it had (`b: [1]` over a block `c` is `c: [1]`, a block `b` over a non-empty flow `c` stays flow, a block `b` over an empty `c: []` is block).
 When a later stage rewrites the source or edits or replaces the target (`.c = .b | .b = 5`, `.c = .b | .c[0].a = 2`, `.c = .b | .c = 5`), the chain is replayed a stage at a time and the copy is placed at its own stage, so the target keeps what the copy brought as in yq (`c: [1] # t`, `c: [{a: 2}] # t`, `c: 5 # t`, [#7231](https://github.com/rust-works/succinctly/issues/7231)).
@@ -6531,7 +6536,7 @@ Implementation Notes" #3 in `docs/reference/yq-language.md`), not something new 
 fix. `(.x, .y) | type` (no construction) answers correctly. See
 `tests/yq_cli_tests.rs`'s `test_yaml_explicit_tag_resolves_through_alias_903`.
 
-### A bound variable is a value, not the node it was bound to — resolved ([#2072](https://github.com/rust-works/succinctly/issues/2072)); an absent-key binding and an alias's flow style are residual gaps
+### A bound variable is a value, not the node it was bound to — resolved ([#2072](https://github.com/rust-works/succinctly/issues/2072)); an absent-key binding is a residual gap
 
 Real yq's variables hold *nodes*: `E as $x | body` binds the candidate nodes `E` produced,
 parent pointers and all, so a bare `$x` later in the pipe still knows where it came from.
@@ -6597,24 +6602,17 @@ An `as` that sits in a path position or the left side of a write retries the sam
 A constant bound there and then read as a path (`del((.zz | "s") as $x | $x)`) refuses with `Invalid path expression`, where yq leaves the document alone, exactly as the non-empty spelling `del("s" as $x | $x)` does; the retry moved the first from a coincidental match into that existing divergence.
 A rewritten source that reads its position (`.zz | [.] | key`) is not run on the owned-identity route, since the node it constructs has no position of its own there; the body runs unbound, as yq answers.
 
-**An anchor's flow style read through an alias binding.** Captured on
-`a: "1" # keep` / `b: &anc [1, 2]` / `c: *anc` (YAML output):
+**An anchor's flow style read through an alias binding — resolved ([#2651](https://github.com/rust-works/succinctly/issues/2651)).**
+Captured on `a: "1" # keep` / `b: &anc [1, 2]` / `c: *anc` (YAML output):
 
 ```console
 $ yq          '.b as $x | $x'   # &anc [1, 2]
-$ succinctly yq '.b as $x | $x' # &anc [1, 2]   <- the anchor and its flow style survive
+$ succinctly yq '.b as $x | $x' # &anc [1, 2]
 $ yq          '.c as $x | $x'   # *anc
-$ succinctly yq '.c as $x | $x' # - 1
-                                # - 2
-$ succinctly yq '.c'            # [1, 2]        <- unbound, the flow style survives
+$ succinctly yq '.c as $x | $x' # [1, 2]        <- the same as `.c` without the binding
 ```
 
-The `*anc` half is the anchor-soundness rule working as intended, not a gap: real yq emits
-an alias whose anchor appears nowhere in the output and cannot read its own answer back
-([the anchor-soundness section](#anchor-soundness-never-emit-yaml-we-cannot-read-back--rule-4a),
-rule 4(a)). What *is* a gap is the flow style: `.c` alone prints
-`[1, 2]`, and through the binding the alias's origin resolves to the alias node, whose own
-style mark is not the anchor node's, so the value is re-emitted in block style.
+The `[1, 2]` for `*anc` is the anchor-soundness rule, not a gap: real yq emits an alias whose anchor appears nowhere in the output and cannot read its own answer back ([the anchor-soundness section](#anchor-soundness-never-emit-yaml-we-cannot-read-back--rule-4a), rule 4(a)).
 
 **A write through a variable changes the bound copy ([#2643](https://github.com/rust-works/succinctly/issues/2643)).**
 Real yq's `as` copies the node into the variable (`variableLoopSingleChild` stores `candidate.Copy()`).
