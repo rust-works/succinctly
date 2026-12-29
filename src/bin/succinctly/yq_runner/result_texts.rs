@@ -245,8 +245,9 @@ impl<'a> ResultTexts<'a> {
 /// Whether `expr` is a fan-out whose results [`ResultTexts`] can write one by one: static steps
 /// ([`is_static_step`]), `[]` (at least one) and pure `select(PRED)` filters (after an iteration),
 /// optionally ending in a field read, a non-empty `{...}` of literal non-merge keys or a non-empty
-/// `[...]` over static paths, literals, `.` and other such constructions. Each result is built
-/// from one node and does not depend on the other nodes of the list yq evaluates a stage over.
+/// `[...]` over static paths, their `length`, literals, `.` and other such constructions. Each
+/// result is built from one node and does not depend on the other nodes of the list yq evaluates a
+/// stage over.
 pub(super) fn streams_json_results(expr: &Expr) -> bool {
     let mut stages = Vec::new();
     flatten_plain_pipe(expr, &mut stages);
@@ -308,13 +309,27 @@ fn is_read_list(expr: &Expr) -> bool {
     }
 }
 
-/// Whether `expr` is a static path, literal, `.`, or a nested object/array of the same.
+/// Whether `expr` is a static path, the `length` of one, a literal, `.`, or a nested object/array
+/// of the same.
 fn is_read_value(expr: &Expr) -> bool {
     match strip_parens(expr) {
         Expr::Identity | Expr::Literal(_) => true,
-        Expr::Pipe(steps) => is_static_path(steps),
+        Expr::Pipe(steps) => is_static_path(steps) || is_length_of_path(steps),
         value => is_static_step(value) || is_value_of_reads(value),
     }
+}
+
+/// Whether `steps` is a static path piped to `length`: one number per node, with no presentation
+/// of its own. A path of several steps is a pipe inside this one (`.a.b | length`).
+fn is_length_of_path(steps: &[Expr]) -> bool {
+    steps.split_last().is_some_and(|(last, path)| {
+        matches!(strip_parens(last), Expr::Builtin(Builtin::Length))
+            && !path.is_empty()
+            && path.iter().all(|step| match strip_parens(step) {
+                Expr::Pipe(steps) => is_static_path(steps),
+                step => is_static_step(step),
+            })
+    })
 }
 
 /// Whether `expr` is a pure, single-valued predicate over the current node: comparisons,
@@ -382,6 +397,11 @@ mod tests {
             ".users[].tags[0][]",
             ".users[] | .tags[0] | {\"n\": .name}",
             ".users[] | select(.tags[0] == \"a\" and (.a | not)) | {\"n\": .name}",
+            ".users[] | {\"n\": .name, \"t\": (.tags | length)}",
+            ".users[] | {\"t\": .tags | length}",
+            ".users[] | {\"t\": (.a.b[0].c | length), \"u\": {\"v\": ((.a.b) | length)}}",
+            ".users[] | [.name, (.tags[-1] | length)]",
+            ".users[] | select(.a == 1) | [(.tags | length)]",
         ] {
             assert!(streams_json_results(&yq(program)), "{program}");
         }
@@ -399,7 +419,11 @@ mod tests {
             ".users[] | .tags[0]",
             ".users[0] | {\"n\": .name}",
             ".users[] | [.tags[]]",
-            ".users[] | {\"n\": (.name | length)}",
+            ".users[] | {\"n\": (.tags[] | length)}",
+            ".users[] | {\"n\": (.tags | length | length)}",
+            ".users[] | {\"n\": ((.tags | length) + 1)}",
+            ".users[] | {\"n\": (.tags | keys)}",
+            ".users[] | .tags | length",
             ".users[] | {\"n\": key}",
             ".users[] | select(.a | length) | {\"n\": .name}",
             ".users[] | select(.tags[]) | .name",
@@ -493,6 +517,12 @@ mod tests {
             ".u[] | {\"n\": .t[0], \"m\": .t[-1].n}",
             "n: \"a\"\nm: 0x1f\n",
         );
+        y(
+            false,
+            "u: [{n: \"a\", t: [1, 2]}, {n: b}]\n",
+            ".u[] | {\"n\": .n, \"1\": (.t | length)}",
+            "n: \"a\"\n\"1\": 2\nn: b\n\"1\": 0\n",
+        );
         y(false, "u: [{n: &x !!str \"a\"}]\n", ".u[] | .n", "a\n");
         y(true, "u: [{a: 1, b: 2} # fc\n]\n", ".u[]", "a: 1\nb: 2\n");
         y(
@@ -533,6 +563,13 @@ mod tests {
             Some(("[1,\"a\"]\n[2,\"b\"]\n".to_string(), true))
         );
         assert_eq!(
+            written(
+                "u: [{n: {a: 1, b: 2}}, {}]\n",
+                ".u[] | [(.n | length), .n.a]"
+            ),
+            Some(("[2,1]\n[0,null]\n".to_string(), true))
+        );
+        assert_eq!(
             written("u: [{n: 1}, {n: 2}]\n", ".u[] | select(.n == 2) | .n"),
             Some(("2\n".to_string(), true))
         );
@@ -570,6 +607,8 @@ mod tests {
             ("u: [18446744073709551615]\n", ".u[]"),
             ("u: [{n: .nan}]\n", ".u[] | [.n, 1]"),
             ("u: [{n: [1, 2]}, {n: [1]}]\n", ".u[] | [.n[-2]]"),
+            ("u: [{n: [1, 2]}, {n: [1]}]\n", ".u[] | [(.n[-2] | length)]"),
+            ("u: [{n: 1}, [1]]\n", ".u[] | [(.n | length)]"),
         ] {
             assert_eq!(written(input, prog), None, "{input} | {prog}");
         }
