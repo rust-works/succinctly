@@ -120,3 +120,23 @@ fn an_entry_added_to_an_item_or_a_flow_mapping_2651() -> Result<()> {
         )],
     )
 }
+
+/// The other entry of the same key text keeps its comment and style (#8161). The added one prints
+/// plain, where yq prints it as `"s" # dc`.
+#[test]
+fn an_entry_beside_one_of_the_same_text_leaves_it_alone_2651() -> Result<()> {
+    check(
+        "d: \"s\" # dc\nm:\n  1: a # c\n",
+        &[(
+            ".m += {\"1\": .d}",
+            "d: \"s\" # dc\nm:\n  1: a # c\n  \"1\": s\n",
+        )],
+    )?;
+    check(
+        "d: \"s\" # dc\nm:\n  a: 1\n  a: {x: 1} # c\n",
+        &[(
+            ".m += {\"a\": .d}",
+            "d: \"s\" # dc\nm:\n  a: s\n  a: {x: 1} # c\n",
+        )],
+    )
+}

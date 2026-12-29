@@ -1035,7 +1035,9 @@ fn self_merged_mapping<'e>(path: &Expr, value: &'e Expr, doc: &OwnedValue) -> Op
 /// there and keeps the key, so the comments around that entry stay.
 ///
 /// A target that is reached through an alias or holds a `<<` merge is left as the reconcile made
-/// it: the entry may belong to another node.
+/// it: the entry may belong to another node. So is one with two entries of one key text, before the
+/// write or after it (`1: a` beside `"1": 9`, #8161): the tree is keyed by that text and describes
+/// the last of them, which is not always the one written, or still holds the other's comment.
 #[cold]
 #[inline(never)]
 fn propagate_merged_entries(
@@ -1053,10 +1055,13 @@ fn propagate_merged_entries(
     let merged: Vec<Vec<TreeStep<'_>>> = targets
         .iter()
         .filter(|steps| {
-            matches!(
-                owned_value_at(held, &meta_path_of(steps)),
-                Some(OwnedValue::Object(_))
-            ) && (0..=steps.len()).all(|depth| {
+            let path = meta_path_of(steps);
+            [held, value].into_iter().all(|doc| {
+                matches!(
+                    owned_value_at(doc, &path),
+                    Some(OwnedValue::Object(fields)) if !fields.has_shadows()
+                )
+            }) && (0..=steps.len()).all(|depth| {
                 comment_tree_at_path(tree, &steps[..depth]).is_none_or(|node| {
                     node.alias_name().is_none() && node.meta().merge_record().is_none()
                 })
