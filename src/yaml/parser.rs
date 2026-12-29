@@ -8845,7 +8845,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// Returns how many of the held comments are the foot of what the cursor starts after, for
     /// [`Self::give_flow_run_foot`]: those of the block directly under it, when a blank line ends
     /// that block. Any other blank line between held comments is held as the empty range
-    /// `(start, start)`.
+    /// `(start, start)`, and one between the last of them and the closing bracket as `(end, end)`.
     fn skip_flow_whitespace_noting_line_comment(
         &mut self,
         owner: FlowOwner,
@@ -8928,20 +8928,26 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             }
         }
         let held = self.flow_own_comments.len();
-        if in_first_block
-            && breaks >= 2
-            && already_held == 0
-            && held > 0
-            && self.flow_run_is_foot(owner, from)
-        {
-            foot = Some(held);
+        if breaks >= 2 && held > already_held {
+            if in_first_block && self.flow_run_is_foot(owner, from) {
+                if already_held == 0 {
+                    foot = Some(held);
+                }
+            } else if matches!(self.peek(), Some(b']' | b'}')) {
+                // go-yaml ends the comment's text in this blank line, unless it ended a foot here:
+                // `foot_comment` answers it, and it stands before a comment that joins the foot
+                // from below the bracket. At the end of a foot it is not printed (#5053).
+                let end = self.flow_own_comments[held - 1].1;
+                self.flow_own_comments.push((end, end));
+            }
         }
         foot
     }
 
     /// Whether a block of comments directly under the token that ends at `from`, with a blank line
     /// below it, is that token's foot (#6334). It is not after a `:`, nor where the token is on the
-    /// first line go-yaml sees, which is the first one past yq's header.
+    /// first line go-yaml sees, which is the first one past yq's header. A plain scalar that ends that
+    /// line does not count as on it ([`Self::trim_flow_plain_end`]).
     fn flow_run_is_foot(&mut self, owner: FlowOwner, from: usize) -> bool {
         if matches!(owner, FlowOwner::NextValue) {
             return false;
@@ -9050,11 +9056,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         }
         let foot = &mut self.comments.entry(bp).or_default().foot;
         for range in held {
-            // An empty range is a blank line between two comments, so a foot does not start with one.
-            if foot
-                .last()
-                .map_or(range.0 < range.1, |last| last.1 <= range.0)
-            {
+            // An empty range is a blank line after a comment, so a foot does not start with one.
+            if foot.last().map_or(range.0 < range.1, |last| {
+                let follows = last.1 <= range.0;
+                follows && *last != range
+            }) {
                 foot.push(range);
             }
         }
@@ -10591,7 +10597,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// (`[42` / `` / `]`, `{k` / `` / `}`) leaves the scan at the second break, so the run of line
     /// breaks that ended it goes too, a NEL, LS or PS among them: it separates the scalar from what
     /// follows and is no content of it (#6855, #6941). The one definition for a value and a key.
-    fn trim_flow_plain_end(&self, start: usize) -> usize {
+    ///
+    /// go-yaml's scan of a plain scalar reads the line break after it too, so what follows one that
+    /// ends its line is below the first line ([`Self::flow_run_is_foot`], #6334).
+    fn trim_flow_plain_end(&mut self, start: usize) -> usize {
         let mut end = self.pos;
         while end > start {
             if matches!(self.input[end - 1], b' ' | b'\t' | b'\n' | b'\r') {
@@ -10603,6 +10612,13 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             } else {
                 break;
             }
+        }
+        if !self.flow_below_first_line {
+            let mut next = end;
+            while matches!(self.input.get(next), Some(b' ' | b'\t')) {
+                next += 1;
+            }
+            self.flow_below_first_line = self.is_break_at(next);
         }
         end
     }

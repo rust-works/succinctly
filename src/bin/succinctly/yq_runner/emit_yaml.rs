@@ -176,6 +176,12 @@ pub(super) fn prepend_head_comment_lines(body: String, head: &[String], indent: 
     out
 }
 
+/// `foot` without the single trailing empty entry that records a blank line after the block for
+/// `foot_comment` (#5053), which is not printed.
+fn without_trailing_blank(foot: &[String]) -> &[String] {
+    foot.strip_suffix(&[String::new()][..]).unwrap_or(foot)
+}
+
 /// Append a node's standalone foot comment lines (#798 PR2, #2795 PR B) at
 /// `indent`, one per source line, after `body` — the DOM twin of
 /// `write_foot_comments_at`/`write_foot_comment_lines` in `light.rs`'s
@@ -187,14 +193,8 @@ pub(super) fn append_foot_comment_lines(
     foot: &[String],
     indent: &str,
 ) -> (String, bool) {
-    // A single trailing empty entry records a blank line after the block for `foot_comment`
-    // (#5053); the caller writes the blank line before a following sibling, and EOF / `---` take
-    // none.
-    let foot = if foot.last().is_some_and(String::is_empty) {
-        &foot[..foot.len() - 1]
-    } else {
-        foot
-    };
+    // The caller writes the blank line before a following sibling, and EOF / `---` take none.
+    let foot = without_trailing_blank(foot);
     let out = foot.iter().fold(body, |mut acc, line| {
         acc.push('\n');
         if !line.is_empty() {
@@ -1095,6 +1095,7 @@ pub(super) fn emit_yaml_value_at_depth(
                         let val = if carried_foot.is_empty() {
                             val
                         } else {
+                            let carried_foot = without_trailing_blank(carried_foot);
                             prepend_head_comment_lines(val, carried_foot, indent)
                         };
                         // `&x` goes before the key's own comment, not
