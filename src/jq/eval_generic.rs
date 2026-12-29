@@ -29576,9 +29576,7 @@ pub(crate) fn update_body_can_be_placed(body: &Expr) -> bool {
         && !crate::jq::walk::any_subexpr(body, &mut |e| {
             matches!(e, Expr::Builtin(Builtin::SplitDoc))
         })
-        // The positions in such a target are not resolved in there (#9854).
-        && !crate::jq::walk::any_subexpr(body, &mut yq_selects_by_key_and_position)
-        && owned_identity_pipe_supported(owned_identity_body_stages(body))
+        && owned_identity_pipe_supported_at(owned_identity_body_stages(body), 0, true)
 }
 
 /// Run the body of a yq update over `input`, its target's value, from where the target stands:
@@ -82925,7 +82923,7 @@ fn owned_identity_body_stages(body: &Expr) -> &[Expr] {
 /// still read it -- `key` alone flags its output as a key node, which
 /// answers a second `key` with nothing.
 fn owned_identity_pipe_supported(stages: &[Expr]) -> bool {
-    owned_identity_pipe_supported_at(stages, 0)
+    owned_identity_pipe_supported_at(stages, 0, false)
 }
 
 /// Mode-aware [`owned_identity_pipe_supported`]: yq keeps its exact existing gate, while jq mode
@@ -82979,7 +82977,7 @@ fn charge_def_spine(unfolded: u8, then: &Expr) -> Option<u8> {
 ///   not bound it either: an operand that reads the position is asked through
 ///   [`path_context_resolvable`], whose `DefCall` arm asks the gate again from zero unfolds.
 ///   The probe binds `bind_def_call_body(def, args, frames)` and gates it at `unfolded + 1`, so
-///   the verdict is a function of the definition, the arguments, `frames` and `unfolded`
+///   the verdict is a function of the definition, the arguments, `frames`, `unfolded` and `in_update`
 ///   ([`Walk::OwnedIdentityGate`]). It is remembered when every argument is an
 ///   [`Expr::Shared`], as a bound body passes its own parameters on (`def g1(f): g0(f) +
 ///   g0(f)`): the two calls then hold the same `Rc`, which stands for the argument.
@@ -83005,8 +83003,12 @@ mod def_call_gate_memo {
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     pub(super) enum Walk {
         /// [`super::owned_identity_pipe_supported_at`] on a call: the call's `frames`, and the
-        /// unfolds so far.
-        OwnedIdentityGate { frames: u32, unfolded: u8 },
+        /// unfolds so far, and whether it is asked for the body of an update.
+        OwnedIdentityGate {
+            frames: u32,
+            unfolded: u8,
+            in_update: bool,
+        },
         /// [`super::path_context_single_native`] on the definition's body.
         SingleNative,
     }
@@ -83123,9 +83125,15 @@ mod def_call_gate_memo {
     }
 }
 
-/// [`owned_identity_pipe_supported`], `unfolded` levels of `def` binding in.
-fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
-    let body = |e: &Expr| owned_identity_pipe_supported_at(owned_identity_body_stages(e), unfolded);
+/// [`owned_identity_pipe_supported`], `unfolded` levels of `def` binding in. `in_update`: `stages`
+/// are the body of an update ([`update_body_can_be_placed`]), where the positions in a write's
+/// target are not resolved, so a stage that [`yq_selects_by_key_and_position`] is refused (#9854).
+fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8, in_update: bool) -> bool {
+    let pipe = |stages: &[Expr]| owned_identity_pipe_supported_at(stages, unfolded, in_update);
+    let body = |e: &Expr| pipe(owned_identity_body_stages(e));
+    let refuses_target = |path: &Expr, stage: &Expr| {
+        needs_path_context(path) && (in_update || !yq_selects_by_key_and_position(stage))
+    };
     for stage in stages {
         if owned_identity_nav_supported(stage) {
             continue;
@@ -83162,15 +83170,13 @@ fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
                     {
                         return false;
                     }
-                } else if !owned_identity_operand_supported(left)
-                    && !owned_identity_pipe_supported_at(owned_identity_body_stages(left), unfolded)
-                {
+                } else if !owned_identity_operand_supported(left) && !body(left) {
                     return false;
                 }
             }
             // A nested pipe is its stages, spliced in place.
             Expr::Pipe(inner) => {
-                if !owned_identity_pipe_supported_at(inner, unfolded) {
+                if !pipe(inner) {
                     return false;
                 }
             }
@@ -83189,12 +83195,7 @@ fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
                     if !owned_identity_operand_resolvable(inner) {
                         return false;
                     }
-                } else if !owned_identity_operand_supported(inner)
-                    && !owned_identity_pipe_supported_at(
-                        owned_identity_body_stages(inner),
-                        unfolded,
-                    )
-                {
+                } else if !owned_identity_operand_supported(inner) && !body(inner) {
                     return false;
                 }
             }
@@ -83330,6 +83331,7 @@ fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
                 if !owned_identity_pipe_supported_at(
                     owned_identity_body_stages(&installed),
                     unfolded,
+                    in_update,
                 ) {
                     return false;
                 }
@@ -83347,6 +83349,7 @@ fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
                     Ok(bound_body) => owned_identity_pipe_supported_at(
                         owned_identity_body_stages(&bound_body),
                         unfolded + 1,
+                        in_update,
                     ),
                     Err(_) => {
                         def_call_gate_memo::refused();
@@ -83360,6 +83363,7 @@ fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
                         def_call_gate_memo::Walk::OwnedIdentityGate {
                             frames: *frames,
                             unfolded,
+                            in_update,
                         },
                         gate,
                     ),
@@ -83389,14 +83393,14 @@ fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
             Expr::Assign { path, value }
             | Expr::CompoundAssign { path, value, .. }
             | Expr::AlternativeAssign { path, value } => {
-                if (needs_path_context(path) && !yq_selects_by_key_and_position(stage))
+                if refuses_target(path, stage)
                     || (needs_path_context(value) && !owned_identity_stage_resolvable(value))
                 {
                     return false;
                 }
             }
             Expr::Update { path, .. } => {
-                if needs_path_context(path) && !yq_selects_by_key_and_position(stage) {
+                if refuses_target(path, stage) {
                     return false;
                 }
             }

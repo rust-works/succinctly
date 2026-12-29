@@ -84,6 +84,19 @@ fn a_target_left_as_written_still_reads_its_key_9854() -> Result<()> {
     ])
 }
 
+/// A write by `key` and `line` further in leaves the `line` and `path` of an update of its own as they
+/// are. Captured from yq v4.53.3.
+#[test]
+#[rustfmt::skip]
+fn an_update_around_such_a_write_reads_its_line_9854() -> Result<()> {
+    check(JSON, DOC, &[
+        (r#"with(.s[]; .ln = line | with(.v; (.[] | select(key == "p" and line != 99)) = 9)) | .s"#, r#"[{"n":"a","v":{"p":9,"q":[1,2]},"ln":7},{"n":"b","v":{"p":9,"q":[3,4]},"ln":9}]"#),
+        (r#".s[] |= (.ln = line | .v |= ((.[] | select(key == "p" and line != 99)) = 9)) | .s"#, r#"[{"n":"a","v":{"p":9,"q":[1,2]},"ln":7},{"n":"b","v":{"p":9,"q":[3,4]},"ln":9}]"#),
+        (r#"with(.s[]; .ln = (.v | path) | with(.v; (.[] | select(key == "p" and line != 99)) = 9)) | .s"#, r#"[{"n":"a","v":{"p":9,"q":[1,2]},"ln":["s",0,"v"]},{"n":"b","v":{"p":9,"q":[3,4]},"ln":["s",1,"v"]}]"#),
+        (r#".s[] |= [line, [(.v[] | select(key == "p" and line != 99)) = 9]] | .s"#, r#"[[7,[{"n":"a","v":{"p":9,"q":[1,2]}}]],[9,[{"n":"b","v":{"p":9,"q":[3,4]}}]]]"#),
+    ])
+}
+
 /// Captured from yq v4.53.3.
 #[test]
 #[rustfmt::skip]
