@@ -102,6 +102,10 @@ fn test_selected_keys_of_a_nested_mapping_5450() -> Result<()> {
             "!!seq\n- k: \"web\"\n  p: null\n- k: 'db' # dc\n  p: \"x\" # pc\n",
         ),
         (
+            ".m | map(select(.on) | [key, .p])",
+            "!!seq\n- - \"web\"\n  - null\n- - 'db' # dc\n  - \"x\" # pc\n",
+        ),
+        (
             ".m |= map(select(.on) | key)",
             "m: !m\n  - \"web\"\n  - 'db' # dc\n",
         ),

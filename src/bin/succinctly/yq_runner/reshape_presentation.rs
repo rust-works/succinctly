@@ -362,6 +362,37 @@ fn key_build_target(expr: &Expr) -> Option<(Vec<&Expr>, bool)> {
         .then_some((stages, around_key))
 }
 
+/// `expr`, a read [`key_build_target`] admits once the `map` it holds is put back as written (#5450).
+/// `map(select(c) | [key])` is parsed as the list of members and then `map(.)`
+/// ([`succinctly::jq::is_yq_map_over_the_list`]), for yq's `[[]]` where no member passes `c`: the
+/// replay answers `[]` there, which is not the evaluator's value, and is dropped.
+pub(super) fn key_build_as_written(expr: &Expr) -> Option<Expr> {
+    if !matches!(unwrap_paren_expr(expr), Expr::Pipe(_)) {
+        return None;
+    }
+    let mut stages = Vec::new();
+    flatten_pipe(expr, &mut stages);
+    let at = stages
+        .windows(2)
+        .position(|pair| succinctly::jq::is_yq_map_over_the_list(pair[0], pair[1]))?;
+    let Expr::If { then_branch, .. } = stages[at] else {
+        return None; // patchcov: coverage tolerate-line reason="unreachable: is_yq_map_over_the_list requires If"
+    };
+    let Expr::Array(list) = &**then_branch else {
+        return None; // patchcov: coverage tolerate-line reason="unreachable: is_yq_map_over_the_list requires Array"
+    };
+    let mut members = Vec::new();
+    flatten_pipe(list, &mut members);
+    let (Expr::Iterate, body) = members.split_first()? else {
+        return None;
+    };
+    let body = Expr::pipe(body.iter().copied().cloned().collect());
+    let mut written: Vec<Expr> = stages[..at].iter().copied().cloned().collect();
+    written.push(Expr::Builtin(Builtin::Map(Box::new(body))));
+    written.extend(stages[at + 2..].iter().copied().cloned());
+    Some(Expr::pipe(written)).filter(is_key_build)
+}
+
 /// Whether `expr` is a build around each key of a mapping ([`key_build_target`]).
 pub(super) fn is_key_build(expr: &Expr) -> bool {
     key_build_target(expr).is_some()
