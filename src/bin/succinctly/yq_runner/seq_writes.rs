@@ -382,10 +382,7 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
                 matches!(builtin, Builtin::Line | Builtin::Column)
             });
         let resolves = !matches!(kind, DataStage::Update(..))
-            || (stages[..at]
-                .iter()
-                .all(|stage| jq::yq_write_keeps_positions(stage, doc))
-                && jq::yq_update_selects_by_position(stages[at], doc)
+            || (jq::yq_update_selects_by_position(stages[at])
                 && !succinctly::yaml::may_hold_merge_keys(cursor));
         // The stages before it as already resolved, which delete the same nodes.
         let ask = |path: Expr| {

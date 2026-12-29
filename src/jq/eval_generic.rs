@@ -18017,13 +18017,13 @@ pub(crate) fn with_reindexed_document<R>(
 #[cfg(any(feature = "std", test))]
 mod update_pos {
     use super::super::eval::alias_identity;
+    use super::super::expr::MergeFlags;
     use super::{
         ambient_json_sourced, ambient_source_position, dom_roots, eval_each_owned,
         key_display_string, node_metadata_getter, stage_passes_input_through, strip_parens,
-        yq_write_keeps_positions, ArithOp, AssignOp, Builtin, Demand, DocumentCursor,
-        DocumentElements, DocumentFields, DocumentValue, EvalError, Expr, GenericResult,
-        NodePos as PosNode, NodePosChildren as PosChildren, OwnedValue, Reentry, YqSemantics,
-        MAX_NESTING_DEPTH,
+        ArithOp, AssignOp, Builtin, Demand, DocumentCursor, DocumentElements, DocumentFields,
+        DocumentValue, EvalError, Expr, GenericResult, NodePos as PosNode,
+        NodePosChildren as PosChildren, OwnedValue, Reentry, YqSemantics, MAX_NESTING_DEPTH,
     };
     use super::{BindOrigin, KeyNode, ObjectKey, Tracked};
     use alloc::borrow::Cow;
@@ -18515,7 +18515,6 @@ mod update_pos {
             Self {
                 pos,
                 children,
-                settled: 0,
                 meta: (0, None, None),
                 flags: 0,
                 ovr: None,
@@ -18670,16 +18669,80 @@ mod update_pos {
             path.iter().try_fold(self, Self::step_mut)
         }
 
-        fn delete_paths(&mut self, mut paths: Vec<Vec<OwnedValue>>) {
-            for p in &mut paths {
-                let _ = p.iter_mut().try_fold(&mut *self, |cur, step| {
-                    if let (PosChildren::Seq(it), Some(i)) = (&cur.children, step.as_i64()) {
-                        if let Some(idx) = seq_idx(it.len(), i) {
-                            *step = OwnedValue::Int(idx as i64);
+        /// Makes the tree name what `value`, the value of this node, holds (#9854). An entry of a
+        /// key that is gone goes, so that the key is a new one if it comes back. Items that `value`
+        /// has past those of the tree were added, and have no position. Items of a longer tree are
+        /// lost: which of them are left is not known.
+        fn mirror(&mut self, value: &OwnedValue) {
+            match (&mut self.children, value) {
+                (PosChildren::Seq(items), OwnedValue::Array(values))
+                    if items.len() == values.len()
+                        || (items.len() < values.len() && values.len() <= MAX_POS_NODES) =>
+                {
+                    if !pad_seq(items, values.len(), false) {
+                        self.children = PosChildren::Lost; // patchcov: coverage tolerate-line reason="defensive: OOM guard"
+                        return;
+                    }
+                    for (item, value) in items.iter_mut().zip(values.iter()) {
+                        item.mirror(value);
+                    }
+                }
+                // Past the cap the tree stays as it is: the document is not all in it (#4712).
+                (PosChildren::Seq(items), OwnedValue::Array(values))
+                    if items.len().max(values.len()) > MAX_POS_NODES => {}
+                (PosChildren::Map(entries), OwnedValue::Object(fields)) => {
+                    entries.retain(|(k, _, _)| k == "<<" || fields.contains_key(k.as_str()));
+                    // With a repeated or a merged key an entry may be of another value.
+                    if fields.has_shadows()
+                        || entries.len() > fields.len()
+                        || entries.iter().any(|(k, _, _)| k == "<<")
+                    {
+                        return;
+                    }
+                    for (k, _, child) in entries {
+                        if let Some(value) = fields.get(k.as_str()) {
+                            child.mirror(value);
                         }
                     }
-                    cur.step_mut(step)
-                });
+                }
+                (PosChildren::None | PosChildren::Truncated | PosChildren::Lost, _) => {}
+                (_, OwnedValue::Array(_) | OwnedValue::Object(_)) => {
+                    self.children = PosChildren::Lost;
+                }
+                _ => self.children = PosChildren::None,
+            }
+        }
+
+        fn delete_paths(&mut self, mut paths: Vec<Vec<OwnedValue>>) {
+            let (mut past_end, mut from_end) = (false, false);
+            for p in &mut paths {
+                let (last, mut slice) = (p.len().saturating_sub(1), false);
+                let mut cur = Some(&mut *self);
+                for (at, step) in p.iter_mut().enumerate() {
+                    let Some(node) = cur else { break };
+                    if let PosChildren::Seq(it) = &node.children {
+                        match step.as_i64() {
+                            Some(i) => {
+                                from_end |= i < 0;
+                                match seq_idx(it.len(), i) {
+                                    Some(idx) => *step = OwnedValue::Int(idx as i64),
+                                    None => past_end |= i >= 0,
+                                }
+                            }
+                            None => slice = at == last,
+                        }
+                    }
+                    cur = node.step_mut(step);
+                }
+                // yq's `del` of a slice deletes the sequence itself.
+                if slice && last > 0 {
+                    p.pop();
+                }
+            }
+            if past_end && from_end {
+                // Each `del` past the end pads the sequence, which moves what `-1` names.
+                self.children = PosChildren::Lost;
+                return;
             }
             fn sk(v: &OwnedValue) -> (Option<i64>, Option<&str>) {
                 (v.as_i64(), v.as_str())
@@ -18706,6 +18769,24 @@ mod update_pos {
                     }
                 }
             }
+        }
+    }
+
+    /// Spells as an integer each step of `path` that indexes an array of `root` by name (`.a.0`).
+    fn int_steps(path: &mut [OwnedValue], root: &OwnedValue) {
+        let mut at = Some(root);
+        for step in path {
+            let Some(node) = at else { return };
+            let index = match (node, &*step) {
+                (OwnedValue::Array(_), OwnedValue::String(name)) => {
+                    super::super::eval::yq_field_name_as_index::<YqSemantics>(name.as_str())
+                }
+                _ => None,
+            };
+            if let Some(i) = index {
+                *step = OwnedValue::Int(i);
+            }
+            at = owned_at(node, core::slice::from_ref(&*step));
         }
     }
 
@@ -18859,9 +18940,10 @@ mod update_pos {
         node: &mut PosNode,
         lhs: Option<&OwnedValue>,
         rhs: &OwnedValue,
-        (fresh, append, in_map): (bool, bool, bool),
+        (fresh, flags, in_map): (bool, MergeFlags, bool),
     ) {
         let is_c = |v: &OwnedValue| v.as_array().is_some() || v.as_object().is_some();
+        let append = flags.append_arrays;
         let mode = match (lhs, rhs) {
             (Some(OwnedValue::Array(_)), OwnedValue::Array(_)) if append => 1,
             (l, r) if !in_map && !l.is_some_and(is_c) && !is_c(r) => 0,
@@ -18869,8 +18951,18 @@ mod update_pos {
         };
         write_meta(node, (lhs, Some(rhs)), mode);
         let (PosChildren::Map(entries), Some(ro)) = (&mut node.children, rhs.as_object()) else {
-            if !matches!(node.children, PosChildren::Lost) {
-                node.children = fresh_children(fresh);
+            let arrays = lhs.and_then(OwnedValue::as_array).is_some() && rhs.as_array().is_some();
+            // Whether nodes that were there stay, among added ones (#9854). Nodes that the tree
+            // does not hold have no position to keep.
+            let kept = flags.only_new || (arrays && (append || flags.deep_merge_arrays));
+            match &node.children {
+                PosChildren::Lost => {}
+                // `mirror` adds the items appended.
+                PosChildren::Seq(_) if arrays && fresh && append && !flags.only_new => {}
+                PosChildren::Seq(it) if kept && !it.is_empty() => node.children = PosChildren::Lost,
+                PosChildren::Map(es) if kept && !es.is_empty() => node.children = PosChildren::Lost,
+                PosChildren::Truncated if kept => {}
+                _ => node.children = fresh_children(fresh),
             }
             return;
         };
@@ -18878,7 +18970,7 @@ mod update_pos {
         for (k, _, child) in &mut *entries {
             if let Some(rv) = ro.get(k.as_str()) {
                 let lv = lo.and_then(|m| m.get(k.as_str()));
-                sync_merge(child, lv, rv, (fresh, append, true));
+                sync_merge(child, lv, rv, (fresh, flags, true));
             }
         }
         if !fresh {
@@ -18916,6 +19008,9 @@ mod update_pos {
                 }
                 Demand::Continue
             });
+            for p in &mut ps {
+                int_steps(p, inp);
+            }
             alias_identity::expand_paths(&mut ps, at_root, s);
             ps
         };
@@ -18975,6 +19070,9 @@ mod update_pos {
                         .iter()
                         .filter_map(|i| i.as_array().map(<[OwnedValue]>::to_vec))
                         .collect();
+                    for p in &mut ps {
+                        int_steps(p, inp);
+                    }
                     alias_identity::expand_paths(&mut ps, at_root, false);
                     node.delete_paths(ps);
                 }
@@ -19036,7 +19134,7 @@ mod update_pos {
                             }
                             (AssignOp::Mul(fl), _, _) => {
                                 if let Some(rv) = eval1(value, inp) {
-                                    sync_merge(sn, Some(si), &rv, (fresh, fl.append_arrays, false));
+                                    sync_merge(sn, Some(si), &rv, (fresh, *fl, false));
                                 }
                             }
                             (AssignOp::Sub, OwnedValue::Array(_), OwnedValue::Array(_)) => {
@@ -19069,7 +19167,7 @@ mod update_pos {
                     }
                 }
                 if let Some(rv) = eval1(right, inp) {
-                    let fl = (is_fresh_expr(right), flags.append_arrays, false);
+                    let fl = (is_fresh_expr(right), *flags, false);
                     sync_merge(node, lhs.as_deref(), &rv, fl);
                 }
             }
@@ -19154,9 +19252,9 @@ mod update_pos {
                 }
             }
         }
+        node.mirror(out);
     }
 
-    /// `settled` names what `stage` made, where each node of its input was where it was read.
     #[cold]
     #[inline(never)]
     pub(super) fn transform_at(
@@ -19165,13 +19263,9 @@ mod update_pos {
         stage: &Expr,
         io: (&OwnedValue, &OwnedValue),
         fl: u8,
-        settled: Option<u64>,
     ) -> Rc<PosNode> {
         let tok = tree.meta.0;
         let src = src.and_then(|(s, a)| a.iter().try_fold(s, |n, (_, st)| n.step(st)));
-        tree.settled = settled
-            .filter(|_| fl & 1 != 0 && anc.is_empty() && yq_write_keeps_positions(stage, io.0))
-            .unwrap_or(0);
         if let Some(t) = anc.iter().try_fold(&mut tree, |n, (_, s)| n.step_mut(s)) {
             transform_node(stage, io, t, (src, tok, fl));
         }
@@ -19637,7 +19731,6 @@ mod update_pos {
         PosNode {
             pos,
             children,
-            settled: 0,
             meta: (cursor.document_token(), node, None),
             flags,
             ovr: None,
@@ -19845,7 +19938,6 @@ mod update_pos {
         _: &Expr,
         _: (&OwnedValue, &OwnedValue),
         _: u8,
-        _: Option<u64>,
     ) -> Rc<NodePos> {
         Rc::new(t)
     }
@@ -37386,7 +37478,6 @@ fn wrap_pos_at_chain(chain: &AncestorChain, mut cur: NodePos) -> NodePos {
         cur = NodePos {
             pos: (0, 0),
             children: NodePosChildren::Map(vec![(key, (0, 0), cur)]),
-            settled: 0,
             meta: (tok, None, None),
             flags: 0,
             ovr: None,
@@ -37564,7 +37655,6 @@ fn cursor_origin_to_owned<C: DocumentCursor>(
                             NodePos {
                                 pos: (0, 0),
                                 children: NodePosChildren::Seq(items),
-                                settled: 0,
                                 meta: (seq.document_token(), None, None),
                                 flags: 0,
                                 ovr: None,
@@ -85535,11 +85625,6 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
                             .as_ref()
                             .is_none_or(|b| b.document_parent().is_none());
                     let a = &out_id.ancestors;
-                    let from_settled = out_id
-                        .pos_tree
-                        .as_ref()
-                        .map_or(id.exact, |tree| tree.settled == id.root);
-                    let settled = from_settled.then_some(out_id.root);
                     let src_owned = (id.pos_tree.is_none()
                         && S::TAG == EvalTag::Yq
                         && matches!(
@@ -85566,7 +85651,6 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
                         &stage_with_var_trees(stage, anchor.as_ref()),
                         (value, output),
                         fl,
-                        settled,
                     ));
                 }
             } else if S::TAG == EvalTag::Yq
@@ -85583,7 +85667,6 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
                             stage,
                             (value, output),
                             u8::from(r),
-                            None,
                         )
                     })
                 } else {
@@ -90535,10 +90618,8 @@ fn resolve_yq_write_path_meta<V: DocumentValue>(
             .flatten()
             .filter(|_| escaped.borrow().is_some())
     };
-    let settled = || {
-        id.pos_tree
-            .as_ref()
-            .is_some_and(|tree| tree.settled == id.root)
+    let update_selects = || {
+        yq_update_selects_by_position(raw)
             // A merged member stands among the others here, and not in yq.
             && id.base.is_some_and(|c| !c.may_have_merge_keys())
     };
@@ -90553,7 +90634,7 @@ fn resolve_yq_write_path_meta<V: DocumentValue>(
             op,
             path,
             value: rhs,
-        } if has_meta(path) => (settled() && yq_update_selects_by_position(raw, value))
+        } if has_meta(path) => update_selects()
             .then(|| select(path, false))
             .flatten()
             .or_else(|| check_lost(path))
@@ -90565,7 +90646,7 @@ fn resolve_yq_write_path_meta<V: DocumentValue>(
             }),
         Expr::Update { path, filter } if has_meta(path) => {
             let scalars = matches!(strip_parens(filter), Expr::Arithmetic { .. });
-            (settled() && yq_update_selects_by_position(raw, value))
+            update_selects()
                 .then(|| resolve_yq_selected_target(path, value, id, (false, scalars), escaped))
                 .flatten()
                 .or_else(|| check_lost(path))
@@ -90600,44 +90681,8 @@ fn yq_flat_stages<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
     }
 }
 
-/// The node that the fields `steps` name in `input`. `None` where one is missing, is a wildcard, or
-/// is a member of a mapping with a repeated key.
-fn yq_plain_member<'v>(input: &'v OwnedValue, steps: &[&Expr]) -> Option<&'v OwnedValue> {
-    steps.iter().try_fold(input, |at, step| match (at, step) {
-        (OwnedValue::Object(fields), Expr::Field(name))
-            if !fields.has_shadows() && !name.contains(['*', '?']) =>
-        {
-            fields.get(name.as_str())
-        }
-        _ => None,
-    })
-}
-
 fn is_non_null_literal(expr: &Expr) -> bool {
     matches!(strip_parens(expr), Expr::Literal(literal) if *literal != Literal::Null)
-}
-
-/// Whether every node of `input` is still where it was read once `stage` has written it, by its
-/// syntax and `input` alone (#4712): `.`, or `PATH = LITERAL` for fields `PATH` of a scalar there.
-/// Neither the literal nor the scalar is `null`.
-#[doc(hidden)]
-#[cold]
-#[inline(never)]
-pub fn yq_write_keeps_positions(stage: &Expr, input: &OwnedValue) -> bool {
-    let (path, value) = match strip_parens(stage) {
-        Expr::Identity => return true,
-        Expr::Assign { path, value } => (path, value),
-        _ => return false,
-    };
-    let mut steps = Vec::new();
-    yq_flat_stages(path, &mut steps);
-    is_non_null_literal(value)
-        && yq_plain_member(input, &steps).is_some_and(|node| {
-            !matches!(
-                node,
-                OwnedValue::Null | OwnedValue::Array(_) | OwnedValue::Object(_)
-            )
-        })
 }
 
 /// Whether the run's input carries YAML source positions (#9645): `false` for transcoded
@@ -90696,26 +90741,14 @@ pub fn set_yq_rebuilt_rhs(program: &Expr, alone: bool) {
 /// Whether the run is one [`yq_update_selects_by_position`] may answer for.
 static LINE_UPDATES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Decides once per run whether an update of `program` may select by position (#4712): the
-/// program's own stages are `.` and `=` of a literal up to its first other one, which is that
-/// update, and nothing in it reads another file. `reads_yaml`: whether the lines of the run's
-/// nodes are those of its input. The text that TOML, XML and the like are read through has others,
-/// and in yq they have none.
+/// Decides once per run whether an update of `program` may select by position (#4712): nothing in it
+/// reads another file. `reads_yaml`: whether the lines of the run's nodes are those of its input.
+/// The text that TOML, XML and the like are read through has others, and in yq they have none.
 #[doc(hidden)]
 #[cold]
 #[inline(never)]
 pub fn set_yq_line_updates(program: &Expr, reads_yaml: bool) {
-    let mut stages = Vec::new();
-    yq_flat_stages(program, &mut stages);
-    let first = stages.iter().find(|stage| match stage {
-        Expr::Assign { value, .. } => !is_non_null_literal(value),
-        stage => !matches!(stage, Expr::Identity),
-    });
     let listed = reads_yaml
-        && matches!(
-            first,
-            Some(Expr::Update { .. } | Expr::CompoundAssign { .. })
-        )
         && !any_subexpr(program, &mut |e| {
             matches!(e, Expr::Builtin(Builtin::Load(..) | Builtin::EvalExpr(..)))
         });
@@ -90723,18 +90756,18 @@ pub fn set_yq_line_updates(program: &Expr, reads_yaml: bool) {
 }
 
 /// Whether `update`, a `|=` (`with(..)` is one) or a compound assignment, selects by the positions
-/// of `input` where every write before it [keeps them](yq_write_keeps_positions) (#4712). The
-/// evaluator and the CLI's comment passes both ask this. Any other update runs as written, each
-/// position in its target being `0`.
+/// that the writes before it left (#4712, #9854), as `=` and `del` do: a node they added is on line
+/// `0`, as in yq, and the others stay on their own. The evaluator and the CLI's comment passes both
+/// ask this. Any other update runs as written, each position in its target being `0`.
 ///
-/// - The target is fields that are there, at most one `[]`, and `select`s. A condition is made of
+/// - The target is fields, at most one `[]`, and `select`s. A condition is made of
 ///   `line`, `column`, `.`, literals, comparisons, `and`, `or` and `not`.
 /// - The right side is a literal, `. + LITERAL` (or `-`, `*`), or `=`, `+=`, `-=` and `*=` of a
 ///   literal to fields.
 #[doc(hidden)]
 #[cold]
 #[inline(never)]
-pub fn yq_update_selects_by_position(update: &Expr, input: &OwnedValue) -> bool {
+pub fn yq_update_selects_by_position(update: &Expr) -> bool {
     fn condition(cond: &Expr) -> bool {
         match strip_parens(cond) {
             Expr::Literal(_)
@@ -90748,20 +90781,14 @@ pub fn yq_update_selects_by_position(update: &Expr, input: &OwnedValue) -> bool 
             _ => false,
         }
     }
-    fn target(path: &Expr, input: &OwnedValue) -> bool {
+    fn target(path: &Expr) -> bool {
         let mut stages = Vec::new();
         yq_flat_stages(path, &mut stages);
         let fields = stages
             .iter()
-            .take_while(|stage| matches!(stage, Expr::Field(_)));
-        let (fields, mut rest) = stages.split_at(fields.count());
-        let Some(node) = yq_plain_member(input, fields) else {
-            return false;
-        };
+            .take_while(|stage| matches!(stage, Expr::Field(name) if !name.contains(['*', '?'])));
+        let mut rest = &stages[fields.count()..];
         if let [Expr::Iterate, selecting @ ..] = rest {
-            if matches!(node, OwnedValue::Object(map) if map.has_shadows()) {
-                return false;
-            }
             rest = selecting;
         }
         !rest.is_empty()
@@ -90799,13 +90826,13 @@ pub fn yq_update_selects_by_position(update: &Expr, input: &OwnedValue) -> bool 
                     right,
                     ..
                 } if matches!(strip_parens(left), Expr::Identity) && is_non_null_literal(right));
-            (is_non_null_literal(filter) || computes || writes(filter)) && target(path, input)
+            (is_non_null_literal(filter) || computes || writes(filter)) && target(path)
         }
         Expr::CompoundAssign {
             op: AssignOp::Add | AssignOp::Sub | AssignOp::Mul(_),
             path,
             value,
-        } => is_non_null_literal(value) && target(path, input),
+        } => is_non_null_literal(value) && target(path),
         _ => false,
     };
     selects && LINE_UPDATES.load(core::sync::atomic::Ordering::Relaxed)
@@ -90862,7 +90889,11 @@ fn resolve_yq_selected_target<V: DocumentValue>(
     super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(path), &mut stages);
     let first = stages.iter().position(reads_pos)?;
     let last = stages.iter().rposition(reads_pos)?;
-    let (selecting, rest) = stages.split_at(last + 1);
+    // The selections right after it ask about the same node.
+    let more = stages[last + 1..]
+        .iter()
+        .take_while(|stage| matches!(stage, Expr::Builtin(Builtin::Select(_))));
+    let (selecting, rest) = stages.split_at(last + 1 + more.count());
     let mut descended = false;
     let mut non_strict = !matches!(rest, [] | [Expr::Field(_)]);
     let resolvable = (!non_strict || has_lost)
@@ -93271,7 +93302,6 @@ fn owned_identity_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
                         &stage_with_var_trees(stage, Some(&cursor)),
                         (&inp, output),
                         u8::from(r) | 4,
-                        Some(oid.root),
                     ))
                 });
             }
