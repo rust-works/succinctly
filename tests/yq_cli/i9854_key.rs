@@ -64,8 +64,8 @@ fn an_update_selects_by_key_and_line_9854() -> Result<()> {
     ])
 }
 
-/// Where the positions are not resolved (no earlier write, the body of an update, a document with an
-/// alias), `key` is still read where the node stands. Captured from yq v4.53.3.
+/// Where the positions are not resolved (no earlier write, the body of an update), and in a document
+/// with an alias, `key` is still read where the node stands. Captured from yq v4.53.3.
 #[test]
 #[rustfmt::skip]
 fn a_target_left_as_written_still_reads_its_key_9854() -> Result<()> {

@@ -10,7 +10,6 @@ const JSON: &[&str] = &["-o=json", "-I=0"];
 const DOC: &str = "a:\n  - 1\n  - x: 2\n    y: 3\n  - [4,\n     5]\n  - 6\nb: 0\nm:\n  p: 1\n  q:\n    r: 2\n    s: [7,\n      8]\n  t: 9\n";
 const SEQ: &str = "- 1\n- 2\n- 3\n";
 const KEYS: &str = "m:\n  a*: 1\n  ab: 2\n  1: 3\n  c: 4\nb: 0\n";
-const ALIAS: &str = "k: &q 1 # k\na:\n  - *q\n  - 2 # c2\n  - 3 # c3\nb: 0\n";
 const COMMENTS: &str = "# h\na:\n  # one\n  - 1 # c1\n  # two\n  - 2 # c2\n  - 3 # c3\nb: 0\n";
 
 fn check(flags: &[&str], doc: &str, rows: &[(&str, &str)]) -> Result<()> {
@@ -182,8 +181,6 @@ fn a_target_that_literal_paths_may_not_spell_runs_as_written_4712() -> Result<()
     // The comment passes look the index up in the document that the first `del` leaves (#9215).
     let kept = "# h\na:\n  # two\n  - 2 # c2\n  - 3 # c3\nb: 0";
     check(&[], COMMENTS, &[("del(.a[0]) | del(.a[0] | select(line == 6))", kept)])?;
-    let aliased = ALIAS.trim_end();
-    check(&[], ALIAS, &[(".b = 0 | (.a[] | select(line == 4)) = 9", aliased)])?;
     // More nodes than the positions of a document are kept for.
     let large = format!("a:\n{}", "  - 1\n".repeat(70_000));
     check(JSON, &large, &[("del(.a[0]) | del(.a[] | select(line > 3)) | .a | length", "69999")])

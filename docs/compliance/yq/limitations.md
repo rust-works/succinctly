@@ -7637,7 +7637,7 @@ Three narrower residuals of the same fix, each captured live from v4.53.3:
   Or it is several such paths in a comma, with a `select` in at least one of them or after the comma.
   Each condition is made of `line`, `column`, `key`, `.`, literals, comparisons, `and`, `or` and `not`.
   Its right side is a literal that is not `null`; or, for `|=` over scalars only, `.` plus, minus or times such a literal; or, for `with` and `|=`, `=`, `+=`, `-=` and `*=` of such literals to fields.
-  The run does not read with `--eval-all`, and the document has no alias and no `<<`.
+  The run does not read with `--eval-all`, and the document has no `<<`, or has an alias and meets the conditions for one below.
   Over an input that is not YAML, whose nodes have no line in yq, such an update runs as written too.
   For each of these writes, `=` and `del` among them, the paths of a comma (`del(.a, (.[] | select(line < 6)))`) are resolved together, and each `line` is the node's own (Part of [#4712](https://github.com/rust-works/succinctly/issues/4712)).
   Not so where one path of the comma selects a node below one that another selects (`(.a, .a[]) | select(line < 5)`), or where a key before the last step of a path, or before a `select`, is missing: each `line` there is still `0`.
@@ -7647,7 +7647,12 @@ Three narrower residuals of the same fix, each captured live from v4.53.3:
   Where the steps after the `select` go through a `[]` over a node that is `null` or missing (`(.s[] | select(line > 5) | .v[]) = 9`), the write is refused with `Cannot iterate over null`, and with `[]?` nothing is created; yq makes the node `[]`.
   For `=` and `del`, a condition may also ask for the line of a node below (`select((.x | line) == 3)`), and may read `path` or `parent` beside `line`; for the updates each `line` is then still `0`.
   So is each `line` that is read behind a `parent` (`select(parent | line == 3)`), for `=` and `del` too, and each in a target that reads `key`, `path` or `parent` where the right side of the write reads one of them as well (`(.m[] | select(key == "k" and line == 0)) |= key`).
-  So does one over a document with an alias, one that selects the input itself, a key with `*` or `?` in its name or a member of a mapping with a repeated key, and one over a document of more than 65,536 nodes.
+  So does one that selects the input itself, a key with `*` or `?` in its name or a member of a mapping with a repeated key, and one over a document of more than 65,536 nodes.
+  In a document with an alias, a write that selects by position reads each node's own line only where no node that its target steps to, selected or not, is below an alias or an anchor, or is a member that a `<<` brought in or below one.
+  `.zz = 5 | del(.[] | select(line == 0))` and `del(.services.web.ports[] | select(line == 0))` are such writes; `del(.y[] | select(line == 0))` with `y: *x` is not.
+  Nor may an earlier write have changed an alias, an anchor or a merged member, the program have stepped down from the document first (`.a | ...`), the target have a comma, or a condition ask for the line of another node or of the key (`select(.x | line == 3)`, `select(key | line == 3)`) or read a position before a `|` (`select(line == 3 | not)`).
+  Nor may a `del` take an item of a sequence and leave a later one, or `+=`, `-=`, `*=` or arithmetic in a `|=` or `with` be of a selected alias or anchor.
+  Each `line` is still `0` in the others, so `line == 0` can take every node there.
   So does any such write inside a `|=` or `with` (`.a |= (.[0] = 5 | (.[] | select(line == 0)) = 9)`), and one straight after a write of a style or comment can (`.b style="double" | (.a[] | select(line == 0)) = 9`).
   A write whose target starts with the `select`, run on an item that the program stepped down to (`.s[] | select(line == 9).n = "z"`, `with(.a[]; select(key == 1) = 9)`), reads the item's own `line`, `column` and `key`.
   That holds where the condition is made of `line`, `column`, `key`, `.`, fields, literals, comparisons, `and`, `or` and `not`, only fields follow the `select`, and the right side reads no position or presentation.
