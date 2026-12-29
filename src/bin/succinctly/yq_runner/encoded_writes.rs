@@ -119,7 +119,16 @@ fn styled_text<W: AsRef<[u64]> + Clone>(
         return Ok(None);
     };
     let text = format_yaml_value_from_tree(value, tree, write.indent, true);
-    Ok(same_data(&text, stored).then_some(text))
+    Ok((!ends_in_comment_line(&text) && same_data(&text, stored)).then_some(text))
+}
+
+/// Whether the last line of `text` is a comment at its margin. There it may be one that stands
+/// below the whole container (`# end of file`), which yq leaves out of what `pick`, `*` or
+/// `map_values` makes of the container and the presentation tree carries along.
+fn ends_in_comment_line(text: &str) -> bool {
+    text.lines()
+        .rfind(|line| !line.trim().is_empty())
+        .is_some_and(|line| line.starts_with('#'))
 }
 
 /// Whether two YAML texts each hold one document, of the same data in the same order. Spellings

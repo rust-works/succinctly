@@ -11,6 +11,10 @@ const CONFIG: &str = "apiVersion: v1\nkind: ConfigMap\ndata: {}\ncfg:\n  # where
 const DOCS: &str = "c: {a: \"1\", b: 2} # c1\n---\nc: {a: \"3\"}\n";
 // Block style throughout, so a text the evaluator makes is already yq's.
 const BLOCK: &str = "m:\n  a: 1\n  b: x\ns:\n  - z\nq: \"1\"\nk: old\n";
+// A comment below the whole of `cfg`, which yq leaves out of what a filter makes of it.
+const FOOT: &str = "data: {}\ncfg:\n  host: h\n  port: 80\n# end of file\n";
+const FOOT_BLANK: &str = "data: {}\ncfg:\n  host: h\n  port: 80\n# below cfg\n\nz: 1\n";
+const FOOT_LIST: &str = "data: {}\ncfg:\n  - b\n  - a\n# end of file\n";
 
 #[rustfmt::skip]
 const ROWS: &[(&str, &[&str], &str, &str)] = &[
@@ -60,6 +64,18 @@ const ROWS: &[(&str, &[&str], &str, &str)] = &[
     (BLOCK, &[], ".m.a = 2 | .m.b = (.m | to_yaml)", "m:\n  a: 2\n  b: |\n    a: 2\n    b: x\ns:\n  - z\nq: \"1\"\nk: old\n"),
     (BLOCK, &[], ".k = (.s | shuffle | to_yaml)", "m:\n  a: 1\n  b: x\ns:\n  - z\nq: \"1\"\nk: |\n  - z\n"),
     (PLAIN, &[], ".m.app = \"q\" | .b.k1 = (.m | to_yaml) | .b.k2 = (.m | to_yaml) | .b.k3 = (.m | to_yaml) | .b.k4 = (.m | to_yaml) | .b.k5 = (.m | to_yaml) | .b.k6 = (.m | to_yaml) | .b.k7 = (.m | to_yaml) | .b.k8 = (.m | to_yaml) | .b.k8", "{app: q, tier: 'front'} # c\n\n"),
+    (FOOT, &[], ".k = (.cfg | pick([\"port\"]) | to_yaml) | .k", "port: 80\n\n"),
+    (FOOT, &[], ".k = (.cfg * {\"port\": 81} | to_yaml) | .k", "host: h\nport: 81\n\n"),
+    (FOOT, &[], ".k = (.cfg | map_values(.) | to_yaml) | .k", "host: h\nport: 80\n\n"),
+    (FOOT, &[], ".data.x = 1 | .k = (.cfg | pick([\"port\"]) | to_yaml) | .k", "port: 80\n\n"),
+    (FOOT, &[], ".k = (.cfg | sort_by(.) | to_yaml) | .k", "port: 80\nhost: h\n\n"),
+    (FOOT_BLANK, &[], ".k = (.cfg | pick([\"port\"]) | to_yaml) | .k", "port: 80\n\n"),
+    (FOOT_BLANK, &[], ".k = (.cfg * {\"port\": 81} | to_yaml) | .k", "host: h\nport: 81\n\n"),
+    (FOOT_BLANK, &[], ".k = (.cfg | map_values(.) | to_yaml) | .k", "host: h\nport: 80\n\n"),
+    (FOOT_BLANK, &[], ".data.x = 1 | .k = (.cfg | pick([\"port\"]) | to_yaml) | .k", "port: 80\n\n"),
+    (FOOT_BLANK, &[], ".k = (.cfg | sort_by(.) | to_yaml) | .k", "port: 80\nhost: h\n\n"),
+    (FOOT_LIST, &[], ".k = (.cfg | map_values(.) | to_yaml) | .k", "- b\n- a\n\n"),
+    (FOOT_LIST, &[], ".k = (.cfg + \"n\" | to_yaml) | .k", "- b\n- a\n- n\n\n"),
 ];
 
 #[test]
