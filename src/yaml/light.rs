@@ -2341,7 +2341,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         out: &mut Out,
     ) -> core::fmt::Result {
         let self_ = self.resolve_bare_seq_item();
-        if self_.is_document_content() {
+        if self_.is_document_content() && matches!(self_.value(), YamlValue::Sequence(_)) {
             let _region = RegionGuard::enter(StreamRegion::TrailingContent);
             self_.write_foot_comments_at(out, "", self_.bp_pos)?;
         }

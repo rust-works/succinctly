@@ -174,6 +174,7 @@ pub(super) fn replay_presentation<W: AsRef<[u64]> + Clone>(
 /// in place (the streaming route's `stream_reordered_sequence_head`).
 /// #7099: so do `map`, `map_values` and `omit` over a scalar or null document, whose result is a
 /// scalar or the `[]` a null becomes.
+/// #5053: and so does a pipe of such stages with writes below the root before, between or after them.
 pub(super) fn carry_leading_presentation<W: AsRef<[u64]> + Clone>(
     docs: &mut [ResultWithComments],
     cursor: YamlCursor<'_, W>,
@@ -218,12 +219,18 @@ pub(super) fn carry_leading_presentation<W: AsRef<[u64]> + Clone>(
         == Some(reshape_presentation::RootConstructionKind::ShadowedFirstKey)
         && (DocumentCursor::document_index(&cursor) == Some(0) || shadowed_doc_merge);
     let scalar_document_leading = (scalar_map_op || root_kind.is_some()) && scalar_root;
+    // Read from the index first: a pipe of writes may not have the document's tree at hand.
+    let pipes_header = !scalar_root
+        && (DocumentCursor::document_has_standalone_comments(&cursor)
+            || DocumentCursor::prints_header_marker(&cursor))
+        && reshape_presentation::pipes_the_document_node(expr);
     if !cursor.index().after_bom()
         && !FRONT_MATTER_AFTER_BOM.load(std::sync::atomic::Ordering::Relaxed)
         && docs[0].1.meta().preamble().is_none()
         && (reshape_presentation::carries_document_leading(expr)
             || reshape_presentation::carries_map_values_or_omit_leading(expr)
             || matches!(split_reorder_read(expr), Some((None, _)))
+            || pipes_header
             || scalar_document_leading
             || shadowed_root_leading)
         && (scalar_document_leading

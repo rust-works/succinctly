@@ -4378,16 +4378,59 @@ pub(super) fn carries_document_leading(expr: &Expr) -> bool {
 /// Whether the result of `expr` keeps the document's own foot comment in yq (#5053): the entries
 /// operators ([`carries_document_leading`]), whose result copies the node's comments, and a `sort`,
 /// `sort_by`, `reverse`, `unique`, `unique_by` or `flatten` of the document itself, which edits the
-/// node in place.
+/// node in place. So does a pipe of them ([`pipes_the_document_node`]).
 pub(super) fn keeps_document_foot(expr: &Expr) -> bool {
+    pipes_the_document_node(expr) || carries_document_leading(expr)
+}
+
+/// Whether every stage of `expr` answers the document's own node, with the comments above and below
+/// it (#5053): an entries operator, whose result copies them, a reorder or a `flatten`, a
+/// `sort_keys`, a `select`, and a write or a `del` below the root (`.z = 1 | with_entries(.)`,
+/// `reverse | reverse`). At least one stage is an entries operator, a reorder or a `flatten`: a
+/// filter of writes alone is reconciled with the document. Not one that writes a head or foot
+/// comment, which the document's own would replace.
+pub(super) fn pipes_the_document_node(expr: &Expr) -> bool {
     let mut parts = Vec::new();
     flatten_pipe(expr, &mut parts);
-    parts.retain(|part| !matches!(part, Expr::Identity));
-    match parts.as_slice() {
-        [Expr::Builtin(Builtin::Flatten | Builtin::FlattenDepth(_))] => true,
-        [stage] if super::reorders_a_sequence(stage) => true,
-        _ => carries_document_leading(expr),
-    }
+    let mut rebuilds = false;
+    parts.iter().all(|stage| match stage {
+        Expr::Builtin(
+            Builtin::ToEntries
+            | Builtin::FromEntries
+            | Builtin::WithEntries(_)
+            | Builtin::Flatten
+            | Builtin::FlattenDepth(_),
+        ) => {
+            rebuilds = true;
+            true
+        }
+        Expr::Identity | Expr::Builtin(Builtin::SortKeys(_) | Builtin::Select(_)) => true,
+        Expr::Assign { path, .. }
+        | Expr::Update { path, .. }
+        | Expr::CompoundAssign { path, .. }
+        | Expr::AlternativeAssign { path, .. }
+        | Expr::Builtin(Builtin::Del(path)) => steps_below_root(path),
+        other => {
+            let reorders = super::reorders_a_sequence(other);
+            rebuilds |= reorders;
+            reorders
+        }
+    }) && rebuilds
+        && !super::writes_head_foot_or_comments(expr)
+}
+
+/// Whether every node the path `path` names lies below the root, seen from its text alone.
+fn steps_below_root(path: &Expr) -> bool {
+    let mut steps = Vec::new();
+    flatten_pipe(path, &mut steps);
+    steps.retain(|step| !matches!(step, Expr::Identity));
+    !steps.is_empty()
+        && steps.iter().enumerate().all(|(at, step)| match step {
+            Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
+            Expr::Builtin(Builtin::Select(_)) => at > 0,
+            Expr::Comma(branches) => branches.iter().all(steps_below_root),
+            _ => false,
+        })
 }
 
 /// Whether `expr` is `map(f)` (whatever its body), `map_values(f)` or `omit(keys)` applied to the whole document, which
