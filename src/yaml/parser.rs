@@ -268,6 +268,9 @@ struct PendingBlock {
     /// The column of the sequence item that opens after this run, when the run's first block was
     /// deferred to that item ([`Parser::defer_split_block_to_next_item`], #5053).
     next_item: Option<usize>,
+    /// Whether the innermost open block is a mapping whose last key is not `PREV`: the key is a collection
+    /// written after `?`, and `PREV` is a node inside it (see [`Parser::prev_at_boundary`], #5053).
+    prev_is_inside_key: bool,
 }
 
 /// Output from parsing: the semi-index structures.
@@ -547,6 +550,10 @@ struct Parser<'a, const HAS_CR: bool> {
     /// [`PendingBlock::blank_before`] records that instead, and
     /// [`Self::attached_prev`] is the `PREV` most placements read.
     last_head_foot_bp: Option<usize>,
+    /// The most recent sequence item that is node properties alone (`- !!str`, `- &x`). It owns no
+    /// comment, so [`Self::last_head_foot_bp`] still names a node above it (see
+    /// [`Self::prev_at_boundary`], #5053).
+    last_empty_item_bp: usize,
     /// High-water mark of recorded standalone-comment text (#798).
     ///
     /// Three `skip_newlines` call sites rewind after a speculative lookahead
@@ -982,6 +989,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             flow_below_first_line: false,
             pending_head_lines: Vec::new(),
             last_head_foot_bp: None,
+            last_empty_item_bp: 0,
             comment_watermark: 0,
             saw_head_foot_node: false,
             seen_any_document: false,
@@ -1598,6 +1606,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         self.pending_block.after_split = after_split;
         self.pending_block.blank_before = blank_before;
         self.pending_block.follows_foot_at = follows_foot_at;
+        let top = self.indent_stack.len() - 1;
+        self.pending_block.prev_is_inside_key = self.type_stack.get(top)
+            == Some(&NodeType::Mapping)
+            && self.frame_key_bp.get(top).copied() != self.last_head_foot_bp;
         self.pending_block.frames.clear();
         if column > prev_indent && follows_foot_at.is_none() {
             return;
@@ -1896,7 +1908,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let target = owner
             .or_else(|| self.positional_boundary_foot_target())
             .unwrap_or(old_root);
-        if owner.is_some() || target == old_root {
+        if owner.is_some() || target == old_root || self.pending_block.after_split {
             self.mark_blank_runs_in_pending(self.pos);
         }
         self.drain_doc_foot_into_root(target);
@@ -2177,6 +2189,12 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// no match at all, both return `None` (the caller's cue to fall back
     /// to the closing document's root as before).
     ///
+    /// A block at column 0 is the document's even below a sequence at its key's column
+    /// (`a:` / `- 1` / `# c` / `---`), and one that a column change split off an earlier one is the foot
+    /// of the key that holds the block at its column, the outermost mapping's included
+    /// (`a:` / `  - k: 1` / `    # c` / `  # d` / `---` puts `d` on `.a`'s key, #5053). The first block of
+    /// a run does not get here when it is indented: see [`Self::flush_pending_head_lines_at_boundary`].
+    ///
     /// A matching frame that is a sequence rather than a mapping (nothing
     /// in `frames` ever names a sequence *item*, only a mapping's last
     /// *key*) falls back to `PREV` instead, which already names that exact
@@ -2188,11 +2206,18 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     fn positional_boundary_foot_target(&self) -> Option<usize> {
         let frames = &self.pending_block.frames;
         let column = self.pending_block.column;
+        if column == 0 {
+            return None;
+        }
         let start = frames.iter().rposition(|frame| frame.indent == column)?;
+        if self.pending_block.after_split {
+            return Self::last_mapping_key(frames[..=start].iter().rev());
+        }
         if start == 0 {
             return None;
         }
-        Self::last_mapping_key(frames[1..=start].iter().rev()).or_else(|| self.attached_prev())
+        Self::last_mapping_key(frames[1..=start].iter().rev())
+            .or_else(|| self.prev_at_boundary().and_then(|_| self.attached_prev()))
     }
 
     /// The last mapping frame's key bp among `frames`, filtering the
@@ -2290,6 +2315,15 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         } else {
             self.last_head_foot_bp
         }
+    }
+
+    /// `PREV` for a block before a `---`/`...` marker, or `None` when the last node above the block is not
+    /// `PREV`: an item of node properties alone, or the value of a key that is itself a collection (#5053).
+    /// `- 1` / `- !!str` / `# c` must not print `# c` between the two items.
+    fn prev_at_boundary(&self) -> Option<usize> {
+        self.last_head_foot_bp.filter(|&prev| {
+            prev >= self.last_empty_item_bp && !self.pending_block.prev_is_inside_key
+        })
     }
 
     /// Put one empty line between the pending comment lines wherever a blank line (or a run of them)
@@ -3349,12 +3383,22 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             let adjacent_to_marker = !self.blank_line_between(block_end, self.pos);
             if adjacent_to_marker {
                 // A block that never actually left the closing document's
-                // outermost container keeps #798's flat rule (the closing
+                // outermost container, or sits at column 0, keeps #798's flat rule (the closing
                 // document's own root foot); one that sits inside a
                 // container nested *within* that outermost one is instead
                 // placed by column, the same dedent-aware rule
                 // `flush_pending_head_lines_with_root`'s own dedent branch
                 // already applies in-document/at EOF (#2811 review).
+                //
+                // The marker is a dedent to column 0, though, so the first block of a run that is indented
+                // below a nested block is the foot of the node above it, whatever its column and whether or
+                // not a blank line stands above it (`a:` / `  k: 1` / `    # c` / `---`, #5053).
+                if self.pending_block.follows_foot_at.is_none()
+                    && self.prev_at_boundary().is_some()
+                    && self.detached_block_to_prev_before_dedent(0)
+                {
+                    return;
+                }
                 self.drain_pending_at_boundary(old_root);
                 return;
             }
@@ -3367,7 +3411,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             // Only when the closing document opened a node (`last_head_foot_bp`): a comment-only document
             // keeps the ordinary path, which reaches back across the marker in its own way (#798).
             if self.last_head_foot_bp.is_some() && self.next_document_has_content() {
-                if self.detached_block_to_prev_before_dedent(0) {
+                if self.prev_at_boundary().is_some() && self.detached_block_to_prev_before_dedent(0)
+                {
                     return;
                 }
                 self.drain_pending_at_boundary(old_root);
@@ -6854,6 +6899,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // to `""`, not `null` — #224). parse_mapping_entry does the same
         // for `key: &a` / `key: !!str` with no value.
         if had_property && self.following_value_is_null(indent) {
+            self.last_empty_item_bp = self.bp_pos;
             self.set_ib();
             self.write_bp_open();
             self.write_bp_close();
