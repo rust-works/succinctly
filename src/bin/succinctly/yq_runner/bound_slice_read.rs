@@ -52,8 +52,23 @@ fn reads_only_the_slice(expr: &Expr, var: &str, literal_vars: &[&str], at: Place
             .iter()
             .all(|e| matches!(e.key, ObjectKey::Literal(_)) && run(&e.value).is_some())
             .then_some(Place::Derived),
-        Expr::Compare { left, right, .. } | Expr::Arithmetic { left, right, .. } => {
+        Expr::Compare { left, right, .. }
+        | Expr::Arithmetic { left, right, .. }
+        | Expr::And(left, right)
+        | Expr::Or(left, right)
+        | Expr::Alternative(left, right) => {
             (run(left).is_some() && run(right).is_some()).then_some(Place::Derived)
+        }
+        // A variable bound inside the read. Its node is not followed, so its `parent` is refused.
+        Expr::As {
+            expr: source,
+            var: bound,
+            body,
+        } if bound != var => {
+            run(source)?;
+            let mut vars = literal_vars.to_vec();
+            vars.push(bound);
+            reads_only_the_slice(body, var, &vars, at)
         }
         Expr::IndexExpr { target, key } => {
             let next = run(target)?;
@@ -75,13 +90,30 @@ fn reads_only_the_slice(expr: &Expr, var: &str, literal_vars: &[&str], at: Place
         Expr::Identity => Some(at),
         Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => Some(below(at)),
         Expr::Slice { .. } if at == Place::Slice => Some(at),
-        Expr::Slice { .. } | Expr::RecursiveDescent | Expr::Format(_) => Some(Place::Derived),
+        Expr::Slice { .. } | Expr::RecursiveDescent | Expr::Format(_) | Expr::Not => {
+            Some(Place::Derived)
+        }
         Expr::Builtin(builtin) => match builtin {
             Builtin::Parent => (at == Place::Below).then_some(Place::Derived),
             Builtin::Select(cond) => run(cond).map(|_| at),
-            Builtin::Map(f) => {
+            // Run on each element.
+            Builtin::Map(f)
+            | Builtin::SortBy(f)
+            | Builtin::UniqueBy(f)
+            | Builtin::GroupBy(f)
+            | Builtin::AnyC(f, None)
+            | Builtin::AllC(f, None) => {
                 reads_only_the_slice(f, var, literal_vars, below(at)).map(|_| Place::Derived)
             }
+            // `filter(f)` holds `[.[] | select(f)]`; the others take an argument read at the input.
+            Builtin::Filter(f)
+            | Builtin::Has(f)
+            | Builtin::Contains(f)
+            | Builtin::Test(f)
+            | Builtin::Split(f)
+            | Builtin::Join(f)
+            | Builtin::Pick(f)
+            | Builtin::Omit(f) => run(f).map(|_| Place::Derived),
             Builtin::Key
             | Builtin::PathNoArg
             | Builtin::Line
@@ -95,7 +127,15 @@ fn reads_only_the_slice(expr: &Expr, var: &str, literal_vars: &[&str], at: Place
             | Builtin::LineComment
             | Builtin::HeadComment
             | Builtin::FootComment
-            | Builtin::Length => Some(Place::Derived),
+            | Builtin::Length
+            | Builtin::Keys
+            | Builtin::Reverse
+            | Builtin::Sort
+            | Builtin::Unique
+            | Builtin::Upcase
+            | Builtin::Downcase
+            | Builtin::Trim
+            | Builtin::ToString => Some(Place::Derived),
             _ => None,
         },
         _ => None,
