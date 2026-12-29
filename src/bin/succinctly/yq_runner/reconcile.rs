@@ -2707,9 +2707,10 @@ pub(super) fn classify_seq_copy(value: &Expr) -> Option<SeqCopy<'_>> {
 /// members.
 pub(super) type MemberCopy<'e> = (Vec<TreeStep<'e>>, Vec<&'e Expr>);
 
-/// `value` as a node it reads below the root and the `omit`, `pick`, `del` and `with_entries` stages
-/// after it, whose result holds the node's own members: `.m | omit(["x"])`, `.m | del(.x)`,
-/// `.m | with_entries(select(.key != "x"))` (#6933).
+/// `value` as a node it reads below the root and the stages after it, whose result holds the node's
+/// own members (#6933): `omit`, `pick`, `del` and `with_entries` (`.m | omit(["x"])`,
+/// `.m | with_entries(select(.key != "x"))`), a scalar write (`.m | .x = 9`), and a `+` or `*` whose
+/// left operand is the node (`.m | . * {"x": 9}`).
 pub(super) fn classify_member_copy(value: &Expr) -> Option<MemberCopy<'_>> {
     let (mut stages, mut src) = (Vec::new(), Vec::new());
     pipe_parts(value, &mut stages);
@@ -2723,9 +2724,18 @@ pub(super) fn classify_member_copy(value: &Expr) -> Option<MemberCopy<'_>> {
         }
         // Its body is any filter: one that reads a file or the environment is not replayed.
         Expr::Builtin(Builtin::WithEntries(_)) => reshape_presentation::pure_tail_stage(stage),
-        _ => false,
+        _ => writes_inside_node(stage) || merges_into_input(stage),
     };
     (!src.is_empty() && stages.iter().all(|&stage| keeps_members(stage))).then_some((src, stages))
+}
+
+/// Whether `stage` is a `+` or `*` chain that starts from its input: `. * {"x": 9}`, `. + ["a"]`.
+fn merges_into_input(stage: &Expr) -> bool {
+    let mut first = strip_parens(stage);
+    while let Expr::Arithmetic { left, .. } = first {
+        first = strip_parens(left);
+    }
+    matches!(first, Expr::Identity) && is_assign_merge_rhs(stage)
 }
 
 /// Whether `src` reaches its node in `nodes` through an alias, or is one: such a node holds no child.
@@ -2737,7 +2747,8 @@ fn reads_through_alias(nodes: &CommentTree, src: &[TreeStep<'_>]) -> bool {
 
 /// What the stages of `copy` leave of the node it reads in `doc`, each member with its own node
 /// (#6933). `None` for a read through an alias, for mis-tagged scalars, which [`rebuilt_copy`]
-/// leaves too, and for a mapping that repeats a key.
+/// leaves too, and for a mapping that repeats a key. `None` too for a write or a merge of a node
+/// that holds an anchor or an alias, through which either reaches other nodes.
 #[cold]
 #[inline(never)]
 pub(super) fn members_copy(
@@ -2753,6 +2764,10 @@ pub(super) fn members_copy(
         _ => false,
     };
     if !followed || reads_through_alias(nodes, src) || tree_has_any_mistagged_spelling(node) {
+        return None;
+    }
+    let edits_values = |stage: &&Expr| !matches!(stage, Expr::Builtin(_));
+    if stages.iter().any(edits_values) && tree_has_anchor_or_alias(node) {
         return None;
     }
     stages
