@@ -2703,11 +2703,13 @@ pub(super) fn classify_seq_copy(value: &Expr) -> Option<SeqCopy<'_>> {
     }
 }
 
-/// The path a right side reads a mapping or sequence at, and the stages that take members out of it.
+/// The path a right side reads a mapping or sequence at, and the stages that select or edit its
+/// members.
 pub(super) type MemberCopy<'e> = (Vec<TreeStep<'e>>, Vec<&'e Expr>);
 
-/// `value` as a node it reads below the root and the `omit`, `pick` and `del` stages after it, which
-/// leave the members they keep as they are: `.m | omit(["x"])`, `.m | del(.x)` (#6933).
+/// `value` as a node it reads below the root and the `omit`, `pick`, `del` and `with_entries` stages
+/// after it, whose result holds the node's own members: `.m | omit(["x"])`, `.m | del(.x)`,
+/// `.m | with_entries(select(.key != "x"))` (#6933).
 pub(super) fn classify_member_copy(value: &Expr) -> Option<MemberCopy<'_>> {
     let (mut stages, mut src) = (Vec::new(), Vec::new());
     pipe_parts(value, &mut stages);
@@ -2715,13 +2717,15 @@ pub(super) fn classify_member_copy(value: &Expr) -> Option<MemberCopy<'_>> {
         .iter()
         .position(|&stage| !push_static_nav_steps(stage, None, &mut src))?;
     stages.drain(..first);
-    let takes_members = |stage: &Expr| {
-        matches!(
-            stage,
-            Expr::Builtin(Builtin::Omit(_) | Builtin::Pick(_) | Builtin::Del(_))
-        ) && reshape_presentation::supported(stage)
+    let keeps_members = |stage: &Expr| match stage {
+        Expr::Builtin(Builtin::Omit(_) | Builtin::Pick(_) | Builtin::Del(_)) => {
+            reshape_presentation::supported(stage)
+        }
+        // Its body is any filter: one that reads a file or the environment is not replayed.
+        Expr::Builtin(Builtin::WithEntries(_)) => reshape_presentation::pure_tail_stage(stage),
+        _ => false,
     };
-    (!src.is_empty() && stages.iter().all(|&stage| takes_members(stage))).then_some((src, stages))
+    (!src.is_empty() && stages.iter().all(|&stage| keeps_members(stage))).then_some((src, stages))
 }
 
 /// Whether `src` reaches its node in `nodes` through an alias, or is one: such a node holds no child.
