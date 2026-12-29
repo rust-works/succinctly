@@ -91,7 +91,7 @@ fn a_later_index_names_the_node_it_names_in_the_value_9854() -> Result<()> {
         (".a[4].x = 9 | del(.a[-4]) | (.a[] | select(line > 0)) |= 77", r#"{"a":[77,77,null,{"x":9}],"b":0}"#),
         ("with(.a; . += [9]) | del(.a[-2]) | (.a[] | select(line > 0)) |= 77", r#"{"a":[77,77,9],"b":0}"#),
         ("with(.a; .[4] = 9) | del(.a[-3]) | (.a[] | select(line > 0)) |= 77", r#"{"a":[77,77,null,9],"b":0}"#),
-        (".a | . + [9] | del(.[-2]) | (.[] | select(line > 0)) |= 77", r#"[77,77,9]"#),
+        (".a | . + [9] | del(.[-2]) | (.[] | select(line > 0)) |= 77", r"[77,77,9]"),
         (".a *=+ [9] | (.a[] | select(line == 0)) |= 77", r#"{"a":[1,2,3,77],"b":0}"#),
         (".a *=+ [9] | del(.a[-2]) | del(.a[] | select(line == 0))", r#"{"a":[1,2],"b":0}"#),
         ("del(.a[1:]) | (.a | select(line == 0)) |= 77", r#"{"b":0,"a":77}"#),
