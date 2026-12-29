@@ -115,7 +115,21 @@ pub(super) fn replay_presentation<W: AsRef<[u64]> + Clone>(
         && docs.len() == 1
         && (keeps_scalar_tree || matches!(docs[0].0, OwnedValue::Array(_) | OwnedValue::Object(_)))
     {
-        let input = to_owned_with_comments::<_, YqSemantics>(&cursor.value(), Some(&cursor)).ok();
+        let mut input =
+            to_owned_with_comments::<_, YqSemantics>(&cursor.value(), Some(&cursor)).ok();
+        // #5053: a `map` of the document's node answers a new one, but passes an empty one through.
+        if let Some((value, tree)) = input.as_mut() {
+            if is_filled(value)
+                && is_filled(&docs[0].0)
+                && reshape_presentation::maps_the_document_node(expr)
+            {
+                // Otherwise yq reads the comment at the top as the first item's.
+                let read_apart = !cursor.index().after_bom()
+                    && !FRONT_MATTER_AFTER_BOM.load(std::sync::atomic::Ordering::Relaxed)
+                    && HEADER_PREPROCESS.load(std::sync::atomic::Ordering::Relaxed);
+                reshape_presentation::drop_document_comments(tree, read_apart);
+            }
+        }
         let _trace_alias_guard = alias_ctx.map(|ctx| alias_identity::enter(ctx.table()));
         let reshaped = input
             .as_ref()
@@ -160,6 +174,15 @@ pub(super) fn replay_presentation<W: AsRef<[u64]> + Clone>(
         origin: replay_origin,
         needs_soundness: replay_needs_soundness,
         reconciles,
+    }
+}
+
+/// Whether `value` is a mapping or a sequence with something in it.
+fn is_filled(value: &OwnedValue) -> bool {
+    match value {
+        OwnedValue::Array(items) => !items.is_empty(),
+        OwnedValue::Object(fields) => !fields.is_empty(),
+        _ => false,
     }
 }
 
@@ -223,7 +246,7 @@ pub(super) fn carry_leading_presentation<W: AsRef<[u64]> + Clone>(
     let pipes_header = !scalar_root
         && (DocumentCursor::document_has_standalone_comments(&cursor)
             || DocumentCursor::prints_header_marker(&cursor))
-        && reshape_presentation::pipes_the_document_node(expr);
+        && reshape_presentation::pipes_the_document_node(expr, true);
     if !cursor.index().after_bom()
         && !FRONT_MATTER_AFTER_BOM.load(std::sync::atomic::Ordering::Relaxed)
         && docs[0].1.meta().preamble().is_none()
@@ -284,11 +307,15 @@ fn carry_document_foot<W: AsRef<[u64]> + Clone>(
     expr: &Expr,
 ) {
     let (value, tree) = result;
+    let container_root = matches!(
+        cursor.value(),
+        YamlValue::Mapping(_) | YamlValue::Sequence(_)
+    );
     if !matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
         || !tree.meta().foot_comment().is_empty()
         || !DocumentCursor::is_document_content(&cursor)
         || !DocumentCursor::document_has_standalone_comments(&cursor)
-        || !reshape_presentation::keeps_document_foot(expr)
+        || !reshape_presentation::keeps_document_foot(expr, container_root)
     {
         return;
     }

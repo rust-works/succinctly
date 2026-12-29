@@ -4410,54 +4410,159 @@ pub(super) fn carries_document_leading(expr: &Expr) -> bool {
 /// operators ([`carries_document_leading`]), whose result copies the node's comments, and a `sort`,
 /// `sort_by`, `reverse`, `unique`, `unique_by` or `flatten` of the document itself, which edits the
 /// node in place. So does a pipe of them ([`pipes_the_document_node`]).
-pub(super) fn keeps_document_foot(expr: &Expr) -> bool {
-    pipes_the_document_node(expr) || carries_document_leading(expr)
+pub(super) fn keeps_document_foot(expr: &Expr, container_root: bool) -> bool {
+    pipes_the_document_node(expr, container_root) || carries_document_leading(expr)
 }
 
 /// Whether every stage of `expr` answers the document's own node, with the comments above and below
 /// it (#5053): an entries operator, whose result copies them, a reorder or a `flatten`, a
-/// `sort_keys`, a `select`, and a write or a `del` below the root (`.z = 1 | with_entries(.)`,
-/// `reverse | reverse`). At least one stage is an entries operator, a reorder or a `flatten`: a
-/// filter of writes alone is reconciled with the document. Not one that writes a head or foot
-/// comment, which the document's own would replace.
-pub(super) fn pipes_the_document_node(expr: &Expr) -> bool {
+/// `sort_keys`, a `select`, a write or a `del` (`.z = 1 | with_entries(.)`, `reverse | reverse`),
+/// and `+`, `-` or `*` with the document on the left (`. + ["x"] | unique`). At least one stage
+/// builds its result anew: a filter of writes alone is reconciled with the document. Not one that
+/// writes a head or foot comment, which the document's own would replace.
+///
+/// `container_root` says the document is a mapping or a sequence: yq answers the right operand of
+/// a `+` or `-` whose left one is null, without the document's comments. So a write that may have
+/// put a null at the root (`. = null | . + [1]`, `.. |= null | . + [1]`) ends what is known of it.
+pub(super) fn pipes_the_document_node(expr: &Expr, container_root: bool) -> bool {
+    let (mut container, mut rebuilds) = (container_root, false);
+    answers_the_node(expr, &mut container, &mut rebuilds)
+        && rebuilds
+        && !super::writes_head_foot_or_comments(expr)
+}
+
+/// Whether `expr` hands the document's own node, a mapping or a sequence, to a `map` (#5053): yq's
+/// `map` builds a new sequence, which takes the comments of the items and not the document's.
+pub(super) fn maps_the_document_node(expr: &Expr) -> bool {
     let mut parts = Vec::new();
     flatten_pipe(expr, &mut parts);
-    let mut rebuilds = false;
+    let (mut container, mut rebuilds) = (true, false);
+    parts
+        .iter()
+        .position(|stage| matches!(stage, Expr::Builtin(Builtin::Map(_))))
+        .is_some_and(|at| {
+            parts[..at]
+                .iter()
+                .all(|stage| answers_the_node(stage, &mut container, &mut rebuilds))
+        })
+}
+
+/// Drops the comments above and below the document from `tree`, its root's. A head that is not the
+/// header of the first document, or that yq did not read apart from it (`read_apart`), belongs to
+/// the first item, and stays.
+pub(super) fn drop_document_comments(tree: &mut CommentTree, read_apart: bool) {
+    let head = if read_apart && tree.meta().head_is_header() {
+        Vec::new()
+    } else {
+        tree.meta().head_comment().to_vec()
+    };
+    let kept = tree.meta().with_head_foot(head, Vec::new());
+    tree.set_meta(kept);
+}
+
+/// The stages of [`pipes_the_document_node`]; `rebuilds` is set by one that builds its result anew,
+/// and `container` is cleared by one after which the node may be no mapping or sequence.
+fn answers_the_node(expr: &Expr, container: &mut bool, rebuilds: &mut bool) -> bool {
+    let mut parts = Vec::new();
+    flatten_pipe(expr, &mut parts);
     parts.iter().all(|stage| match stage {
         Expr::Builtin(
             Builtin::ToEntries
             | Builtin::FromEntries
             | Builtin::WithEntries(_)
             | Builtin::Flatten
-            | Builtin::FlattenDepth(_),
+            | Builtin::FlattenDepth(_)
+            | Builtin::Shuffle,
         ) => {
-            rebuilds = true;
+            *rebuilds = true;
             true
         }
-        Expr::Identity | Expr::Builtin(Builtin::SortKeys(_) | Builtin::Select(_)) => true,
-        Expr::Assign { path, .. }
-        | Expr::Update { path, .. }
-        | Expr::CompoundAssign { path, .. }
-        | Expr::AlternativeAssign { path, .. }
-        | Expr::Builtin(Builtin::Del(path)) => steps_below_root(path),
+        Expr::Builtin(Builtin::Omit(_)) => {
+            *rebuilds |= *container;
+            *container
+        }
+        Expr::Arithmetic {
+            op: ArithOp::Add | ArithOp::Sub | ArithOp::Mul(_),
+            left,
+            right,
+            ..
+        } => {
+            // The left side first: a write in it comes before the operator.
+            let answers = (builds_a_value(right) || steps_below_root(right))
+                && answers_the_node(left, container, rebuilds)
+                && *container;
+            *rebuilds |= answers;
+            answers
+        }
+        Expr::Identity
+        | Expr::Builtin(
+            Builtin::SortKeys(_) | Builtin::Select(_) | Builtin::Pick(_) | Builtin::MapValues(_),
+        )
+        | Expr::MetaAssign {
+            slot: MetaSlot::Explode,
+            ..
+        } => true,
+        // The bound value is read by the body, whose input is the document still.
+        Expr::As { body, .. } => answers_the_node(body, container, rebuilds),
+        // `. += null` leaves a mapping or a sequence as it is.
+        Expr::CompoundAssign { path, value, .. } => {
+            *container &= !descends(path);
+            steps_below_root(path) || (is_the_root(path) && builds_a_value(value))
+        }
+        Expr::Assign { path, value } => {
+            *container &= !(is_the_root(path) || descends(path));
+            steps_below_root(path) || (is_the_root(path) && builds_a_value(value))
+        }
+        Expr::Update { path, filter } => {
+            let answers = steps_below_root(path)
+                || (is_the_root(path)
+                    && (builds_a_value(filter) || answers_the_node(filter, container, &mut false)));
+            *container &= !(is_the_root(path) || descends(path));
+            answers
+        }
+        Expr::AlternativeAssign { path, .. } | Expr::Builtin(Builtin::Del(path)) => {
+            steps_below_root(path)
+        }
         other => {
             let reorders = super::reorders_a_sequence(other);
-            rebuilds |= reorders;
+            *rebuilds |= reorders;
             reorders
         }
-    }) && rebuilds
-        && !super::writes_head_foot_or_comments(expr)
+    })
 }
 
-/// Whether every node the path `path` names lies below the root, seen from its text alone.
+/// Whether `expr` is a literal or a construction: a new node, with no comment above or below it.
+fn builds_a_value(expr: &Expr) -> bool {
+    matches!(
+        unwrap_paren_expr(expr),
+        Expr::Literal(_) | Expr::Array(_) | Expr::Object(_)
+    )
+}
+
+fn is_the_root(path: &Expr) -> bool {
+    matches!(unwrap_paren_expr(path), Expr::Identity)
+}
+
+/// Whether `path` holds a `..`, whose nodes include the one it starts at.
+fn descends(path: &Expr) -> bool {
+    succinctly::jq::walk::any_subexpr(path, &mut |e| {
+        matches!(e, Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys)
+    })
+}
+
+/// Whether every node the path `path` names is a member of the document, seen from its text alone.
 fn steps_below_root(path: &Expr) -> bool {
     let mut steps = Vec::new();
     flatten_pipe(path, &mut steps);
     steps.retain(|step| !matches!(step, Expr::Identity));
     !steps.is_empty()
         && steps.iter().enumerate().all(|(at, step)| match step {
-            Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
+            // The root is among the nodes of a descent, and a write to it keeps its comments.
+            Expr::Field(_)
+            | Expr::Index { .. }
+            | Expr::Iterate
+            | Expr::RecursiveDescent
+            | Expr::RecursiveDescentWithKeys => true,
             Expr::Builtin(Builtin::Select(_)) => at > 0,
             Expr::Comma(branches) => branches.iter().all(steps_below_root),
             _ => false,

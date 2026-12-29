@@ -1310,7 +1310,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // #4926, #5053: the branches that answer the document's own sequence, reordered.
     let branch_reorders_root: Vec<bool> = stream_branches
         .iter()
-        .map(|branch| reshape_presentation::keeps_document_foot(branch))
+        .map(|branch| reshape_presentation::keeps_document_foot(branch, true))
         .collect();
     // #7099: `map`, `map_values` and `omit` over a null document produce `[]` without a cursor,
     // which has no header of its own to keep; tracked per branch for streamed commas.
