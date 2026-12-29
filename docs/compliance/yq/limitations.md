@@ -9830,7 +9830,9 @@ A list or mapping that `map` builds from `key` and static reads of the member (`
 Past that size it prints them plain, because following it converts the whole document.
 It also prints them plain when any key of the mapping is not a string (a number, bool, null or collection key), when a built node would hold a merge key, when the body computes (`key + "x"`), and when a stage other than a static read follows (`| from_entries`, `| to_yaml`).
 One `select` may stand before the build, and `map(select(c) | key)` keeps the presentation of the keys it lists, under the same limits (`tests/yq_cli/i5450_selected_keys.rs`).
-The test `c` may read the member and its `key`; a second `select`, or a test that reads a node's metadata (`tag`, `style`), prints the keys plain.
+The test `c` may read the member, and `key` alone, as a side of a comparison or at the head of a pipe (`key != "a"`, `key | test("^a")`), joined by `and` and `or`.
+A test that reads `key` anywhere else (`key + "x"`, `[key]`, `.p | key`) or a node's metadata (`tag`, `style`), and a second `select`, print the keys plain.
+So does `map(select(c) | key)` as one branch of a comma (`., map(select(.on) | key)`).
 `[.[] | select(c) | key]` keeps each key's quoting, tag, anchor and line comment, and loses the comments above and below it.
 `map({"k": key})` prints them plain over a mapping that repeats a key or has a merge key of its own.
 `keys | map({"k": .})` keeps each key's quoting, tag, anchor and line comment, and loses the comments above and below it.

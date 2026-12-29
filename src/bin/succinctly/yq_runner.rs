@@ -1265,7 +1265,13 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // preservation, matching real yq on both counts.
     // #9447: a write inside `select(..)` changes the document that the streamed cursors cannot show.
     let writes_inside = jq::yq_writes_inside::<YqSemantics>(&program.expr);
-    let is_m2_streamable = !writes_inside && can_use_m2_streaming_yq(&program.expr);
+    // #5450: `map(select(c) | key)` as the whole query streams as plain strings, where the DOM route
+    // gives YAML output the keys' presentation. Only as the whole query: a comma that lost one
+    // streamed branch would send the others to the DOM route too, which rebuilds the nodes they name.
+    let lists_key_nodes = output_config.output_format == OutputFormat::Yaml
+        && reshape_presentation::is_key_build(&program.expr);
+    let is_m2_streamable =
+        !writes_inside && !lists_key_nodes && can_use_m2_streaming_yq(&program.expr);
     // #3475: an array of the document's own nodes (`[.users[] | select(.age > 30)]`) streams from
     // their cursors too, to stdout: the DOM route copied the whole sequence into an owned value
     // and a comment tree first. `--inplace` and `--slurp` keep their own gates. `--sort-keys`

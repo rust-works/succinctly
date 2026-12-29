@@ -128,6 +128,34 @@ fn test_select_without_key_nodes_5450() -> Result<()> {
     )
 }
 
+/// The other branches of a comma stay on the streaming route, which prints their nodes as written:
+/// a `<<` with a mapping of its own, an alias used as a key. JSON output is the same either way.
+#[test]
+fn test_selected_keys_leave_other_comma_branches_alone_5450() -> Result<()> {
+    let json = &["-o=json", "-I=0"];
+    let merge = "<<: {x: 5}\ny: 7\n";
+    for filter in ["., map(select(true) | key)", "., map(select(. != 9) | key)"] {
+        check(merge, json, filter, "{\"y\":7}\n[\"x\",\"y\"]\n")?;
+        check(merge, &[], filter, "!!merge <<: {x: 5}\ny: 7\n- x\n- y\n")?;
+    }
+    check(merge, json, "map(select(true) | key)", "[\"x\",\"y\"]\n")?;
+    check(merge, &[], "map(select(true) | key)", "- x\n- y\n")?;
+    let alias = "k: &a z\n*a : 1\n\"q\": 2\n";
+    check(
+        alias,
+        json,
+        "., map(select(true) | key)",
+        "{\"k\":\"z\",\"z\":1,\"q\":2}\n[\"k\",\"z\",\"q\"]\n",
+    )?;
+    // yq lists the keys as `*a` and `"q"`.
+    check(
+        alias,
+        &[],
+        "., map(select(true) | key)",
+        "k: &a z\n*a : 1\n\"q\": 2\n- k\n- z\n- q\n",
+    )
+}
+
 /// yq quotes the keys here; a second `select` and a repeated key are left to the plain route.
 #[test]
 fn test_other_selected_keys_declined_5450() -> Result<()> {

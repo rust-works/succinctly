@@ -188,10 +188,7 @@ fn streams(expr: &Expr, yq: bool) -> bool {
         // for a *computed*, not source-literal, number). So `map(.)`,
         // `map(.name)`, `map(.a.b)` and `map(select(...))` stream;
         // `map(.+1)` and `map(length)` keep the DOM path exactly as before.
-        //
-        // #5450: yq's `map(select(c) | key)` lists key nodes, but the evaluator answers it with
-        // plain strings; the DOM path gives them the presentation of the keys.
-        Expr::Builtin(Builtin::Map(f)) => streams(f, yq) && !(yq && selects_keys(f)),
+        Expr::Builtin(Builtin::Map(f)) => streams(f, yq),
 
         // `..` answers each node as its own live cursor (spine 2416, #2428),
         // the same shape `.[]` streams. Without an arm here the DOM path's
@@ -213,19 +210,6 @@ fn streams(expr: &Expr, yq: bool) -> bool {
         // Everything else requires OwnedValue
         _ => false,
     }
-}
-
-/// Whether `f` is `select(c) | key` (#5450).
-fn selects_keys(f: &Expr) -> bool {
-    let mut stages = Vec::new();
-    flatten_pipe(f, &mut stages);
-    matches!(
-        stages.as_slice(),
-        [
-            Expr::Builtin(Builtin::Select(_)),
-            Expr::Builtin(Builtin::Key)
-        ]
-    )
 }
 
 /// Whether every stage of a pipe streams. A stage that ends in a slice streams when `.[]` follows
