@@ -1355,7 +1355,7 @@ fn node_entries_pair<C: DocumentCursor>(
 /// A pure post-construction stage that [`trace_at_depth`] can replay over the constructed value
 /// without reading files or the environment (`[.c | keys] | .[0]`, `{"x": (.c | keys)} | .x`,
 /// `[.c | keys] | .[0] | map(.)`, #5469).
-fn pure_tail_stage(expr: &Expr) -> bool {
+pub(super) fn pure_tail_stage(expr: &Expr) -> bool {
     supported(expr)
         && !mentions_env(expr)
         && !succinctly::jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::Load(..)))

@@ -6524,9 +6524,11 @@ It is plain as well where the steps start from a subtraction (`.k = (.a - ["x"] 
 It may also be plain when a later stage writes into the target (`.k = (.a | sort) | .k[0] = 1`).
 So is one that a later stage builds from a literal (`.k = (.a | sort) | .k = ["a", "b"]`), where yq keeps the style and comment of the node.
 A mapping or sequence that `omit` or `del` leaves and that is written to another node (`.k = (.m | omit(["x"]))`, `.k = (.m | del(.x))`, `.k = (.m | del(.a.b) | omit(["y"]))`) keeps them as yq does too.
+So does what `with_entries` makes of such a node (`.k = (.m | with_entries(select(.key != "x")))`, `.k = (.m | with_entries(.key |= "a_" + .))`), alone or among those stages: each entry keeps its comments, quoting and style, and the mapping itself is a new block one, as in yq.
+A `with_entries` body that is not followed where the filter is the `with_entries` alone (`.key |= upcase`, `.value style = "single"`), or that reads a file or the environment, still leaves a plain mapping.
 The source has to be read by a static path below the root, and the target must lie outside it (`.m.k = (.m | omit(["x"]))` is plain, while `.m = (.m | omit(["x"]))` keeps its nodes as any write in place does).
 It is still plain when the source is a scalar, is read through an alias, repeats a key or holds a mis-tagged scalar, when the `del` path is not static (`.k = (.m | del(.[] | select(. == 1)))`), and after an earlier `|=` other than `|= .`.
-After such a copy made by `del`, a later stage of the same pipe that writes another rebuilt node is plain too (`.k = (.m | del(.x)) | .n = (.a | sort)`).
+After such a copy made by `del`, or by a `with_entries` whose body writes, a later stage of the same pipe that writes another rebuilt node is plain too (`.k = (.m | del(.x)) | .n = (.a | sort)`).
 A member that is an alias or declares an anchor prints its value alone, and a merged mapping prints its merged members.
 A sequence that `-` takes items from still prints as a block with none of them where the subtraction stands inside an interpolation or a nested encoder (`"\(.a - ["x"])"`), is followed by `sort` or `reverse`, or yields several results that are not collected (`.c[] - ["a"]`).
 A mapping built with a key read from the document (`{(.s): .n}`, `{.s: .n}`) keeps that key's quoting, explicit tag, and anchor, places its line comment on the key line for a block collection value or on an uncommented scalar value, and keeps the value's presentation (including collections, anchors, aliases, and absent `null`), as yq does.

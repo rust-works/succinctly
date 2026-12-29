@@ -1163,7 +1163,7 @@ fn propagate_assign_entries_rhs(
 enum RebuiltCopy<'e> {
     /// A sequence, by `sort`, `reverse`, `unique`, a slice, a list of indexes or `-`.
     Items(SeqCopy<'e>),
-    /// Either one, by `omit`, `pick` and `del` (#6933).
+    /// Either one, by `omit`, `pick`, `del` and `with_entries` (#6933).
     Members(MemberCopy<'e>),
 }
 
