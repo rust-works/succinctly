@@ -69029,8 +69029,8 @@ fn parts_of_stages(mut nav: Vec<&Expr>) -> Option<BodyParts<'_>> {
 const MAX_GUARDED_COPIES: usize = 16;
 
 /// `target |= map(select(C) | WRITES)`, or `with_entries` where `entries`, as updates of the document
-/// (#9455). `None` where `C` is more than comparisons of constants and fixed keys, or where its answers
-/// may differ from yq's.
+/// (#9455). `None` where `C` is more than [`push_guard_reads`] knows, or where its answers may differ
+/// from yq's.
 ///
 /// - `map` runs a stage over every member before the next, so `C` is asked of all of them before any
 ///   write. `with_entries` runs the whole body on an entry before the next, so a `C` that reads
@@ -69061,7 +69061,7 @@ fn guarded_member_updates<S: EvalSemantics>(
         .iter()
         .take_while(|stage| {
             matches!(stage, Expr::Builtin(Builtin::Select(cond))
-                if push_condition_reads(cond, &mut reads))
+                if push_guard_reads(cond, &mut reads))
         })
         .count();
     let after = selects.split_off(at);
@@ -69177,6 +69177,83 @@ fn guarded_member_updates<S: EvalSemantics>(
         updates.push(update_at(target.clone(), map));
     }
     Some(updates)
+}
+
+/// [`push_condition_reads`] for a `select` ahead of the writes of a member (#9455), which may also ask
+/// a node at fixed keys for a text: `.name | test("^a")`, `.name | contains("a") | not`.
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn push_guard_reads(cond: &Expr, out: &mut Vec<Expr>) -> bool {
+    let asks_for_text = |stage: &Expr| {
+        matches!(unwrap_paren(stage), Expr::Builtin(Builtin::Test(text) | Builtin::Contains(text))
+            if matches!(unwrap_paren(text), Expr::Literal(Literal::String(_))))
+    };
+    match cond {
+        Expr::Paren(inner) => push_guard_reads(inner, out),
+        Expr::And(left, right) | Expr::Or(left, right) => {
+            push_guard_reads(left, out) && push_guard_reads(right, out)
+        }
+        Expr::Pipe(stages) => match &stages[..] {
+            [read @ .., text, Expr::Not] | [read @ .., text]
+                if !read.is_empty() && asks_for_text(text) =>
+            {
+                push_condition_reads(&Expr::Pipe(read.to_vec().into()), out)
+            }
+            _ => push_condition_reads(cond, out),
+        },
+        _ => push_condition_reads(cond, out),
+    }
+}
+
+/// The paths read by the `select`s that `body` starts with, and the writes that are all the rest of
+/// it (#9455). `None` for any other body.
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn guarded_writes(body: &Expr) -> Option<(Vec<Expr>, Vec<&Expr>)> {
+    let mut selects = Vec::new();
+    flatten_stages(body, &mut selects);
+    let mut reads = Vec::new();
+    let at = selects
+        .iter()
+        .take_while(|stage| {
+            matches!(stage, Expr::Builtin(Builtin::Select(cond))
+                if push_guard_reads(cond, &mut reads))
+        })
+        .count();
+    let BodyParts { nav, writes, rest } = parts_of_stages(selects.split_off(at))?;
+    (at > 0 && nav.is_empty() && rest.is_empty()).then_some((reads, writes))
+}
+
+/// Whether `map_values(inner)` over `members` has to run as `members |= inner` for its writes behind a
+/// `select` to reach a node with more than one position (#9455). `false` where a condition reads an
+/// alias itself, which yq asks as the alias and not as its value, in a document that merges mappings,
+/// and past [`MAX_GUARDED_COPIES`] members, each of which may copy the document.
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn guarded_values_share<S: EvalSemantics>(members: &Expr, inner: &Expr, doc: &OwnedValue) -> bool {
+    let Some((reads, writes)) = guarded_writes(inner) else {
+        return false;
+    };
+    if alias_identity::merges_mappings() || !writes_touch_shared_node(members, &writes, doc) {
+        return false;
+    }
+    let paths = {
+        let _iso = alias_identity::isolate_subexpr::<S>();
+        concrete_update_paths::<S>(members, doc)
+    };
+    paths.is_some_and(|paths| {
+        paths.len() <= MAX_GUARDED_COPIES
+            && !paths.iter().any(|member| {
+                reads.iter().any(|read| {
+                    let mut steps = Vec::new();
+                    push_path_components(&mut steps, &path_below(member, read));
+                    alias_identity::is_alias_at(doc, &steps)
+                })
+            })
+    })
 }
 
 /// Whether `stages` is only static navigation, optionally closed by [`without_missing_keys`]'s
@@ -69498,7 +69575,8 @@ fn writes_touch_shared_node(at: &Expr, writes: &[&Expr], doc: &OwnedValue) -> bo
 /// - `E as $v | B` is `B` with the value of `E` at the target in place of `$v`.
 /// - `map(B)` writes at the members in order, and then maps to what `B` answers. `map_values(B)` is
 ///   `.[] |= B`, and the writes `with_entries` makes below `.value` are writes to the members.
-/// - A `select` ahead of the writes in `map` and `with_entries` says which members are written (#9455).
+/// - A `select` ahead of the writes in `map`, `map_values` and `with_entries` says which members are
+///   written (#9455).
 /// - A read of a missing key ahead of a `select` adds the key ([`missing_key_updates`]).
 #[cfg(feature = "std")]
 fn update_as_document_updates<S: EvalSemantics>(
@@ -69517,7 +69595,9 @@ fn update_as_document_updates<S: EvalSemantics>(
             Expr::Builtin(Builtin::Map(inner) | Builtin::WithEntries(inner)) => {
                 body_parts(inner).is_none()
             }
-            Expr::Builtin(Builtin::MapValues(inner)) => selected_read(inner).is_some(),
+            Expr::Builtin(Builtin::MapValues(inner)) => {
+                selected_read(inner).is_some() || guarded_writes(inner).is_some()
+            }
             body => selected_read(body).is_some(),
         };
         if paths.len() > MAX_GUARDED_COPIES && copies() {
@@ -69585,8 +69665,10 @@ fn update_as_document_updates<S: EvalSemantics>(
                 let at = path_below(&members, &pipe_of(parts.nav.iter().copied()));
                 writes_touch_shared_node(&at, &parts.writes, doc)
             });
-            (shared || update_as_document_updates::<S>(&members, inner, doc).is_some())
-                .then(|| vec![update_at(members, (**inner).clone())])
+            (shared
+                || guarded_values_share::<S>(&members, inner, doc)
+                || update_as_document_updates::<S>(&members, inner, doc).is_some())
+            .then(|| vec![update_at(members, (**inner).clone())])
         }
         Expr::Builtin(Builtin::Map(inner)) => {
             let Some(BodyParts { nav, writes, rest }) = body_parts(inner) else {
