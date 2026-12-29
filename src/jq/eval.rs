@@ -11995,6 +11995,9 @@ pub mod alias_identity {
     /// target is no mapping or sequence, or where a write deletes a list item or names no one slot,
     /// unless it goes through the items of a list (`.t[]`, `.t[].p` where each item is a mapping).
     ///
+    /// `uncovers`: whether a `del` among them is known to show a merged member
+    /// ([`uncovers_a_merged_key`]), which counts as reaching one.
+    ///
     /// Also `false` where the writes change what a later one lands on, which could then put a wrong
     /// value in the source: one above another, unless it is a `del` that comes first, any that
     /// meets one through a list, one that adds or deletes a key when a merge source is itself one of
@@ -12004,9 +12007,10 @@ pub mod alias_identity {
         doc: &OwnedValue,
         targets: &[(Expr, Option<Expr>)],
         writes: &[(Expr, bool)],
+        uncovers: bool,
     ) -> bool {
         with_table(|table| {
-            let (mut reaches, mut reshapes, mut at_source) = (false, false, false);
+            let (mut reaches, mut reshapes, mut at_source) = (uncovers, false, false);
             let sources = table.merge_sources();
             let container = |target: &Expr| {
                 let mut steps = Vec::new();
@@ -12127,18 +12131,95 @@ pub mod alias_identity {
 
     /// Whether some mapping of the document has a key twice, as its own and merged or from two
     /// sources (#6838): yq reads and deletes another one of them than the mapping shows. Only a key
-    /// that `named` accepts counts, or any key where a source has a `<<` of its own.
-    pub(crate) fn merges_hide_a_key(named: &dyn Fn(&str) -> bool) -> bool {
+    /// that `named` accepts counts, or any key where a source has a `<<` of its own. One that
+    /// `plain` accepts too does not count where yq and the mapping agree on it
+    /// ([`own_key_follows_merge`]).
+    pub(crate) fn merges_hide_a_key(
+        named: &dyn Fn(&str) -> bool,
+        plain: &dyn Fn(&str) -> bool,
+    ) -> bool {
         with_table(|table| {
             let all = &table.merged_mappings;
+            let sources = table.merge_sources();
             let chained = all.iter().flat_map(|mapping| &mapping.slots).any(|slot| {
                 matches!(slot, MergedSlot::Merge(sources)
                     if sources.iter().any(|src| src.keys.iter().any(|key| key == "<<")))
             });
-            let named = |key: &str| chained || named(key);
             all.iter().any(|mapping| {
+                let counts = |key: &str| {
+                    chained
+                        || (named(key)
+                            && !(plain(key) && own_key_follows_merge(mapping, key, &sources)))
+                };
                 let mut seen = HashSet::new();
-                mapping_hides_a_key(mapping, all, &named, &mut seen, 0)
+                mapping_hides_a_key(mapping, all, &counts, &mut seen, 0)
+            })
+        })
+        .unwrap_or(false)
+    }
+
+    /// Whether `mapping` has `key` from its one `<<: *a` and after that as its own (#6838). Then yq
+    /// reads and deletes the own one, as the mapping shows it, and the merged one once that is gone.
+    /// `false` where `mapping` is, or lies in, one of the `sources` of another merge.
+    fn own_key_follows_merge(
+        mapping: &MergedMapping,
+        key: &str,
+        sources: &HashMap<Vec<u8>, bool>,
+    ) -> bool {
+        let mut slots = mapping.slots.iter().filter(|slot| match slot {
+            MergedSlot::Own(own) => own == key,
+            MergedSlot::Merge(_) => true,
+        });
+        let (Some(MergedSlot::Merge(merged)), Some(MergedSlot::Own(_)), None) =
+            (slots.next(), slots.next(), slots.next())
+        else {
+            return false;
+        };
+        let [source] = merged.as_slice() else {
+            return false;
+        };
+        let mut position = Vec::new();
+        !mapping.spec_mode
+            && !mapping.is_sequence
+            && mapping.list_alias.is_none()
+            && source.path.is_some()
+            && !source.inline
+            && source.keys.iter().filter(|name| *name == key).count() == 1
+            && !source.keys.iter().any(|name| name == "<<")
+            && !mapping.mapping.iter().any(|step| {
+                push_step_key(&mut position, step).is_none()
+                    || sources.get(&position) == Some(&true)
+            })
+    }
+
+    /// Whether a `del` among the `writes` of an update body takes a key of its own from a mapping
+    /// that shows a merged one in its place then (#6838). The copy the body runs on has no such key.
+    pub(crate) fn uncovers_a_merged_key(
+        doc: &OwnedValue,
+        targets: &[(Expr, Option<Expr>)],
+        writes: &[(Expr, bool)],
+    ) -> bool {
+        with_table(|table| {
+            let sources = table.merge_sources();
+            let uncovers = |target: &Expr, path: &Expr| {
+                let steps = concrete_steps(&super::path_below(target, path), doc);
+                let Some((OwnedValue::String(key), holder)) =
+                    steps.as_deref().and_then(<[OwnedValue]>::split_last)
+                else {
+                    return false;
+                };
+                table.merged_mappings.iter().any(|mapping| {
+                    mapping.mapping == holder
+                        && own_key_follows_merge(mapping, key.as_str(), &sources)
+                }) && !(1..=holder.len()).any(|cut| {
+                    table.anchor_for(&holder[..cut]).is_some()
+                        || table.merged_at(doc, &holder[..cut]).is_some()
+                })
+            };
+            targets.iter().any(|(target, _)| {
+                writes
+                    .iter()
+                    .any(|(path, deletes)| *deletes && uncovers(target, path))
             })
         })
         .unwrap_or(false)
@@ -15648,11 +15729,23 @@ pub mod alias_identity {
         _doc: &OwnedValue,
         _targets: &[(Expr, Option<Expr>)],
         _writes: &[(Expr, bool)],
+        _uncovers: bool,
     ) -> bool {
         false
     }
 
-    pub(crate) fn merges_hide_a_key(_named: &dyn Fn(&str) -> bool) -> bool {
+    pub(crate) fn merges_hide_a_key(
+        _named: &dyn Fn(&str) -> bool,
+        _plain: &dyn Fn(&str) -> bool,
+    ) -> bool {
+        false
+    }
+
+    pub(crate) fn uncovers_a_merged_key(
+        _doc: &OwnedValue,
+        _targets: &[(Expr, Option<Expr>)],
+        _writes: &[(Expr, bool)],
+    ) -> bool {
         false
     }
 
@@ -71997,7 +72090,8 @@ struct MergedBodyPlan {
     /// What the body reads, and the paths it writes through a list: a key that a merge hides shows
     /// where one of them names it.
     reads: Vec<Expr>,
-    /// The paths it deletes, for which the same holds with `late_delete` or several targets.
+    /// The paths it deletes, for which the same holds with `late_delete` or where the caller
+    /// asks for it.
     deleted: Vec<Expr>,
     /// Whether a `del` comes after a write, or goes below a member.
     late_delete: bool,
@@ -72009,38 +72103,51 @@ struct MergedBodyPlan {
 
 impl MergedBodyPlan {
     /// Whether a merge hides a key that the body reads or deletes. A step that is no plain key may
-    /// name any of them.
-    fn sees_a_hidden_key(&self, fans_out: bool) -> bool {
-        let deletes = !self.deleted.is_empty() && (self.late_delete || fans_out);
+    /// name any of them. `checks_deleted`: whether the deleted keys count without a `late_delete`;
+    /// `allows_own`: whether an own key that yq picks too does not ([`alias_identity::merges_hide_a_key`]).
+    fn sees_a_hidden_key(&self, checks_deleted: bool, allows_own: bool) -> bool {
+        let deletes = !self.deleted.is_empty() && (self.late_delete || checks_deleted);
         if self.reads.is_empty() && !deletes {
             return false;
         }
         let deleted = self.deleted.iter().filter(|_| deletes);
-        let mut seen = self.reads.iter().chain(deleted).chain(&self.nested);
-        let mut names: Vec<String> = Vec::new();
-        let any_key = seen.any(|expr| {
-            any_subexpr(expr, &mut |e| match e {
-                Expr::Field(name) => {
-                    names.push(name.clone());
-                    false
-                }
-                Expr::Literal(_)
-                | Expr::Iterate
-                | Expr::Paren(_)
-                | Expr::Optional(_)
-                | Expr::Pipe(_)
-                | Expr::Comma(_)
-                | Expr::Arithmetic { .. }
-                | Expr::Compare { .. }
-                | Expr::And(..)
-                | Expr::Or(..)
-                | Expr::Not
-                | Expr::Alternative(..) => false,
-                _ => true,
-            })
-        });
-        alias_identity::merges_hide_a_key(&|key| any_key || names.iter().any(|name| name == key))
+        let own = keys_named_by(self.reads.iter().chain(deleted));
+        let nested = keys_named_by(self.nested.iter());
+        let names = |keys: Option<&[String]>, key: &str| {
+            keys.is_none_or(|keys| keys.iter().any(|name| name == key))
+        };
+        alias_identity::merges_hide_a_key(
+            &|key| names(own.as_deref(), key) || names(nested.as_deref(), key),
+            &|key| allows_own && own.is_some() && !names(nested.as_deref(), key),
+        )
     }
+}
+
+/// The keys that `exprs` name, or `None` where a step is no plain key and may name any (#6838).
+fn keys_named_by<'e>(mut exprs: impl Iterator<Item = &'e Expr>) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    let any_key = exprs.any(|expr| {
+        any_subexpr(expr, &mut |e| match e {
+            Expr::Field(name) => {
+                names.push(name.clone());
+                false
+            }
+            Expr::Literal(_)
+            | Expr::Iterate
+            | Expr::Paren(_)
+            | Expr::Optional(_)
+            | Expr::Pipe(_)
+            | Expr::Comma(_)
+            | Expr::Arithmetic { .. }
+            | Expr::Compare { .. }
+            | Expr::And(..)
+            | Expr::Or(..)
+            | Expr::Not
+            | Expr::Alternative(..) => false,
+            _ => true,
+        })
+    });
+    (!any_key).then_some(names)
 }
 
 /// Walks an update body for [`update_rewrites_merged_members`] (#6838), collecting its write paths
@@ -72171,7 +72278,8 @@ fn collect_merged_body(expr: &Expr, plan: &mut MergedBodyPlan) -> bool {
 /// `if` / `//`, or updates a merged member with a nested `|=` write body (#6838). The run over a
 /// copy of the target compares the members before and after, which cannot tell `del(.x) | .x = 3`
 /// (the source loses `x`, the mapping gets its own) from `.x = 3`, nor count each target's
-/// `.x += 1`, nor see writes behind `select` or `//`.
+/// `.x += 1`, nor see writes behind `select` or `//`, nor show the merged member that a `del` of the
+/// mapping's own key uncovers.
 ///
 /// Left to that run: a body with a position read, a value or condition that is more than paths,
 /// arithmetic and comparisons, a way through a slice, writes that change what a later one lands on
@@ -72202,11 +72310,26 @@ fn update_rewrites_merged_members(
     let fans_out = targets.len() > 1;
     let needed =
         plan.needs_doc || (plan.deletes && plan.write_count > 1) || (plan.in_place && fans_out);
-    if !needed
-        || !alias_identity::writes_merged_members(doc, targets, &plan.writes)
-        || plan.sees_a_hidden_key(fans_out)
-    {
-        return false;
+    let no_key_is_hidden = needed
+        && alias_identity::writes_merged_members(doc, targets, &plan.writes, false)
+        && !plan.sees_a_hidden_key(fans_out, false);
+    if !no_key_is_hidden {
+        // The keys of a nested `|=` are only checked next to other reads, so it is left out here.
+        let uncovers = plan.deletes
+            && plan.nested.is_empty()
+            && targets.len() <= MAX_MERGED_BODY_COPIES
+            && alias_identity::uncovers_a_merged_key(doc, targets, &plan.writes);
+        // A `del` beside the one that uncovers a member may take a key from the source, and another
+        // mapping then lose its own.
+        let deletes = plan.writes.iter().filter(|(_, deletes)| *deletes).count();
+        let checks_deleted = fans_out || deletes > usize::from(uncovers);
+        let needed = needed || uncovers;
+        if !needed
+            || !alias_identity::writes_merged_members(doc, targets, &plan.writes, uncovers)
+            || plan.sees_a_hidden_key(checks_deleted, true)
+        {
+            return false;
+        }
     }
     if targets.len() <= MAX_MERGED_BODY_COPIES {
         return true;

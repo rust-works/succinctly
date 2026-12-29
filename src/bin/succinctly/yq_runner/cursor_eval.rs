@@ -2010,6 +2010,9 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             });
         }
         if let Some((_, tree)) = presentation_sync_ctx.as_ref() {
+            if !merged_mappings.is_empty() {
+                forget_own_keys_deleted_in_bodies(expr, &v, &mut comments, alias_groups);
+            }
             mark_recreated_string_keys(expr, tree, &v, &mut comments, &write_targets);
         }
         let comments = match presentation_sync_ctx.as_ref() {
