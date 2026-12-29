@@ -16,6 +16,8 @@ const BEFORE: &str = "base: &base {image: a, ports: 80, r: 1}\nweb: {image: b, <
 /// The override is in a merged member.
 const INNER: &str =
     "x: &x {p: 1, q: 2}\nbase: &base {n: {<<: *x, p: 5}, r: 1}\nweb: {<<: *base, i: 0}\n";
+/// The two sources of a merged member both hold `z`.
+const NESTED: &str = "a: &a {z: 1, x: 0}\nb: &b {z: 2, w: 3}\nbase: &base {n: {<<: [*a, *b], y: 0}, r: 1}\nm: {<<: *base, k: 1}\n";
 
 /// (document, filter, stdout without its newline).
 #[rustfmt::skip]
@@ -33,6 +35,9 @@ const ROWS: &[(&str, &str, &str)] = &[
     (WEB, ".web |= (.y = .env | del(.t))", r#"{"base":{"image":"a","ports":80,"env":{"p":1}},"web":{"ports":80,"env":{"p":1},"image":"b","n":0,"y":{"p":1}},"api":{"image":"a","ports":80,"env":{"p":1},"n":1}}"#),
     (BEFORE, r#".web |= (.image = "z" | del(.r))"#, r#"{"base":{"image":"z","ports":80},"web":{"image":"z","ports":80}}"#),
     (INNER, ".web |= (.i = .n.q | del(.r))", r#"{"x":{"p":1,"q":2},"base":{"n":{"q":2,"p":5}},"web":{"n":{"q":2,"p":5},"i":2}}"#),
+    (WEB, ".web |= (.ports |= . + 1 | del(.env))", r#"{"base":{"image":"a","ports":81,"t":[5,6]},"web":{"ports":81,"t":[5,6],"image":"b","n":0},"api":{"image":"a","ports":81,"t":[5,6],"n":1}}"#),
+    (NESTED, ".m |= (.n |= (.y = .w) | del(.r))", r#"{"a":{"z":1,"x":0},"b":{"z":2,"w":3},"base":{"n":{"z":1,"w":3,"x":0,"y":3}},"m":{"n":{"z":1,"w":3,"x":0,"y":3},"k":1}}"#),
+    (NESTED, ".m |= (.n |= (del(.w) | .y = 9) | del(.r))", r#"{"a":{"z":1,"x":0},"b":{"z":2},"base":{"n":{"z":1,"x":0,"y":9}},"m":{"n":{"z":1,"x":0,"y":9},"k":1}}"#),
 ];
 
 /// (document, filter, yq's stdout, ours): the body reads or deletes the overridden key, or has a step
@@ -43,6 +48,11 @@ const STILL_DIVERGENT: &[(&str, &str, &str, &str)] = &[
     (WEB, ".web |= (.n = .image | del(.ports))", r#"{"base":{"image":"a","env":{"p":1},"t":[5,6]},"web":{"env":{"p":1},"t":[5,6],"image":"b","n":"b"},"api":{"image":"a","env":{"p":1},"t":[5,6],"n":1}}"#, r#"{"base":{"image":"a","ports":80,"env":{"p":1},"t":[5,6]},"web":{"env":{"p":1},"t":[5,6],"image":"b","n":"b"},"api":{"image":"a","ports":80,"env":{"p":1},"t":[5,6],"n":1}}"#),
     (WEB, ".api |= (.n = .image | del(.image))", r#"{"base":{"ports":80,"env":{"p":1},"t":[5,6]},"web":{"ports":80,"env":{"p":1},"t":[5,6],"image":"b","n":0},"api":{"ports":80,"env":{"p":1},"t":[5,6],"n":"a"}}"#, r#"{"base":{"image":"a","ports":80,"env":{"p":1},"t":[5,6]},"web":{"ports":80,"env":{"p":1},"t":[5,6],"image":"b","n":0},"api":{"ports":80,"env":{"p":1},"t":[5,6],"n":"a"}}"#),
     (WEB, ".web |= (.n = .t[0] | del(.ports))", r#"{"base":{"image":"a","env":{"p":1},"t":[5,6]},"web":{"env":{"p":1},"t":[5,6],"image":"b","n":5},"api":{"image":"a","env":{"p":1},"t":[5,6],"n":1}}"#, r#"{"base":{"image":"a","ports":80,"env":{"p":1},"t":[5,6]},"web":{"env":{"p":1},"t":[5,6],"image":"b","n":5},"api":{"image":"a","ports":80,"env":{"p":1},"t":[5,6],"n":1}}"#),
+    (NESTED, ".m |= (.n |= (.y = .z) | del(.r))", r#"{"a":{"z":1,"x":0},"b":{"z":2,"w":3},"base":{"n":{"z":1,"w":3,"x":0,"y":2}},"m":{"n":{"z":1,"w":3,"x":0,"y":2},"k":1}}"#, r#"{"a":{"z":1,"x":0},"b":{"z":2,"w":3},"base":{"n":{"z":1,"w":3,"x":0,"y":0},"r":1},"m":{"n":{"z":1,"w":3,"x":0,"y":1},"k":1}}"#),
+    (NESTED, ".m |= (.n |= .z | del(.r))", r#"{"a":{"z":1,"x":0},"b":{"z":2,"w":3},"base":{"n":2},"m":{"n":2,"k":1}}"#, r#"{"a":{"z":1,"x":0},"b":{"z":2,"w":3},"base":{"n":{"z":1,"w":3,"x":0,"y":0},"r":1},"m":{"n":1,"k":1}}"#),
+    (NESTED, ".m |= (.n |= (.y = 1 | del(.z)) | del(.r))", r#"{"a":{"z":1,"x":0},"b":{"w":3},"base":{"n":{"w":3,"z":1,"x":0,"y":1}},"m":{"n":{"w":3,"z":1,"x":0,"y":1},"k":1}}"#, r#"{"a":{"z":1,"x":0},"b":{"z":2,"w":3},"base":{"n":{"z":1,"w":3,"x":0,"y":0},"r":1},"m":{"n":{"w":3,"x":0,"y":1},"k":1}}"#),
+    (NESTED, ".m |= (.n |= (.z += 1) | del(.r))", r#"{"a":{"z":1,"x":0},"b":{"z":3,"w":3},"base":{"n":{"z":1,"w":3,"x":0,"y":0}},"m":{"n":{"z":1,"w":3,"x":0,"y":0},"k":1}}"#, r#"{"a":{"z":1,"x":0},"b":{"z":2,"w":3},"base":{"n":{"z":1,"w":3,"x":0,"y":0},"r":1},"m":{"n":{"z":2,"w":3,"x":0,"y":0},"k":1}}"#),
+    (INNER, ".web |= (.n |= (.q = .p) | del(.r))", r#"{"x":{"p":1,"q":5},"base":{"n":{"q":5,"p":5}},"web":{"n":{"q":5,"p":5},"i":0}}"#, r#"{"x":{"p":1,"q":2},"base":{"n":{"q":2,"p":5},"r":1},"web":{"n":{"q":5,"p":5},"i":0}}"#),
 ];
 
 #[test]

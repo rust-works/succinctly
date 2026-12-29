@@ -71891,6 +71891,9 @@ struct MergedBodyPlan {
     deleted: Vec<Expr>,
     /// Whether a `del` comes after a write, or goes below a member.
     late_delete: bool,
+    /// What the bodies of its nested `|=` read, write and delete. They count where the rest reads
+    /// or deletes something.
+    nested: Vec<Expr>,
     write_count: usize,
 }
 
@@ -71898,9 +71901,14 @@ impl MergedBodyPlan {
     /// Whether a merge hides a key that the body reads or deletes. A step that is no plain key may
     /// name any of them.
     fn sees_a_hidden_key(&self, fans_out: bool) -> bool {
-        let deleted = self.deleted.iter().filter(|_| self.late_delete || fans_out);
+        let deletes = !self.deleted.is_empty() && (self.late_delete || fans_out);
+        if self.reads.is_empty() && !deletes {
+            return false;
+        }
+        let deleted = self.deleted.iter().filter(|_| deletes);
+        let mut seen = self.reads.iter().chain(deleted).chain(&self.nested);
         let mut names: Vec<String> = Vec::new();
-        let any_key = self.reads.iter().chain(deleted).any(|expr| {
+        let any_key = seen.any(|expr| {
             any_subexpr(expr, &mut |e| match e {
                 Expr::Field(name) => {
                     names.push(name.clone());
@@ -71921,10 +71929,7 @@ impl MergedBodyPlan {
                 _ => true,
             })
         });
-        (any_key || !names.is_empty())
-            && alias_identity::merges_hide_a_key(&|key| {
-                any_key || names.iter().any(|name| name == key)
-            })
+        alias_identity::merges_hide_a_key(&|key| any_key || names.iter().any(|name| name == key))
     }
 }
 
@@ -72000,13 +72005,26 @@ fn collect_merged_body(expr: &Expr, plan: &mut MergedBodyPlan) -> bool {
                     }
                     reads_nodes_plainly(value)
                 }
+                Expr::Update { filter, .. } if reads_nodes_plainly(filter) => {
+                    // A filter of nothing but `.` (`. + 1`) reads what it writes, as `+=` does.
+                    if any_subexpr(filter, &mut |e| {
+                        matches!(e, Expr::Field(_) | Expr::Index { .. } | Expr::Shared(_))
+                    }) {
+                        plan.nested.push((**filter).clone());
+                    }
+                    true
+                }
                 Expr::Update { filter, .. } => {
-                    reads_nodes_plainly(filter)
-                        || (body_runs_on_document(filter) && {
-                            plan.needs_doc = true;
-                            let mut inner = MergedBodyPlan::default();
-                            collect_merged_body(filter, &mut inner) && inner.write_count > 0
-                        })
+                    body_runs_on_document(filter) && {
+                        plan.needs_doc = true;
+                        let mut inner = MergedBodyPlan::default();
+                        let plain = collect_merged_body(filter, &mut inner);
+                        plan.nested.append(&mut inner.reads);
+                        plan.nested
+                            .extend(inner.writes.into_iter().map(|(path, _)| path));
+                        plan.nested.append(&mut inner.nested);
+                        plain && inner.write_count > 0
+                    }
                 }
                 _ => true,
             };
