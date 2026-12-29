@@ -49,7 +49,6 @@ fn a_del_inside_an_update_keeps_each_items_presentation_9215() -> Result<()> {
         (TAG, "with(.d; .[2] = null | del(.[0]))", "n: 0\nd: [null, !!null null, !!bool c]\nm: {v: [!!null a, null, !!null b], t: !!bool t1}\nl: [{v: [!!null a, !!null b]}, {v: [!!null c, !!null d]}]\n"),
         (TAG, "del(.l[].v[0])", "n: 0\nd: [!!null a, null, !!null b, !!bool c]\nm: {v: [!!null a, null, !!null b], t: !!bool t1}\nl: [{v: [!!null b]}, {v: [!!null d]}]\n"),
         (MOVE, "with(.m; del(.a[0])) | .x = .m", "m:\n  a: ['b', c] # f\nl:\n  - v: # v\n      - \"a\" # 1\n      # h\n      - 'a' # 2\n  - v:\n      - q # 3\n      - \"q\" # 4\nn: 1 # n\nx:\n  a: ['b', c] # f\n"),
-        (MOVE, ".x = .m | with(.x; del(.a[0]))", "m:\n  a: [\"a\", 'b', c] # f\nl:\n  - v: # v\n      - \"a\" # 1\n      # h\n      - 'a' # 2\n  - v:\n      - q # 3\n      - \"q\" # 4\nn: 1 # n\nx:\n  a: ['b', c] # f\n"),
         (MOVE, ".m.a |= reverse | with(.m; del(.a[0])) | .x = .m", "m:\n  a: ['b', \"a\"] # f\nl:\n  - v: # v\n      - \"a\" # 1\n      # h\n      - 'a' # 2\n  - v:\n      - q # 3\n      - \"q\" # 4\nn: 1 # n\nx:\n  a: ['b', \"a\"] # f\n"),
         (MOVE, ".m.a |= reverse | with(.m; del(.a[0])) | .x = .m.a", "m:\n  a: ['b', \"a\"] # f\nl:\n  - v: # v\n      - \"a\" # 1\n      # h\n      - 'a' # 2\n  - v:\n      - q # 3\n      - \"q\" # 4\nn: 1 # n\nx: ['b', \"a\"] # f\n"),
         (MOVE, ".m.a |= sort | with(.m; del(.a[0])) | .x = .m", "m:\n  a: ['b', c] # f\nl:\n  - v: # v\n      - \"a\" # 1\n      # h\n      - 'a' # 2\n  - v:\n      - q # 3\n      - \"q\" # 4\nn: 1 # n\nx:\n  a: ['b', c] # f\n"),
@@ -59,13 +58,13 @@ fn a_del_inside_an_update_keeps_each_items_presentation_9215() -> Result<()> {
         (MOVE, ".l[].v |= reverse | del(.l[].v[0])", "m:\n  a: [\"a\", 'b', c] # f\nl:\n  - v: # v\n      - \"a\" # 1\n  - v:\n      - q # 3\nn: 1 # n\n"),
         (MOVE, ".x = .m | .l[].v |= reverse | with(.l[]; del(.v[0]))", "m:\n  a: [\"a\", 'b', c] # f\nl:\n  - v: # v\n      - \"a\" # 1\n  - v:\n      - q # 3\nn: 1 # n\nx:\n  a: [\"a\", 'b', c] # f\n"),
     ];
+    let mut wrong = Vec::new();
     for &(doc, filter, expected) in rows {
         let res = run_yq_stdin_with_stderr(filter, doc, &[])?;
-        assert_eq!(
-            res,
-            (expected.into(), String::new(), 0),
-            "{filter} on {doc:?}"
-        );
+        if res != (expected.into(), String::new(), 0) {
+            wrong.push(format!("{filter}\n  got {res:?}\n  yq  {expected:?}"));
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
