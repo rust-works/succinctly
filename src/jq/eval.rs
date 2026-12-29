@@ -12097,6 +12097,7 @@ pub mod alias_identity {
     fn mapping_hides_a_key<'a>(
         mapping: &'a MergedMapping,
         all: &'a [MergedMapping],
+        named: &dyn Fn(&str) -> bool,
         seen: &mut HashSet<&'a str>,
         depth: usize,
     ) -> bool {
@@ -12104,7 +12105,7 @@ pub mod alias_identity {
             return true;
         }
         mapping.slots.iter().any(|slot| match slot {
-            MergedSlot::Own(key) => !seen.insert(key.as_str()),
+            MergedSlot::Own(key) => !seen.insert(key.as_str()) && named(key),
             MergedSlot::Merge(sources) => sources.iter().any(|src| {
                 if src.keys.iter().any(|k| k == "<<") {
                     match src
@@ -12112,23 +12113,32 @@ pub mod alias_identity {
                         .as_deref()
                         .and_then(|p| all.iter().find(|m| m.mapping == p))
                     {
-                        Some(m) => mapping_hides_a_key(m, all, seen, depth + 1),
+                        Some(m) => mapping_hides_a_key(m, all, named, seen, depth + 1),
                         None => true,
                     }
                 } else {
-                    src.keys.iter().any(|key| !seen.insert(key.as_str()))
+                    src.keys
+                        .iter()
+                        .any(|key| !seen.insert(key.as_str()) && named(key))
                 }
             }),
         })
     }
 
     /// Whether some mapping of the document has a key twice, as its own and merged or from two
-    /// sources (#6838): yq reads and deletes another one of them than the mapping shows.
-    pub(crate) fn merges_hide_a_key() -> bool {
+    /// sources (#6838): yq reads and deletes another one of them than the mapping shows. Only a key
+    /// that `named` accepts counts, or any key where a source has a `<<` of its own.
+    pub(crate) fn merges_hide_a_key(named: &dyn Fn(&str) -> bool) -> bool {
         with_table(|table| {
-            table.merged_mappings.iter().any(|mapping| {
+            let all = &table.merged_mappings;
+            let chained = all.iter().flat_map(|mapping| &mapping.slots).any(|slot| {
+                matches!(slot, MergedSlot::Merge(sources)
+                    if sources.iter().any(|src| src.keys.iter().any(|key| key == "<<")))
+            });
+            let named = |key: &str| chained || named(key);
+            all.iter().any(|mapping| {
                 let mut seen = HashSet::new();
-                mapping_hides_a_key(mapping, &table.merged_mappings, &mut seen, 0)
+                mapping_hides_a_key(mapping, all, &named, &mut seen, 0)
             })
         })
         .unwrap_or(false)
@@ -15642,7 +15652,7 @@ pub mod alias_identity {
         false
     }
 
-    pub(crate) fn merges_hide_a_key() -> bool {
+    pub(crate) fn merges_hide_a_key(_named: &dyn Fn(&str) -> bool) -> bool {
         false
     }
 
@@ -71984,8 +71994,53 @@ struct MergedBodyPlan {
     deletes: bool,
     in_place: bool,
     needs_doc: bool,
-    sees_hidden_key: bool,
+    /// What the body reads, and the paths it writes through a list: a key that a merge hides shows
+    /// where one of them names it.
+    reads: Vec<Expr>,
+    /// The paths it deletes, for which the same holds with `late_delete` or several targets.
+    deleted: Vec<Expr>,
+    /// Whether a `del` comes after a write, or goes below a member.
+    late_delete: bool,
+    /// What the bodies of its nested `|=` read, write and delete. They count where the rest reads
+    /// or deletes something.
+    nested: Vec<Expr>,
     write_count: usize,
+}
+
+impl MergedBodyPlan {
+    /// Whether a merge hides a key that the body reads or deletes. A step that is no plain key may
+    /// name any of them.
+    fn sees_a_hidden_key(&self, fans_out: bool) -> bool {
+        let deletes = !self.deleted.is_empty() && (self.late_delete || fans_out);
+        if self.reads.is_empty() && !deletes {
+            return false;
+        }
+        let deleted = self.deleted.iter().filter(|_| deletes);
+        let mut seen = self.reads.iter().chain(deleted).chain(&self.nested);
+        let mut names: Vec<String> = Vec::new();
+        let any_key = seen.any(|expr| {
+            any_subexpr(expr, &mut |e| match e {
+                Expr::Field(name) => {
+                    names.push(name.clone());
+                    false
+                }
+                Expr::Literal(_)
+                | Expr::Iterate
+                | Expr::Paren(_)
+                | Expr::Optional(_)
+                | Expr::Pipe(_)
+                | Expr::Comma(_)
+                | Expr::Arithmetic { .. }
+                | Expr::Compare { .. }
+                | Expr::And(..)
+                | Expr::Or(..)
+                | Expr::Not
+                | Expr::Alternative(..) => false,
+                _ => true,
+            })
+        });
+        alias_identity::merges_hide_a_key(&|key| any_key || names.iter().any(|name| name == key))
+    }
 }
 
 /// Walks an update body for [`update_rewrites_merged_members`] (#6838), collecting its write paths
@@ -72015,7 +72070,9 @@ fn collect_merged_body(expr: &Expr, plan: &mut MergedBodyPlan) -> bool {
             return false;
         }
         plan.needs_doc = true;
-        plan.sees_hidden_key |= !reads_no_input(cond);
+        if !reads_no_input(cond) {
+            plan.reads.push(cond.clone());
+        }
         true
     }
     match expr {
@@ -72041,7 +72098,10 @@ fn collect_merged_body(expr: &Expr, plan: &mut MergedBodyPlan) -> bool {
                 return false;
             };
             let is_del = matches!(stage, Expr::Builtin(Builtin::Del(_)));
-            plan.sees_hidden_key |= is_del && plan.writes.iter().any(|(_, d)| !d);
+            if is_del {
+                plan.deleted.push(path.clone());
+                plan.late_delete |= plan.writes.iter().any(|(_, d)| !d);
+            }
             plan.deletes |= is_del;
             plan.in_place |=
                 !is_del && !matches!(stage, Expr::Assign { value, .. } if reads_no_input(value));
@@ -72050,16 +72110,31 @@ fn collect_merged_body(expr: &Expr, plan: &mut MergedBodyPlan) -> bool {
                 Expr::Assign { value, .. }
                 | Expr::CompoundAssign { value, .. }
                 | Expr::AlternativeAssign { value, .. } => {
-                    plan.sees_hidden_key |= !reads_no_input(value);
+                    if !reads_no_input(value) {
+                        plan.reads.push((**value).clone());
+                    }
                     reads_nodes_plainly(value)
                 }
+                Expr::Update { filter, .. } if reads_nodes_plainly(filter) => {
+                    // A filter of nothing but `.` (`. + 1`) reads what it writes, as `+=` does.
+                    if any_subexpr(filter, &mut |e| {
+                        matches!(e, Expr::Field(_) | Expr::Index { .. } | Expr::Shared(_))
+                    }) {
+                        plan.nested.push((**filter).clone());
+                    }
+                    true
+                }
                 Expr::Update { filter, .. } => {
-                    reads_nodes_plainly(filter)
-                        || (body_runs_on_document(filter) && {
-                            plan.needs_doc = true;
-                            let mut inner = MergedBodyPlan::default();
-                            collect_merged_body(filter, &mut inner) && inner.write_count > 0
-                        })
+                    body_runs_on_document(filter) && {
+                        plan.needs_doc = true;
+                        let mut inner = MergedBodyPlan::default();
+                        let plain = collect_merged_body(filter, &mut inner);
+                        plan.nested.append(&mut inner.reads);
+                        plan.nested
+                            .extend(inner.writes.into_iter().map(|(path, _)| path));
+                        plan.nested.append(&mut inner.nested);
+                        plain && inner.write_count > 0
+                    }
                 }
                 _ => true,
             };
@@ -72080,7 +72155,10 @@ fn collect_merged_body(expr: &Expr, plan: &mut MergedBodyPlan) -> bool {
                 {
                     return false;
                 }
-                plan.sees_hidden_key |= through_list || (is_del && steps.len() > 1);
+                if through_list {
+                    plan.reads.push(path.clone());
+                }
+                plan.late_delete |= is_del && steps.len() > 1;
                 plan.writes.push((path, is_del));
             }
             true
@@ -72098,8 +72176,8 @@ fn collect_merged_body(expr: &Expr, plan: &mut MergedBodyPlan) -> bool {
 /// Left to that run: a body with a position read, a value or condition that is more than paths,
 /// arithmetic and comparisons, a way through a slice, writes that change what a later one lands on
 /// ([`alias_identity::writes_merged_members`]), a document where a merge hides a key and yq's
-/// choice of the two shows, and more than [`MAX_MERGED_BODY_COPIES`] targets where each would copy
-/// the document.
+/// choice of the two shows ([`MergedBodyPlan::sees_a_hidden_key`]), and more than
+/// [`MAX_MERGED_BODY_COPIES`] targets where each would copy the document.
 #[cold]
 #[inline(never)]
 fn update_rewrites_merged_members(
@@ -72124,10 +72202,9 @@ fn update_rewrites_merged_members(
     let fans_out = targets.len() > 1;
     let needed =
         plan.needs_doc || (plan.deletes && plan.write_count > 1) || (plan.in_place && fans_out);
-    plan.sees_hidden_key |= plan.deletes && fans_out;
     if !needed
         || !alias_identity::writes_merged_members(doc, targets, &plan.writes)
-        || (plan.sees_hidden_key && alias_identity::merges_hide_a_key())
+        || plan.sees_a_hidden_key(fans_out)
     {
         return false;
     }
