@@ -123,3 +123,18 @@ fn toml_input_has_no_lines_9854() -> Result<()> {
         ("with(.s[]; select(key == 1) = 9)", r#"{"s":[1,9]}"#),
     ])
 }
+
+/// The write that ends a chain selects by the item's own line, also behind a step and after a write
+/// that is itself such a one.
+#[test]
+#[rustfmt::skip]
+fn the_last_of_a_chain_of_writes_selects_by_its_line_9854() -> Result<()> {
+    check(JSON, DOC, &[
+        (".a[] | select(line < 9) = 6 | select(line > 4) = 8", "6\n6\n8"),
+        (".a[] | select(line == 9) = 6 | select(line == 4) = 8", "1\n8\n3"),
+        (".x = 5 | .a[] | select(line < 9) += 1 | select(line == 4) = 8", "2\n8\n4"),
+        (".s[] | select(line != 1).n = 6 | .v | select(line == 10).p = 5", "{\"p\":1,\"q\":[1,2]}\n{\"p\":5,\"q\":[3,4]}"),
+        (".a[] | select(line == 4) = 6 | select(key == 2) = 8", "1\n6\n8"),
+        ("[.a[] | select(line < 9) = 6 | select(line > 4) = 8]", "[6,6,8]"),
+    ])
+}

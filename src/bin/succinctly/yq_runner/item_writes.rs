@@ -168,7 +168,8 @@ fn rewritten_stage(stage: &Expr, known: bool) -> Option<Expr> {
 /// `program` with each write behind a `select` by `line`, `column` or `key` of the item it is given
 /// as an `if`, or `None` where there is none (#9854). For an input without an alias or a merge
 /// key: a write to a node that others share is followed only as it is written. A write that a later
-/// stage reads the position or the presentation of is left alone too, and so is a program that
+/// stage reads the position or the presentation of is left alone too (of a chain of them by `line`,
+/// all but the last), and so is a program that
 /// writes presentation (`style=`), which is read by stages of its own (`select_bodies`).
 pub(super) fn writes_by_item(program: &Expr) -> Option<Expr> {
     if !asks_where(program)
@@ -195,12 +196,14 @@ pub(super) fn writes_by_item(program: &Expr) -> Option<Expr> {
         rewritten.push(rewritten_stage(stage, known));
         known &= on_item || writes_literal;
     }
-    let mut read_after = false;
+    // An `if` passes its item on without its line and column, for a later rewritten write too.
+    let (mut read_after, mut position_after) = (false, false);
     for (new, stage) in rewritten.iter_mut().zip(&stages).rev() {
-        if read_after {
+        if read_after || (position_after && matches!(new, Some(Expr::If { .. }))) {
             *new = None;
         }
         read_after |= new.is_none() && reads_node(stage);
+        position_after |= jq::walk::uses_position_builtins(stage);
     }
     if rewritten.iter().all(Option::is_none) {
         return None;
