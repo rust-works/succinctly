@@ -1372,6 +1372,37 @@ pub(super) fn assign_rhs_supported(expr: &Expr) -> bool {
         && !expr_mutates(expr)
 }
 
+/// [`assign_rhs_supported`] for a `*` merge that a write stores, whose operands may also build a
+/// sequence (`.g *= {"o": [.d]}`, #2651). A read of one has its own route, so [`supported`], which
+/// the reads share, still refuses it.
+pub(super) fn merge_write_supported(expr: &Expr) -> bool {
+    fn operand(expr: &Expr) -> bool {
+        assign_rhs_supported(expr)
+            || match super::strip_parens(expr) {
+                Expr::Arithmetic {
+                    op: ArithOp::Mul(_),
+                    left,
+                    right,
+                    ..
+                } => operand(left) && operand(right),
+                Expr::Object(entries) => entries.iter().all(|entry| {
+                    matches!(&entry.key, ObjectKey::Literal(_)) && operand(&entry.value)
+                }),
+                Expr::Array(inner) => array_operands(inner)
+                    .into_iter()
+                    .all(|item| iterated_static_target(item).is_some() || operand(item)),
+                _ => false,
+            }
+    }
+    match super::strip_parens(expr) {
+        merge @ Expr::Arithmetic {
+            op: ArithOp::Mul(_),
+            ..
+        } => operand(merge),
+        other => assign_rhs_supported(other),
+    }
+}
+
 /// Single-doc pure `map` write whose `--eval-all` answer matches per-document (#7018).
 pub(super) fn is_single_doc_map_write(expr: &Expr) -> bool {
     match unwrap_paren_expr(expr) {

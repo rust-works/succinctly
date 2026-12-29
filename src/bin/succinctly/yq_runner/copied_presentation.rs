@@ -1632,7 +1632,7 @@ fn propagate_merge_write_keys(
                 ..
             } => Stage::Mul(*f, r),
             Expr::Assign { path, value: r }
-                if jq::walk::any_subexpr(r, &mut is_mul_expr) && rp::assign_rhs_supported(r) =>
+                if jq::walk::any_subexpr(r, &mut is_mul_expr) && rp::merge_write_supported(r) =>
             {
                 Stage::Assign(path, r)
             }
@@ -1649,7 +1649,7 @@ fn propagate_merge_write_keys(
                         ),
                         _ => continue,
                     };
-                if !rp::assign_rhs_supported(&mf) {
+                if !rp::merge_write_supported(&mf) {
                     continue;
                 }
                 Stage::Update(mf)
@@ -1702,7 +1702,7 @@ fn propagate_merge_write_keys(
                 let merge_onto = |l: Expr| Expr::arithmetic(ArithOp::Mul(flags), l, r.clone());
                 let onto_itself = merge_onto(Expr::Identity);
                 let added = merge_operands(&onto_itself)
-                    .filter(|_| rp::assign_rhs_supported(&onto_itself))
+                    .filter(|_| rp::merge_write_supported(&onto_itself))
                     .and_then(|(_, right)| trace_doc(right));
                 for at in cur.iter().filter(|at| is_box(at)) {
                     let lhs = at
@@ -1711,7 +1711,7 @@ fn propagate_merge_write_keys(
                         .or_else(|| nav_expr_of(at));
                     if let Some((v, m)) = lhs
                         .map(merge_onto)
-                        .filter(rp::assign_rhs_supported)
+                        .filter(rp::merge_write_supported)
                         .and_then(|e| trace_doc(&e))
                     {
                         overlay(at, (&v, &m), tree, added.as_ref(), flags.clobber_tags, true);
