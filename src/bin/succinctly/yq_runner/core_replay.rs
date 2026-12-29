@@ -70,6 +70,10 @@ pub(super) fn replay_presentation<W: AsRef<[u64]> + Clone>(
         .then(|| reshape_presentation::unbind_read_vars(expr, top_object))
         .flatten();
     let expr = unbound.as_ref().unwrap_or(expr);
+    let written = need_comments
+        .then(|| reshape_presentation::key_build_as_written(expr))
+        .flatten();
+    let expr = written.as_ref().unwrap_or(expr);
     if (need_comments || keep_merge_tree) && reshape_presentation::navigation_construction(expr) {
         // #865: a construction of plain reads is replayed from the nodes it names.
         if docs.len() == 1

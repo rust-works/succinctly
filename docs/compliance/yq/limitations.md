@@ -9846,7 +9846,13 @@ A literal or folded block key with a line break or over 128 bytes is an explicit
 `sort`, `sort_by`, `unique` and `unique_by` after `keys`, `to_entries | map(.key)`, or scalar value lists read through `to_entries` (`map(.value)`, `.[0].value`) keep each item's presentation, including repeated string keys and duplicate scalar values; they still print plain where two listed items sharing a text could differ in YAML type, spelling, or alias mark (for example `"1"` beside `1` in `keys`).
 A list or mapping that `map` builds from `key` and static reads of the member (`map({"k": key, "v": .v})`, `map([key, .])`), or from static reads of the entries of `to_entries`, keeps the presentation of the keys and values it reads, in a document of up to 1 MB (`tests/yq_cli/i5450_key_builds.rs`).
 Past that size it prints them plain, because following it converts the whole document.
-It also prints them plain when any key of the mapping is not a string (a number, bool, null or collection key), when a built node would hold a merge key, behind a `select` (`map(select(.v) | {"k": key})`), when the body computes (`key + "x"`), and when a stage other than a static read follows (`| from_entries`, `| to_yaml`).
+It also prints them plain when any key of the mapping is not a string (a number, bool, null or collection key), when a built node would hold a merge key, when the body computes (`key + "x"`), and when a stage other than a static read follows (`| from_entries`, `| to_yaml`).
+One `select` may stand before the build, and `map(select(c) | key)` keeps the presentation of the keys it lists, under the same limits (`tests/yq_cli/i5450_selected_keys.rs`).
+The test `c` may read the member, and `key` alone, as a side of a comparison or at the head of a pipe (`key != "a"`, `key | test("^a")`), joined by `and` and `or`.
+A test that reads `key` anywhere else (`key + "x"`, `[key]`, `.p | key`) or a node's metadata (`tag`, `style`), and a second `select`, print the keys plain.
+So does a list built behind a `select` and written back (`.m |= map(select(.on) | [key])`).
+So does `map(select(c) | key)` as one branch of a comma (`., map(select(.on) | key)`).
+`[.[] | select(c) | key]` keeps each key's quoting, tag, anchor and line comment, and loses the comments above and below it.
 `map({"k": key})` prints them plain over a mapping that repeats a key or has a merge key of its own.
 `keys | map({"k": .})` keeps each key's quoting, tag, anchor and line comment, and loses the comments above and below it.
 Multi-document `--eval-all` key listings, typed keys in `keys`/`to_entries`/`map(key) | sort` ([#9106](https://github.com/rust-works/succinctly/issues/9106)), and collection keys ([#6547](https://github.com/rust-works/succinctly/issues/6547)) remain open.
