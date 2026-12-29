@@ -8679,6 +8679,16 @@ Detached cursor-metadata targets whose navigation prefix exists in the document 
 A lone `(.missing | line) |= 5` creates `missing: null`, as in yq; the forms that still create nothing are listed with [#8199](https://github.com/rust-works/succinctly/issues/8199).
 It stays the empty node when it is built into something, as in yq: `[1 = 5]` is a bare `-` and `{"a": (1 = 5)}` is `a:` ([#9106](https://github.com/rust-works/succinctly/issues/9106)).
 `.a == (1 = 5)` is `true` here and `false` in yq, which tells its empty node from the `null` of an absent key.
+A comma of two writes to the document is one document with both, as in yq, which writes in place and holds a node once in a union: `.a = 5, .b = 6` over `a: 1` is `a: 5` / `b: 6`, and `[1 = 5, 2 = 6]` holds one item ([#5828](https://github.com/rust-works/succinctly/issues/5828)).
+That holds for assignments, metadata writes, `del()` of something below the root and `.`, where the comma is the whole program, its first stage or all of an array that is the whole program.
+Under `--eval-all` the array form holds one item per document, as in yq, but each item has both writes, where yq leaves the second write out of an item it would have created a key in: `[.a = 5, .b = 6]` over `a: 1` is `- a: 5` in yq and has `b: 6` too here.
+Such a comma runs as the pipe `W1 | W2`, so it differs from yq where that pipe does.
+`(.a, .t | key) = "q", .u = 7` therefore writes `.a` and `.u` and leaves the key `t`, which yq renames; beside `.` the assignment is the whole program and renames it.
+A tag is set after the writes, so `.a tag = "!!str", .a -= 1` over `a: 1` writes `a: "0"`, where yq raises `strings cannot be subtracted` (the comma was refused here before).
+`.b = document_index, .a line_comment = "c"` is refused (`metadata assignment cannot depend on document_index/file_index/filename`), where yq writes both; with the metadata write first it matches.
+`line` and `column` read `0` after a metadata write, so `.a style = "double", .b = line` writes `b: 0`, where yq writes the line.
+Any other comma still writes to a copy per branch: `.a = 5, .b = 6, .c = 7` prints three documents with one write each, where yq prints the finished document twice, `.a = 5, .a` prints the old `.a` second, `{"k": (.a = 5, .b = 6)}` makes two objects where yq makes one, and `[.a = 5, .b = 6] | length` is `2` where yq answers `1`.
+A write of the document into itself (`.b = .`, `.b = (1 = 5)`) stores the document as it was, with `b: null` in it, where yq links the node to itself and prints `b: !!null {}` or a truncated cycle.
 `-n -o=xml .` prints nothing in yq and `<!--` / `-->` / `null` here.
 A result that is a document with no content (`# c`, an empty input) is written once, with no blank line after it, by `select`, `(.)` and `..` as by `.`.
 Under `-0` the NUL replaces the line break the header ends in (`# c<NUL>`, and a lone NUL over an empty input), as in yq; with `--colors` a comment's span keeps its break, as yq's does.

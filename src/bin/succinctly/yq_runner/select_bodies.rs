@@ -15,7 +15,8 @@ thread_local! {
 pub(super) fn set(filter: &str, extensions: bool, vars: &[(&str, &OwnedValue)], program: &Expr) {
     let read = || {
         let parsed = jq::parse_yq_metadata_by_select(filter, extensions).ok()?;
-        let mut staged = jq::substitute_vars_yq(&parsed.expr, vars.iter().copied());
+        let parsed = union_of_writes_in_turn(&parsed.expr).unwrap_or(parsed.expr);
+        let mut staged = jq::substitute_vars_yq(&parsed, vars.iter().copied());
         jq::resolve_func_calls_yq(&mut staged).ok()?;
         (staged != *program).then(|| (program.clone(), staged))
     };
