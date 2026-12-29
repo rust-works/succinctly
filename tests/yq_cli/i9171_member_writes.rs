@@ -93,6 +93,10 @@ fn members_written_over_their_source_keep_their_own_comments_9171() -> Result<()
         (BLOCK, ".u = [(.u[2] | .x = 5), (.u[1] | .x = 9)]", "u:\n  - x: 5 # c2\n  - x: 9 # c1\n"),
         (BLOCK, ".u = [(.u[0] | .x = 9), (.u[1] | .x = 5)]", "u:\n  - x: 9 # c0\n  - x: 5 # c1\n"),
         (BLOCK, ".u = [(.u[] | .x = 2), {\"k\": 1}]", "u:\n  - x: 2 # c0\n  - x: 2 # c1\n  - x: 2 # c2\n  - k: 1\n"),
+        // A member that reads the node another one writes to is that node.
+        (BLOCK, ".u = [(.u[2] | .x = 2), .u[0]]", "u:\n  - x: 2 # c2\n  - x: 5 # c0\n"),
+        (BLOCK, ".u = [.u[0], (.u[0] | .x = 7)]", "u:\n  - x: 7 # c0\n  - x: 7 # c0\n"),
+        (BLOCK, ".u = {\"n\": .u[1], \"o\": (.u[0] | .x = 7)}", "u:\n  n:\n    x: 2 # c1\n  o:\n    x: 7 # c0\n"),
         (FLOW, ".u = [.u[0,1] | .x -= 3]", "u: [{x: 2} # c0\n, {x: -1} # c1\n]\n"),
     ];
     for (doc, filter, want) in rows {

@@ -625,7 +625,10 @@ pub(super) fn propagate_assign_copied_presentation(
                 );
             }
         } else if let Some(mapped) = (stage == 0 && compound_op.is_none())
-            .then(|| map_as_construction(value_expr, pristine))
+            .then(|| {
+                map_as_construction(value_expr, pristine)
+                    .or_else(|| hoisted_as_construction(value_expr, pristine))
+            })
             .flatten()
             .filter(holds_nested_construction)
         {
@@ -774,6 +777,49 @@ fn writes_inside_node(stage: &Expr) -> bool {
         }
         _ => false,
     }
+}
+
+/// `(NODES |= WRITES | [NODES, .b])`, as `hoist_inner_writes` leaves `[(NODES | WRITES), .b]`, with
+/// the writes back in the member (#9171). Every read of `NODES` takes them: each is the node written
+/// to, as in yq. `None` for any other right side, and in a document with an anchor or alias, which
+/// [`written_nodes`] declines.
+#[cold]
+#[inline(never)]
+fn hoisted_as_construction(value: &Expr, tree: &CommentTree) -> Option<Expr> {
+    fn put_back(expr: &Expr, nodes: &[&Expr], writes: &[&Expr]) -> Expr {
+        match strip_parens(expr) {
+            Expr::Array(items) => {
+                let items = comma_items(items).into_iter();
+                let items = items.map(|item| put_back(item, nodes, writes)).collect();
+                Expr::array(Expr::comma(items))
+            }
+            Expr::Object(entries) => {
+                let entries = entries.iter().map(|entry| jq::ObjectEntry {
+                    key: entry.key.clone(),
+                    value: put_back(&entry.value, nodes, writes),
+                });
+                Expr::object(entries.collect())
+            }
+            member => {
+                let mut stages = Vec::new();
+                flatten_pipe_stages(member, &mut stages);
+                if stages != nodes {
+                    return member.clone();
+                }
+                Expr::pipe(nodes.iter().chain(writes).copied().cloned().collect())
+            }
+        }
+    }
+    let mut stages = Vec::new();
+    flatten_pipe_stages(value, &mut stages);
+    let [Expr::Update { path, filter }, built] = stages.as_slice() else {
+        return None;
+    };
+    let (mut nodes, mut writes) = (Vec::new(), Vec::new());
+    flatten_pipe_stages(path, &mut nodes);
+    flatten_pipe_stages(filter, &mut writes);
+    let known = writes.iter().all(|write| writes_inside_node(write));
+    (known && !tree_has_anchor_or_alias(tree)).then(|| put_back(built, &nodes, &writes))
 }
 
 /// Each node of `doc` that `member` writes to, by its path, and what the writes make of it
