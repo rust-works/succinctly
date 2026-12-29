@@ -10889,6 +10889,9 @@ pub mod alias_identity {
         Read(Option<Vec<OwnedValue>>),
         /// A variable's node, an alias of this group as its binding recorded (#9051).
         Linked(AliasLink),
+        /// A variable's node, an anchor as its binding recorded: a copy of it is no alias, whatever
+        /// was written since (#9135). Apart from `Built`, which decides for a whole comma.
+        Copied,
     }
 
     /// Context for one step of [`sever_rebound_recording`] (#9004, #9009, #9014).
@@ -10974,10 +10977,10 @@ pub mod alias_identity {
                 }
                 // Otherwise the node's link as the binding saw it, which no later write changes:
                 // an alias stays one while its anchor still holds the bound value (#9051).
-                let link = if let BoundLink::Computed(b) = &stamp.link {
-                    &b.0
+                let (link, is_node) = if let BoundLink::Computed(b) = &stamp.link {
+                    (&b.0, false)
                 } else {
-                    &stamp.link
+                    (&stamp.link, true)
                 };
                 match link {
                     BoundLink::Alias(b) => table
@@ -10992,7 +10995,12 @@ pub mod alias_identity {
                             ValueSource::Linked(AliasLink::Group(idx))
                         }),
                     BoundLink::Subtree(b) if !b.2 && b.0.is_empty() => {
-                        ValueSource::Read(bound_anchor(table, steps, bound))
+                        match bound_anchor(table, steps, bound) {
+                            // `$v // .c` and `select($v)` hand on another node, or none, for a
+                            // `null` or `false`; the variable alone is told in `source_of`.
+                            None if is_node && bound.is_truthy() => ValueSource::Copied,
+                            at => ValueSource::Read(at),
+                        }
                     }
                     BoundLink::Subtree(b) if !b.2 => ValueSource::Built,
                     _ => ValueSource::Read(None),
@@ -11002,7 +11010,10 @@ pub mod alias_identity {
                 if is_scalar_var(rhs) {
                     ValueSource::Built
                 } else {
-                    value_source(rhs, step.source_doc, &slots)
+                    match value_source(rhs, step.source_doc, &slots) {
+                        ValueSource::Read(None) if is_anchor_var(rhs) => ValueSource::Copied,
+                        source => source,
+                    }
                 }
             };
             let (copy_rhs, source, arith_src) = match step.rebind {
@@ -11012,8 +11023,8 @@ pub mod alias_identity {
                 Rebind::Update(filter) => (
                     matches!(unwrap_paren(filter), Expr::TrackedVar(_)).then_some(filter),
                     match (unwrap_paren(filter), source_of(filter)) {
-                        (_, ValueSource::Built) => Some(ValueSource::Built),
-                        (Expr::TrackedVar(_), src) => Some(src),
+                        (_, src @ (ValueSource::Built | ValueSource::Copied))
+                        | (Expr::TrackedVar(_), src) => Some(src),
                         _ => None,
                     },
                     None,
@@ -11036,7 +11047,10 @@ pub mod alias_identity {
                 _ => arith_src.as_deref(),
             } {
                 collect_replaced_merges(table, paths, step.target_doc, Some(src))
-            } else if matches!(source, Some(ValueSource::Built | ValueSource::Linked(_))) {
+            } else if matches!(
+                source,
+                Some(ValueSource::Built | ValueSource::Copied | ValueSource::Linked(_))
+            ) {
                 collect_replaced_merges(table, paths, step.target_doc, None)
             } else {
                 Vec::new()
@@ -11044,7 +11058,7 @@ pub mod alias_identity {
             // `None`: the write leaves the table alone. `Some(None)`: it cuts each alias target.
             // `Some(Some(to))`: it links each target into the group `to`.
             let Some(effect) = source.as_ref().and_then(|src| match src {
-                ValueSource::Built => Some(None),
+                ValueSource::Built | ValueSource::Copied => Some(None),
                 ValueSource::Read(at) => at
                     .as_deref()
                     .and_then(position_key)
@@ -11409,10 +11423,14 @@ pub mod alias_identity {
             out.retain(|(rel, _, _)| {
                 !table.is_rebuilt(&[path.as_slice(), rel.as_slice()].concat())
             });
-            // An anchor of the document as read is known to be no alias: once a write ran, an
-            // alias may have moved into the anchor's position (#9135).
-            let is_anchor =
-                || !table.wrote.get() && table.groups.iter().any(|(def, _)| *def == path);
+            // A group is named by its anchor's own node, also after a write or a `del` moved it (a
+            // group whose anchor left has only aliases, and is an external one), so that node is no
+            // alias, unless a write put one there (#9135).
+            let is_anchor = || {
+                !table.is_rebuilt(&path)
+                    && table.groups.iter().any(|(def, _)| *def == path)
+                    && position_key(&path).is_some_and(|key| table.link_of(&key).is_none())
+            };
             (!out.is_empty() || is_anchor())
                 .then(|| BoundLink::Subtree(Box::new((Rc::from(out), None, false))))
         })
@@ -11420,11 +11438,11 @@ pub mod alias_identity {
         .unwrap_or(BoundLink::Unknown)
     }
 
-    /// The position of the anchor a variable was bound to before the filter's first write
-    /// (#9135): a write of the variable copies the node, whatever was written since, so it is
-    /// read as a node that is no alias. `None`, which leaves the table alone, where the variable
-    /// is not the whole anchored node as the document was read, where a `del` may have moved
-    /// positions (it drops `pristine`), and where the position is an alias or holds one by now.
+    /// The position of the anchor a variable was bound to, where it still tells the node (#9135):
+    /// `None` where the variable is not the whole anchored node as the document was read, where a
+    /// `del` may have moved positions (it drops `pristine`), and where the position is an alias or
+    /// holds one by now. The variable's node is no alias in those cases either
+    /// ([`ValueSource::Copied`]).
     #[cold]
     #[inline(never)]
     fn bound_anchor(
@@ -11446,6 +11464,15 @@ pub mod alias_identity {
             (YqBindStep::Index(idx), OwnedValue::Array(items)) => items.get(*idx),
             _ => None, // patchcov: coverage tolerate-line reason="unreachable in practice: the slot is read only when no write ran since the binding, which leaves it in place (#9039)"
         })
+    }
+
+    /// Whether `expr` is a variable alone that is bound to an anchored node (#9135).
+    fn is_anchor_var(expr: &Expr) -> bool {
+        matches!(unwrap_paren(expr), Expr::TrackedVar(marker) if matches!(
+            &marker.yq_bind_slot,
+            Some(YqBindSlot::Live(_, stamp))
+                if matches!(&stamp.link, BoundLink::Subtree(b) if !b.2 && b.0.is_empty())
+        ))
     }
 
     /// Whether `expr` is a variable alone that holds a scalar computed from a node: a write of it

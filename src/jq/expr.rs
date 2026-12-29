@@ -173,7 +173,7 @@ pub(crate) enum BoundLink {
     Followed(Box<(LiveAlias, NestedAliases)>),
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
     /// No alias itself, with these aliases and merged members inside it. With none, it is an
-    /// anchor bound before the filter's first write (#9135). The flag marks a followed subtree
+    /// anchor, whatever was written before the binding (#9135). The flag marks a followed subtree
     /// kept across scope rebasing or detachment (#9201).
     Subtree(Box<(Rc<[BoundAlias]>, Option<LiveOrigs>, bool)>),
     /// None: the variable is a value computed from the node there (`$v | length`, `$v[0:1]`,
