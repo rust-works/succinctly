@@ -686,24 +686,36 @@ pub(super) fn propagate_assign_copied_presentation(
     copied_any
 }
 
-/// Whether `expr` builds a mapping, or a sequence that holds another construction. A sequence of
-/// plain reads (`[.b, .c]`) is [`propagate_appended_copy_presentation`]'s.
+/// Whether `expr` builds a mapping, or a sequence that holds another construction or arithmetic
+/// (#9171). A sequence of plain reads (`[.b, .c]`) is [`propagate_appended_copy_presentation`]'s.
 fn holds_nested_construction(expr: &Expr) -> bool {
     match strip_parens(expr) {
         Expr::Object(_) => true,
-        Expr::Array(items) => comma_items(items)
-            .into_iter()
-            .any(|item| matches!(strip_parens(item), Expr::Array(_) | Expr::Object(_))),
+        Expr::Array(items) => comma_items(items).into_iter().any(|item| {
+            matches!(
+                strip_parens(item),
+                Expr::Array(_) | Expr::Object(_) | Expr::Arithmetic { .. }
+            )
+        }),
         _ => false,
     }
 }
 
-/// A slot of a construction that a static read fills (#2651).
+/// What fills a slot of a construction.
+enum SlotFill<'e> {
+    /// The node at these steps.
+    Read(Vec<TreeStep<'e>>),
+    /// A scalar computed from nodes, and the node yq computes it on (#9171).
+    Computed(OwnedValue, CommentTree),
+    /// A literal or another construction, which takes nothing from any node (#9171).
+    New,
+}
+
+/// A slot of a construction (#2651).
 struct BuiltSlot<'e> {
     /// Its steps under the constructed value.
     at: Vec<TreeStep<'e>>,
-    /// The node it reads.
-    read: Vec<TreeStep<'e>>,
+    fill: SlotFill<'e>,
     /// It is not in the first entry of the mappings around it, up to the nearest sequence: yq
     /// writes a flow mapping there in block style.
     unflow: bool,
@@ -715,18 +727,27 @@ struct BuiltSlot<'e> {
 /// slots, since yq merges the entries that meet there.
 fn built_slots<'e>(
     expr: &'e Expr,
-    doc: &OwnedValue,
+    from: (&OwnedValue, &CommentTree),
     at: &mut Vec<TreeStep<'e>>,
     unflow: bool,
     out: &mut Vec<BuiltSlot<'e>>,
 ) -> Option<bool> {
-    match strip_parens(expr) {
+    let (doc, nodes) = from;
+    let expr = strip_parens(expr);
+    if matches!(expr, Expr::Literal(_) | Expr::Array(_) | Expr::Object(_)) && !at.is_empty() {
+        out.push(BuiltSlot {
+            at: at.clone(),
+            fill: SlotFill::New,
+            unflow,
+        });
+    }
+    match expr {
         Expr::Literal(_) => Some(true),
         Expr::Array(items) => {
             let mut index = 0;
             for item in comma_items(items) {
                 at.push(TreeStep::Index(index));
-                let filled = built_slots(item, doc, at, false, out);
+                let filled = built_slots(item, from, at, false, out);
                 at.pop();
                 match filled {
                     Some(true) => index += 1,
@@ -748,11 +769,27 @@ fn built_slots<'e>(
             let mut known = true;
             for (i, (key, entry)) in keys.into_iter().zip(entries).enumerate() {
                 at.push(TreeStep::Key(key));
-                let filled = built_slots(&entry.value, doc, at, unflow || i > 0, out);
+                let filled = built_slots(&entry.value, from, at, unflow || i > 0, out);
                 at.pop();
                 known &= filled == Some(true);
             }
             known.then_some(true)
+        }
+        sum @ Expr::Arithmetic { .. } => {
+            let (value, node) = scalar_arithmetic_node(sum, doc, nodes)?;
+            let mut left = sum;
+            while let Expr::Arithmetic { left: operand, .. } = left {
+                left = strip_parens(operand);
+            }
+            let mut node = copy_source(&node, &static_nav_steps(left).unwrap_or_default());
+            let bare = node.meta().with_value_head(Vec::new());
+            *node.meta_mut() = bare.with_value_foot(Vec::new());
+            out.push(BuiltSlot {
+                at: at.clone(),
+                fill: SlotFill::Computed(value, node),
+                unflow,
+            });
+            Some(true)
         }
         read => {
             let read = static_nav_steps(read).filter(|read| !read.is_empty())?;
@@ -761,7 +798,7 @@ fn built_slots<'e>(
             }
             out.push(BuiltSlot {
                 at: at.clone(),
-                read,
+                fill: SlotFill::Read(read),
                 unflow,
             });
             Some(true)
@@ -816,6 +853,9 @@ fn keep_entry_node(node: &mut CommentTree, at: &[TreeStep<'_>], unflow: Option<&
 /// later stage may write it. One that reads itself (`.g = {"k": .g.k}`) is the node it was, and one
 /// that declares an anchor is what its aliases need, so both are kept ([`keep_entry_node`]). A copy
 /// carries no anchor or alias mark: [`propagate_assign_alias_marks`] decides those.
+///
+/// A slot that no node fills (a literal, a nested construction) loses what the reconcile left there
+/// of the item that was at its place, its comment above all (#9171).
 #[cold]
 #[inline(never)]
 fn propagate_built_copies(
@@ -830,26 +870,33 @@ fn propagate_built_copies(
         return false;
     }
     let doc = source.map_or(value, |(doc, _)| doc);
+    let from = source.map_or(&*tree, |(_, nodes)| nodes);
     let mut slots = Vec::new();
-    built_slots(built, doc, &mut Vec::new(), false, &mut slots);
+    built_slots(built, (doc, from), &mut Vec::new(), false, &mut slots);
     // Every node is copied before a target is written, as `(.a, .b) = {"k": .a}` reads them.
     let nodes: Vec<_> = slots
         .into_iter()
         .filter_map(|slot| {
-            let held = owned_value_at(doc, &meta_path_of(&slot.read))?;
-            let from = source.map_or(&*tree, |(_, nodes)| nodes);
-            let mut node = copy_source(tree_node_at(from, &slot.read), &slot.read);
+            let (held, mut node, from_key) = match &slot.fill {
+                SlotFill::Read(read) => (
+                    owned_value_at(doc, &meta_path_of(read))?.clone(),
+                    copy_source(tree_node_at(from, read), read),
+                    matches!(read.last(), Some(TreeStep::Key(_))),
+                ),
+                SlotFill::Computed(held, node) => (held.clone(), node.clone(), false),
+                SlotFill::New => return Some((slot, None)),
+            };
             if tree_has_any_mistagged_spelling(&node) {
                 return None;
             }
             let is_alias = node.alias_name().is_some();
             strip_anchor_marks(&mut node);
-            fit_copy_to_value(&mut node, held);
+            fit_copy_to_value(&mut node, &held);
             if matches!(slot.at.last(), Some(TreeStep::Key(_))) {
                 // An alias is written as its name, so the style under it is its anchor's.
                 let position = usize::from(slot.unflow && !is_alias);
-                reshape_presentation::as_mapping_entry(position, held, &mut node);
-            } else if matches!(slot.read.last(), Some(TreeStep::Key(_))) {
+                reshape_presentation::as_mapping_entry(position, &held, &mut node);
+            } else if from_key {
                 // `copy_source` made these the item's own head and foot.
                 let meta = node.meta();
                 if !meta.value_head().is_empty() || !meta.value_foot().is_empty() {
@@ -857,7 +904,7 @@ fn propagate_built_copies(
                     *node.meta_mut() = meta;
                 }
             }
-            Some((slot, held, node))
+            Some((slot, Some((held, node))))
         })
         .collect();
     let mut copied = false;
@@ -886,10 +933,21 @@ fn propagate_built_copies(
                 }
             }
         }
-        for (slot, held, node) in &nodes {
+        for (slot, copy) in &nodes {
             let steps: Vec<TreeStep<'_>> = target.iter().chain(&slot.at).copied().collect();
             let path = meta_path_of(&steps);
-            if owned_value_at(value, &path) != Some(*held) || may_write_later(later, &path) {
+            let Some((held, node)) = copy else {
+                if !may_write_later(later, &path) {
+                    if let Some(replaced) = comment_tree_at_path_mut(tree, &steps) {
+                        if replaced.declared_anchor().is_none() && !replaced.meta().is_empty() {
+                            *replaced.meta_mut() = NodeMeta::empty();
+                            copied = true;
+                        }
+                    }
+                }
+                continue;
+            };
+            if owned_value_at(value, &path) != Some(held) || may_write_later(later, &path) {
                 continue;
             }
             // A comment inside a flow collection cannot be written on its entry's line.
@@ -901,10 +959,11 @@ fn propagate_built_copies(
             if let Some(kept) = comment_tree_at_path(tree, &steps) {
                 collect_declared_anchors(None, kept, &mut declared);
             }
-            if steps == slot.read || !declared.is_empty() {
+            let itself = matches!(&slot.fill, SlotFill::Read(read) if *read == steps);
+            if itself || !declared.is_empty() {
                 if let Some(kept) = comment_tree_at_path_mut(tree, &steps) {
                     let block_entry = slot.unflow && !in_flow && !tree_has_anchor_or_alias(kept);
-                    keep_entry_node(kept, &slot.at, block_entry.then_some(*held));
+                    keep_entry_node(kept, &slot.at, block_entry.then_some(held));
                     copied = true;
                 }
                 continue;
@@ -1375,7 +1434,7 @@ fn tree_node_at<'t>(mut tree: &'t CommentTree, steps: &[TreeStep<'_>]) -> &'t Co
 
 /// The value and node of scalar arithmetic over static reads and literals of `value` (#9037), read
 /// in place rather than from a copy of the document: `None` for any other shape or an absent read.
-fn scalar_arithmetic_node(
+pub(super) fn scalar_arithmetic_node(
     expr: &Expr,
     value: &OwnedValue,
     tree: &CommentTree,
