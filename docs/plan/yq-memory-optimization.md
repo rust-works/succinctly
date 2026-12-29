@@ -154,14 +154,14 @@ both.
   to 109, `strings` 157 to 96, `anchors` 605 to 438, `unicode` 155 to 122, `block-scalars` 48 to 47 and
   `config` 15 to 16 (nothing to save: a scalar carries no tree, or the document is under a kilobyte), so
   the 36-49% above is for records and nested documents, not every shape. DHAT on the
-  20 MiB `users` write (7950X) reads 436.1 MiB live at the peak, from 864.6. What remains is four
+  20 MiB `users` write (7950X) reads 436.1 MiB live at the peak, from 864.6. What remained then was four
   62 MiB blocks (the document materialized as `OwnedValue` twice, once by `to_owned_with_comments` and
   once by the assignment's target resolution, plus a pristine and a reconciled tree), each tree also
   paying 12 MiB for its hash tables and 10 MiB for the object boxes. The pristine tree cannot be
   consumed as the reconciled one is built (several results reconcile against it, and a later pass reads
   it), and collapsing a subtree that says nothing into one leaf changes what the comment setters
   (`head_comment =` and its relatives, which index a node's members by position) find, so neither is
-  part of this change: the second copy of the document is #6879 and the two trees are #6880.
+  part of this change: the second copy of the document was left to #6879 and the two trees to #6880.
 - **The two trees shrank as #6880.** A subtree that says nothing (no comment, quoting, flow style, anchor,
   tag or spelling on any node of it) is held as one word, `CommentTree::Silent`: the snapshot's walk
   collapses a child as soon as it is finished, after the comments that belong to it are attached
@@ -202,13 +202,50 @@ both.
   nodes and made the 100 MiB `users` write 30% *slower* on the 7950X (10.38 s to 13.43 s, measured before the table above) while saving the
   same memory; collapsing a child as it is finished frees it while it is still in cache. The M4 Pro carried other
   sessions' load while it was timed (a load average of 1-2), so its times are interleaved ratios, not
-  quiet-box figures. What remains of the 20 MiB `users` write is the document as `OwnedValue` twice (#6879).
+  quiet-box figures. What remained of the 20 MiB `users` write then was the document as `OwnedValue` twice (#6879).
 - **The evaluator reads the snapshot's `OwnedValue` as #6879.** It built the document twice more itself, one after
   the other, each alive beside the runner's: once to write out the bridge text and once to read back out of it
   for the write to change. `src/jq/write_snapshot.rs` names the runner's value for both, where a walk
   shows that the bridge is the identity on it (no spelled scalar, typed key, repeated key or merge, no alias
-  in the document, and no JSON-sourced input). Not measured when it landed: the issue's DHAT run, before #6880,
-  puts the second copy at about 75 of 436 MiB. A write that changes every record still copies every record.
+  in the document, and no JSON-sourced input). Where it does, the write copies only the containers on the way
+  to what it changes; a write that changes every record still copies every record, and a document the walk
+  declines is built as many times as before.
+- **What #6879 measured.** AMD Ryzen 9 7950X (Linux), release builds with `--features cli`, `-o yaml` to a
+  file, `succinctly yaml generate 20mb|100mb -p <pattern> -s 1`, each run under an 8 GiB address-space cap,
+  peak RSS from `/usr/bin/time -v`. The builds are `834b1683a` (before), `3805ff12f` (the #9710 merge) and
+  `de11c960e` (`main` when measured). Figures are medians of 3 runs at 20 MiB and of 2 at 100 MiB, except
+  `3805ff12f`, which is one run of selected rows at 20 MiB. Output was byte-identical between the builds
+  wherever a run finished. Time was not measured.
+
+  | peak RSS (MiB)                                       | 20 MiB before | 20 MiB `3805ff12f` | 20 MiB `main` | 100 MiB before | 100 MiB `main` |
+  |------------------------------------------------------|--------------:|-------------------:|--------------:|---------------:|---------------:|
+  | `users`, `.zzz = 1`                                  |           268 |                207 |           208 |           1259 |            913 |
+  | `users`, `del(.users[0])`                            |           347 |                225 |           226 |           1652 |           1069 |
+  | `users`, `.users[].name \|= upcase`                  |           271 |                261 |           262 |           1283 |           1229 |
+  | `users`, `(.. \| select(. == "nomatch")) = 1`        |           269 |                  - |           282 |           1261 |           1301 |
+  | `navigation`, `.[0].zzz = 1`                         |           556 |                  - |           322 |           2711 |           1522 |
+  | `navigation`, `del(.[0])`                            |           557 |                474 |           322 |           2707 |           1521 |
+  | `navigation`, `.[].name \|= upcase`                  |           559 |                520 |           521 |           2723 |           2519 |
+  | `comprehensive`, `.zzz = 1`                          |           254 |                  - |           201 |           1133 |            889 |
+  | `comprehensive`, `del(.data[0])`                     |           304 |                  - |           230 |           1402 |            960 |
+  | `nested`, `.zzz = 1`                                 |           233 |                188 |           206 |            895 |            748 |
+  | `nested`, `(.. \| select(tag == "!!int")) \|= . + 1` |          1189 |               1134 |          1853 |           5698 |        aborted |
+
+  Read `before` against `main` as the change between two commits, not as the effect of #9710.
+  `3805ff12f` also holds 14 other merges since `834b1683a`, and later merges account for part of the fall
+  (`navigation` `del` goes from 474 to 322 MiB after it) and give some back (`nested` `.zzz = 1`, 188 to 206).
+  The #9710 pull request's own comparison, against the commit its branch started from (Apple M4 Pro, 20 MiB
+  `users`), read 26-34% less on `.zzz = 1`, one field set and `del`, and 3% less on the `upcase` update.
+  - A write of one field, or a `del`, on the four patterns went from no gain (`nested`, one deep field,
+    at 20 MiB) to 42% less at 20 MiB, and 14-44% less at 100 MiB.
+  - **One spelled scalar cancels it.** With `n: ~` appended to the `users` file, five writes (those four
+    `users` rows and `.users[0].name = "x"`) peak where they did before, within 2 MiB, at both sizes.
+  - **The `..` write that matches nothing does not benefit on `users`**: 269 to 282 MiB at 20 MiB and 1261
+    to 1301 MiB at 100 MiB. One 20 MiB run each on the other patterns read 557 to 400 MiB (`navigation`) and
+    217 to 238 MiB (`nested`).
+  - **The measurement found a regression, #9946.** The `..` update on `nested` uses 56% more at 20 MiB, and at
+    100 MiB `main` aborted at 7620 MiB under the cap. It is not from #9710 (`3805ff12f` reads 1134 MiB).
+    PR #9949 fixes it and is not merged as of this writing.
 - **The snapshot and the reconciled tree are sparse for simple writes (#6955).** A record with one thing to
   say kept an entry for every field, in both trees. For the writes `uses_sparse_presentation` names, the
   snapshot (`to_owned_with_comments_sparse`) and the reconciled tree (`reconcile_presentation_sparse`) leave
