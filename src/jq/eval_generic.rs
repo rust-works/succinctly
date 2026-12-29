@@ -75227,6 +75227,49 @@ fn reemit_owned_identity_over_empty_prefix<S: EvalSemantics, V: DocumentValue>(
     Flow::Exhausted
 }
 
+/// `[inner] | after` at a yq slice position where `after` reads the metadata of the nodes that
+/// `[inner]` collects (#8488), which [`eval_slice_array_rest`] would hand on as plain values:
+/// `.a[1:] | [.[0]] | .[0] | [key, line]`. `None` where [`yq_slice_stage_keeps_nodes`] says it does
+/// not, or the owned identity pipe cannot run it.
+#[cold]
+#[inline(never)]
+fn eval_slice_array_nodes<S: EvalSemantics, V: DocumentValue>(
+    pos: &PathContextPos<V>,
+    inner: &Expr,
+    after: &[Expr],
+    optional: bool,
+    base_cache: &mut Option<(V::Cursor, Rc<OwnedValue>)>,
+    sink: &mut dyn Sink<V>,
+) -> Option<Flow> {
+    let PathNode::Owned(value, Some(_)) = &pos.node else {
+        return None; // patchcov: coverage tolerate-line reason="unreachable: eval_slice_array_rest's callers ask is_slice first (#8488)"
+    };
+    if !after.iter().any(expr_reads_any_yq_node_getter)
+        || !owned_identity_pipe_supported(after)
+        || !owned_identity_pipe_supported(owned_identity_body_stages(inner))
+        || yq_stage_may_fill_empty(inner)
+        || yq_stages_have_union(after)
+    {
+        return None;
+    }
+    let mut id = match path_context_absent_identity::<V, S>(pos, base_cache) {
+        Ok(id) => id_for_owned_pos(&pos.node, id),
+        Err(e) => return Some(Flow::Escaped(Control::Error(e))), // patchcov: coverage tolerate-line reason="decode error on an ancestor already read to reach the slice (#8488)"
+    };
+    id.origin_detached |= pos.detached_origin || ambient_origin_detached();
+    let array = Expr::Array(Box::new(inner.clone()));
+    if !yq_slice_stage_keeps_nodes::<V>(&array, after, &id) {
+        return None;
+    }
+    let mut stages: Vec<Expr> = vec_with_capacity(after.len() + 1);
+    stages.push(array);
+    stages.extend_from_slice(after);
+    let value = Cow::Borrowed(value.as_ref());
+    Some(eval_owned_identity_pipe::<S, V>(
+        &stages, value, id, optional, sink,
+    ))
+}
+
 /// Evaluate `[inner] | after` starting from a yq slice position holding [`SliceMembers`] (#8672),
 /// preserving each slice element's live node cursor and slice trail through [`eval_yq_context_pipe`].
 #[cold]
@@ -75239,6 +75282,13 @@ fn eval_slice_array_rest<S: EvalSemantics, V: DocumentValue>(
     base_cache: &mut Option<(V::Cursor, Rc<OwnedValue>)>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
+    if S::TAG == EvalTag::Yq && !V::Cursor::HAS_DELIMITER_CHECKS {
+        if let Some(flow) =
+            eval_slice_array_nodes::<S, V>(pos, inner, after, optional, base_cache, sink)
+        {
+            return flow;
+        }
+    }
     let detached = pos.detached_origin || ambient_origin_detached();
     let root_tag = YqContextTag {
         together: false,
@@ -90201,7 +90251,10 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             &mut |_| Demand::Continue,
         ),
         _ => {
-            if S::TAG == EvalTag::Yq && !V::Cursor::HAS_DELIMITER_CHECKS && id.yq_has_alias_doc() {
+            if S::TAG == EvalTag::Yq
+                && !V::Cursor::HAS_DELIMITER_CHECKS
+                && (id.slice_members.is_some() || id.exact_meta_cursor || id.yq_has_alias_doc())
+            {
                 if let Some(f) =
                     try_yq_alias_stage::<V>(stage, rest, &value, &id, optional, &mut tail)
                 {
@@ -91545,14 +91598,17 @@ type YqBuiltSeq<V> = Result<(OwnedValue, Option<Rc<SliceMembers<V>>>), Control>;
 /// A sequence's members, each with its live slot and its presentation handle.
 type YqSeqMembers<V> = Vec<(OwnedValue, SliceSlot<V>, Option<SrcRef>)>;
 
-fn yq_ok(e: &Expr) -> bool {
+/// Whether `e` writes anywhere in its tree.
+fn yq_writes(e: &Expr) -> bool {
     use Builtin as B;
-    let mut bad = |n: &Expr| match n {
+    crate::jq::walk::any_subexpr(e, &mut |n| match n {
         Expr::Builtin(B::Del(_) | B::SortKeys(_) | B::SetPath(..) | B::DelPaths(_)) => true,
         _ => is_assignment_expr(n),
-    };
-    !crate::jq::walk::any_subexpr(e, &mut bad)
-        && owned_identity_pipe_supported(owned_identity_body_stages(e))
+    })
+}
+
+fn yq_ok(e: &Expr) -> bool {
+    !yq_writes(e) && owned_identity_pipe_supported(owned_identity_body_stages(e))
 }
 
 #[inline(never)]
@@ -91814,6 +91870,109 @@ fn finish_yq_alias_stage<V: DocumentValue>(
     eval_owned_identity_stages::<YqSemantics, V>(rest, Cow::Owned(out), oid, opt, tail.reborrow())
 }
 
+/// Whether `stage`, run where `id` stands on a slice (or a list made from one) or on an element of
+/// it, is to hand on the nodes of the elements it puts in its output (#8488).
+///
+/// It is where `rest` reads a node's metadata from the list `stage` makes
+/// (`.a[1:] | reverse | .[0] | line`), and where `filter(f)` itself does. A list made by any other
+/// stage, or holding a mapping the filter builds (#7243), keeps the route it had. So does a pipe
+/// with a write, whose positions come from the position tree (#9854).
+#[cold]
+#[inline(never)]
+fn yq_slice_stage_keeps_nodes<V: DocumentValue>(
+    stage: &Expr,
+    rest: &[Expr],
+    id: &OwnedIdentity<V>,
+) -> bool {
+    use Builtin as B;
+    let of_slice = id.slice_members.is_some();
+    let stage = strip_parens(stage);
+    let filters = match stage {
+        Expr::Array(_) => false,
+        Expr::Builtin(B::Filter(f)) => expr_reads_any_yq_node_getter(f),
+        Expr::Builtin(
+            B::Map(_)
+            | B::Reverse
+            | B::Sort
+            | B::SortBy(_)
+            | B::Unique
+            | B::UniqueBy(_)
+            | B::GroupBy(_)
+            | B::Flatten
+            | B::FlattenDepth(_),
+        ) if of_slice => false,
+        _ => return false,
+    };
+    (of_slice || id.exact_meta_cursor)
+        && (filters || rest.iter().any(expr_reads_any_yq_node_getter))
+        && !super::eval::alias_identity::has_written()
+        && !rest.iter().any(yq_writes)
+        && !yq_writes(stage)
+        && !update_order_is_seen(stage)
+        && !crate::jq::walk::any_subexpr(stage, &mut |e| match e {
+            Expr::Object(_) => true,
+            Expr::Builtin(B::Map(f) | B::SortBy(f) | B::UniqueBy(f) | B::GroupBy(f)) => {
+                yq_stage_may_fill_empty(f)
+            }
+            _ => false,
+        })
+}
+
+/// Whether `body` has a stage after its first that yq runs on an empty context as well
+/// (`select(false) | 3` is `3`, #6943), which the owned identity pipe does not. A first stage always
+/// has an input.
+fn yq_stage_may_fill_empty(body: &Expr) -> bool {
+    let stages = owned_identity_body_stages(body);
+    stages.iter().skip(1).any(yq_stage_can_reemit)
+}
+
+/// The sequence `[inner]` builds at `(v, id)`, with the live slots of its members. `None` leaves it
+/// to the ordinary evaluator, which owns yq's empty-stage rule (`[.[] | select(false) | 3]` is
+/// `[3]`, #6943).
+#[cold]
+#[inline(never)]
+fn eval_yq_slot_array<V: DocumentValue>(
+    inner: &Expr,
+    v: &OwnedValue,
+    id: &OwnedIdentity<V>,
+    opt: bool,
+) -> Option<YqBuiltSeq<V>> {
+    let reemits = yq_stage_may_fill_empty(inner);
+    if (reemits && update_order_is_seen(inner))
+        || !owned_identity_pipe_supported(owned_identity_body_stages(inner))
+    {
+        return None;
+    }
+    match collect_yq_slots::<V>(inner, v, id, opt) {
+        Ok(members) if reemits && members.is_empty() => None,
+        built => Some(built.map(|members| {
+            let (items, slots) = members.into_iter().unzip();
+            yq_seq_pair(items, slots)
+        })),
+    }
+}
+
+/// `seq` with the presentation handles of the nodes in its slots beside it, where it has none.
+#[cold]
+#[inline(never)]
+fn yq_stamp_slots<V: DocumentValue>(
+    (seq, members): (OwnedValue, Option<Rc<SliceMembers<V>>>),
+) -> (OwnedValue, Option<Rc<SliceMembers<V>>>) {
+    let refs = match (&seq, members.as_deref()) {
+        (OwnedValue::Array(items), Some(SliceMembers::Items(slots)))
+            if items.source().is_none() && crate::jq::presentation_src::is_open() =>
+        {
+            let stamp = |slot: &SliceSlot<V>| match slot {
+                SliceSlot::Cursor(c) => stamp_cursor(c),
+                SliceSlot::Nested(_) | SliceSlot::None => None,
+            };
+            slots.iter().map(stamp).collect()
+        }
+        _ => return (seq, members),
+    };
+    (with_elem_sources(seq, refs), members)
+}
+
 #[cold]
 #[inline(never)]
 fn try_yq_alias_stage<V: DocumentValue>(
@@ -91825,8 +91984,10 @@ fn try_yq_alias_stage<V: DocumentValue>(
     tail: &mut OwnedIdentityTail<'_, V>,
 ) -> Option<Flow> {
     use Builtin as B;
+    let of_slice = id.slice_members.is_some() || id.exact_meta_cursor;
     if !(matches!(tail, OwnedIdentityTail::SlotPairs(_))
-        || rest.iter().any(expr_has_recursive_descent))
+        || (id.yq_has_alias_doc() && rest.iter().any(expr_has_recursive_descent))
+        || (of_slice && yq_slice_stage_keeps_nodes::<V>(stage, rest, id)))
     {
         return None;
     }
@@ -91842,11 +92003,13 @@ fn try_yq_alias_stage<V: DocumentValue>(
         } => {
             return eval_yq_alias_arith::<V>((stage, rest), (*op, left, right), (v, id), opt, tail)
         }
-        Expr::Array(inner) if owned_identity_pipe_supported(owned_identity_body_stages(inner)) => {
-            collect_yq_slots::<V>(inner, v, id, opt).map(|ps| {
-                let (items, slots) = ps.into_iter().unzip();
-                yq_seq_pair(items, slots)
-            })
+        Expr::Array(inner) => eval_yq_slot_array::<V>(inner, v, id, opt)?,
+        // The array that `filter(f)` stands for (#7171).
+        Expr::Builtin(B::Filter(array)) if matches!(v, OwnedValue::Array(_)) => {
+            let Expr::Array(inner) = unwrap_paren(array) else {
+                return None; // patchcov: coverage tolerate-line reason="unreachable: the parser spells filter(f) as Builtin::Filter over [.[] | select(f)] (#7171)"
+            };
+            eval_yq_slot_array::<V>(inner, v, id, opt)?
         }
         Expr::Builtin(B::Map(f)) if yq_ok(f) => eval_yq_alias_map::<V>(f, v, id, opt)?,
         Expr::Builtin(b @ (B::Reverse | B::Sort | B::SortBy(_) | B::Unique | B::UniqueBy(_))) => {
@@ -91858,7 +92021,10 @@ fn try_yq_alias_stage<V: DocumentValue>(
         _ => return None,
     };
     Some(match built {
-        Ok(pair) => finish_yq_alias_stage::<V>(stage, rest, (v, id), pair, opt, tail),
+        Ok(pair) => {
+            let pair = if of_slice { yq_stamp_slots(pair) } else { pair };
+            finish_yq_alias_stage::<V>(stage, rest, (v, id), pair, opt, tail)
+        }
         Err(c) => Flow::Escaped(c),
     })
 }
