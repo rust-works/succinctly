@@ -50169,6 +50169,11 @@ fn try_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
     // A dotless bracket keeps its mark for the empty-list rule (#8053).
     let mut flat: Vec<Expr> = Vec::new();
     super::eval::yq_flatten_keeping_dotless(exprs, &mut flat);
+    if let Some(root) = cursor {
+        if let Some(flow) = try_yq_rebuilt_slice_union::<S, V>(&flat, root, optional, sink) {
+            return Some(flow);
+        }
+    }
     Some(with_yq_root_context::<S, V, _>(
         &flat,
         value,
@@ -50176,6 +50181,74 @@ fn try_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         |root, cur| {
             eval_yq_context_pipe::<S, V>(&flat, core::slice::from_ref(root), optional, cur, sink)
         },
+    ))
+}
+
+/// A yq pipe whose union follows, or holds, a stage that rebuilds a slice, where a later stage
+/// reads the metadata of the elements' nodes (#8488): `.a[1:] | reverse | (.[0], .[1]) | line`.
+///
+/// The context-list walk holds a list a stage built as a plain value. The owned identity route,
+/// which such a pipe already takes where it reads `key` or `path` too, holds it with its nodes and
+/// is branch-major as well. `None` keeps the walk.
+#[cold]
+#[inline(never)]
+fn try_yq_rebuilt_slice_union<S: EvalSemantics, V: DocumentValue>(
+    stages: &[Expr],
+    root: V::Cursor,
+    optional: bool,
+    sink: &mut dyn Sink<V>,
+) -> Option<Flow> {
+    if V::Cursor::HAS_DELIMITER_CHECKS {
+        return None;
+    }
+    let head_len = stages
+        .iter()
+        .take_while(|stage| path_context_is_navigational(stage))
+        .count();
+    let (head, rest) = stages.split_at(head_len);
+    if !head.iter().any(stage_builds_a_slice)
+        || matches!(head.first().map(strip_parens), Some(Expr::TrackedVar(_)))
+    {
+        return None;
+    }
+    let (at, branches) =
+        rest.iter()
+            .enumerate()
+            .find_map(|(at, stage)| match unwrap_paren(stage) {
+                Expr::Comma(branches) => Some((at, branches)),
+                _ => None,
+            })?;
+    let reads = |stages: &[Expr]| stages.iter().any(expr_reads_any_node_metadata);
+    let rebuilds = |stages: &[Expr]| stages.iter().any(yq_stage_rebuilds_list);
+    let before = reads(&rest[at..]) && rebuilds(&rest[..at]);
+    let in_a_branch = || {
+        at == 0
+            && head.last().is_some_and(stage_builds_a_slice)
+            && reads(&rest[1..])
+            && branches
+                .iter()
+                .any(|branch| rebuilds(owned_identity_body_stages(branch)))
+    };
+    if !(before || in_a_branch())
+        || !owned_identity_pipe_supported(rest)
+        || stages_read_origin_metadata(stages)
+        // `tostring` and the like write a node's own text, which this route does not hold.
+        || stages.iter().any(crate::jq::presentation_src::expr_encodes_yaml)
+        || rest.iter().any(|stage| {
+            yq_writes(stage)
+                || update_order_is_seen(stage)
+                || yq_pipe_generates_unbounded(stage)
+                || expr_has_recursive_descent(stage)
+        })
+    {
+        return None;
+    }
+    let root_pos = match path_context_root_for::<S, V>(root) {
+        Ok(pos) => pos,
+        Err(control) => return Some(Flow::Escaped(control)), // patchcov: coverage tolerate-line reason="decode error on an ancestor already read to reach the pipe (#8488)"
+    };
+    Some(eval_absent_head_and_rest_union_yq::<S, V>(
+        head, &root_pos, rest, optional, &mut None, sink,
     ))
 }
 
@@ -75320,6 +75393,17 @@ fn eval_absent_head_and_rest_union_yq<S: EvalSemantics, V: DocumentValue>(
         }
         entries.push((val, id));
     }
+    eval_owned_identity_union_list::<S, V>(&flat, &entries, optional, sink)
+}
+
+/// The flat `stages`, a union among them, over the list `entries`: [`eval_owned_identity_over_list`]
+/// with yq's empty-stage rule after it (#8672).
+fn eval_owned_identity_union_list<S: EvalSemantics, V: DocumentValue>(
+    stages: &[Expr],
+    entries: &[(OwnedValue, OwnedIdentity<V>)],
+    optional: bool,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
     let mut produced = false;
     let flow = {
         let budget = sink.budget();
@@ -75328,14 +75412,14 @@ fn eval_absent_head_and_rest_union_yq<S: EvalSemantics, V: DocumentValue>(
             sink.push(item)
         });
         eval_owned_identity_over_list::<S, V>(
-            &flat,
-            &entries,
+            stages,
+            entries,
             optional,
             OwnedIdentityTail::Sink(&mut counting),
         )
     };
     if !produced && matches!(flow, Flow::Exhausted) {
-        return reemit_owned_identity_over_empty_prefix::<S, V>(&flat, &entries, optional, sink);
+        return reemit_owned_identity_over_empty_prefix::<S, V>(stages, entries, optional, sink);
     }
     flow
 }
@@ -75358,7 +75442,12 @@ fn reemit_owned_identity_over_empty_prefix<S: EvalSemantics, V: DocumentValue>(
         let Some(head) = super::eval::yq_empty_stage_head(&stages[at]) else {
             continue;
         };
-        match collect_owned_identity_over_list::<S, V>(&stages[..at], entries, optional) {
+        match collect_owned_identity_over_list::<S, V>(
+            &stages[..at],
+            entries,
+            optional,
+            PairsKind::Plain,
+        ) {
             Ok(prefix) if prefix.is_empty() => {
                 let reemitted = super::eval::yq_reemit_rest(head, &stages[at + 1..]);
                 let stand_in = [YqContextItem::new(
@@ -75399,11 +75488,18 @@ fn eval_slice_array_nodes<S: EvalSemantics, V: DocumentValue>(
     let PathNode::Owned(value, Some(_)) = &pos.node else {
         return None; // patchcov: coverage tolerate-line reason="unreachable: eval_slice_array_rest's callers ask is_slice first (#8488)"
     };
+    let union = yq_stages_have_union(after);
     if !after.iter().any(expr_reads_any_yq_node_getter)
         || !owned_identity_pipe_supported(after)
         || !owned_identity_pipe_supported(owned_identity_body_stages(inner))
         || yq_stage_may_fill_empty(inner)
-        || yq_stages_have_union(after)
+        || (union
+            && (crate::jq::presentation_src::expr_encodes_yaml(inner)
+                || after.iter().any(|s| {
+                    update_order_is_seen(s)
+                        || yq_pipe_generates_unbounded(s)
+                        || crate::jq::presentation_src::expr_encodes_yaml(s)
+                })))
     {
         return None;
     }
@@ -75413,12 +75509,20 @@ fn eval_slice_array_nodes<S: EvalSemantics, V: DocumentValue>(
     };
     id.origin_detached |= pos.detached_origin || ambient_origin_detached();
     let array = Expr::Array(Box::new(inner.clone()));
-    if !yq_slice_stage_keeps_nodes::<V>(&array, after, &id) {
+    if !yq_slice_stage_keeps_nodes::<V>(&array, after, false, &id) {
         return None;
     }
     let mut stages: Vec<Expr> = vec_with_capacity(after.len() + 1);
     stages.push(array);
     stages.extend_from_slice(after);
+    if union {
+        let mut flat: Vec<Expr> = Vec::new();
+        super::eval::yq_flatten_keeping_dotless(&stages, &mut flat);
+        let entry = [((**value).clone(), id)];
+        return Some(eval_owned_identity_union_list::<S, V>(
+            &flat, &entry, optional, sink,
+        ));
+    }
     let value = Cow::Borrowed(value.as_ref());
     Some(eval_owned_identity_pipe::<S, V>(
         &stages, value, id, optional, sink,
@@ -85675,6 +85779,7 @@ fn eval_yq_owned_identity_fold<V: DocumentValue>(
                     &reemit_flat,
                     &empty_entry,
                     optional,
+                    PairsKind::Plain,
                 )?;
                 if !out.is_empty() {
                     return Ok(out);
@@ -85705,7 +85810,12 @@ fn eval_yq_owned_identity_fold<V: DocumentValue>(
             };
         }
         let _followed = super::eval::alias_identity::FollowedSnap::enter_if(true);
-        let out = collect_owned_identity_over_list::<YqSemantics, V>(flat, entries, optional)?;
+        let out = collect_owned_identity_over_list::<YqSemantics, V>(
+            flat,
+            entries,
+            optional,
+            PairsKind::Plain,
+        )?;
         if !out.is_empty() || !yq_pipe_may_reemit(expr) {
             return Ok(out);
         }
@@ -88030,7 +88140,31 @@ enum OwnedIdentityTail<'a, V: DocumentValue> {
     /// whole subtree upfront. The deep copy then happens exactly once, at
     /// the one place a value genuinely becomes an output.
     Pairs(&'a mut dyn FnMut(Cow<'_, OwnedValue>, OwnedIdentity<V>) -> Flow),
+    /// [`Pairs`](Self::Pairs) of stages run apart from later ones that read the metadata of the
+    /// nodes in a list these stages make: the stages up to a union, or one branch of it (#8488).
+    NodePairs(&'a mut dyn FnMut(Cow<'_, OwnedValue>, OwnedIdentity<V>) -> Flow),
     SlotPairs(&'a mut dyn FnMut(Cow<'_, OwnedValue>, OwnedIdentity<V>) -> Flow),
+}
+
+/// Which of [`OwnedIdentityTail`]'s pair tails a run of stages ends in.
+#[derive(Clone, Copy)]
+enum PairsKind {
+    Plain,
+    Nodes,
+    Slots,
+}
+
+impl PairsKind {
+    fn tail<V: DocumentValue>(
+        self,
+        pairs: &mut dyn FnMut(Cow<'_, OwnedValue>, OwnedIdentity<V>) -> Flow,
+    ) -> OwnedIdentityTail<'_, V> {
+        match self {
+            Self::Plain => OwnedIdentityTail::Pairs(pairs),
+            Self::Nodes => OwnedIdentityTail::NodePairs(pairs),
+            Self::Slots => OwnedIdentityTail::SlotPairs(pairs),
+        }
+    }
 }
 
 impl<V: DocumentValue> OwnedIdentityTail<'_, V> {
@@ -88038,7 +88172,30 @@ impl<V: DocumentValue> OwnedIdentityTail<'_, V> {
         match self {
             OwnedIdentityTail::Sink(sink) => OwnedIdentityTail::Sink(&mut **sink),
             OwnedIdentityTail::Pairs(pairs) => OwnedIdentityTail::Pairs(&mut **pairs),
+            OwnedIdentityTail::NodePairs(pairs) => OwnedIdentityTail::NodePairs(&mut **pairs),
             OwnedIdentityTail::SlotPairs(pairs) => OwnedIdentityTail::SlotPairs(&mut **pairs),
+        }
+    }
+
+    /// The tail for stages of `pipe` run apart from `after`, which this tail ends (#8488). A later
+    /// write takes its positions from the position tree (#9854), so it asks for no nodes, and
+    /// neither does a pipe that writes a node's own text (`tostring`).
+    fn pairs_before<S: EvalSemantics>(&self, pipe: &[Expr], after: &[Expr]) -> PairsKind {
+        if S::TAG != EvalTag::Yq
+            || V::Cursor::HAS_DELIMITER_CHECKS
+            || pipe
+                .iter()
+                .chain(after)
+                .any(crate::jq::presentation_src::expr_encodes_yaml)
+        {
+            return PairsKind::Plain;
+        }
+        match self {
+            OwnedIdentityTail::SlotPairs(_) => PairsKind::Slots,
+            _ if after.iter().any(yq_writes) => PairsKind::Plain,
+            OwnedIdentityTail::NodePairs(_) => PairsKind::Nodes,
+            _ if after.iter().any(expr_reads_any_yq_node_getter) => PairsKind::Nodes,
+            _ => PairsKind::Plain,
         }
     }
 
@@ -88056,9 +88213,9 @@ impl<V: DocumentValue> OwnedIdentityTail<'_, V> {
                 }
                 push_one_generic(GenericItem::Owned(value.into_owned()), &mut **sink)
             }),
-            OwnedIdentityTail::Pairs(pairs) | OwnedIdentityTail::SlotPairs(pairs) => {
-                pairs(value, id)
-            }
+            OwnedIdentityTail::Pairs(pairs)
+            | OwnedIdentityTail::NodePairs(pairs)
+            | OwnedIdentityTail::SlotPairs(pairs) => pairs(value, id),
         }
     }
 }
@@ -88730,7 +88887,13 @@ fn eval_owned_identity_over_list<S: EvalSemantics, V: DocumentValue>(
     let context = if at == 0 {
         entries
     } else {
-        before = match collect_owned_identity_over_list::<S, V>(&stages[..at], entries, optional) {
+        let kind = tail.pairs_before::<S>(&stages[..at], &stages[at..]);
+        before = match collect_owned_identity_over_list::<S, V>(
+            &stages[..at],
+            entries,
+            optional,
+            kind,
+        ) {
             Ok(before) => before,
             Err(control) => return Flow::Escaped(control),
         };
@@ -88742,12 +88905,13 @@ fn eval_owned_identity_over_list<S: EvalSemantics, V: DocumentValue>(
             .iter()
             .all(crate::jq::eval::yq_stage_keeps_alias_target))
     .then(|| crate::jq::eval::enter_yq_alias_target(false));
+    let kind = tail.pairs_before::<S>(&stages[..=at], &stages[at + 1..]);
     let mut united: Vec<(OwnedValue, OwnedIdentity<V>)> = Vec::new();
     for branch in branches {
         let mut flat: Vec<Expr> = Vec::new();
         super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(branch), &mut flat);
         let _followed = super::eval::alias_identity::FollowedSnap::enter_if(S::TAG == EvalTag::Yq);
-        match collect_owned_identity_over_list::<S, V>(&flat, context, optional) {
+        match collect_owned_identity_over_list::<S, V>(&flat, context, optional, kind) {
             Ok(outputs) if outputs.is_empty() => {
                 match owned_identity_branch_reemit::<S, V>(branch, context, optional) {
                     Ok(reemitted) => united.extend(reemitted),
@@ -88803,18 +88967,20 @@ fn owned_identity_branch_reemit<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
-/// [`eval_owned_identity_over_list`]'s outputs, or the control it escaped with.
+/// [`eval_owned_identity_over_list`]'s outputs, or the control it escaped with. `kind` is what the
+/// stages after `stages` want of them ([`OwnedIdentityTail::pairs_before`]).
 fn collect_owned_identity_over_list<S: EvalSemantics, V: DocumentValue>(
     stages: &[Expr],
     entries: &[(OwnedValue, OwnedIdentity<V>)],
     optional: bool,
+    kind: PairsKind,
 ) -> Result<Vec<(OwnedValue, OwnedIdentity<V>)>, Control> {
     let mut outputs: Vec<(OwnedValue, OwnedIdentity<V>)> = Vec::new();
     let flow = eval_owned_identity_over_list::<S, V>(
         stages,
         entries,
         optional,
-        OwnedIdentityTail::Pairs(&mut |value, id| {
+        kind.tail(&mut |value, id| {
             outputs.push((value.into_owned(), id));
             Flow::Exhausted
         }),
@@ -88837,12 +89003,13 @@ fn eval_yq_owned_id_comma_branch<S: EvalSemantics, V: DocumentValue>(
 ) -> Flow {
     let mut produced = false;
     let _followed = super::eval::alias_identity::FollowedSnap::enter_if(S::TAG == EvalTag::Yq);
+    let kind = tail.pairs_before::<S>(core::slice::from_ref(branch), rest);
     let flow = eval_owned_identity_stages::<S, V>(
         owned_identity_body_stages(branch),
         Cow::Borrowed(value),
         id.clone(),
         optional,
-        OwnedIdentityTail::Pairs(&mut |v, vid| {
+        kind.tail(&mut |v, vid| {
             produced = true;
             eval_owned_identity_stages::<S, V>(rest, v, vid, optional, tail.reborrow())
         }),
@@ -92105,41 +92272,53 @@ fn finish_yq_alias_stage<V: DocumentValue>(
 /// Whether `stage`, run where `id` stands on a slice (or a list made from one) or on an element of
 /// it, is to hand on the nodes of the elements it puts in its output (#8488).
 ///
-/// It is where `rest` reads a node's metadata from the list `stage` makes
-/// (`.a[1:] | reverse | .[0] | line`), and where `filter(f)` itself does. A list made by any other
-/// stage, or holding a `*` or a mapping the filter builds (#7243), keeps the route it had. So does
-/// a pipe with a write, whose positions come from the position tree (#9854).
+/// It is where a stage of `rest`, or one after the union that ends it (`later`), reads a node's
+/// metadata from the list `stage` makes (`.a[1:] | reverse | .[0] | line`), and where `filter(f)`
+/// itself does. A pipe with a write keeps the route it had: its positions come from the position
+/// tree (#9854).
 #[cold]
 #[inline(never)]
 fn yq_slice_stage_keeps_nodes<V: DocumentValue>(
     stage: &Expr,
     rest: &[Expr],
+    later: bool,
     id: &OwnedIdentity<V>,
 ) -> bool {
-    use Builtin as B;
-    let of_slice = id.slice_members.is_some();
     let stage = strip_parens(stage);
-    let filters = match stage {
-        Expr::Array(_) => false,
-        Expr::Builtin(B::Filter(f)) => expr_reads_any_yq_node_getter(f),
-        Expr::Builtin(
-            B::Map(_)
-            | B::Reverse
-            | B::Sort
-            | B::SortBy(_)
-            | B::Unique
-            | B::UniqueBy(_)
-            | B::GroupBy(_)
-            | B::Flatten
-            | B::FlattenDepth(_),
-        ) if of_slice => false,
-        _ => return false,
+    let (of_element, filters) = match stage {
+        Expr::Array(_) => (true, false),
+        Expr::Builtin(Builtin::Filter(f)) => (true, expr_reads_any_yq_node_getter(f)),
+        _ => (false, false),
     };
-    (of_slice || id.exact_meta_cursor)
-        && (filters || rest.iter().any(expr_reads_any_yq_node_getter))
+    (id.slice_members.is_some() || (of_element && id.exact_meta_cursor))
+        && (filters || later || rest.iter().any(expr_reads_any_yq_node_getter))
         && !super::eval::alias_identity::has_written()
         && !rest.iter().any(yq_writes)
-        && !yq_writes(stage)
+        && yq_stage_rebuilds_list(stage)
+}
+
+/// Whether `stage` makes a list whose elements' nodes [`try_yq_alias_stage`] can name (#8488). A
+/// list made by any other stage, or holding a `*` or a mapping the filter builds (#7243), is not
+/// one.
+fn yq_stage_rebuilds_list(stage: &Expr) -> bool {
+    use Builtin as B;
+    let stage = strip_parens(stage);
+    matches!(
+        stage,
+        Expr::Array(_)
+            | Expr::Builtin(
+                B::Filter(_)
+                    | B::Map(_)
+                    | B::Reverse
+                    | B::Sort
+                    | B::SortBy(_)
+                    | B::Unique
+                    | B::UniqueBy(_)
+                    | B::GroupBy(_)
+                    | B::Flatten
+                    | B::FlattenDepth(_)
+            )
+    ) && !yq_writes(stage)
         && !update_order_is_seen(stage)
         && !crate::jq::walk::any_subexpr(stage, &mut |e| match e {
             // yq's `*` gives a key it adds line 0 and leaves an overwritten scalar the left side's
@@ -92223,9 +92402,10 @@ fn try_yq_alias_stage<V: DocumentValue>(
 ) -> Option<Flow> {
     use Builtin as B;
     let of_slice = id.slice_members.is_some() || id.exact_meta_cursor;
+    let later = matches!(tail, OwnedIdentityTail::NodePairs(_));
     if !(matches!(tail, OwnedIdentityTail::SlotPairs(_))
         || (id.yq_has_alias_doc() && rest.iter().any(expr_has_recursive_descent))
-        || (of_slice && yq_slice_stage_keeps_nodes::<V>(stage, rest, id)))
+        || (of_slice && yq_slice_stage_keeps_nodes::<V>(stage, rest, later, id)))
     {
         return None;
     }
