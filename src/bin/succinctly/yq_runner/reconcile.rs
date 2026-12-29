@@ -393,7 +393,7 @@ pub(super) fn align_by_value(p_items: &[OwnedValue], r_items: &[OwnedValue]) -> 
 }
 
 /// Value equality for presentation alignment, matching NaN with NaN (#5431).
-fn values_align_eq(a: &OwnedValue, b: &OwnedValue) -> bool {
+pub(super) fn values_align_eq(a: &OwnedValue, b: &OwnedValue) -> bool {
     fn eq_at(a: &OwnedValue, b: &OwnedValue, depth: usize) -> bool {
         assert_value_tree_depth(depth);
         match (a, b) {
@@ -2576,7 +2576,7 @@ fn reconcile_map_elem_meta_at(
 }
 
 /// Exact-provenance sequence rebuild operation on a static non-negative path (#9215).
-enum SeqRebuildOp<'e> {
+pub(super) enum SeqRebuildOp<'e> {
     Sub(&'e Expr, bool),
     Sort(Option<&'e Expr>),
     Unique(Option<&'e Expr>),
@@ -2681,6 +2681,143 @@ fn classify_seq_ops<'e>(parts: &[&'e Expr]) -> Option<Vec<SeqRebuildOp<'e>>> {
 /// The path a sequence rebuild writes, the path it reads, and its steps in turn.
 type SeqStage<'e> = (Vec<TreeStep<'e>>, Vec<TreeStep<'e>>, Vec<SeqRebuildOp<'e>>);
 
+/// The path a right side reads a sequence at, and the steps it rebuilds that sequence by.
+pub(super) type SeqCopy<'e> = (Vec<TreeStep<'e>>, Vec<SeqRebuildOp<'e>>);
+
+/// `value` as a sequence it reads and rebuilds: `.d | sort | reverse`, `.d[1:]`, `.d - [5]`.
+pub(super) fn classify_seq_copy(value: &Expr) -> Option<SeqCopy<'_>> {
+    let value = strip_parens(value);
+    if matches!(value, Expr::Pipe(_)) {
+        let (mut parts, mut src) = (Vec::new(), Vec::new());
+        pipe_parts(value, &mut parts);
+        let first = parts
+            .iter()
+            .position(|&part| !push_static_nav_steps(part, None, &mut src))?;
+        return Some((src, classify_seq_ops(&parts[first..])?));
+    }
+    match arith_parts(value)? {
+        (ArithOp::Sub, left, right) if !holds_a_write(right) && !rereads_differently(right) => {
+            Some((nonneg_steps(left)?, vec![SeqRebuildOp::Sub(right, true)]))
+        }
+        _ => None,
+    }
+}
+
+/// The one value `expr` answers for `input`.
+fn eval_single(input: &OwnedValue, expr: &Expr) -> Option<OwnedValue> {
+    <[OwnedValue; 1]>::try_from(evaluate_input_quiet(input, expr)?)
+        .ok()
+        .map(|[out]| out)
+}
+
+/// The item of `vals` that each one of the sequence `op` makes was, `None` for the `null` of a
+/// missing index. `doc` is the document around the sequence. An in-place `map` moves no item.
+fn seq_op_picks(
+    op: &SeqRebuildOp<'_>,
+    vals: &[OwnedValue],
+    doc: &OwnedValue,
+) -> Option<Vec<Option<usize>>> {
+    let ids = match op {
+        SeqRebuildOp::Sub(rhs, on_root) => {
+            let taken = if *on_root {
+                eval_single(doc, rhs)?
+            } else {
+                eval_single(&OwnedValue::Array(vals.to_vec().into()), rhs)?
+            };
+            jq::yq_array_sub_indices(vals, taken.as_array()?)
+        }
+        SeqRebuildOp::Sort(kf) => jq::yq_sort_permutation(vals, *kf)?,
+        SeqRebuildOp::Unique(kf) => jq::yq_unique_indices(vals, *kf)?,
+        SeqRebuildOp::Filter(cond) => {
+            let mut keep = Vec::with_capacity(vals.len());
+            for (ix, item) in vals.iter().enumerate() {
+                if eval_single(item, cond)?.is_truthy() {
+                    keep.push(ix);
+                }
+            }
+            keep
+        }
+        SeqRebuildOp::Shape(shape) => return shape.sources(vals.len()),
+        SeqRebuildOp::MapWrite(_) => return None,
+    };
+    Some(ids.into_iter().map(Some).collect())
+}
+
+/// The values and the nodes that `picks` names.
+fn picked_items(
+    picks: &[Option<usize>],
+    vals: &[OwnedValue],
+    items: &[CommentTree],
+) -> (Vec<OwnedValue>, Vec<CommentTree>) {
+    picks
+        .iter()
+        .map(|pick| {
+            pick.map_or_else(
+                || (OwnedValue::Null, CommentTree::empty()),
+                |ix| (vals[ix].clone(), items[ix].clone()),
+            )
+        })
+        .unzip()
+}
+
+/// The sequence `copy` makes of the one it reads in `doc`, each item with its own node (#6933).
+///
+/// yq's `sort`, `reverse`, `unique` and `-` keep the source's style and comment, and a slice or a
+/// list of indexes makes a new sequence. `None` for a read through an alias, whose node holds no
+/// item, for a `map`, for mis-tagged scalars, whose text [`reconcile_seq_at`] follows, and for a
+/// `sort` of nulls spelled in several ways, whose order the values do not tell.
+#[cold]
+#[inline(never)]
+pub(super) fn rebuilt_copy(
+    (src, ops): &SeqCopy<'_>,
+    doc: &OwnedValue,
+    nodes: &CommentTree,
+) -> Option<ResultWithComments> {
+    let mut vals = owned_value_at(doc, &meta_path_of(src))?
+        .as_array()?
+        .to_vec();
+    let node = comment_tree_at_path(nodes, src)?;
+    let is_alias = |depth: usize| {
+        comment_tree_at_path(nodes, &src[..depth]).is_some_and(|at| at.alias_name().is_some())
+    };
+    let sorts = ops.iter().any(|op| matches!(op, SeqRebuildOp::Sort(_)));
+    if (0..=src.len()).any(is_alias)
+        || tree_has_any_mistagged_spelling(node)
+        || (sorts && tree_null_spellings(node) != (false, false))
+    {
+        return None;
+    }
+    let mut items: Vec<CommentTree> = (0..vals.len())
+        .map(|ix| node.at_index(ix).clone())
+        .collect();
+    let mut meta = node.meta().clone();
+    let mut is_new = false;
+    for op in ops {
+        match op {
+            SeqRebuildOp::Sub(..) | SeqRebuildOp::Sort(_) => {}
+            // These reset the tag, which prints only where the source's own was written.
+            SeqRebuildOp::Unique(_) | SeqRebuildOp::Shape(ArrayWriteShape::Reverses) => {
+                if meta.tag().is_some() {
+                    meta = meta.with_tag((!is_new).then(|| "!!seq".to_string()));
+                }
+            }
+            SeqRebuildOp::Shape(shape) => {
+                let sliced = matches!(shape, ArrayWriteShape::Slices(..));
+                let tag = meta.tag().filter(|tag| sliced && is_custom_tag(tag));
+                meta = NodeMeta::empty().with_tag(tag.map(str::to_string));
+                is_new = true;
+            }
+            SeqRebuildOp::Filter(_) | SeqRebuildOp::MapWrite(_) => return None,
+        }
+        let picks = seq_op_picks(op, &vals, doc)?;
+        (vals, items) = picked_items(&picks, &vals, &items);
+    }
+    Some((
+        OwnedValue::Array(vals.into()),
+        CommentTree::array(meta, items),
+    ))
+}
+
 fn classify_seq_stage(stage: &Expr) -> Option<SeqStage<'_>> {
     use {Expr as E, SeqRebuildOp as Op};
     let safe_rhs = |ex: &Expr| !holds_a_write(ex) && !rereads_differently(ex);
@@ -2697,25 +2834,13 @@ fn classify_seq_stage(stage: &Expr) -> Option<SeqStage<'_>> {
         }
         E::Assign { path, value } => {
             let dst = nonneg_steps(path)?;
-            match strip_parens(value) {
-                E::Pipe(_) => {
-                    let (mut parts, mut src) = (Vec::new(), Vec::new());
-                    pipe_parts(value, &mut parts);
-                    let first = parts
-                        .iter()
-                        .position(|&part| !push_static_nav_steps(part, None, &mut src))?;
-                    Some((dst, src, classify_seq_ops(&parts[first..])?))
-                }
-                E::Array(_) => Some(ArrayWriteShape::of_self_reshape(path, value))
+            if matches!(strip_parens(value), E::Array(_)) {
+                return Some(ArrayWriteShape::of_self_reshape(path, value))
                     .filter(ArrayWriteShape::is_reshape)
-                    .map(|sh| (dst.clone(), dst, vec![Op::Shape(sh)])),
-                _ => match arith_parts(value) {
-                    Some((ArithOp::Sub, left, right)) if safe_rhs(right) => {
-                        Some((dst, nonneg_steps(left)?, vec![Op::Sub(right, true)]))
-                    }
-                    _ => None,
-                },
+                    .map(|sh| (dst.clone(), dst, vec![Op::Shape(sh)]));
             }
+            let (src, ops) = classify_seq_copy(value)?;
+            Some((dst, src, ops))
         }
         _ => None,
     }
@@ -2775,27 +2900,11 @@ fn reconcile_seq_at(
         .map(|ix| src_node.at_index(ix).clone())
         .collect();
     let mut vals = std::borrow::Cow::Borrowed(pre);
-    let eval_one = |val: &OwnedValue, expr: &Expr| {
-        <[OwnedValue; 1]>::try_from(evaluate_input_quiet(val, expr)?)
-            .ok()
-            .map(|[out]| out)
-    };
-    let each = |ids: Vec<usize>| ids.into_iter().map(Some).collect::<Vec<_>>();
     let lone_op = ops.len() == 1;
     let mut src_flow = src_own.style == "flow";
     for op in ops {
-        // The item each one of the rebuilt sequence was, `None` for the `null` of a missing index.
-        let picks: Vec<Option<usize>> = match op {
-            SeqRebuildOp::Sub(rhs, on_root) => {
-                let rhs_v = if on_root {
-                    eval_one(cur_val, rhs)?
-                } else {
-                    eval_one(&OwnedValue::Array(vals.to_vec().into()), rhs)?
-                };
-                each(jq::yq_array_sub_indices(&vals, rhs_v.as_array()?))
-            }
+        match &op {
             SeqRebuildOp::Sort(kf) => {
-                let order = jq::yq_sort_permutation(&vals, kf)?;
                 let has_null = |item: &&OwnedValue| match kf {
                     None => item.is_null(),
                     Some(ex) => evaluate_input_quiet(item, ex)
@@ -2811,27 +2920,13 @@ fn reconcile_seq_at(
                     }
                     items.iter_mut().for_each(drop_tagged_text);
                 }
-                each(order)
             }
-            SeqRebuildOp::Unique(kf) => each(jq::yq_unique_indices(&vals, kf)?),
-            SeqRebuildOp::Filter(cond) => {
-                let mut keep = Vec::with_capacity(vals.len());
-                for (ix, item) in vals.iter().enumerate() {
-                    if eval_one(item, cond)?.is_truthy() {
-                        keep.push(Some(ix));
-                    }
-                }
-                keep
-            }
-            SeqRebuildOp::Shape(shape) => {
-                src_flow &= matches!(shape, ArrayWriteShape::Reverses);
-                shape.sources(vals.len())?
-            }
+            SeqRebuildOp::Shape(shape) => src_flow &= matches!(shape, ArrayWriteShape::Reverses),
             SeqRebuildOp::MapWrite(body) => {
                 (vals.len() == res.len()).then_some(())?;
                 let mut built = Vec::with_capacity(vals.len());
                 for ((pv, pt), rv) in vals.iter().zip(&items).zip(res) {
-                    values_align_eq(&eval_one(pv, body)?, rv).then_some(())?;
+                    values_align_eq(&eval_single(pv, body)?, rv).then_some(())?;
                     let mut el =
                         reconcile_presentation(pv, pt, rv, &collect_write_targets(body, Some(pv))?);
                     propagate_assign_copied_presentation(body, rv, pv, pt, &mut el);
@@ -2843,15 +2938,11 @@ fn reconcile_seq_at(
                 vals = std::borrow::Cow::Borrowed(res);
                 continue;
             }
-        };
-        let next: Vec<OwnedValue> = picks
-            .iter()
-            .map(|pick| pick.map_or(OwnedValue::Null, |ix| vals[ix].clone()))
-            .collect();
-        items = picks
-            .iter()
-            .map(|pick| pick.map_or_else(CommentTree::empty, |ix| items[ix].clone()))
-            .collect();
+            _ => {}
+        }
+        let picks = seq_op_picks(&op, &vals, cur_val)?;
+        let (next, nodes) = picked_items(&picks, &vals, &items);
+        items = nodes;
         vals = std::borrow::Cow::Owned(next);
     }
     let aligned = |(held, now): (&OwnedValue, &OwnedValue)| values_align_eq(held, now);

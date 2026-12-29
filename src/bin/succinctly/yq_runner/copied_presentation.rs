@@ -267,6 +267,7 @@ pub(super) fn propagate_assign_copied_presentation(
         CopyStage::Assign(_, value_expr) => {
             is_assign_merge_rhs(value_expr)
                 || reshape_presentation::assign_entries_rhs_supported(value_expr)
+                || classify_seq_copy(value_expr).is_some()
         }
         CopyStage::AddSub(AssignOp::Add, _, value_expr) => is_assign_merge_rhs(value_expr),
         _ => false,
@@ -623,6 +624,21 @@ pub(super) fn propagate_assign_copied_presentation(
                     tree,
                 );
             }
+        } else if let Some(copy) = compound_op
+            .is_none()
+            .then(|| classify_seq_copy(value_expr))
+            .flatten()
+        {
+            let base = if stage == 0 {
+                Some((pristine_value, pristine))
+            } else {
+                cur_value.as_ref().zip(cur_tree.as_ref())
+            };
+            stage_traced = base.and_then(|base| {
+                let before = (pristine_value, pristine);
+                let later = &stages[stage + 1..];
+                propagate_rebuilt_copy(&copy, &raw_targets, later, value, before, base, tree)
+            });
         } else if (compound_op.is_none() && holds_nested_construction(value_expr))
             || (matches!(compound_op, Some(AssignOp::Add))
                 && matches!(strip_parens(value_expr), Expr::Array(_) | Expr::Object(_)))
@@ -1025,6 +1041,67 @@ fn propagate_assign_entries_rhs(
         last_traced = Some(target_val.clone());
     }
     last_traced
+}
+
+/// Write the nodes of a sequence rebuilt from another one (`.k = (.d | sort)`, `.k = .d[1:]`,
+/// `.k = .d - [5]`, #6933) onto each target that holds it, and answer its value. A target the read
+/// overlaps (`.d = (.d | sort)`) is the reconcile's, which keeps the anchors below it. One that a
+/// stage of `later` builds anew from literals has lost these nodes, even where the values are equal.
+#[cold]
+#[inline(never)]
+fn propagate_rebuilt_copy(
+    copy: &SeqCopy<'_>,
+    raw_targets: &[Vec<TreeStep<'_>>],
+    later: &[CopyStage<'_>],
+    value: &OwnedValue,
+    (pristine_value, pristine): (&OwnedValue, &CommentTree),
+    (doc, nodes): (&OwnedValue, &CommentTree),
+    tree: &mut CommentTree,
+) -> Option<OwnedValue> {
+    let (built, node) = rebuilt_copy(copy, doc, nodes)?;
+    let read = meta_path_of(&copy.0);
+    for path_steps in raw_targets {
+        let at = meta_path_of(path_steps);
+        if meta_paths_overlap(&at, &read)
+            || !owned_value_at(value, &at).is_some_and(|held| values_align_eq(held, &built))
+            || built_anew_later(later, &at)
+        {
+            continue;
+        }
+        let old =
+            comment_tree_at_path(pristine, path_steps).zip(owned_value_at(pristine_value, &at));
+        if let Some(target) = comment_tree_at_path_or_create_mut(tree, path_steps) {
+            *target = copied_node(target.meta().clone(), &node, &built, old);
+        } // patchcov: coverage tolerate-line reason="unreachable: the value at the target exists (checked above), and the tree stops short of it only at a leaf, which the lookup grows (#6933)"
+    }
+    Some(built)
+}
+
+/// Whether one of the stages `later` writes a value made of literals (`["a", "b"]`, `["a", .c]`,
+/// `{"k": .c}`) onto the node at `at` or one around it. A write below it (`.k[0] = "a"`) or one of
+/// the nodes it holds (`.k |= map(.)`) leaves the others.
+fn built_anew_later(later: &[CopyStage<'_>], at: &[MetaPathStep]) -> bool {
+    fn builds(rhs: &Expr) -> bool {
+        is_closed_literal(rhs)
+            || match strip_parens(rhs) {
+                Expr::Object(_) => true,
+                Expr::Array(items) => comma_items(items).into_iter().any(builds),
+                _ => false,
+            }
+    }
+    later.iter().any(|stage| {
+        let (CopyStage::Assign(path, rhs) | CopyStage::Update(path, rhs)) = stage else {
+            return false;
+        };
+        builds(rhs)
+            && write_regions(path, None).is_none_or(|regions| {
+                regions.iter().any(|(steps, exact)| {
+                    let around = meta_path_of(steps);
+                    // `.k[] = 1` starts at `.k` and writes only below it.
+                    around.len() < at.len() + usize::from(*exact) && same_node_or_under(&around, at)
+                })
+            })
+    })
 }
 
 fn is_mul_expr(expr: &Expr) -> bool {
