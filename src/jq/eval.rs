@@ -70216,14 +70216,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         && pre.is_some()
         && update_redirect.through_terminal
         && targets_share_concrete_path(&targeted, &result);
-    // Backwards, so that a list item the body deletes does not move the ones still to come (#4223).
-    let deletes_at_alias = descends_at_alias
-        && !descends
-        && targeted.len() > 1
-        && any_subexpr(filter_expr, &mut |e| {
-            matches!(e, Expr::Builtin(Builtin::Del(_)))
-        });
-    let reverse_targets = deletes_at_alias || (may_reverse && (body_on_document || copies_reverse));
+    let reverse_targets = may_reverse && (body_on_document || copies_reverse);
     let (mut paths, mut target_aliases): (Vec<Expr>, Vec<Option<Expr>>) =
         targeted.into_iter().unzip();
     let mut target_was_alias: Vec<bool> = paths
@@ -70428,6 +70421,13 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         target_aliases.reverse();
         target_was_alias.reverse();
         alias_targets.reverse();
+    }
+    if descends_at_alias && paths.len() > 1 {
+        match eval_descent_in_each_item::<S>(&result, path_expr, filter_expr) {
+            Ok(Some(done)) => return QueryResult::Owned(done),
+            Ok(None) => {}
+            Err(escape) => return escape.into(),
+        }
     }
     if body_on_document && !merge_chain_on_doc {
         match eval_update_body_for_all::<S>(&result, &paths, filter_expr) {
@@ -72126,13 +72126,24 @@ fn body_descends_from_target(body: &Expr) -> bool {
 /// (#4223). yq's `..` yields that alias and stops there, so the body's writes are read from the alias's
 /// own position, where a descent stops too, and not from the anchor's node that the redirect put in
 /// its place. An explicit step (`.p = 9`) still goes through the alias to the anchor.
+///
+/// Not for a body with a `del` over several targets: it may take the later ones out of the list they
+/// are in, which only the run over each target's value keeps count of.
 #[inline(never)]
 fn keep_descents_at_aliases(
     targeted: &mut [(Expr, Option<Expr>)],
     body: &Expr,
     doc: &OwnedValue,
 ) -> bool {
-    if !alias_identity::active() || !body_descends_from_target(body) {
+    let deletes = |body: &Expr| {
+        any_subexpr(body, &mut |e| {
+            matches!(e, Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_)))
+        })
+    };
+    if !alias_identity::active()
+        || !body_descends_from_target(body)
+        || (targeted.len() > 1 && deletes(body))
+    {
         return false;
     }
     let mut any = false;
@@ -72146,6 +72157,87 @@ fn keep_descents_at_aliases(
         }
     }
     any
+}
+
+/// The write `body` of `NAV[] |= body` over a list with aliases in it as one write to the document,
+/// `(NAV[] | .. | select(tag == "!!int")) |= . + 1` (#4223), so that a long list is walked once and
+/// not once per item. `None` where running the items one after another could differ: the items are
+/// different nodes, so only for more than one write, a `select` that reads more than the node it
+/// stands on, or a new value that reads one that may hold an alias.
+#[inline(never)]
+fn eval_descent_in_each_item<S: EvalSemantics>(
+    doc: &OwnedValue,
+    path_expr: &Expr,
+    body: &Expr,
+) -> Result<Option<OwnedValue>, EvalEscape> {
+    /// The literal that a `select` compares `tag` (`true`) or another read of the node itself with.
+    fn own_test(step: &Expr) -> Option<(bool, &Expr)> {
+        let Expr::Builtin(Builtin::Select(cond)) = step else {
+            return None;
+        };
+        let Expr::Compare { op, left, right } = unwrap_paren(cond) else {
+            return None;
+        };
+        let by_tag = match unwrap_paren(left) {
+            Expr::Builtin(Builtin::Tag) => *op == CompareOp::Eq,
+            Expr::Identity | Expr::Builtin(Builtin::Type | Builtin::Kind) => false,
+            _ => return None,
+        };
+        let literal = unwrap_paren(right);
+        (matches!(op, CompareOp::Eq | CompareOp::Ne) && matches!(literal, Expr::Literal(_)))
+            .then_some((by_tag, literal))
+    }
+    let stage = unwrap_paren(body);
+    let (path, reads_node) = match stage {
+        Expr::Assign { path, value } if reads_no_input(value) => (path, false),
+        Expr::CompoundAssign { path, value, .. } if reads_no_input(value) => (path, true),
+        Expr::Update { path, filter } if reads_nodes_plainly(filter) => (path, true),
+        _ => return Ok(None),
+    };
+    let (mut nav, mut steps) = (Vec::new(), Vec::new());
+    push_path_components(&mut nav, path_expr);
+    push_path_components(&mut steps, path);
+    let one_list = nav.split_last().is_some_and(|(last, above)| {
+        // A mapping may find its members through a `<<`.
+        let is_list = || {
+            alias_identity::concrete_steps(&rebuild_slice_steps(above.to_vec()), doc)
+                .and_then(|at| get_value_at_path(doc, &at))
+                .is_some_and(|node| matches!(node, OwnedValue::Array(_)))
+        };
+        matches!(last, Expr::Iterate)
+            && above.iter().all(alias_identity::is_static_nav_stage)
+            && (!alias_identity::merges_mappings() || is_list())
+    });
+    let mut scalars_only = false;
+    for step in &steps {
+        let step = unwrap_paren(step);
+        if is_descent(step) {
+            continue;
+        }
+        let Some((by_tag, literal)) = own_test(step) else {
+            return Ok(None);
+        };
+        scalars_only |= by_tag
+            && matches!(literal, Expr::Literal(Literal::String(tag))
+                if matches!(&**tag, "!!int" | "!!float" | "!!bool" | "!!str"));
+    }
+    if !one_list || (reads_node && !scalars_only) {
+        return Ok(None);
+    }
+    let Some(write) = stage_on_document(core::slice::from_ref(path_expr), None, stage) else {
+        return Ok(None);
+    };
+    let table = alias_identity::checkpoint();
+    let mut out = doc.clone();
+    match eval_doc_write::<S>(&mut out, &write, false) {
+        Ok(()) => Ok(Some(out)),
+        // A target at a time reports it.
+        Err(EvalEscape::Error(_)) => {
+            alias_identity::restore_checkpoint(&table);
+            Ok(None)
+        }
+        Err(escape) => Err(escape),
+    }
 }
 
 /// Whether `body` assigns a node below `target` that is an alias (#9410): `.refs |= (.[1] = .[0])`. The
