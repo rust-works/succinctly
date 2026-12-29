@@ -234,8 +234,13 @@ impl FixedWrites<'_> {
         }
         let path = written_path(stage)?;
         // A node copied to several places is read once, not again after each of the writes.
-        if matches!(strip_parens(stage), Expr::Assign { value, .. } if static_path_steps(value, &mut Vec::new()))
-        {
+        // Nor are the nodes that a `+=` adds to several.
+        let reads_nodes = match strip_parens(stage) {
+            Expr::Assign { value, .. } => static_path_steps(value, &mut Vec::new()),
+            Expr::CompoundAssign { value, .. } => !is_closed_literal(value),
+            _ => false,
+        };
+        if reads_nodes {
             return None;
         }
         let mut steps = Vec::new();
