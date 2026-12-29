@@ -790,7 +790,8 @@ fn resolve_pipeline_writes(
 /// it. Nothing else is evaluated: the stages before were run by this pass without the document's
 /// metadata, its variables or its side effects, so a right side that reads them could answer
 /// differently here than in the real evaluation (`($x // error("x"))`). `true` when it reported.
-/// An `env(NAME)` of an unset variable ([`raising_env_read`]) is raised as the bare `error(M)` is.
+/// An `env(NAME)` of an unset variable ([`jq::yq_raising_env_read`]) is raised as the bare
+/// `error(M)` is.
 ///
 /// #8180 widens what is asked, only when `faithful`: the stages up to the empty one read only
 /// values ([`jq::yq_keeps_empty_list`]), outside a binding's body, in a document without an alias,
@@ -826,7 +827,7 @@ fn raise_meta_writes_over_empty_list(
                 let whatever_the_list = match strip_parens(value) {
                     _ if passed_over => None,
                     error @ Expr::Error(Some(m)) if is_literal_message(m) => Some(error),
-                    other => raising_env_read(other),
+                    other => jq::yq_raising_env_read(other),
                 };
                 let raise = whatever_the_list
                     .map(EmptyRhsRaise::Error)
@@ -941,7 +942,7 @@ pub(super) fn check_empty_list_meta_writes(
 /// Whether `rhs` over an empty list terminates without side effects and raises as in yq (#8180).
 fn empty_list_rhs_raise(rhs: &Expr) -> Option<EmptyRhsRaise<'_>> {
     let stripped = strip_parens(rhs);
-    if let Some(read) = raising_env_read(stripped) {
+    if let Some(read) = jq::yq_raising_env_read(stripped) {
         return Some(EmptyRhsRaise::Error(read));
     }
     match stripped {
@@ -1014,49 +1015,11 @@ fn empty_list_rhs_raise(rhs: &Expr) -> Option<EmptyRhsRaise<'_>> {
         }),
         Expr::Arithmetic { left, right, .. } | Expr::Compare { left, right, .. } => {
             empty_list_rhs_raise(left).or_else(|| {
-                is_small_scalar(left)
+                jq::yq_is_small_scalar(left)
                     .then_some(&**right)
                     .and_then(empty_list_rhs_raise)
             })
         }
-        _ => None,
-    }
-}
-
-/// The environment read that `rhs` surely evaluates and yq refuses, whatever the context list holds
-/// (#8180, [`jq::yq_env_read_raises`]): the read itself, one in a string (`"v\(env(X))"`), or one
-/// an operator or a pipe evaluates first (`(env(X) // "d")`) or after a literal (`("v" + env(X))`).
-fn raising_env_read(rhs: &Expr) -> Option<&Expr> {
-    match strip_parens(rhs) {
-        read if jq::yq_env_read_raises(read) => Some(read),
-        Expr::StringInterpolation(parts) => {
-            for part in parts {
-                let jq::StringPart::Expr(part) = part else {
-                    continue;
-                };
-                let read = raising_env_read(part);
-                // The parser spells a yq slot `\(E)` as `E | to_string` (#6092), which raises
-                // nothing of its own.
-                let slot: &Expr = match strip_parens(part) {
-                    Expr::Pipe(stages) => match &stages[..] {
-                        [slot, Expr::Builtin(Builtin::ToString)] => slot,
-                        _ => part,
-                    },
-                    _ => part,
-                };
-                if read.is_some() || !jq::yq_empty_rhs_harmless(slot) {
-                    return read;
-                }
-            }
-            None
-        }
-        Expr::Alternative(left, _) => raising_env_read(left),
-        Expr::Pipe(stages) => stages.first().and_then(raising_env_read),
-        Expr::Arithmetic { left, right, .. } => raising_env_read(left).or_else(|| {
-            is_small_scalar(left)
-                .then_some(&**right)
-                .and_then(raising_env_read)
-        }),
         _ => None,
     }
 }
@@ -1071,7 +1034,7 @@ fn empty_list_message_is_empty(expr: &Expr) -> bool {
             || matches!(op, ArithOp::Mul(flags) if *flags == MergeFlags::default()) =>
         {
             empty_list_message_is_empty(left)
-                || (is_small_scalar(left) && empty_list_message_is_empty(right))
+                || (jq::yq_is_small_scalar(left) && empty_list_message_is_empty(right))
         }
         Expr::Alternative(left, _) => empty_list_message_is_empty(left),
         Expr::Pipe(stages) => stages.iter().all(empty_list_message_is_empty),
@@ -1093,13 +1056,13 @@ fn is_literal_message(message: &Expr) -> bool {
 /// otherwise than its value (`-0`, `0x1`) or large enough to overflow.
 fn is_constant_message(message: &Expr) -> bool {
     match strip_parens(message) {
-        Expr::Literal(_) => is_small_scalar(message),
+        Expr::Literal(_) => jq::yq_is_small_scalar(message),
         Expr::Arithmetic {
             op, left, right, ..
         } => {
             let simple = matches!(op, ArithOp::Add | ArithOp::Sub)
                 || matches!(op, ArithOp::Mul(flags) if *flags == MergeFlags::default());
-            (simple && is_small_scalar(left) && is_small_scalar(right))
+            (simple && jq::yq_is_small_scalar(left) && jq::yq_is_small_scalar(right))
                 || (matches!(op, ArithOp::Add) && is_joined_string(left) && is_joined_string(right))
         }
         _ => false,
@@ -1123,23 +1086,11 @@ fn is_joined_string(expr: &Expr) -> bool {
 /// A scalar literal that renders identically in yq and succinctly (`"a"`, small int, bool,
 /// `null`) (#8180).
 fn is_rendered_scalar(expr: &Expr) -> bool {
-    is_small_scalar(expr)
+    jq::yq_is_small_scalar(expr)
         || matches!(
             strip_parens(expr),
             Expr::Literal(Literal::Bool(_) | Literal::Null)
         )
-}
-
-/// A string, or an integer below 2^15 written as its decimal value (#8180).
-fn is_small_scalar(expr: &Expr) -> bool {
-    const SMALL: i64 = 1 << 15;
-    match strip_parens(expr) {
-        Expr::Literal(Literal::String(_)) => true,
-        Expr::Literal(Literal::NumberLiteral(NumberRepr::Int(n), text)) => {
-            (-SMALL..SMALL).contains(n) && *text == n.to_string()
-        }
-        _ => false,
-    }
 }
 
 /// The text a metadata write takes from its right-hand side, evaluated against `input`: the first
@@ -1331,15 +1282,15 @@ fn meta_rhs_nodes(
 /// raise), where nothing was evaluated here. `anchor` and `alias` check a name per target, so
 /// none is checked. A right side that reads the input is left as it was: yq reads it without
 /// creating what is absent (`.b` over `r: 5` is no node there), which this evaluation does not
-/// model. An `env(NAME)` yq refuses ([`raising_env_read`]) raises too (#8180). `true` when it
-/// reported.
+/// model. An `env(NAME)` yq refuses ([`jq::yq_raising_env_read`]) raises too (#8180). `true` when
+/// it reported.
 pub(super) fn raise_meta_assign_without_target(
     slot: WritableSlot,
     value: &Expr,
     current: &OwnedValue,
     sink: &mut ErrorSink,
 ) -> bool {
-    let value = match raising_env_read(value) {
+    let value = match jq::yq_raising_env_read(value) {
         Some(read) => read,
         None if jq::reads_no_input_and_has_no_effect(value) => value,
         None => return false,
