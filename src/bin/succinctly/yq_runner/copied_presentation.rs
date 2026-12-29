@@ -624,6 +624,22 @@ pub(super) fn propagate_assign_copied_presentation(
                     tree,
                 );
             }
+        } else if let Some(mapped) = (stage == 0 && compound_op.is_none())
+            .then(|| {
+                map_as_construction(value_expr, pristine)
+                    .or_else(|| hoisted_as_construction(value_expr, pristine))
+            })
+            .flatten()
+            .filter(holds_nested_construction)
+        {
+            copied_any |= propagate_built_copies(
+                &mapped,
+                &raw_targets,
+                value,
+                Some((pristine_value, pristine)),
+                &stages[1..],
+                tree,
+            );
         } else if let Some(copy) = compound_op
             .is_none()
             .then(|| RebuiltCopy::of(value_expr))
@@ -728,8 +744,9 @@ pub(super) fn propagate_assign_copied_presentation(
     copied_any
 }
 
-/// Whether `expr` builds a mapping, or a sequence that holds another construction or arithmetic
-/// (#9171). A sequence of plain reads (`[.b, .c]`) is [`propagate_appended_copy_presentation`]'s.
+/// Whether `expr` builds a mapping, or a sequence that holds another construction, arithmetic or a
+/// member that writes (#9171). A sequence of plain reads (`[.b, .c]`) is
+/// [`propagate_appended_copy_presentation`]'s.
 fn holds_nested_construction(expr: &Expr) -> bool {
     match strip_parens(expr) {
         Expr::Object(_) => true,
@@ -737,17 +754,142 @@ fn holds_nested_construction(expr: &Expr) -> bool {
             matches!(
                 strip_parens(item),
                 Expr::Array(_) | Expr::Object(_) | Expr::Arithmetic { .. }
-            )
+            ) || split_written_member(item).is_some()
         }),
         _ => false,
     }
+}
+
+/// Split a member that writes to the nodes it names (`.u[] | .age += 1 | del(.tags)`) into the
+/// navigation to them and the writes (#9171).
+fn split_written_member(member: &Expr) -> Option<(Vec<&Expr>, Vec<&Expr>)> {
+    let mut stages = Vec::new();
+    flatten_pipe_stages(member, &mut stages);
+    let reads = stages
+        .iter()
+        .rposition(|stage| !writes_inside_node(stage))?;
+    let writes = stages.split_off(reads + 1);
+    (!writes.is_empty()).then_some((stages, writes))
+}
+
+/// Whether `stage` deletes static paths of its input, or writes a scalar literal or `. OP literal`
+/// to them, and so gives that one node back. Not where a path has a key that is no string
+/// (`.["1"] = 5`): the replay does not quote one it creates.
+fn writes_inside_node(stage: &Expr) -> bool {
+    let inside = |path: &Expr| {
+        static_nav_targets(path, false).is_some_and(|targets| {
+            targets.iter().all(|steps| {
+                !steps.is_empty()
+                    && !steps.iter().any(
+                        |step| matches!(step, TreeStep::Key(key) if key_reads_as_non_string(key)),
+                    )
+            })
+        })
+    };
+    let literal = |e: &Expr| matches!(strip_parens(e), Expr::Literal(_));
+    match stage {
+        Expr::Builtin(Builtin::Del(path)) => inside(path),
+        Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. } => {
+            inside(path) && literal(value)
+        }
+        Expr::Update { path, filter } => {
+            inside(path)
+                && match strip_parens(filter) {
+                    Expr::Arithmetic { left, right, .. } => {
+                        matches!(strip_parens(left), Expr::Identity) && literal(right)
+                    }
+                    other => literal(other),
+                }
+        }
+        _ => false,
+    }
+}
+
+/// `(NODES |= WRITES | [NODES, .b])`, as `hoist_inner_writes` leaves `[(NODES | WRITES), .b]`, with
+/// the writes back in the member (#9171). Every read of `NODES` takes them: each is the node written
+/// to, as in yq. `None` for any other right side, and in a document with an anchor or alias, which
+/// [`written_nodes`] declines.
+#[cold]
+#[inline(never)]
+fn hoisted_as_construction(value: &Expr, tree: &CommentTree) -> Option<Expr> {
+    fn put_back(expr: &Expr, nodes: &[&Expr], writes: &[&Expr]) -> Expr {
+        match strip_parens(expr) {
+            Expr::Array(items) => {
+                let items = comma_items(items).into_iter();
+                let items = items.map(|item| put_back(item, nodes, writes)).collect();
+                Expr::array(Expr::comma(items))
+            }
+            Expr::Object(entries) => {
+                let entries = entries.iter().map(|entry| jq::ObjectEntry {
+                    key: entry.key.clone(),
+                    value: put_back(&entry.value, nodes, writes),
+                });
+                Expr::object(entries.collect())
+            }
+            member => {
+                let mut stages = Vec::new();
+                flatten_pipe_stages(member, &mut stages);
+                if stages != nodes {
+                    return member.clone();
+                }
+                Expr::pipe(nodes.iter().chain(writes).copied().cloned().collect())
+            }
+        }
+    }
+    let mut stages = Vec::new();
+    flatten_pipe_stages(value, &mut stages);
+    let [Expr::Update { path, filter }, built] = stages.as_slice() else {
+        return None;
+    };
+    let (mut nodes, mut writes) = (Vec::new(), Vec::new());
+    flatten_pipe_stages(path, &mut nodes);
+    flatten_pipe_stages(filter, &mut writes);
+    let known = writes.iter().all(|write| writes_inside_node(write));
+    (known && !tree_has_anchor_or_alias(tree)).then(|| put_back(built, &nodes, &writes))
+}
+
+/// Each node of `doc` that `member` writes to, by its path, and what the writes make of it
+/// (#9171). yq's result is that node, so it keeps its comments, quoting and style. Every write runs
+/// on its own node alone, never on the document, so the cost is that of the nodes. `None` for any
+/// other member, and in a document with an anchor or alias, through which a write reaches others.
+#[cold]
+#[inline(never)]
+fn written_nodes(
+    member: &Expr,
+    (doc, nodes): (&OwnedValue, &CommentTree),
+) -> Option<Vec<(Vec<MetaPathStep>, ResultWithComments)>> {
+    let (reads, writes) = split_written_member(member)?;
+    if tree_has_anchor_or_alias(nodes) {
+        return None;
+    }
+    let reads = Expr::pipe(reads.into_iter().cloned().collect());
+    // `.u[0, 1]` names its items without the document.
+    let sliced = jq::walk::any_subexpr(&reads, &mut |e| {
+        matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
+    });
+    expand_iterated_targets(&reads, doc, Some(nodes), false)
+        .or_else(|| (!sliced).then(|| static_del_paths(&reads)).flatten())?
+        .iter()
+        .map(|path| {
+            let read = meta_path_of_path_steps(path).filter(|read| !read.is_empty())?;
+            let steps = meta_path_to_tree_steps(&read);
+            let held = owned_value_at(doc, &read)?.clone();
+            let mut node = copy_source(tree_node_at(nodes, &steps), &steps);
+            let bare = node.meta().with_value_head(Vec::new());
+            *node.meta_mut() = bare.with_value_foot(Vec::new());
+            let written = writes.iter().try_fold((held, node), |pair, write| {
+                reshape_presentation::trace(write, &pair)
+            })?;
+            Some((read, written))
+        })
+        .collect()
 }
 
 /// What fills a slot of a construction.
 enum SlotFill<'e> {
     /// The node at these steps.
     Read(Vec<TreeStep<'e>>),
-    /// A scalar computed from nodes, and the node yq computes it on (#9171).
+    /// A scalar computed from nodes, and the node yq computes it on, or a node written to (#9171).
     Computed(OwnedValue, CommentTree),
     /// A literal or another construction, which takes nothing from any node (#9171).
     New,
@@ -758,6 +900,8 @@ struct BuiltSlot<'e> {
     /// Its steps under the constructed value.
     at: Vec<TreeStep<'e>>,
     fill: SlotFill<'e>,
+    /// The path of the node it is, where a member writes to that node ([`written_nodes`]).
+    written: Option<Vec<MetaPathStep>>,
     /// It is not in the first entry of the mappings around it, up to the nearest sequence: yq
     /// writes a flow mapping there in block style.
     unflow: bool,
@@ -766,10 +910,12 @@ struct BuiltSlot<'e> {
 /// Collect the slots of the construction `expr` onto `out`. Answers how `expr` fills a slot of the
 /// construction around it: `Some(true)` with one value, `Some(false)` with none (a read of a node
 /// `doc` lacks), `None` when that is not known. A mapping that repeats a key or computes one has no
-/// slots, since yq merges the entries that meet there.
+/// slots, since yq merges the entries that meet there. `pristine` says `from` is the document before
+/// the write, which a member that writes is replayed on.
 fn built_slots<'e>(
     expr: &'e Expr,
     from: (&OwnedValue, &CommentTree),
+    pristine: bool,
     at: &mut Vec<TreeStep<'e>>,
     unflow: bool,
     out: &mut Vec<BuiltSlot<'e>>,
@@ -780,6 +926,7 @@ fn built_slots<'e>(
         out.push(BuiltSlot {
             at: at.clone(),
             fill: SlotFill::New,
+            written: None,
             unflow,
         });
     }
@@ -788,8 +935,22 @@ fn built_slots<'e>(
         Expr::Array(items) => {
             let mut index = 0;
             for item in comma_items(items) {
+                if let Some(nodes) = pristine.then(|| written_nodes(item, from)).flatten() {
+                    for (read, (value, node)) in nodes {
+                        at.push(TreeStep::Index(index));
+                        out.push(BuiltSlot {
+                            at: at.clone(),
+                            fill: SlotFill::Computed(value, node),
+                            written: Some(read),
+                            unflow: false,
+                        });
+                        at.pop();
+                        index += 1;
+                    }
+                    continue;
+                }
                 at.push(TreeStep::Index(index));
-                let filled = built_slots(item, from, at, false, out);
+                let filled = built_slots(item, from, pristine, at, false, out);
                 at.pop();
                 match filled {
                     Some(true) => index += 1,
@@ -811,7 +972,7 @@ fn built_slots<'e>(
             let mut known = true;
             for (i, (key, entry)) in keys.into_iter().zip(entries).enumerate() {
                 at.push(TreeStep::Key(key));
-                let filled = built_slots(&entry.value, from, at, unflow || i > 0, out);
+                let filled = built_slots(&entry.value, from, pristine, at, unflow || i > 0, out);
                 at.pop();
                 known &= filled == Some(true);
             }
@@ -829,6 +990,22 @@ fn built_slots<'e>(
             out.push(BuiltSlot {
                 at: at.clone(),
                 fill: SlotFill::Computed(value, node),
+                written: None,
+                unflow,
+            });
+            Some(true)
+        }
+        // The value of an entry: `{"k": (.u[0] | del(.age))}`.
+        member if pristine && split_written_member(member).is_some() => {
+            let mut nodes = written_nodes(member, from)?;
+            let (read, (value, node)) = nodes.pop()?;
+            if !nodes.is_empty() {
+                return None;
+            }
+            out.push(BuiltSlot {
+                at: at.clone(),
+                fill: SlotFill::Computed(value, node),
+                written: Some(read),
                 unflow,
             });
             Some(true)
@@ -841,6 +1018,7 @@ fn built_slots<'e>(
             out.push(BuiltSlot {
                 at: at.clone(),
                 fill: SlotFill::Read(read),
+                written: None,
                 unflow,
             });
             Some(true)
@@ -914,7 +1092,14 @@ fn propagate_built_copies(
     let doc = source.map_or(value, |(doc, _)| doc);
     let from = source.map_or(&*tree, |(_, nodes)| nodes);
     let mut slots = Vec::new();
-    built_slots(built, (doc, from), &mut Vec::new(), false, &mut slots);
+    built_slots(
+        built,
+        (doc, from),
+        source.is_some(),
+        &mut Vec::new(),
+        false,
+        &mut slots,
+    );
     // Every node is copied before a target is written, as `(.a, .b) = {"k": .a}` reads them.
     let nodes: Vec<_> = slots
         .into_iter()
@@ -992,7 +1177,8 @@ fn propagate_built_copies(
             if owned_value_at(value, &path) != Some(held) || may_write_later(later, &path) {
                 continue;
             }
-            // A comment inside a flow collection cannot be written on its entry's line.
+            // A comment inside a flow collection cannot be written on its entry's line, unless the
+            // node comes from that collection (`.u = [.u[] | .age += 1]`), which holds it already.
             let in_flow = (0..steps.len()).any(|depth| {
                 comment_tree_at_path(tree, &steps[..depth])
                     .is_some_and(|around| around.style() == "flow")
@@ -1002,6 +1188,7 @@ fn propagate_built_copies(
                 collect_declared_anchors(None, kept, &mut declared);
             }
             let itself = matches!(&slot.fill, SlotFill::Read(read) if *read == steps);
+            let stays = (slot.written.as_ref()).is_some_and(|read| read.starts_with(&target_path));
             if itself || !declared.is_empty() {
                 if let Some(kept) = comment_tree_at_path_mut(tree, &steps) {
                     let block_entry = slot.unflow && !in_flow && !tree_has_anchor_or_alias(kept);
@@ -1012,7 +1199,7 @@ fn propagate_built_copies(
             }
             if let Some(slot) = comment_tree_at_path_or_create_mut(tree, &steps) {
                 *slot = node.clone();
-                if in_flow {
+                if in_flow && !stays {
                     slot.meta_mut().comment = None;
                 }
                 copied = true;
