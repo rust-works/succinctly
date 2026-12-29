@@ -91,6 +91,16 @@ fn test_an_index_from_the_end_of_a_list_that_an_earlier_turn_emptied_6838() -> R
     Ok(())
 }
 
+/// Sources chained through several merges: the write reaches the mapping that owns the list.
+#[test]
+fn test_an_item_delete_through_chained_merges_6838() -> Result<()> {
+    let document = "b: &b {x: 1, t: [5, 6, 7, 8]}\nn: &n {<<: *b, u: [1, 2, 3, 4]}\no: &o {<<: *n, y: 1}\nl: [{<<: *o, i: 0}, {<<: *b, i: 1, u: [1, 2]}]\n";
+    let want = r#"{"b":{"t":[5,6,7,8]},"n":{"t":[5,6,7,8],"u":[2,3,4]},"o":{"t":[5,6,7,8],"u":[2,3,4],"y":1},"l":[{"t":[5,6,7,8],"u":[2,3,4],"y":1},{"t":[5,6,7,8],"u":[2]}]}"#;
+    let (stdout, code) = run_yq_stdin(".l[] |= (del(.i) | del(.u[0]) | del(.x))", document, JSON)?;
+    assert_eq!((stdout.trim_end(), code), (want, 0));
+    Ok(())
+}
+
 /// The merge keys stay, and the comments with their items.
 #[test]
 fn test_the_yaml_of_an_item_delete_6838() -> Result<()> {
