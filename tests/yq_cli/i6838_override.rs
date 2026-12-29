@@ -1,7 +1,7 @@
 //! #6838: an update body that deletes after a write, or that reads the mapping, changed only the
 //! mapping's copy as soon as any mapping of the document overrode a merged key. It runs on the
-//! source's node, as in yq, unless it reads or deletes that key. Every expected output was captured
-//! from yq v4.53.3.
+//! source's node, as in yq, unless it reads or deletes that key and yq picks another one than the
+//! mapping shows (`i6838_own_key.rs` has the rest). Every expected output was captured from yq v4.53.3.
 
 use anyhow::Result;
 
@@ -40,13 +40,13 @@ const ROWS: &[(&str, &str, &str)] = &[
     (NESTED, ".m |= (.n |= (del(.w) | .y = 9) | del(.r))", r#"{"a":{"z":1,"x":0},"b":{"z":2},"base":{"n":{"z":1,"x":0,"y":9}},"m":{"n":{"z":1,"x":0,"y":9},"k":1}}"#),
 ];
 
-/// (document, filter, yq's stdout, ours): the body reads or deletes the overridden key, or has a step
-/// that is no plain key, and still runs over the mapping's copy.
+/// (document, filter, yq's stdout, ours): the body reads or deletes a key that the merge after it
+/// overrides or that is hidden in a merged member, or has a step that is no plain key, and still runs
+/// over the mapping's copy.
 #[rustfmt::skip]
 const STILL_DIVERGENT: &[(&str, &str, &str, &str)] = &[
-    (WEB, ".web |= (.ports = 1 | del(.image))", r#"{"base":{"image":"a","ports":1,"env":{"p":1},"t":[5,6]},"web":{"image":"a","ports":1,"env":{"p":1},"t":[5,6],"n":0},"api":{"image":"a","ports":1,"env":{"p":1},"t":[5,6],"n":1}}"#, r#"{"base":{"image":"a","ports":80,"env":{"p":1},"t":[5,6]},"web":{"ports":1,"env":{"p":1},"t":[5,6],"n":0},"api":{"image":"a","ports":80,"env":{"p":1},"t":[5,6],"n":1}}"#),
-    (WEB, ".web |= (.n = .image | del(.ports))", r#"{"base":{"image":"a","env":{"p":1},"t":[5,6]},"web":{"env":{"p":1},"t":[5,6],"image":"b","n":"b"},"api":{"image":"a","env":{"p":1},"t":[5,6],"n":1}}"#, r#"{"base":{"image":"a","ports":80,"env":{"p":1},"t":[5,6]},"web":{"env":{"p":1},"t":[5,6],"image":"b","n":"b"},"api":{"image":"a","ports":80,"env":{"p":1},"t":[5,6],"n":1}}"#),
-    (WEB, ".api |= (.n = .image | del(.image))", r#"{"base":{"ports":80,"env":{"p":1},"t":[5,6]},"web":{"ports":80,"env":{"p":1},"t":[5,6],"image":"b","n":0},"api":{"ports":80,"env":{"p":1},"t":[5,6],"n":"a"}}"#, r#"{"base":{"image":"a","ports":80,"env":{"p":1},"t":[5,6]},"web":{"ports":80,"env":{"p":1},"t":[5,6],"image":"b","n":0},"api":{"ports":80,"env":{"p":1},"t":[5,6],"n":"a"}}"#),
+    (BEFORE, ".web |= (.r = .image | del(.image))", r#"{"base":{"ports":80,"r":"a"},"web":{"image":"b","ports":80,"r":"a"}}"#, r#"{"base":{"image":"a","ports":80,"r":1},"web":{"ports":80,"r":"a"}}"#),
+    (BEFORE, ".web |= (.r = 5 | del(.image))", r#"{"base":{"ports":80,"r":5},"web":{"image":"b","ports":80,"r":5}}"#, r#"{"base":{"image":"a","ports":80,"r":1},"web":{"ports":80,"r":5}}"#),
     (WEB, ".web |= (.n = .t[0] | del(.ports))", r#"{"base":{"image":"a","env":{"p":1},"t":[5,6]},"web":{"env":{"p":1},"t":[5,6],"image":"b","n":5},"api":{"image":"a","env":{"p":1},"t":[5,6],"n":1}}"#, r#"{"base":{"image":"a","ports":80,"env":{"p":1},"t":[5,6]},"web":{"env":{"p":1},"t":[5,6],"image":"b","n":5},"api":{"image":"a","ports":80,"env":{"p":1},"t":[5,6],"n":1}}"#),
     (NESTED, ".m |= (.n |= (.y = .z) | del(.r))", r#"{"a":{"z":1,"x":0},"b":{"z":2,"w":3},"base":{"n":{"z":1,"w":3,"x":0,"y":2}},"m":{"n":{"z":1,"w":3,"x":0,"y":2},"k":1}}"#, r#"{"a":{"z":1,"x":0},"b":{"z":2,"w":3},"base":{"n":{"z":1,"w":3,"x":0,"y":0},"r":1},"m":{"n":{"z":1,"w":3,"x":0,"y":1},"k":1}}"#),
     (NESTED, ".m |= (.n |= .z | del(.r))", r#"{"a":{"z":1,"x":0},"b":{"z":2,"w":3},"base":{"n":2},"m":{"n":2,"k":1}}"#, r#"{"a":{"z":1,"x":0},"b":{"z":2,"w":3},"base":{"n":{"z":1,"w":3,"x":0,"y":0},"r":1},"m":{"n":1,"k":1}}"#),

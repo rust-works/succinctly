@@ -858,6 +858,139 @@ fn tree_node_mut<'t>(
     Some(tree)
 }
 
+/// Forgets, in the `tree` of `result`, the own keys that the body of a `|=` or `with` deleted from
+/// merging mappings and that `result` holds again (#6838): `.web |= del(.image)` over
+/// `web: {<<: *base, image: b}` shows the `image` of `base`, which stays in the `<<` and has nothing of
+/// the deleted node's comment or style. The reconcile sees a write to `web` alone. A body with a
+/// condition is not followed, nor a target behind an index beside other stages, which may move it.
+pub(super) fn forget_own_keys_deleted_in_bodies(
+    expr: &Expr,
+    result: &OwnedValue,
+    tree: &mut CommentTree,
+    groups: &[alias_identity::AliasGroup],
+) {
+    let mut stages = Vec::new();
+    flatten_pipe_stages(expr, &mut stages);
+    let alone = stages.len() == 1;
+    let hops = groups.iter().map(|(_, slots)| slots.len()).sum::<usize>() + 1;
+    for stage in stages {
+        let Expr::Update { path, filter } = strip_parens(stage) else {
+            continue;
+        };
+        let deleted = keys_deleted_by_body(filter);
+        if deleted.is_empty() {
+            continue;
+        }
+        let targets: Vec<&Expr> = match strip_parens(path) {
+            Expr::Comma(branches) => branches.iter().collect(),
+            path => vec![path],
+        };
+        for target in targets {
+            let mut above = Vec::new();
+            if !static_path_steps_each(target, true, &mut above)
+                || !(alone || above.iter().all(|step| matches!(step, PathStep::Key(_))))
+            {
+                continue;
+            }
+            for below in &deleted {
+                let mut steps = above.clone();
+                steps.extend_from_slice(below);
+                if !groups.is_empty() {
+                    steps = redirect_path_with_live_groups(&steps, groups, &[], hops, false);
+                }
+                forget_own_key(result, tree, &steps);
+            }
+        }
+    }
+}
+
+/// The paths to keys that the update body `body` deletes whatever its input holds, if it is a chain of
+/// writes. Not a key that may be no string in the document, which such a `del` leaves alone (#8726).
+fn keys_deleted_by_body(body: &Expr) -> Vec<Vec<PathStep>> {
+    let mut stages = Vec::new();
+    flatten_pipe_stages(body, &mut stages);
+    let mut deleted = Vec::new();
+    for stage in stages {
+        match strip_parens(stage) {
+            Expr::Builtin(Builtin::Del(path)) => {
+                deleted.extend(static_del_paths(path).into_iter().flatten().filter(|steps| {
+                    matches!(steps.last(), Some(PathStep::Key(key)) if !path_key_needs_mark(key))
+                }));
+            }
+            Expr::Identity
+            | Expr::Assign { .. }
+            | Expr::Update { .. }
+            | Expr::CompoundAssign { .. }
+            | Expr::AlternativeAssign { .. } => {}
+            _ => return Vec::new(),
+        }
+    }
+    deleted
+}
+
+/// [`forget_own_keys_deleted_in_bodies`] for the key at the end of `path`, where the mapping there has
+/// it as its own after a `<<`.
+fn forget_own_key(result: &OwnedValue, tree: &mut CommentTree, path: &[PathStep]) {
+    let Some((step, rest)) = path.split_first() else {
+        return;
+    };
+    match (step, result) {
+        (PathStep::Key(key), OwnedValue::Object(members)) => {
+            let Some(member) = members.get(key.as_str()) else {
+                return;
+            };
+            if !rest.is_empty() {
+                if let Some(child) = tree.field_mut_or_insert(key) {
+                    forget_own_key(member, child, rest);
+                }
+                return;
+            }
+            let own =
+                |slot: &MergeSlotRecord| matches!(slot, MergeSlotRecord::Local(k) if k == key);
+            let after_merge = tree.meta().merge_record().is_some_and(|record| {
+                let mut slots = record.slots.iter();
+                slots.any(|slot| matches!(slot, MergeSlotRecord::Merge(_))) && slots.any(own)
+            });
+            if !after_merge {
+                return;
+            }
+            if let Some(record) = tree.meta_mut().merge_record_mut() {
+                record.slots.retain(|slot| !own(slot));
+            }
+            if let CommentTree::Object(_, _, keys) = tree {
+                if let Some(meta) = keys.get_mut(key) {
+                    *meta = KeyMeta::default();
+                }
+            }
+            if let Some(child) = tree.field_mut_or_insert(key) {
+                *child = CommentTree::empty();
+            }
+        }
+        (PathStep::Index(i), OwnedValue::Array(items)) => {
+            if let Some(at) = resolve_index(*i, items.len()) {
+                if let Some(child) = tree.item_mut_or_fill(at, items.len()) {
+                    forget_own_key(&items[at], child, rest);
+                }
+            }
+        }
+        (PathStep::Each, OwnedValue::Array(items)) => {
+            for (at, item) in items.iter().enumerate() {
+                if let Some(child) = tree.item_mut_or_fill(at, items.len()) {
+                    forget_own_key(item, child, rest);
+                }
+            }
+        }
+        (PathStep::Each, OwnedValue::Object(members)) if !rest.is_empty() => {
+            for (key, member) in members {
+                if let Some(child) = tree.field_mut_or_insert(key) {
+                    forget_own_key(member, child, rest);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// #8137: mark in `tree` each key the write created from a string the filter spells: a key its
 /// path names (`.m["1"] = 5`, `.m."1" |= 5`, `setpath(["m", "1"]; 5)`, and every key a path
 /// creates on its way down), and one a construction it writes spells (`.n = {"1": 5}`,
