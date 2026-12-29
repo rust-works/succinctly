@@ -240,18 +240,99 @@ fn reads_key(expr: &Expr) -> bool {
     succinctly::jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::Key))
 }
 
-/// Whether `f` is a [`build_over_entry`] body that reads `key` (#5450).
+/// The condition and the body of `f`, a `select(c) | body` (#5450).
+fn selected_body(f: &Expr) -> Option<(&Expr, &Expr)> {
+    if !matches!(unwrap_paren_expr(f), Expr::Pipe(_)) {
+        return None;
+    }
+    let mut stages = Vec::new();
+    flatten_pipe(f, &mut stages);
+    match stages.as_slice() {
+        [Expr::Builtin(Builtin::Select(cond)), body] => Some((&**cond, *body)),
+        _ => None,
+    }
+}
+
+/// `cond`, a test of a member that may read its `key` (`.on and key != "a"`), as the same test of
+/// that member's `to_entries` entry (`(.value | .on) and .key != "a"`); `None` where `key` is read
+/// of something other than the member itself (`.p | key`) (#5450).
+fn condition_over_entry(cond: &Expr) -> Option<Expr> {
+    let side = |e: &Expr| condition_over_entry(e).map(Box::new);
+    match cond {
+        _ if is_closed_literal(cond) => Some(cond.clone()),
+        _ if !reads_key(cond) => Some(Expr::pipe(vec![
+            Expr::Field("value".to_string()),
+            cond.clone(),
+        ])),
+        Expr::Paren(inner) => condition_over_entry(inner),
+        Expr::Builtin(Builtin::Key) => Some(Expr::Field("key".to_string())),
+        Expr::And(l, r) => Some(Expr::And(side(l)?, side(r)?)),
+        Expr::Or(l, r) => Some(Expr::Or(side(l)?, side(r)?)),
+        Expr::Compare { op, left, right } => Some(Expr::Compare {
+            op: *op,
+            left: side(left)?,
+            right: side(right)?,
+        }),
+        // `key | test("^a")`: the later stages read the key's text.
+        Expr::Pipe(stages) => {
+            let (first, rest) = stages.split_first()?;
+            if rest.iter().any(reads_key) {
+                return None;
+            }
+            let mut over = vec![condition_over_entry(first)?];
+            over.extend(rest.iter().cloned());
+            Some(Expr::pipe(over))
+        }
+        _ => None,
+    }
+}
+
+/// The body `f` of a `map` over a mapping, as the body of the same `map` over its `to_entries`
+/// entries: a [`build_over_entry`], or `select(c)` and then such a build or `key` (#5450).
+#[cold]
+#[inline(never)]
+fn map_body_over_entry(f: &Expr) -> Option<Expr> {
+    let Some((cond, body)) = selected_body(f) else {
+        return build_over_entry(f);
+    };
+    let cond = condition_over_entry(cond).filter(pure_select_condition)?;
+    let body = if is_key_expr(body) {
+        Expr::Field("key".to_string())
+    } else {
+        build_over_entry(body)?
+    };
+    Some(Expr::pipe(vec![
+        Expr::Builtin(Builtin::Select(Box::new(cond))),
+        body,
+    ]))
+}
+
+/// Whether `f` is a [`map_body_over_entry`] body that reads `key` (#5450).
 fn builds_around_key(f: &Expr) -> bool {
-    matches!(unwrap_paren_expr(f), Expr::Array(_) | Expr::Object(_))
-        && reads_key(f)
-        && build_over_entry(f).is_some()
+    matches!(
+        unwrap_paren_expr(f),
+        Expr::Array(_) | Expr::Object(_) | Expr::Pipe(_)
+    ) && reads_key(f)
+        && map_body_over_entry(f).is_some()
+}
+
+/// Whether `f`, the body of a `map` over `to_entries`, builds from static reads of the entry, behind
+/// a `select` of a pure test or not (#5450).
+fn builds_from_entry(f: &Expr) -> bool {
+    let body = match selected_body(f) {
+        Some((cond, body)) if pure_select_condition(cond) => body,
+        Some(_) => return false,
+        None => f,
+    };
+    !is_closed_literal(body) && !reads_key(f) && build_over_entry(body).is_some()
 }
 
 /// If `expr` builds a list or mapping around each key of a mapping (#5450), the static path to that
 /// mapping, and whether the body reads `key` itself: `NAV | map({"k": key})` and
-/// `NAV |= map({"k": key})` do, `NAV | to_entries | map({"k": .key})` does not. Static reads may
-/// follow the two reading forms. [`supported`] admits none of these, so its callers (the encoders and
-/// the sequence writes among them) keep the routes they had.
+/// `NAV |= map({"k": key})` do, `NAV | to_entries | map({"k": .key})` does not. A `select` may stand
+/// before the build, and `map(select(c) | key)` lists the keys it keeps. Static reads may follow the
+/// two reading forms. [`supported`] admits none of these, so its callers (the encoders and the
+/// sequence writes among them) keep the routes they had.
 fn key_build_target(expr: &Expr) -> Option<(Vec<&Expr>, bool)> {
     let mut stages = Vec::new();
     if let Expr::Update { path, filter } = unwrap_paren_expr(expr) {
@@ -269,7 +350,7 @@ fn key_build_target(expr: &Expr) -> Option<(Vec<&Expr>, bool)> {
     let (around_key, rest) = match tail.as_slice() {
         [Expr::Builtin(Builtin::Map(f)), rest @ ..] if builds_around_key(f) => (true, rest),
         [Expr::Builtin(Builtin::ToEntries), Expr::Builtin(Builtin::Map(f)), rest @ ..]
-            if !is_closed_literal(f) && !reads_key(f) && build_over_entry(f).is_some() =>
+            if builds_from_entry(f) =>
         {
             (false, rest)
         }
@@ -574,7 +655,7 @@ fn key_builds_pair(
     depth: usize,
 ) -> Option<ResultWithComments> {
     let entries = trace_at_depth(&Expr::Builtin(Builtin::ToEntries), input, &[], depth + 1)?;
-    let (value, mut built) = trace_map_seq(&build_over_entry(f)?, &entries, depth, true)?;
+    let (value, mut built) = trace_map_seq(&map_body_over_entry(f)?, &entries, depth, true)?;
     *built.meta_mut() = mapped_mapping_meta(&input.1);
     Some((value, built))
 }
@@ -655,6 +736,14 @@ fn sorted_positions(expr: &Expr, value: &OwnedValue, items: &[OwnedValue]) -> Op
 
 /// A leading `select(c)` whose `c` is a pure test, plus any supported tail stages (#6674, #9171).
 fn select_prefix(f: &Expr) -> Option<(&Expr, Option<Expr>)> {
+    select_prefix_before(f, supported)
+}
+
+/// [`select_prefix`] before stages that each pass `stage_ok`.
+fn select_prefix_before(
+    f: &Expr,
+    stage_ok: impl Fn(&Expr) -> bool,
+) -> Option<(&Expr, Option<Expr>)> {
     if let Some(cond) = select_condition(f) {
         return Some((cond, None));
     }
@@ -663,7 +752,7 @@ fn select_prefix(f: &Expr) -> Option<(&Expr, Option<Expr>)> {
     };
     let (first, rest) = parts.split_first()?;
     let cond = select_condition(first)?;
-    (!rest.is_empty() && rest.iter().all(supported)).then(|| {
+    (!rest.is_empty() && rest.iter().all(stage_ok)).then(|| {
         let tail = match rest {
             [single] => single.clone(),
             many => Expr::pipe(many.to_vec()),
@@ -4317,7 +4406,11 @@ fn trace_map_seq(
     let (value, tree) = input;
     let next = |e: &Expr, pair: &ResultWithComments| trace_at_depth(e, pair, &[], depth + 1);
     let (mut values, mut trees, mut first_dropped) = (Vec::new(), Vec::new(), false);
-    let select = select_prefix(f).map(|(cond, tail)| {
+    // #5450: a list or mapping may be built from each member the `select` keeps.
+    let select = select_prefix_before(f, |stage| {
+        supported(stage) || build_over_entry(stage).is_some()
+    })
+    .map(|(cond, tail)| {
         (
             cond,
             Expr::Builtin(Builtin::Select(Box::new(cond.clone()))),
