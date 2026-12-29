@@ -19783,8 +19783,9 @@ fn reemit_key_union(keys: &Expr, errors: bool) -> bool {
 /// as a literal is: `.a as $v | select(false) | error($v)` raises `1` and `[1, 2] as $v |
 /// select(false) | {"k": $v}` is `{"k": [1, 2]}` in yq. Such a value records where it was bound
 /// ([`Tracked::node`]): a node of the document, or no position for a container that stands at
-/// none; a scalar from no node is already a literal, except a binding of `.` itself, which stays
-/// a snapshot and is told by [`Tracked::yq_var`] (#9161). A frozen value with no node is not a variable:
+/// none, as does a scalar from no node that is a stage of a union ([`YqScalarVar`], #8023); any
+/// other scalar from no node is already a literal, except a binding of `.` itself, which stays a
+/// snapshot and is told by [`Tracked::yq_var`] (#9161). A frozen value with no node is not a variable:
 /// a `file_index`, `filename` or `path` read in a write's right side resolves to one (#7154), and
 /// it reads the node, so it answers nothing over an empty context (`.k = (select(fi == 0) | fi)`
 /// writes `k: null` to the other files in yq).
@@ -129352,7 +129353,9 @@ enum VarReplacement<'a> {
 /// same expression, so there the variable is spliced as the marker a container gets (#8112), which
 /// the context-list walk answers once (`YqListStage::BoundVar`). A `$v` alone after a fan-out is
 /// the parser's (`yq_var_stage_once`, #6821), and one that is no stage (`. + $v`, `[$v]`) is read
-/// per node in yq as well, so both stay literals.
+/// per node in yq as well, so both stay literals. So does every read in a path operand
+/// ([`yq_path_operand`]): the resolver reads a literal there as no node, as yq does, and raises
+/// for a marker that `parent` or `key` follows.
 struct YqScalarVar<'a> {
     value: &'a OwnedValue,
     yq_origin: Option<YqVarOrigin>,
@@ -129396,6 +129399,20 @@ impl YqScalarVar<'_> {
             )),
             other => self.substitute(other, var_name, yq_fallback),
         }
+    }
+}
+
+/// The operand of `expr` that is resolved to paths, not to values: what a write writes to, and the
+/// argument of `del` and of the jq extension `path(f)`.
+fn yq_path_operand(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::Assign { path, .. }
+        | Expr::Update { path, .. }
+        | Expr::CompoundAssign { path, .. }
+        | Expr::AlternativeAssign { path, .. }
+        | Expr::MetaAssign { target: path, .. }
+        | Expr::Builtin(Builtin::Del(path) | Builtin::Path(path)) => Some(path),
+        _ => None,
     }
 }
 
@@ -129597,6 +129614,18 @@ fn substitute_var_core(
     splice: bool,
     yq_fallback: YqOuterFallback,
 ) -> Expr {
+    if let VarReplacement::YqScalar(scalar) = replacement {
+        if let Some(path) = yq_path_operand(expr) {
+            return map_subexprs(expr, &mut |sub| {
+                let by = if core::ptr::eq(sub, path) {
+                    VarReplacement::Value(scalar.value, None)
+                } else {
+                    replacement
+                };
+                substitute_var_core(sub, var_name, by, splice, yq_fallback)
+            });
+        }
+    }
     match expr {
         // #1371: opaque, in both directions. A `Shared` holds an argument the
         // caller had already fully substituted before the call ran, so there

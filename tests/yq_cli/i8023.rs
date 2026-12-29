@@ -65,10 +65,16 @@ const ONCE: &[(&str, &str)] = &[
         "[5,1,1,1]\n",
     ),
     ("[1, 2] | 5 as $v | [.[] | ($v, 1)]", "[5,1,1]\n"),
+    ("5 as $v | [.a[] | (($v | line), 1)]", "[0,1,1,1]\n"),
+    ("5 as $v | [.a[] | (($v | [key]), 1)]", "[[],1,1,1]\n"),
+    (
+        "5 as $v | with(.a; . = [.[] | ($v, .)])",
+        "{\"a\":[5,1,2,3],\"n\":4}\n",
+    ),
 ];
 
 /// Rows that agreed already: over an empty list, where the variable is no stage, where the list is
-/// one node, and in path position.
+/// one node, and in a write's target or `del`, where the variable stays a literal.
 const KEPT: &[(&str, &str)] = &[
     ("5 as $v | [.a[] | select(. > 9) | ($v, .)]", "[5]\n"),
     (
@@ -86,6 +92,51 @@ const KEPT: &[(&str, &str)] = &[
         "{\"a\":[2,3,4],\"n\":4}\n",
     ),
     ("5 as $v | del(.a[] | ($v, .))", "{\"a\":[],\"n\":4}\n"),
+    ("5 as $v | [.a[] | ($v, .) | key]", "[0,1,2]\n"),
+    (
+        "5 as $v | (.a[] | (($v | parent), .)) = 9",
+        "{\"a\":[9,9,9],\"n\":4}\n",
+    ),
+    (
+        "5 as $v | (.a[] | (($v | parent), .)) |= 9",
+        "{\"a\":[9,9,9],\"n\":4}\n",
+    ),
+    (
+        "5 as $v | (.a[] | (($v | parent), .)) += 1",
+        "{\"a\":[2,3,4],\"n\":4}\n",
+    ),
+    (
+        "5 as $v | with(.a[] | (($v | parent), .); . = 9)",
+        "{\"a\":[9,9,9],\"n\":4}\n",
+    ),
+    (
+        "5 as $v | (.a[] | ($v, .) | parent) = 9",
+        "{\"a\":9,\"n\":4}\n",
+    ),
+    (
+        "5 as $v | (.a[] | ((($v, 1) | parent), .)) = 9",
+        "{\"a\":[9,9,9],\"n\":4}\n",
+    ),
+    (
+        "5 as $v | (.a[] | with_dtf(\"2006\"; ($v | parent), .)) = 9",
+        "{\"a\":[9,9,9],\"n\":4}\n",
+    ),
+    (
+        "5 as $v | (.a[] | (($v | style), .)) += 1",
+        "{\"a\":[2,3,4],\"n\":4}\n",
+    ),
+    (
+        "5 as $v | (.a[] | (($v | anchor), .)) = 9",
+        "{\"a\":[9,9,9],\"n\":4}\n",
+    ),
+    (
+        "5 as $v | del(.a[] | (($v | key), key))",
+        "{\"a\":[],\"n\":4}\n",
+    ),
+    (
+        "5 as $v | del(.a[] | ($v, .) | key)",
+        "{\"a\":[],\"n\":4}\n",
+    ),
 ];
 
 fn assert_rows(rows: &[(&str, &str)]) -> Result<()> {
