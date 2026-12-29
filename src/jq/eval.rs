@@ -3203,24 +3203,35 @@ pub mod alias_identity {
                     .is_some_and(|k| self.followed_origs.0.borrow().iter().any(|e| e.0 == k))
         }
 
-        /// Whether a mapping still merges the source at `path`, and no key that `path` gives one is
-        /// in another of its sources. A variable knows one source for each merged member, where a
+        /// The [`position_key`]s of the sources that a mapping still merges and that give it no key
+        /// another of its sources has. A variable knows one source for each merged member, where a
         /// key in several reads the first and falls back to the next (#9201).
-        fn is_sole_merge_source(&self, path: &[OwnedValue]) -> bool {
-            let is_in = |home: &[OwnedValue]| home.split_last().is_some_and(|(_, at)| at == path);
-            let merges = |slot: &MergedSlot| match slot {
-                MergedSlot::Merge(srcs) => srcs.iter().any(|s| s.path.as_deref() == Some(path)),
-                MergedSlot::Own(_) => false,
-            };
-            self.merged_mappings
+        fn sole_merge_sources(&self) -> HashSet<Vec<u8>> {
+            let mut sole: HashSet<Vec<u8>> = self
+                .merged_mappings
                 .iter()
-                .any(|mm| mm.slots.iter().any(merges))
-                && !self.merged.iter().any(|m| {
-                    (!m.fallbacks.is_empty() || m.write_home != m.render_home)
-                        && (is_in(&m.write_home)
-                            || is_in(&m.render_home)
-                            || m.fallbacks.iter().any(|home| is_in(home)))
+                .flat_map(|mm| &mm.slots)
+                .filter_map(|slot| match slot {
+                    MergedSlot::Merge(srcs) => Some(srcs),
+                    MergedSlot::Own(_) => None,
                 })
+                .flatten()
+                .filter_map(|src| position_key(src.path.as_deref()?))
+                .collect();
+            for m in &self.merged {
+                if m.fallbacks.is_empty() && m.write_home == m.render_home {
+                    continue;
+                }
+                for home in [&m.write_home, &m.render_home]
+                    .into_iter()
+                    .chain(&m.fallbacks)
+                {
+                    if let Some(key) = home.split_last().and_then(|(_, at)| position_key(at)) {
+                        sole.remove(&key);
+                    }
+                }
+            }
+            sole
         }
 
         fn solo_alias_at(&self, path: &[OwnedValue]) -> bool {
@@ -4381,12 +4392,13 @@ pub mod alias_identity {
             // A `<<` source has no group, and the mappings that merge it may lie outside `resolved`:
             // a followed one goes on as an anchor under the name the variable knows it by (#9201).
             if !src.followed_origs.0.borrow().is_empty() {
+                let sole = self.sole_merge_sources();
                 for (orig, cur) in &self.orig_merge_sources {
                     let Some(home) = strip_prefix(cur, &resolved) else {
                         continue;
                     };
-                    if src.is_followed(orig)
-                        && self.is_sole_merge_source(cur)
+                    if position_key(cur).is_some_and(|key| sole.contains(&key))
+                        && src.is_followed(orig)
                         && !new_orig_defs.contains(orig)
                         && !new_solo_anchors.iter().any(|(d, _, _)| d == orig)
                     {
