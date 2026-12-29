@@ -651,7 +651,7 @@ struct SpelledFrom<'a> {
 /// `NAV | map(f)` as the construction `[NAV[] | f]` (#9171), which builds the same value. `None`
 /// where [`reshape_presentation`] replays the `map`, and where the node at `NAV` has a style, tag or
 /// comment of its own (or its key's), since `map` keeps the first two and a construction neither.
-fn map_as_construction(value: &Expr, tree: &CommentTree) -> Option<Expr> {
+pub(super) fn map_as_construction(value: &Expr, tree: &CommentTree) -> Option<Expr> {
     if !matches!(strip_parens(value), Expr::Pipe(_))
         || reshape_presentation::assign_entries_rhs_supported(value)
     {

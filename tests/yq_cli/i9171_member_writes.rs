@@ -1,0 +1,89 @@
+//! #9171: a construction an assignment writes, whose members write to the document's nodes
+//! (`.b = [.u[] | .age += 1]`, `.b = [.u[] | del(.age)]`), takes those nodes' comments, quoting and
+//! style, and none of the comments that were at its place. Every expected value is captured from yq
+//! v4.53.3.
+
+use anyhow::Result;
+
+use crate::run_yq_stdin;
+
+const DOC: &str = r#"u:
+  - name: "x" # n1
+    age: 1 # a1
+    tags: [p, "q"] # t1
+  - {name: y, age: 2} # n2
+  # h3
+  - name: 'z'
+    age: 3 # a3
+"#;
+
+/// What `.b` holds before the write, in the documents that have one.
+const OLD: &str = "b:\n  # h0\n  - p # o0\n  # h1\n  - q # o1\n";
+
+const LESS_AGE: &str =
+    "  - name: \"x\" # n1\n    tags: [p, \"q\"] # t1\n  - {name: y} # n2\n  # h3\n  - name: 'z'\n";
+
+const OLDER: &str = "  - name: \"x\" # n1\n    age: 2 # a1\n    tags: [p, \"q\"] # t1\n  - {name: y, age: 3} # n2\n  # h3\n  - name: 'z'\n    age: 4 # a3\n";
+
+#[test]
+fn members_that_write_keep_their_nodes_comments_9171() -> Result<()> {
+    #[rustfmt::skip]
+    let rows = [
+        (".b = [.u[] | .age += 1]", OLDER.to_string()),
+        (".b = [.u[] | .age |= . + 1]", OLDER.to_string()),
+        (".b = [(.u[] | .age += 1), {\"k\": 1}]", format!("{OLDER}  - k: 1\n")),
+        (".b = [.u[] | del(.age)]", LESS_AGE.to_string()),
+        (".b = (.u | map(del(.age)))", LESS_AGE.to_string()),
+        (".b = [.u[] | del(.age)] | .z = 2", format!("{LESS_AGE}z: 2\n")),
+        (".b = [.u[] | .age = 5]", "  - name: \"x\" # n1\n    age: 5 # a1\n    tags: [p, \"q\"] # t1\n  - {name: y, age: 5} # n2\n  # h3\n  - name: 'z'\n    age: 5 # a3\n".to_string()),
+        (".b = [.u[] | .name |= \"k\"]", "  - name: \"k\" # n1\n    age: 1 # a1\n    tags: [p, \"q\"] # t1\n  - {name: k, age: 2} # n2\n  # h3\n  - name: 'k'\n    age: 3 # a3\n".to_string()),
+        (".b = [.u[] | .age += 1 | del(.name)]", "  - age: 2 # a1\n    tags: [p, \"q\"] # t1\n  - {age: 3} # n2\n  # h3\n  - age: 4 # a3\n".to_string()),
+        (".b = [.u[] | select(.age > 1) | .age += 1]", "  - {name: y, age: 3} # n2\n  # h3\n  - name: 'z'\n    age: 4 # a3\n".to_string()),
+        (".b = [.u[0] | del(.tags[0])]", "  - name: \"x\" # n1\n    age: 1 # a1\n    tags: [\"q\"] # t1\n".to_string()),
+        (".b = {\"o\": (.u[0] | del(.tags))}", "  o:\n    name: \"x\" # n1\n    age: 1 # a1\n".to_string()),
+    ];
+    for (filter, want) in rows {
+        for doc in [DOC.to_string(), format!("{DOC}{OLD}")] {
+            let (got, code) = run_yq_stdin(filter, &doc, &[])?;
+            // The source itself is not compared: #9171 is about the copy.
+            let built = got.split_once("\nb:\n").map(|(_, built)| built);
+            assert_eq!(
+                (built, code),
+                (Some(want.as_str()), 0),
+                "{filter} on {doc:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn members_that_write_at_other_places_9171() -> Result<()> {
+    let aliased = "a: &x 1\nc: *x\nu:\n  - n: 1\n    m: 2\n";
+    #[rustfmt::skip]
+    let rows = [
+        // The items move over the ones the construction reads.
+        (DOC, ".u = [.u[] | select(.age > 1) | .age += 1]", "u:\n  - {name: y, age: 3} # n2\n  # h3\n  - name: 'z'\n    age: 4 # a3\n".to_string()),
+        (DOC, ".u = [.u[] | .age += 1]", format!("u:\n{OLDER}")),
+        (aliased, ".b = [.u[] | del(.m)]", "a: &x 1\nc: *x\nu:\n  - n: 1\nb:\n  - n: 1\n".to_string()),
+    ];
+    for (doc, filter, want) in rows {
+        assert_eq!(
+            run_yq_stdin(filter, doc, &[])?,
+            (want, 0),
+            "{filter} on {doc:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Each member is replayed on its own node, so there is no limit on how many there are.
+#[test]
+fn members_that_write_have_no_limit_9171() -> Result<()> {
+    let doc = format!("u:\n{}", "  - {x: 1, y: 'k'} # c\n".repeat(3000));
+    let (got, code) = run_yq_stdin(".b = [.u[] | .x += 1]", &doc, &[])?;
+    let item = "  - {x: 2, y: 'k'} # c\n".repeat(3000);
+    assert!(got == format!("u:\n{item}b:\n{item}"), "the items differ");
+    assert_eq!(code, 0);
+    Ok(())
+}
