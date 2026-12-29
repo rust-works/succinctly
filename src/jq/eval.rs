@@ -2594,7 +2594,7 @@ fn enter_static_field_keys<S: EvalSemantics>(path_expr: &Expr) -> yq_static_fiel
 }
 
 /// [`enter_static_field_keys`] for [`owned_assign_step`], which creates the last step of `path`
-/// alone: `string_key` is whether that is a computed key that is a string (#4136).
+/// alone: `string_key` is whether that is a key that is a string (#4136).
 #[inline]
 fn enter_owned_step_keys<S: EvalSemantics>(
     path: &Expr,
@@ -37651,7 +37651,8 @@ fn static_step(path: &Expr) -> Option<StepKey<'_>> {
 /// the stage `.[K]` reads `.a`, and in `.a[K]` the key reads the value `.a[K]`
 /// starts from, as jq runs an index key on its target's input.
 ///
-/// The answer is whether the last step is a computed key that [`yq_write_key_is_string`].
+/// The answer is whether the last step is a static field or a computed key that
+/// [`yq_write_key_is_string`].
 fn owned_assign_path_steps<'e, S: EvalSemantics>(
     path: &'e Expr,
     steps: &mut Vec<StepKey<'e>>,
@@ -37687,8 +37688,10 @@ fn owned_assign_path_steps<'e, S: EvalSemantics>(
             Some(string_key)
         }
         _ => {
-            steps.push(static_step(path)?);
-            Some(false)
+            let step = static_step(path)?;
+            let string_key = matches!(step, StepKey::Field(_));
+            steps.push(step);
+            Some(string_key)
         }
     }
 }

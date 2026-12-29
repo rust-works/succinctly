@@ -51,6 +51,7 @@ fn string_variable_path_keys_are_quoted_4136() -> Result<()> {
         ("a: x\n", "(\"true\", \"x\") as $k ireduce ({}; .[$k] = 1)", "\"true\": 1\nx: 1\n"),
         ("a: x\n", "(\"true\", \"x\") as $k ireduce ({\"m\": {}}; .m[$k] = 1)", "m:\n  \"true\": 1\n  x: 1\n"),
         ("a: x\n", "(\"true\", \"x\") as $k ireduce ({}; .m[$k] += 1)", "m:\n  \"true\": 1\n  x: 1\n"),
+        ("a: x\n", "(\"a\", \"b\") as $k ireduce ({\"a\": {}, \"b\": {}}; .[$k][\"true\"] = 1)", "a:\n  \"true\": 1\nb:\n  \"true\": 1\n"),
     ])
 }
 
@@ -94,5 +95,8 @@ fn path_keys_that_are_no_strings_stay_bare_4136() -> Result<()> {
         ("a: x\nb: true\nd: 2020-01-01\nk: {true: 1}\n", "(.k | keys | .[]) as $k ireduce ({}; .[$k] = 1)", "true: 1\n"),
         ("a: x\nb: true\nd: 2020-01-01\nk: {true: 1}\n", ".k[(\"true\")] = 2", "a: x\nb: true\nd: 2020-01-01\nk: {true: 2}\n"),
         ("a: x\nb: true\nd: 2020-01-01\nk: {true: 1}\n", ".b as $k | .m[$k] = 1", "a: x\nb: true\nd: 2020-01-01\nk: {true: 1}\nm:\n  true: 1\n"),
+        ("k: {true: 1, a: 2, null: 3}\n", "(.k | to_entries | .[]) as $e ireduce ({}; .[$e.key] = $e.value)", "true: 1\na: 2\nnull: 3\n"),
+        ("k: {true: 1, a: 2, null: 3}\n", "(.k | keys | .[]) as $k ireduce ({}; .[$k] = 1)", "true: 1\na: 1\nnull: 1\n"),
+        ("k: {true: 1, a: 2, null: 3}\n", ".m[.k | keys | .[]] = 1", "k: {true: 1, a: 2, null: 3}\nm:\n  true: 1\n  a: 1\n  null: 1\n"),
     ])
 }
