@@ -4391,16 +4391,18 @@ pub(super) fn keeps_document_foot(expr: &Expr, container_root: bool) -> bool {
 /// writes a head or foot comment, which the document's own would replace.
 ///
 /// `container_root` says the document is a mapping or a sequence: yq answers the right operand of
-/// a `+` or `-` whose left one is null, without the document's comments.
+/// a `+` or `-` whose left one is null, without the document's comments. So a write that may have
+/// put a null at the root (`. = null | . + [1]`, `.. |= null | . + [1]`) ends what is known of it.
 pub(super) fn pipes_the_document_node(expr: &Expr, container_root: bool) -> bool {
-    let mut rebuilds = false;
-    answers_the_node(expr, container_root, &mut rebuilds)
+    let (mut container, mut rebuilds) = (container_root, false);
+    answers_the_node(expr, &mut container, &mut rebuilds)
         && rebuilds
         && !super::writes_head_foot_or_comments(expr)
 }
 
-/// The stages of [`pipes_the_document_node`]; `rebuilds` is set by one that builds its result anew.
-fn answers_the_node(expr: &Expr, container_root: bool, rebuilds: &mut bool) -> bool {
+/// The stages of [`pipes_the_document_node`]; `rebuilds` is set by one that builds its result anew,
+/// and `container` is cleared by one after which the node may be no mapping or sequence.
+fn answers_the_node(expr: &Expr, container: &mut bool, rebuilds: &mut bool) -> bool {
     let mut parts = Vec::new();
     flatten_pipe(expr, &mut parts);
     parts.iter().all(|stage| match stage {
@@ -4416,8 +4418,8 @@ fn answers_the_node(expr: &Expr, container_root: bool, rebuilds: &mut bool) -> b
             true
         }
         Expr::Builtin(Builtin::Omit(_)) => {
-            *rebuilds |= container_root;
-            container_root
+            *rebuilds |= *container;
+            *container
         }
         Expr::Arithmetic {
             op: ArithOp::Add | ArithOp::Sub | ArithOp::Mul(_),
@@ -4425,9 +4427,10 @@ fn answers_the_node(expr: &Expr, container_root: bool, rebuilds: &mut bool) -> b
             right,
             ..
         } => {
-            let answers = container_root
-                && (builds_a_value(right) || steps_below_root(right))
-                && answers_the_node(left, container_root, rebuilds);
+            // The left side first: a write in it comes before the operator.
+            let answers = (builds_a_value(right) || steps_below_root(right))
+                && answers_the_node(left, container, rebuilds)
+                && *container;
             *rebuilds |= answers;
             answers
         }
@@ -4440,15 +4443,22 @@ fn answers_the_node(expr: &Expr, container_root: bool, rebuilds: &mut bool) -> b
             ..
         } => true,
         // The bound value is read by the body, whose input is the document still.
-        Expr::As { body, .. } => answers_the_node(body, container_root, rebuilds),
-        Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. } => {
+        Expr::As { body, .. } => answers_the_node(body, container, rebuilds),
+        // `. += null` leaves a mapping or a sequence as it is.
+        Expr::CompoundAssign { path, value, .. } => {
+            *container &= !descends(path);
+            steps_below_root(path) || (is_the_root(path) && builds_a_value(value))
+        }
+        Expr::Assign { path, value } => {
+            *container &= !(is_the_root(path) || descends(path));
             steps_below_root(path) || (is_the_root(path) && builds_a_value(value))
         }
         Expr::Update { path, filter } => {
-            steps_below_root(path)
+            let answers = steps_below_root(path)
                 || (is_the_root(path)
-                    && (builds_a_value(filter)
-                        || answers_the_node(filter, container_root, &mut false)))
+                    && (builds_a_value(filter) || answers_the_node(filter, container, &mut false)));
+            *container &= !(is_the_root(path) || descends(path));
+            answers
         }
         Expr::AlternativeAssign { path, .. } | Expr::Builtin(Builtin::Del(path)) => {
             steps_below_root(path)
@@ -4471,6 +4481,13 @@ fn builds_a_value(expr: &Expr) -> bool {
 
 fn is_the_root(path: &Expr) -> bool {
     matches!(unwrap_paren_expr(path), Expr::Identity)
+}
+
+/// Whether `path` holds a `..`, whose nodes include the one it starts at.
+fn descends(path: &Expr) -> bool {
+    succinctly::jq::walk::any_subexpr(path, &mut |e| {
+        matches!(e, Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys)
+    })
 }
 
 /// Whether every node the path `path` names is a member of the document, seen from its text alone.
