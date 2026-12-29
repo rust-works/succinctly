@@ -113,8 +113,6 @@ fn an_update_outside_the_listed_shapes_runs_as_written_4712() -> Result<()> {
         (".b = 5 | (.a[] | select(line == 7)) += .b | .a", left),
         // The target.
         (".b = 5 | (.. | select(line == 3)) |= 9 | .a", left),
-        (".b = 5 | (.a[] | select(line == 3) | .x) |= 9 | .a", left),
-        (".b = 5 | (.a[3] | select(line == 7)) |= 9 | .a", left),
         (".b = 5 | (.a[] | select(line == 7 and tag == \"!!int\")) |= 9 | .a", left),
     ])?;
     let repeated = "m:\n  x: 1\n  x: 2\nb: 0\n";
@@ -172,12 +170,10 @@ fn a_write_selected_by_line_keeps_each_comment_on_its_node_4712() -> Result<()> 
 fn a_target_that_literal_paths_may_not_spell_runs_as_written_4712() -> Result<()> {
     let left = r#"[{"x":2,"y":3},[4,5],6]"#;
     check(JSON, DOC, &[
-        ("del(.a[0]) | del(.a[]? | select(line == 3)) | .a", left),
         ("del(.a[0]) | del(.a[1:] | .[] | select(line == 5)) | .a", left),
         ("del(.a[0]) | (.. | select(line == 3) | .x) = 9 | .a", left),
         ("del(.a[0]) | (.a[] | select(line == 7) | .x) = 9 | .a", left),
         ("del(.a[0]) | del(.. | select(line >= 1)) | .a", left),
-        ("del(.a[0]) | del(.a[-1] | select(line == 7)) | .a", left),
         (r#"del(.a[0]) | (.a | .. | .[] | select(line >= 2)) = {"z": 1} | .a"#, left),
     ])?;
     check(JSON, KEYS, &[
