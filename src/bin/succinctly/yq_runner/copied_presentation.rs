@@ -1520,8 +1520,28 @@ pub(super) fn has_merge_write(expr: &Expr) -> bool {
     }
 }
 
-/// Static target paths of a non-deleting write stage, or `None` for `del` / unsupported stages.
-fn static_stage_targets(stage: &Expr, doc: &OwnedValue) -> Option<Vec<Vec<MetaPathStep>>> {
+/// The paths a stage writes, or the mapping keys it deletes; `None` for an unsupported stage. A path
+/// with `[]` or a `select` is spelled out against the document, `doc` and `tree` (#2651).
+fn static_stage_targets(
+    stage: &Expr,
+    doc: &OwnedValue,
+    tree: &CommentTree,
+) -> Option<Vec<Vec<MetaPathStep>>> {
+    if let Expr::Builtin(Builtin::Del(deleted)) = strip_parens(stage) {
+        return static_nav_targets(deleted, false)?
+            .iter()
+            .map(|steps| {
+                let (last, parent) = steps.split_last()?;
+                // An item taken out of a sequence moves the others, and `.["1"]` may name one.
+                let moves_none = matches!(last, TreeStep::Key(_))
+                    && !matches!(
+                        owned_value_at(doc, &meta_path_of(parent)),
+                        Some(OwnedValue::Array(_))
+                    );
+                moves_none.then(|| meta_path_of(steps))
+            })
+            .collect();
+    }
     if jq::walk::any_subexpr(stage, &mut |e| {
         matches!(e, Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_)))
     }) {
@@ -1533,6 +1553,12 @@ fn static_stage_targets(stage: &Expr, doc: &OwnedValue) -> Option<Vec<Vec<MetaPa
         | Expr::Update { path, .. } => path.as_ref(),
         _ => return None,
     };
+    if has_dynamic_target(path) {
+        return expand_iterated_targets(path, doc, Some(tree), true)?
+            .iter()
+            .map(|steps| meta_path_of_path_steps(steps))
+            .collect();
+    }
     let resolved = resolve_static_steps(path, doc, true);
     let path = resolved.as_ref().unwrap_or(path);
     if matches!(strip_parens(path), Expr::Identity) {
@@ -1558,8 +1584,30 @@ fn rhs_may_read_written(expr: &Expr, doc: &OwnedValue, earlier: &[Vec<Vec<MetaPa
         Expr::Arithmetic { left, right, .. } => {
             rhs_may_read_written(left, doc, earlier) || rhs_may_read_written(right, doc, earlier)
         }
+        Expr::Array(items) => rhs_may_read_written(items, doc, earlier),
+        Expr::Comma(items) => items
+            .iter()
+            .any(|item| rhs_may_read_written(item, doc, earlier)),
+        Expr::Object(entries) => entries.iter().any(|entry| {
+            !matches!(entry.key, ObjectKey::Literal(_))
+                || rhs_may_read_written(&entry.value, doc, earlier)
+        }),
         _ => true,
     }
+}
+
+/// Whether a path of `a` is, holds or lies below one of `b`.
+fn target_sets_overlap(a: &[Vec<MetaPathStep>], b: &[Vec<MetaPathStep>]) -> bool {
+    let others: std::collections::BTreeSet<&[MetaPathStep]> = b.iter().map(Vec::as_slice).collect();
+    a.iter().any(|path| {
+        let path = path.as_slice();
+        // The paths below `path` sort right after it.
+        others
+            .range::<&[MetaPathStep], _>(path..)
+            .next()
+            .is_some_and(|other| other.starts_with(path))
+            || (0..path.len()).any(|depth| others.contains(&path[..depth]))
+    })
 }
 
 fn tree_has_key_meta(tree: &CommentTree) -> bool {
@@ -1855,7 +1903,7 @@ fn propagate_merge_write_keys(
     flatten_pipe_stages(expr, &mut stages);
     let Some(all_targets): Option<Vec<_>> = stages
         .iter()
-        .map(|s| static_stage_targets(s, pristine_value))
+        .map(|s| static_stage_targets(s, pristine_value, pristine))
         .collect()
     else {
         return;
@@ -1913,7 +1961,9 @@ fn propagate_merge_write_keys(
                 ..
             } => Stage::Mul(*f, r),
             Expr::Assign { path, value: r }
-                if jq::walk::any_subexpr(r, &mut is_mul_expr) && rp::merge_write_supported(r) =>
+                if jq::walk::any_subexpr(r, &mut is_mul_expr)
+                    && rp::merge_write_supported(r)
+                    && !has_dynamic_target(path) =>
             {
                 Stage::Assign(path, r)
             }
@@ -1946,12 +1996,10 @@ fn propagate_merge_write_keys(
             let prev = &all_targets[..idx];
             let stale =
                 idx > 0 && rhs.is_some_and(|r| rhs_may_read_written(r, pristine_value, prev));
-            let clash = all_targets.iter().enumerate().any(|(j, o)| {
-                j != idx
-                    && cur
-                        .iter()
-                        .any(|a| o.iter().any(|b| meta_paths_overlap(a, b)))
-            });
+            let clash = all_targets
+                .iter()
+                .enumerate()
+                .any(|(j, other)| j != idx && target_sets_overlap(cur, other));
             if stale || clash {
                 continue;
             }
@@ -1985,6 +2033,30 @@ fn propagate_merge_write_keys(
                 let added = merge_operands(&onto_itself)
                     .filter(|_| rp::merge_write_supported(&onto_itself))
                     .and_then(|(_, right)| trace_doc(right));
+                if matches!(strip_parens(stage), Expr::CompoundAssign { path, .. } if has_dynamic_target(path))
+                {
+                    // yq reads the right side again for each target, after the writes before it.
+                    let Some(added) = added.as_ref().filter(|_| {
+                        !rhs_may_read_written(r, pristine_value, std::slice::from_ref(cur))
+                    }) else {
+                        continue;
+                    };
+                    for at in cur.iter().filter(|at| is_box(at)) {
+                        let Some(held) = owned_value_at(pristine_value, at) else {
+                            continue;
+                        };
+                        let node = comment_tree_at_path(pristine, &meta_path_to_tree_steps(at))
+                            .cloned()
+                            .unwrap_or_else(CommentTree::empty);
+                        // Not `trace_doc`, which copies the document for each target.
+                        if let Some((v, m)) =
+                            rp::merge_pair(&ArithOp::Mul(flags), (held.clone(), node), added)
+                        {
+                            overlay(at, (&v, &m), tree, Some(added), flags.clobber_tags, true);
+                        }
+                    }
+                    continue;
+                }
                 for at in cur.iter().filter(|at| is_box(at)) {
                     let lhs = at
                         .is_empty()
