@@ -102,14 +102,14 @@ b: # bc
   l: # lc
     - "i" # ic
 "#;
-    let old = r#"a:
+    let old = r"a:
   # kh
   k: 'q' # kc
   m: # mc
     z: 1 # zc
   o: x
   t: 1
-"#;
+";
     let new = r#"a:
   # bkh
   k: 't' # bkc
