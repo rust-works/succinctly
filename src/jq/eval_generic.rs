@@ -44539,8 +44539,9 @@ enum YqListStage<'a> {
 }
 
 /// Whether `stage` is a metadata write's `=` ([`YqListStage::MetaEmpty`]; not a key rename, not
-/// `|=`) whose right side holds an `error(...)`, the one error raised over an empty list (#8164).
-/// Allocation-free, and a walk of the right side only for a metadata write.
+/// `|=`) whose right side holds an `error(...)` (#8164) or surely reads an environment variable yq
+/// refuses ([`yq_raising_env_read`], #8180), the errors raised over an empty list.
+/// A walk of the right side only for a metadata write.
 fn yq_meta_write_may_raise(stage: &Expr) -> bool {
     match unwrap_paren(stage) {
         Expr::MetaAssign {
@@ -44550,6 +44551,7 @@ fn yq_meta_write_may_raise(stage: &Expr) -> bool {
             ..
         } if !matches!(slot, MetaSlot::KeyName) => {
             crate::jq::walk::any_subexpr(value, &mut |e| matches!(e, Expr::Error(Some(_))))
+                || yq_raising_env_read(value).is_some()
         }
         _ => false,
     }
@@ -44788,17 +44790,71 @@ pub fn yq_empty_rhs_harmless(expr: &Expr) -> bool {
 /// Whether `expr` is an environment read that yq refuses whatever its context list holds, an empty
 /// one included (#8180): `env(NAME)` of an unset or empty variable, and `env(..)` or `strenv(..)`
 /// under `--security-disable-env-ops`. A value that is set but does not decode is not counted.
-///
-/// Not a supported entry point.
-#[doc(hidden)]
-#[must_use]
-pub fn yq_env_read_raises(expr: &Expr) -> bool {
+fn yq_env_read_raises(expr: &Expr) -> bool {
     match unwrap_paren(expr) {
         Expr::Builtin(Builtin::StrEnv(_)) => env_ops_refusal().is_some(),
         #[cfg(feature = "std")]
         Expr::Builtin(Builtin::EnvObject(name)) => {
             env_ops_refusal().is_some()
                 || std::env::var_os(name).is_none_or(|value| value.is_empty())
+        }
+        _ => false,
+    }
+}
+
+/// The environment read that `rhs` surely evaluates and yq refuses, whatever the context list holds
+/// (#8180, `yq_env_read_raises`): the read itself, one in a string (`"v\(env(X))"`), or one
+/// an operator or a pipe evaluates first (`(env(X) // "d")`) or after a literal (`("v" + env(X))`).
+///
+/// Not a supported entry point.
+#[doc(hidden)]
+#[must_use]
+pub fn yq_raising_env_read(rhs: &Expr) -> Option<&Expr> {
+    match unwrap_paren(rhs) {
+        read if yq_env_read_raises(read) => Some(read),
+        Expr::StringInterpolation(parts) => {
+            for part in parts {
+                let StringPart::Expr(part) = part else {
+                    continue;
+                };
+                let read = yq_raising_env_read(part);
+                // The parser spells a yq slot `\(E)` as `E | to_string` (#6092), which raises
+                // nothing of its own.
+                let slot: &Expr = match unwrap_paren(part) {
+                    Expr::Pipe(stages) => match &stages[..] {
+                        [slot, Expr::Builtin(Builtin::ToString)] => slot,
+                        _ => part,
+                    },
+                    _ => part,
+                };
+                if read.is_some() || !yq_empty_rhs_harmless(slot) {
+                    return read;
+                }
+            }
+            None
+        }
+        Expr::Alternative(left, _) => yq_raising_env_read(left),
+        Expr::Pipe(stages) => stages.first().and_then(yq_raising_env_read),
+        Expr::Arithmetic { left, right, .. } => yq_raising_env_read(left).or_else(|| {
+            yq_is_small_scalar(left)
+                .then_some(&**right)
+                .and_then(yq_raising_env_read)
+        }),
+        _ => None,
+    }
+}
+
+/// A string, or an integer below 2^15 written as its decimal value (#8180).
+///
+/// Not a supported entry point.
+#[doc(hidden)]
+#[must_use]
+pub fn yq_is_small_scalar(expr: &Expr) -> bool {
+    const SMALL: i64 = 1 << 15;
+    match unwrap_paren(expr) {
+        Expr::Literal(Literal::String(_)) => true,
+        Expr::Literal(Literal::NumberLiteral(NumberRepr::Int(n), text)) => {
+            (-SMALL..SMALL).contains(n) && *text == n.to_string()
         }
         _ => false,
     }
@@ -45542,8 +45598,8 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         let together_write = matches!(kind, YqListStage::Assign)
             && matches!(unwrap_paren(&stages[at]), Expr::MetaAssign { slot, .. } if !matches!(slot, MetaSlot::KeyName));
         // #8164: the same over a list of nodes that lost `EvaluateTogether`, and for the writes
-        // right after either, which see the same empty list: each raises an `error(...)`'s error,
-        // which yq raises there too, and writes nothing otherwise.
+        // right after either, which see the same empty list: each raises an `error(...)`'s error or
+        // a refused `env(NAME)`'s (#8180), which yq raises there too, and writes nothing otherwise.
         // #8180: and behind writes that keep the empty list empty (`.b |= 1`, a key rename), which
         // yq runs over it before the metadata write.
         if together_write
@@ -45578,7 +45634,8 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                     Err(c)
                         if (first && together_write)
                             || style_check
-                            || raised_by_error_builtin(&c) =>
+                            || raised_by_error_builtin(&c)
+                            || yq_raising_env_read(rhs).is_some() =>
                     {
                         return Flow::Escaped(c);
                     }
