@@ -617,7 +617,7 @@ pub use alias_operand::stage_may_read_after_write as alias_stage_may_read_after_
 #[cfg(feature = "std")]
 pub use alias_operand::stage_may_refuse_after_write as alias_stage_may_refuse_after_write;
 pub(crate) use alias_operand::{
-    alias_operand_error, is_alias_read_expr, is_reordering_alias_builtin,
+    alias_division_error, alias_operand_error, is_alias_read_expr, is_reordering_alias_builtin,
     may_read_alias as alias_may_read, read_as_yq_after_write as alias_read_after_write,
     rewrite_as_after_write as alias_rewrite_as_after_write,
     rewrite_expr_after_write as alias_rewrite_expr_after_write,
@@ -5507,6 +5507,33 @@ pub mod alias_identity {
                 }
             }
             false
+        })
+        .unwrap_or(false)
+    }
+
+    /// Whether an alias stands at, above or below one of `targets` in `doc`, or may (#9511).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn any_target_holds_alias(targets: &[Expr], doc: &OwnedValue) -> bool {
+        with_table(|table| {
+            if table.root_is_alias || !table.external_by_member.is_empty() {
+                return true;
+            }
+            if table.alias_group.is_empty() {
+                return false;
+            }
+            // A merged member's own aliases are named at its source.
+            table.has_merges
+                || targets.iter().any(|target| {
+                    let Some(steps) = concrete_steps(target, doc) else {
+                        return true;
+                    };
+                    let mut key = Vec::new();
+                    steps.iter().any(|step| {
+                        push_step_key(&mut key, step).is_none()
+                            || table.alias_group.contains_key(&key)
+                    }) || table.alias_prefixes.contains(&key)
+                })
         })
         .unwrap_or(false)
     }
@@ -70650,8 +70677,16 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             Err(escape) => return escape.into(),
         }
     }
+    let checks_alias = S::TAG == EvalTag::Yq
+        && paths.len() > 1
+        && alias_operand::may_check_alias(
+            filter_expr,
+            &paths,
+            target_was_alias.contains(&true),
+            &result,
+        );
     if body_on_document && !merge_chain_on_doc {
-        match eval_update_body_for_all::<S>(&result, &paths, filter_expr) {
+        match eval_update_body_for_all::<S>(&result, &paths, filter_expr, checks_alias) {
             Ok(Some(done)) => return QueryResult::Owned(done),
             Ok(None) => {}
             Err(escape) => return escape.into(),
@@ -70670,7 +70705,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             && S::TAG == EvalTag::Yq
             && paths.len() > 1
             && !descends_at_alias
-            && !alias_operand::may_check_alias(filter_expr)
+            && !checks_alias
         {
             match alias_identity::eval_linear_body(&result, &paths, &target_aliases, filter_expr) {
                 Ok(Some(done)) => return QueryResult::Owned(done),
@@ -70779,6 +70814,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 &Expr::Identity,
                 filter_expr,
                 first_write.0,
+                true,
                 &mut merge_relaid,
             )
             .and_then(|filter| {
@@ -70810,6 +70846,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 &mut last_rebased_idx,
                 &mut slice_handled,
                 first_write,
+                checks_alias,
                 &mut merge_relaid,
             )
         };
@@ -71123,6 +71160,7 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                         live_path,
                         cfg.filter_expr,
                         cfg.first_write.0,
+                        false,
                         &mut merge_relaid,
                     )?;
                     let outcome = {
@@ -71249,6 +71287,7 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                         &Expr::Identity,
                         cfg.filter_expr,
                         cfg.first_write.0,
+                        true,
                         &mut merge_relaid,
                     )?;
                     let armed = yq_update_self_delete::is_armed();
@@ -71267,6 +71306,7 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                         path,
                         cfg.filter_expr,
                         cfg.first_write.0,
+                        untouched,
                         &mut merge_relaid,
                     )?;
                     let _body = (!root_path).then(alias_identity::enter_update_body);
@@ -71360,7 +71400,7 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
 /// Runs the default (non-`alias_slice`, non-untouched-root) update step out-of-line so
 /// [`eval_update_impl`] stays compact under ARM64 `opt-level = 0` (ADR-0025, #8139).
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 fn eval_update_default_step<S: EvalSemantics>(
     result: &mut OwnedValue,
     path: &Expr,
@@ -71379,6 +71419,7 @@ fn eval_update_default_step<S: EvalSemantics>(
     last_rebased_idx: &mut usize,
     slice_handled: &mut bool,
     first_write: (bool, u32),
+    checks_alias: bool,
     merge_relaid: &mut Vec<Vec<OwnedValue>>,
 ) -> Result<UpdateStep, EvalEscape> {
     if S::TAG == EvalTag::Yq
@@ -71412,8 +71453,7 @@ fn eval_update_default_step<S: EvalSemantics>(
         S::TAG == EvalTag::Yq
             && !wrote_paths.is_empty()
             && (alias_operand::may_read_alias(filter_expr)
-                || (alias_operand::may_check_alias(filter_expr)
-                    && !writes_only_below_target(filter_expr)))
+                || (checks_alias && !writes_only_below_target(filter_expr)))
     }) {
         flush_alias_update_range(
             prev,
@@ -71433,6 +71473,7 @@ fn eval_update_default_step<S: EvalSemantics>(
         alias.unwrap_or(path),
         filter_expr,
         first_write.0,
+        wrote_paths.is_empty(),
         merge_relaid,
     )?;
     // #6839: the body's own writes are relative to this target, not to the root. Only an update
@@ -71477,6 +71518,7 @@ fn prepare_update_node_merge_into<'e, S: EvalSemantics>(
     path: &Expr,
     filter_expr: &'e Expr,
     #[cfg_attr(not(feature = "std"), allow(unused_variables))] first_write: bool,
+    #[cfg_attr(not(feature = "std"), allow(unused_variables))] settled: bool,
     relaid: &mut Vec<Vec<OwnedValue>>,
 ) -> Result<Cow<'e, Expr>, EvalEscape> {
     if S::TAG == EvalTag::Yq && pre.is_some() && alias_identity::active() {
@@ -71495,7 +71537,7 @@ fn prepare_update_node_merge_into<'e, S: EvalSemantics>(
         .map_or(Cow::Borrowed(filter_expr), |as_yq| Cow::Owned(*as_yq));
     #[cfg(feature = "std")]
     if let Some(e) = (S::TAG == EvalTag::Yq)
-        .then(|| alias_operand::refuse_at(first_write, path, doc, &filter))
+        .then(|| alias_operand::refuse_at(first_write, settled, path, doc, &filter))
         .flatten()
     {
         return Err(EvalEscape::Error(e));
@@ -72806,8 +72848,9 @@ fn eval_update_body_for_all<S: EvalSemantics>(
     doc: &OwnedValue,
     targets: &[Expr],
     filter_expr: &Expr,
+    checks_alias: bool,
 ) -> Result<Option<OwnedValue>, EvalEscape> {
-    if targets.len() < 2 || (S::TAG == EvalTag::Yq && alias_operand::may_check_alias(filter_expr)) {
+    if targets.len() < 2 || checks_alias {
         return Ok(None);
     }
     let (mut selects, mut stages) = (Vec::new(), Vec::new());

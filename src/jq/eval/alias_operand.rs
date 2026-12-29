@@ -1,7 +1,7 @@
-//! yq's `+` and `-` refuse an alias node on their right (#9511).
+//! yq's `+` and `-` refuse an alias node on their right, and `/` and `%` on either side (#9511).
 //!
-//! yq reads the alias itself, which has no tag. It accepts one after a `null`, after an alias, and
-//! where a sequence appends it.
+//! yq reads the alias itself, which has no tag. `+` and `-` accept one after a `null`, after an
+//! alias, and where a sequence appends it.
 //! The generic evaluator sees the alias on its cursor. A write's right side runs on a value that has
 //! none, so [`refused`] asks the alias table instead, before the right side runs.
 //!
@@ -26,6 +26,30 @@ pub(crate) fn alias_operand_error(op: ArithOp, left: &OwnedValue) -> Option<Eval
         (ArithOp::Sub, _) => format!(" () cannot be subtracted from {tag}"),
         _ => return None,
     }))
+}
+
+/// yq's error for `left op right` where either is an alias node (`None`), or `None` for an `op`
+/// other than `/` and `%`, which refuse every one (#9511).
+#[cold]
+#[inline(never)]
+pub(crate) fn alias_division_error(
+    op: ArithOp,
+    left: Option<&OwnedValue>,
+    right: Option<&OwnedValue>,
+) -> Option<EvalError> {
+    let verb = match op {
+        ArithOp::Div => "cannot be divided by",
+        ArithOp::Mod => "cannot modulo by",
+        _ => return None,
+    };
+    if left.is_some() && right.is_some() {
+        return None;
+    }
+    let (left, right) = (
+        left.map_or("", yq_operand_tag),
+        right.map_or("", yq_operand_tag),
+    );
+    Some(EvalError::new(format!("{left} () {verb} {right} ()")))
 }
 
 #[cfg(feature = "std")]
@@ -73,7 +97,7 @@ mod write {
     pub(crate) const fn may_read_alias(_: &E) -> bool {
         false
     }
-    pub(in super::super) const fn may_check_alias(_: &E) -> bool {
+    pub(in super::super) const fn may_check_alias(_: &E, _: &[E], _: bool, _: &V) -> bool {
         false
     }
 }
@@ -81,8 +105,9 @@ mod write {
 #[cfg(feature = "std")]
 mod write {
     use super::super::alias_identity::{
-        followed_value, has_merge_at, is_live_alias_at, is_live_alias_below_orig,
-        is_static_nav_stage, resolve_step_for_container, shows_what_yq_reads,
+        any_target_holds_alias, followed_value, has_merge_at, is_live_alias_at,
+        is_live_alias_below_orig, is_static_nav_stage, resolve_step_for_container,
+        shows_what_yq_reads,
     };
     use super::super::{
         arith_combine, edits_no_node, input_free_operand, literal_to_owned, push_path_components,
@@ -91,7 +116,7 @@ mod write {
         EvalError, Expr, Literal, ObjectKey, ObjectMap, OwnedValue, YqAssignTargets, YqBindSlot,
         YqBindStep, YqSemantics,
     };
-    use super::alias_operand_error;
+    use super::{alias_division_error, alias_operand_error};
     use crate::jq::eval_generic::{yq_alias_operands, yq_alias_raises_in_doubt, AliasOperands};
     use crate::jq::expr::BoundAlias;
     use crate::jq::walk::{any_subexpr, map_subexprs};
@@ -308,11 +333,28 @@ mod write {
         }
     }
 
-    /// Whether `expr` reads or refuses an alias node directly (#8519, #9511).
+    /// Whether the update body `expr` reads or refuses an alias node directly in one of `targets`
+    /// (#8519, #9511), so that they run one after another, each with the table up to date.
+    ///
+    /// A division refuses only a variable, or an alias at or below a target: with none there, the
+    /// linear passes stay. `named` is whether a target was reached by an alias's own path.
     #[cold]
     #[inline(never)]
-    pub(in super::super) fn may_check_alias(expr: &Expr) -> bool {
-        may_read_alias(expr) || may_refuse_add_sub(expr)
+    pub(in super::super) fn may_check_alias(
+        expr: &Expr,
+        targets: &[Expr],
+        named: bool,
+        doc: &OwnedValue,
+    ) -> bool {
+        let reads_variable = |expr: &Expr| {
+            any_subexpr(expr, &mut |e| {
+                matches!(e, Expr::Var(_) | Expr::TrackedVar(_))
+            })
+        };
+        may_read_alias(expr)
+            || may_refuse_add_sub(expr)
+            || (may_divide_by_alias(expr)
+                && (named || reads_variable(expr) || any_target_holds_alias(targets, doc)))
     }
 
     /// Rewrite alias-node reads (`slice`, `length`, `tag`, `type`, `kind`, `has`, raising builtins)
@@ -662,7 +704,7 @@ mod write {
     }
 
     /// yq's refusal of an alias node in a yq write: the right side itself, for the `op` of an `op=`,
-    /// or an operand of a `+` or `-` in it.
+    /// or an operand of a `+`, `-`, `/` or `%` in it.
     #[cold]
     #[inline(never)]
     pub(in super::super) fn refused(
@@ -672,7 +714,7 @@ mod write {
         value: &Expr,
     ) -> Option<EvalError> {
         if !table_tells(first_write)
-            || (!matches!(op, Some(ArithOp::Add | ArithOp::Sub)) && !may_refuse_add_sub(value))
+            || (!matches!(op, Some(ArithOp::Add | ArithOp::Sub)) && !may_refuse_arith(value))
         {
             return None;
         }
@@ -701,6 +743,25 @@ mod write {
         })
     }
 
+    /// Whether `expr` holds a `/` or `%` whose right side may be an alias.
+    fn may_divide_by_alias(expr: &Expr) -> bool {
+        any_subexpr(expr, &mut |e| {
+            matches!(
+                e,
+                Expr::Arithmetic { op: ArithOp::Div | ArithOp::Mod, right, .. }
+                    if !matches!(unwrap_paren(right), Expr::Literal(_))
+            )
+        })
+    }
+
+    /// Whether `expr` holds a `+`, `-`, `/` or `%` that may refuse an alias on its right.
+    ///
+    /// An update of many targets flushes each one before such a body, so `. / 2` is left to
+    /// [`may_refuse_arith`].
+    fn may_refuse_right(expr: &Expr) -> bool {
+        may_refuse_add_sub(expr) || may_divide_by_alias(expr)
+    }
+
     fn may_refuse_add_sub(expr: &Expr) -> bool {
         any_subexpr(expr, &mut |e| match e {
             Expr::Arithmetic {
@@ -717,6 +778,18 @@ mod write {
         })
     }
 
+    /// Like [`may_refuse_right`], or on the left of a `/` or `%`.
+    fn may_refuse_arith(expr: &Expr) -> bool {
+        may_refuse_right(expr)
+            || any_subexpr(expr, &mut |e| {
+                matches!(
+                    e,
+                    Expr::Arithmetic { op: ArithOp::Div | ArithOp::Mod, left, .. }
+                        if !matches!(unwrap_paren(left), Expr::Literal(_))
+                )
+            })
+    }
+
     fn is_write_stage(mut first: &Expr) -> bool {
         while let Expr::Pipe(inner) = unwrap_paren(first) {
             let Some(last) = inner.last() else { break };
@@ -730,7 +803,7 @@ mod write {
 
     pub fn stage_may_refuse_after_write(first: &Expr, rest: &[Expr]) -> bool {
         yq_alias_operands() == AliasOperands::InWrites
-            && rest.iter().any(may_refuse_add_sub)
+            && rest.iter().any(may_refuse_arith)
             && is_write_stage(first)
     }
 
@@ -818,15 +891,19 @@ mod write {
             .then(|| eval_pipe(s, &[], d).err().flatten())
             .flatten()
     }
+    /// The refusal of an alias node in the update body `e` that runs at `p`.
+    ///
+    /// `settled` is whether the table has seen every write this update has made so far.
     #[cold]
     #[inline(never)]
     pub(in super::super) fn refuse_at(
         f: bool,
+        settled: bool,
         p: &Expr,
         d: &OwnedValue,
         e: &Expr,
     ) -> Option<EvalError> {
-        (table_tells(f) && may_refuse_add_sub(e))
+        (table_tells(f) && (may_refuse_right(e) || (settled && may_refuse_arith(e))))
             .then(|| {
                 let mut steps = Vec::new();
                 push_path_components(&mut steps, p);
@@ -1026,8 +1103,10 @@ mod write {
                 };
             }
             ArithOp::Mul(_) if l_alias && rv.is_null() => return Ok((lv.clone(), true)),
-            ArithOp::Mul(_) | ArithOp::Div | ArithOp::Mod if l_alias || r_alias => {
-                return Err(None);
+            _ if l_alias || r_alias => {
+                let left = (!l_alias).then_some(lv);
+                let right = (!r_alias).then_some(&rv);
+                return Err(alias_division_error(op, left, right));
             }
             _ => {}
         }
