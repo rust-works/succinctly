@@ -56,18 +56,18 @@ fn several_bound_nodes_keep_their_presentation_after_a_write_9172() -> Result<()
     check(
         ALIAS,
         &[],
-        r#"
+        r"
 .a[] as $s | .c = 2 | $s | anchor => \none\n\n
 .a[1,2] as $s | .c = 2 | $s => &one {p: 1} # c1\ndq
 .a[1,2] as $s | .c = 2 | $s | [line, path] => - 4\n- - a\n  - 1\n- 5\n- - a\n  - 2
-"#,
+",
     )?;
     check(
         DOCUMENTS,
         &[],
-        r#"
+        r"
 .a[] as $s | .c = 2 | $s => 1\n2\n---\n3\n{p: 1}
-"#,
+",
     )
 }
 
@@ -78,11 +78,11 @@ fn a_read_that_sees_the_write_keeps_its_route_9172() -> Result<()> {
     check(
         RECORDS,
         &[],
-        r#"
+        r"
 .a[] as $s | .c = 2 | $s | parent | length => 3\n3\n3
 .a[] as $s | .c = 2 | [$s | line, .c] => - 3\n- 2\n- 6\n- 2\n- 9\n- 2
 .zz[] as $s | .c = 2 | [.c] => - 2
-"#,
+",
     )?;
     check(
         ALIAS,
