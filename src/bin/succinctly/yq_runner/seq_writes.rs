@@ -357,8 +357,7 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
     // A computed bracket is `Computed`, whose paths [`computed_del_steps`] looks up afterwards. It is
     // taken on one known node only (yq may read the key of `.l[] | .a[.i]` once for all of them), and
     // nothing may follow it that can drop the path of an index past the end. So is a plain index on
-    // each of `Items`, the nodes that `[]` gave (`.l[].a[0]`), which may be one node twice in a document
-    // that is `aliased`.
+    // each of `Items`, the nodes that `[]` gave (`.l[].a[0]`), but where a path has to stay on `one_node`.
     #[derive(Clone, Copy)]
     enum Reached<'d> {
         Node(&'d OwnedValue),
@@ -366,16 +365,16 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
         Unknown,
         Computed,
     }
-    fn steps_down<'d>(path: &Expr, at: Reached<'d>, aliased: bool) -> Option<Reached<'d>> {
+    fn steps_down<'d>(path: &Expr, at: Reached<'d>, one_node: bool) -> Option<Reached<'d>> {
         match path {
-            Expr::Paren(inner) | Expr::Optional(inner) => steps_down(inner, at, aliased),
+            Expr::Paren(inner) | Expr::Optional(inner) => steps_down(inner, at, one_node),
             Expr::Pipe(steps) => steps
                 .iter()
-                .try_fold(at, |at, step| steps_down(step, at, aliased)),
+                .try_fold(at, |at, step| steps_down(step, at, one_node)),
             Expr::Comma(paths) => {
                 let mut reached = Reached::Unknown;
                 for path in paths {
-                    if matches!(steps_down(path, at, aliased)?, Reached::Computed) {
+                    if matches!(steps_down(path, at, one_node)?, Reached::Computed) {
                         reached = Reached::Computed;
                     }
                 }
@@ -399,11 +398,11 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
                 _ => None,
             },
             Expr::IndexExpr { target, .. } => {
-                matches!(steps_down(target, at, aliased)?, Reached::Node(_))
+                matches!(steps_down(target, at, one_node)?, Reached::Node(_))
                     .then_some(Reached::Computed)
             }
             _ if matches!(at, Reached::Computed) => None,
-            Expr::Iterate if !aliased && matches!(at, Reached::Node(_) | Reached::Items) => {
+            Expr::Iterate if !one_node && matches!(at, Reached::Node(_) | Reached::Items) => {
                 Some(Reached::Items)
             }
             Expr::Iterate | Expr::RecursiveDescent => Some(Reached::Unknown),
@@ -494,6 +493,9 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
         .iter()
         .map(|&(var, stage)| (var, stage.clone()))
         .collect();
+    // With an alias, `[]` may give one node twice. Beside a copy or a stage that moves items, a `del` in
+    // several sequences is not replayed on the document that stage leaves (#9215).
+    let one_node = has_aliases || moves_a_sequence(expr) || may_copy_a_node(expr);
     // Whether no write comes before the stage, which then reads the document at the cursor.
     let mut unwritten = true;
     for (at, &(var, stage)) in stages.iter().enumerate() {
@@ -521,8 +523,10 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
         let left = if !first
             && is_del
             && !has_aliases
-            && jq::walk::any_subexpr(path, &mut |e| {
-                matches!(e, Expr::IndexExpr { .. } | Expr::Index { .. })
+            && jq::walk::any_subexpr(path, &mut |e| match e {
+                Expr::IndexExpr { .. } => true,
+                Expr::Index { .. } => !one_node,
+                _ => false,
             }) {
             answers(bound_pipe(&out[..at], None))
                 .filter(|left| left.len() == 1)
@@ -532,7 +536,7 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
         };
         let current = if first { Some(doc) } else { left.as_ref() };
         let from = current.map_or(Reached::Unknown, Reached::Node);
-        let reached = steps_down(path, from, has_aliases)?;
+        let reached = steps_down(path, from, one_node)?;
         let computed = matches!(reached, Reached::Computed);
         if holds_write(path)
             || (has_aliases && (asks_about_the_node(path) || !is_del))

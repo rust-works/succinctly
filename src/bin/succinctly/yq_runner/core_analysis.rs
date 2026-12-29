@@ -277,13 +277,14 @@ impl<'e> Rewrites<'e> {
             if let Some(lifted) = lift_scoped_dels(expr, pristine_value) {
                 let resolved = resolve_data_dels(&lifted, cursor, pristine_value, false);
                 let read = resolved.as_ref().unwrap_or(&lifted);
-                if collect_write_targets_with_aliases_and_int_keys(
-                    read,
-                    Some(pristine_value),
-                    &[],
-                    int_keys_slice,
-                )
-                .is_some()
+                if follows_lifted_dels(read)
+                    && collect_write_targets_with_aliases_and_int_keys(
+                        read,
+                        Some(pristine_value),
+                        &[],
+                        int_keys_slice,
+                    )
+                    .is_some()
                 {
                     rewrites.fold_write = Some(lifted);
                 }

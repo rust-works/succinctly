@@ -7,6 +7,7 @@ use anyhow::Result;
 const DOC: &str = "i: 1 # ci\nm: # cm\n  a:\n    # h0\n    - v: [1, \"1\"] # v0\n      k: x # k0\n    # h1\n    - v: # cv\n        - &q !t p # p0\n        - \"p\" # p1\n      k: 'y' # k1\n    - v: [\"2\", '2', 0x2]\n      k: \"z\" # k2\n  b: 'w' # cb\ns:\n  - a # sa\n  - \"a\" # sb\n  - 'a' # sc\nnul: ~ # cn\n";
 const FLOW: &str = "one: [\"a\"] # k\ntwo: [\"a\", 'b'] # k2\nz: 1\n";
 const TAG: &str = "n: 0\nd: [!!null a, null, !!null b, !!bool c]\nm: {v: [!!null a, null, !!null b], t: !!bool t1}\nl: [{v: [!!null a, !!null b]}, {v: [!!null c, !!null d]}]\n";
+const MOVE: &str = "m:\n  a: [\"a\", 'b', c] # f\nl:\n  - v: # v\n      - \"a\" # 1\n      # h\n      - 'a' # 2\n  - v:\n      - q # 3\n      - \"q\" # 4\nn: 1 # n\n";
 
 #[test]
 fn a_del_inside_an_update_keeps_each_items_presentation_9215() -> Result<()> {
@@ -47,6 +48,16 @@ fn a_del_inside_an_update_keeps_each_items_presentation_9215() -> Result<()> {
         (TAG, ".m |= del(.v[0])", "n: 0\nd: [!!null a, null, !!null b, !!bool c]\nm: {v: [null, !!null b], t: !!bool t1}\nl: [{v: [!!null a, !!null b]}, {v: [!!null c, !!null d]}]\n"),
         (TAG, "with(.d; .[2] = null | del(.[0]))", "n: 0\nd: [null, !!null null, !!bool c]\nm: {v: [!!null a, null, !!null b], t: !!bool t1}\nl: [{v: [!!null a, !!null b]}, {v: [!!null c, !!null d]}]\n"),
         (TAG, "del(.l[].v[0])", "n: 0\nd: [!!null a, null, !!null b, !!bool c]\nm: {v: [!!null a, null, !!null b], t: !!bool t1}\nl: [{v: [!!null b]}, {v: [!!null d]}]\n"),
+        (MOVE, "with(.m; del(.a[0])) | .x = .m", "m:\n  a: ['b', c] # f\nl:\n  - v: # v\n      - \"a\" # 1\n      # h\n      - 'a' # 2\n  - v:\n      - q # 3\n      - \"q\" # 4\nn: 1 # n\nx:\n  a: ['b', c] # f\n"),
+        (MOVE, ".x = .m | with(.x; del(.a[0]))", "m:\n  a: [\"a\", 'b', c] # f\nl:\n  - v: # v\n      - \"a\" # 1\n      # h\n      - 'a' # 2\n  - v:\n      - q # 3\n      - \"q\" # 4\nn: 1 # n\nx:\n  a: ['b', c] # f\n"),
+        (MOVE, ".m.a |= reverse | with(.m; del(.a[0])) | .x = .m", "m:\n  a: ['b', \"a\"] # f\nl:\n  - v: # v\n      - \"a\" # 1\n      # h\n      - 'a' # 2\n  - v:\n      - q # 3\n      - \"q\" # 4\nn: 1 # n\nx:\n  a: ['b', \"a\"] # f\n"),
+        (MOVE, ".m.a |= reverse | with(.m; del(.a[0])) | .x = .m.a", "m:\n  a: ['b', \"a\"] # f\nl:\n  - v: # v\n      - \"a\" # 1\n      # h\n      - 'a' # 2\n  - v:\n      - q # 3\n      - \"q\" # 4\nn: 1 # n\nx: ['b', \"a\"] # f\n"),
+        (MOVE, ".m.a |= sort | with(.m; del(.a[0])) | .x = .m", "m:\n  a: ['b', c] # f\nl:\n  - v: # v\n      - \"a\" # 1\n      # h\n      - 'a' # 2\n  - v:\n      - q # 3\n      - \"q\" # 4\nn: 1 # n\nx:\n  a: ['b', c] # f\n"),
+        (MOVE, ".m.a |= reverse | with(.m; del(.a[] | select(. == \"a\"))) | .x = .m", "m:\n  a: [c, 'b'] # f\nl:\n  - v: # v\n      - \"a\" # 1\n      # h\n      - 'a' # 2\n  - v:\n      - q # 3\n      - \"q\" # 4\nn: 1 # n\nx:\n  a: [c, 'b'] # f\n"),
+        (MOVE, ".m.a |= .[1:] | with(.m; del(.a[0])) | .x = .m", "m:\n  a: [c] # f\nl:\n  - v: # v\n      - \"a\" # 1\n      # h\n      - 'a' # 2\n  - v:\n      - q # 3\n      - \"q\" # 4\nn: 1 # n\nx:\n  a: [c] # f\n"),
+        (MOVE, ".m.a |= del(.[0]) | .n += 1 | .x = .m", "m:\n  a: ['b', c] # f\nl:\n  - v: # v\n      - \"a\" # 1\n      # h\n      - 'a' # 2\n  - v:\n      - q # 3\n      - \"q\" # 4\nn: 2 # n\nx:\n  a: ['b', c] # f\n"),
+        (MOVE, ".l[].v |= reverse | del(.l[].v[0])", "m:\n  a: [\"a\", 'b', c] # f\nl:\n  - v: # v\n      - \"a\" # 1\n  - v:\n      - q # 3\nn: 1 # n\n"),
+        (MOVE, ".x = .m | .l[].v |= reverse | with(.l[]; del(.v[0]))", "m:\n  a: [\"a\", 'b', c] # f\nl:\n  - v: # v\n      - \"a\" # 1\n  - v:\n      - q # 3\nn: 1 # n\nx:\n  a: [\"a\", 'b', c] # f\n"),
     ];
     for &(doc, filter, expected) in rows {
         let res = run_yq_stdin_with_stderr(filter, doc, &[])?;

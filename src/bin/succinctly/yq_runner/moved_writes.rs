@@ -43,32 +43,6 @@ pub(super) fn name_writes_beside_moves(
     root: &OwnedValue,
     tree: &CommentTree,
 ) -> Option<MovedWrites> {
-    let mut moves_items = |e: &Expr| match e {
-        Expr::Slice { .. }
-        | Expr::Builtin(
-            Builtin::Reverse
-            | Builtin::Sort
-            | Builtin::SortBy(_)
-            | Builtin::Unique
-            | Builtin::UniqueBy(_),
-        ) => true,
-        Expr::Builtin(Builtin::Map(body)) => {
-            filters_items(e) || is_map_drop_step(body) || splittable_map_body(e).is_some()
-        }
-        Expr::Builtin(Builtin::Filter(_)) => filters_items(e),
-        Expr::Arithmetic {
-            op: ArithOp::Sub,
-            right: items,
-            ..
-        }
-        | Expr::Arithmetic { left: items, .. }
-        | Expr::CompoundAssign {
-            op: AssignOp::Sub,
-            value: items,
-            ..
-        } => matches!(strip_parens(items), Expr::Array(_)),
-        _ => false,
-    };
     // A tree that says nothing has nothing to put on a wrong item.
     if matches!(tree, CommentTree::Silent(_))
         || !jq::walk::any_subexpr(expr, &mut moves_items)
@@ -96,6 +70,36 @@ pub(super) fn name_writes_beside_moves(
         expr: Expr::pipe(writes.stages),
         keep_flow: writes.keep_flow,
     })
+}
+
+/// Whether `e` puts the items of a sequence in another order or at other slots, a `del` aside.
+fn moves_items(e: &Expr) -> bool {
+    match e {
+        Expr::Slice { .. }
+        | Expr::Builtin(
+            Builtin::Reverse
+            | Builtin::Sort
+            | Builtin::SortBy(_)
+            | Builtin::Unique
+            | Builtin::UniqueBy(_),
+        ) => true,
+        Expr::Builtin(Builtin::Map(body)) => {
+            filters_items(e) || is_map_drop_step(body) || splittable_map_body(e).is_some()
+        }
+        Expr::Builtin(Builtin::Filter(_)) => filters_items(e),
+        Expr::Arithmetic {
+            op: ArithOp::Sub,
+            right: items,
+            ..
+        }
+        | Expr::Arithmetic { left: items, .. }
+        | Expr::CompoundAssign {
+            op: AssignOp::Sub,
+            value: items,
+            ..
+        } => matches!(strip_parens(items), Expr::Array(_)),
+        _ => false,
+    }
 }
 
 /// The parts of `expr`, out of their parentheses and nested pipes, without the `.` among them.
@@ -281,6 +285,55 @@ pub(super) fn lift_scoped_dels(expr: &Expr, root: &OwnedValue) -> Option<Expr> {
         }
         _ => None,
     }
+}
+
+/// Whether `expr` moves the items of a sequence, a `del` aside, in any of its stages.
+///
+/// A `del` of items beside such a stage is not always replayed on the document the stage leaves (#9215).
+pub(super) fn moves_a_sequence(expr: &Expr) -> bool {
+    jq::walk::any_subexpr(expr, &mut |e| {
+        moves_items(e)
+            || matches!(e, Expr::Builtin(Builtin::Map(_) | Builtin::Filter(_)))
+            || matches!(e, Expr::Update { filter, .. } if ArrayWriteShape::of_reshape(filter).is_reshape())
+    })
+}
+
+/// Whether `expr` has an assignment whose right side is no literal, and so may copy a node.
+pub(super) fn may_copy_a_node(expr: &Expr) -> bool {
+    jq::walk::any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            Expr::Assign { value, .. }
+                | Expr::CompoundAssign { value, .. }
+                | Expr::AlternativeAssign { value, .. }
+                if !is_closed_literal(value)
+        )
+    })
+}
+
+/// Whether the presentation passes follow `expr`, the answer of [`lift_scoped_dels`], as well as the
+/// update it was written from (#9215).
+///
+/// Beside a `del` of items, a copy keeps its presentation only where the whole pipe is replayed a stage
+/// at a time ([`ChainStage`]), which a `+= 1` ends too.
+pub(super) fn follows_lifted_dels(expr: &Expr) -> bool {
+    let replayed = |stage: &&Expr| {
+        chain_stages_of(stage).is_some_and(|read| {
+            read.iter().all(|stage| match stage {
+                ChainStage::Add(_, added, _) => matches!(
+                    added,
+                    OwnedValue::Array(_) | OwnedValue::Object(_) | OwnedValue::String(_)
+                ),
+                _ => true,
+            })
+        })
+    };
+    if moves_a_sequence(expr) {
+        return false;
+    }
+    let mut stages = Vec::new();
+    flatten_pipe_stages(expr, &mut stages);
+    !may_copy_a_node(expr) || stages.iter().all(replayed)
 }
 
 /// Whether `part`, one part of the filter that updates a node, may delete that node or a slice of it
