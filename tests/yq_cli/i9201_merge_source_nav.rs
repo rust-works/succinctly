@@ -74,6 +74,19 @@ fn test_9201_a_source_below_the_stage_and_several_sources() -> Result<()> {
     )
 }
 
+/// A key in both sources reads the first one's, so a write to the second does not show.
+#[test]
+fn test_9201_a_key_in_several_sources_keeps_the_first_one() -> Result<()> {
+    check(
+        "a: &a {p: 1, q: 2}\nb: &b {p: 5, r: 3}\nd: {<<: [*a, *b], q: 9}\n",
+        &[
+            (".d as $v | .b | .p = 7 | $v", "{\"p\":1,\"r\":3,\"q\":9}\n"),
+            (".d as $v | .b | del(.p) | $v.p", "1\n"),
+            (".d as $v | .a | .q = 7 | $v", "{\"p\":1,\"r\":3,\"q\":9}\n"),
+        ],
+    )
+}
+
 /// `.svcs` holds a `base` of its own, which is not the `base` that `.w` merges.
 #[test]
 fn test_9201_a_source_of_the_same_name_in_the_stage_is_another_node() -> Result<()> {
