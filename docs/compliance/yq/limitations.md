@@ -1969,6 +1969,9 @@ What is still different, each a place that has not been taught the entries (an e
   So does a pipe with `+`, `-` or `*` whose left side is the document (`. += ["x"] | unique`, `. * {"q": 1} | with_entries(.)`), a `pick`, `omit`, `map_values` or `explode`, a write to the document itself or through `..`, or a variable binding in front (`tests/yq_cli/i5053_document_operators.rs`).
   A `map` of the document builds a new sequence, so it drops both, also behind such a stage (`. - [1] | map(.)`, `with_entries(.) | map(.)`), as in yq.
   With a `load` in front of the `map` (`load("b.yaml") | map(.)`), or with the pipe inside a construction or an assignment, the foot may still be kept where yq drops it.
+  The test reads the input document and the final result, not the sequence as it reaches `map`.
+  So one emptied before the `map` and filled again (`. - [3,1] | map(.) | . + [1]`) loses the comments yq keeps,
+  and one that `map` or a later stage empties (`. - [1] | map(select(. == 9))`) keeps comments yq drops.
   A second reorder of a block sequence (`reverse | reverse`) still loses the comments of the items, and a reorder of a sequence that holds an alias keeps the document's comments but writes the alias as its value.
   The foot is still lost, and in some of these the head, inside a construction (`[reverse]`), where another kind of stage stands in the pipe (`. * load("b.yaml") | with_entries(.)`, `. as $i ireduce ({}; . * $i) | to_entries`, `.a style = "flow" | with_entries(.)`, `to_entries | foot_comment`), for a comma of reorders in a document after the first, and after a write in a document that holds an alias.
   The carry is for the document as the filter's first stage: a step into it (`.a | to_entries`) and a `map` between the two operators are not it.
