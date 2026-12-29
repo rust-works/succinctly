@@ -21872,6 +21872,70 @@ fn test_fan_out_slot_reads_are_linear_in_the_elements_3702() {
     }
 }
 
+/// #9943: a yq `del` that names no variable does not look for its input's index in the parent, so
+/// evaluating one per element of an array, each on its own as the yq printer does, scans nothing.
+// The counter these pin is `std`-only: `no_std` has no `thread_local!`.
+#[cfg(feature = "std")]
+#[test]
+fn test_yq_del_without_a_variable_reads_no_slot_9943() {
+    use crate::jq::{parse_with_mode, ParserMode};
+    let n = 400usize;
+    let doc = format!("[{}]", vec![r#"{"a":1,"b":2}"#; n].join(","));
+    let index = JsonIndex::build(doc.as_bytes());
+    let expr = parse_with_mode("del(.a)", ParserMode::Yq).expect("filter parses");
+    let before = slot_memo::work().0;
+    let mut next = index.root(doc.as_bytes()).first_child();
+    let mut elements = 0;
+    while let Some(element) = next {
+        next = element.next_sibling();
+        elements += 1;
+        let out = eval_with_cursor_using::<YqSemantics, _>(&expr, element)
+            .collect_owned::<YqSemantics>()
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to_json(), r#"{"b":2}"#);
+    }
+    assert_eq!(elements, n);
+    let scanned = slot_memo::work().0 - before;
+    assert!(
+        scanned < 4 * n,
+        "visited {scanned} elements over {n}; quadratic would be ~{}",
+        n * n / 2
+    );
+}
+
+/// #9943: a `map` drained after its evaluation returned still resumes the slot scans its stage
+/// makes, for an array and for an object, and answers what the unresumed scans do.
+// The memo these pin is `std`-only: `no_std` has no `thread_local!`.
+#[cfg(feature = "std")]
+#[test]
+fn test_a_map_drained_by_its_reader_resumes_the_slot_scans_9943() {
+    use crate::jq::{parse_with_mode, ParserMode};
+    let n = 1000usize;
+    let array = format!("[{}]", vec![r#"{"a":1,"b":2}"#; n].join(","));
+    let members: Vec<String> = (0..n)
+        .map(|i| format!(r#""k{i}":{{"a":1,"b":2}}"#))
+        .collect();
+    let object = format!("{{{}}}", members.join(","));
+    let want = format!("[{}]", vec![r#"{"b":2}"#; n].join(","));
+    let expr = parse_with_mode("map(.a as $x | del($x))", ParserMode::Yq).expect("filter parses");
+    for doc in [array, object] {
+        let index = JsonIndex::build(doc.as_bytes());
+        let before = slot_memo::work().0;
+        let out = eval_with_cursor_using::<YqSemantics, _>(&expr, index.root(doc.as_bytes()))
+            .collect_owned::<YqSemantics>()
+            .unwrap();
+        let scanned = slot_memo::work().0 - before;
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to_json(), want);
+        assert!(
+            scanned < 20 * n,
+            "visited {scanned} elements over {n}; quadratic would be ~{}",
+            n * n / 2
+        );
+    }
+}
+
 /// #3702: a fan-out that skips elements is not their neighbours' reads, so
 /// only resuming the scan keeps it linear: every third element answers,
 /// and each lookup starts at the last one found rather than the first.

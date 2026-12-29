@@ -8891,6 +8891,19 @@ impl<V: DocumentValue> LazySource<V> {
         }
     }
 
+    /// The document a partly drained source's elements are nodes of (#9943): `None` for a source
+    /// that computes them, or holds nothing to ask.
+    fn document_token(&self) -> Option<usize> {
+        match self {
+            Self::Elements(_, last) => last.as_ref().map(DocumentCursor::document_token),
+            Self::Values(fields) => fields
+                .uncons_cursors()
+                .map(|(_, value, _)| value.document_token()),
+            Self::Cursors { cursors, .. } => cursors.first().map(DocumentCursor::document_token),
+            _ => None,
+        }
+    }
+
     /// Pull one element forward, storing "the rest" back into `self`. Once a
     /// variant's underlying cons-list is empty (or `next == len`), every
     /// subsequent call returns `Ok(None)` forever -- except `Keys`, which can
@@ -9409,8 +9422,28 @@ impl<V: DocumentValue> LazySeq<V> {
     /// cheap thing to hold for that — `V::Cursor` is `Copy` and pointer-sized
     /// — unlike the `OwnedValue` tree `materialize_atomic` builds, which for
     /// `map(.)` is a full deep copy of every element it touches.
-    pub fn drain_atomic(self) -> Result<Vec<LazyElem<V>>, Control> {
+    ///
+    /// A sequence the evaluation answered is drained by its printer, after the scope that let
+    /// the elements' slot scans resume has closed (#3702), so a stage that reads where its
+    /// element sits (`map(. as $x | del($x))` in yq) would scan the whole parent for each
+    /// (#9943). The scope is opened again here, for a sequence with stages, once it has
+    /// answered as many items as a scan has to pass to be remembered: a narrow one, which a
+    /// per-record program drains by the thousand, pays nothing.
+    pub fn drain_atomic(mut self) -> Result<Vec<LazyElem<V>>, Control> {
+        const NARROW: usize = 32;
         let mut out = Vec::new();
+        for item in self.by_ref().take(NARROW) {
+            out.push(item?);
+        }
+        if out.len() < NARROW {
+            return Ok(out);
+        }
+        let token = if self.has_stages() {
+            self.source.document_token()
+        } else {
+            None
+        };
+        let _slots = token.map(slot_memo::enter);
         for item in self {
             out.push(item?);
         }
@@ -70113,7 +70146,9 @@ fn rebase_yq_del_for_cursor_cold<'e, C: DocumentCursor>(
     expr: &'e Expr,
     cursor: Option<&C>,
 ) -> Cow<'e, Expr> {
-    if !may_need_var_slot(expr) {
+    // #9943: the cursor's path is read only to rewrite a live slot. A `del(.tags)` has none, and
+    // finding its element's index scans the parent sequence, once per element of a fan-out.
+    if !may_need_var_slot(expr) || !has_live_yq_bind_slot(expr) {
         return Cow::Borrowed(expr);
     }
     let Some(c) = cursor.filter(|c| c.document_parent().is_some()) else {
