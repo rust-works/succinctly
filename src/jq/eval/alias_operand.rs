@@ -987,7 +987,7 @@ mod write {
                     YqBindSlot::Live(s, st)
                         if matches!(st.link, BoundLink::Subtree(_))
                             || (FIRST_WRITE.with(core::cell::Cell::get)
-                                && matches!(st.link, BoundLink::Unknown)
+                                && matches!(st.link, BoundLink::Anchor | BoundLink::Unknown)
                                 && pristine_non_alias_at(s, doc)) =>
                     {
                         false
