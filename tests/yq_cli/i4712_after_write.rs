@@ -31,6 +31,7 @@ fn a_write_selects_by_the_lines_an_earlier_one_left_4712() -> Result<()> {
         ("del(.a[0]) | del(.a[] | select(line > 3)) | .a", r#"[{"x":2,"y":3}]"#),
         ("del(.a[0]) | del(.a[] | select(line > 3)) | .a[] | line", "3"),
         ("del(.a[0]) | del(.a[] | select(line == 3 | not)) | .a", r#"[{"x":2,"y":3}]"#),
+        ("del(.a[0]) | del((.a[], .b) | select(line == 3)) | .a", "[[4,5],6]"),
         ("del(.a[0]) | (.a[] | select(line > 3)) = 9 | .a", r#"[{"x":2,"y":3},9,9]"#),
         ("del(.a[0]) | (.a[] | select(line == 3)) = (.b | line) | .a", "[8,[4,5],6]"),
         ("del(.a[0]) | (.a[] | select(line == 3) | .x) = 9 | .a", r#"[{"x":9,"y":3},[4,5],6]"#),
@@ -172,7 +173,6 @@ fn a_target_that_literal_paths_may_not_spell_runs_as_written_4712() -> Result<()
     let left = r#"[{"x":2,"y":3},[4,5],6]"#;
     check(JSON, DOC, &[
         ("del(.a[0]) | del(.a[]? | select(line == 3)) | .a", left),
-        ("del(.a[0]) | del((.a[], .b) | select(line == 3)) | .a", left),
         ("del(.a[0]) | del(.a[1:] | .[] | select(line == 5)) | .a", left),
         ("del(.a[0]) | (.. | select(line == 3) | .x) = 9 | .a", left),
         ("del(.a[0]) | (.a[] | select(line == 7) | .x) = 9 | .a", left),
