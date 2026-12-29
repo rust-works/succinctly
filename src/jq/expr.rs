@@ -4999,6 +4999,13 @@ impl MergeFlags {
     pub(crate) fn keeps_entry_sources(self) -> bool {
         !(self.only_new || self.deep_merge_arrays || self.clobber_tags)
     }
+
+    /// Whether a merge with these flags treats an alias as a node that is neither a mapping nor a
+    /// sequence (#8193). `n` merges through it into the anchor, and only `+` beside it keeps a
+    /// sequence out.
+    pub(crate) fn stops_at_aliases(self) -> bool {
+        !self.only_new || self.append_arrays
+    }
 }
 
 /// Comparison operators.
