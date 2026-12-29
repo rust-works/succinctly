@@ -1305,7 +1305,11 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // What each `stream_cursor!` evaluates and streams, in order: the branches of a streamed
     // comma, each as a query of its own (a node keeps what its cursor carries), else the query.
     let stream_branches: Vec<&Expr> = comma_branches.unwrap_or_else(|| vec![&program.expr]);
-    let reorders_root_sequence = reorders_a_sequence(&program.expr);
+    // #4926, #5053: the branches that answer the document's own sequence, reordered.
+    let branch_reorders_root: Vec<bool> = stream_branches
+        .iter()
+        .map(|branch| reshape_presentation::keeps_document_foot(branch))
+        .collect();
     // #7099: `map`, `map_values` and `omit` over a null document produce `[]` without a cursor,
     // which has no header of its own to keep; tracked per branch for streamed commas.
     let branch_scalar_head: Vec<bool> = stream_branches
@@ -1784,9 +1788,16 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                         // directly.
                         // #4926: a sort/reverse/unique of the document's own sequence keeps the
                         // comment block above it, which the items' streaming has no node to read,
-                        // and #5053 the one below it.
-                        let reordered_head =
-                            reorders_root_sequence && matches!(result, GenericResult::LazySeq(_));
+                        // and #5053 the one below it. A second reorder, or an alias among the
+                        // items, answers owned values. A comma's results on the origins route are
+                        // not its branches.
+                        let reordered_head = (!origins_route || branch_reorders_root.len() == 1)
+                            && branch_reorders_root.get(branch_idx).copied().unwrap_or(false)
+                            && matches!(
+                                result,
+                                GenericResult::LazySeq(_)
+                                    | GenericResult::Owned(OwnedValue::Array(_))
+                            );
                         // #6986: a `map` over a flow-style node is written in flow, as yq writes
                         // it: width 0 is the streamers' flow layout (`IndentSpec::is_compact`).
                         let result_indent = if matches!(result, GenericResult::LazySeq(_))
