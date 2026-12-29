@@ -115,7 +115,21 @@ pub(super) fn replay_presentation<W: AsRef<[u64]> + Clone>(
         && docs.len() == 1
         && (keeps_scalar_tree || matches!(docs[0].0, OwnedValue::Array(_) | OwnedValue::Object(_)))
     {
-        let input = to_owned_with_comments::<_, YqSemantics>(&cursor.value(), Some(&cursor)).ok();
+        let mut input =
+            to_owned_with_comments::<_, YqSemantics>(&cursor.value(), Some(&cursor)).ok();
+        // #5053: a `map` of the document's node answers a new one, but passes an empty one through.
+        if let Some((value, tree)) = input.as_mut() {
+            if is_filled(value)
+                && is_filled(&docs[0].0)
+                && reshape_presentation::maps_the_document_node(expr)
+            {
+                // Otherwise yq reads the comment at the top as the first item's.
+                let read_apart = !cursor.index().after_bom()
+                    && !FRONT_MATTER_AFTER_BOM.load(std::sync::atomic::Ordering::Relaxed)
+                    && HEADER_PREPROCESS.load(std::sync::atomic::Ordering::Relaxed);
+                reshape_presentation::drop_document_comments(tree, read_apart);
+            }
+        }
         let _trace_alias_guard = alias_ctx.map(|ctx| alias_identity::enter(ctx.table()));
         let reshaped = input
             .as_ref()
@@ -160,6 +174,15 @@ pub(super) fn replay_presentation<W: AsRef<[u64]> + Clone>(
         origin: replay_origin,
         needs_soundness: replay_needs_soundness,
         reconciles,
+    }
+}
+
+/// Whether `value` is a mapping or a sequence with something in it.
+fn is_filled(value: &OwnedValue) -> bool {
+    match value {
+        OwnedValue::Array(items) => !items.is_empty(),
+        OwnedValue::Object(fields) => !fields.is_empty(),
+        _ => false,
     }
 }
 

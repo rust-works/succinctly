@@ -4400,6 +4400,35 @@ pub(super) fn pipes_the_document_node(expr: &Expr, container_root: bool) -> bool
         && !super::writes_head_foot_or_comments(expr)
 }
 
+/// Whether `expr` hands the document's own node, a mapping or a sequence, to a `map` (#5053): yq's
+/// `map` builds a new sequence, which takes the comments of the items and not the document's.
+pub(super) fn maps_the_document_node(expr: &Expr) -> bool {
+    let mut parts = Vec::new();
+    flatten_pipe(expr, &mut parts);
+    let (mut container, mut rebuilds) = (true, false);
+    parts
+        .iter()
+        .position(|stage| matches!(stage, Expr::Builtin(Builtin::Map(_))))
+        .is_some_and(|at| {
+            parts[..at]
+                .iter()
+                .all(|stage| answers_the_node(stage, &mut container, &mut rebuilds))
+        })
+}
+
+/// Drops the comments above and below the document from `tree`, its root's. A head that is not the
+/// header of the first document, or that yq did not read apart from it (`read_apart`), belongs to
+/// the first item, and stays.
+pub(super) fn drop_document_comments(tree: &mut CommentTree, read_apart: bool) {
+    let head = if read_apart && tree.meta().head_is_header() {
+        Vec::new()
+    } else {
+        tree.meta().head_comment().to_vec()
+    };
+    let kept = tree.meta().with_head_foot(head, Vec::new());
+    tree.set_meta(kept);
+}
+
 /// The stages of [`pipes_the_document_node`]; `rebuilds` is set by one that builds its result anew,
 /// and `container` is cleared by one after which the node may be no mapping or sequence.
 fn answers_the_node(expr: &Expr, container: &mut bool, rebuilds: &mut bool) -> bool {

@@ -51,6 +51,7 @@ const KEPT: &[Row] = &[
     (SEQ, &[], ". - [1]", "# h\n- 3\n# F\n"),
     (SEQ, &[], ". - [\"zz\"]", "# h\n- 3\n- 1\n# F\n"),
     (SEQ, &[], ". - [3, 1]", "# h\n[]\n# F\n"),
+    (SEQ, &[], ". - [3, 1] | map(.)", "# h\n[]\n# F\n"),
     (SEQ, &[], ". -= [1] | reverse", "# h\n- 3\n# F\n"),
     (SEQ, &[], "reverse | . - [1]", "# h\n- 3\n# F\n"),
     (SEQ, &[], ". - [1] | . + [4]", "# h\n- 3\n- 4\n# F\n"),
@@ -85,6 +86,12 @@ const DROPPED: &[Row] = &[
     (SEQ, &[], ". - [1] | .[0]", "3\n"),
     (SEQ, &[], ". - [1] | length", "1\n"),
     (SEQ, &[], ". - [1] | map(.)", "- 3\n"),
+    (SEQ, &[], ". - [1] | map(. + 1)", "- 4\n"),
+    (SEQ, &[], ". + [2] | map(.)", "- 3\n- 1\n- 2\n"),
+    (SEQ, &[], ". + [2] | map(select(. != 3))", "- 1\n- 2\n"),
+    ("- 3\n- 1\n\n# F\n", &[], ". - [1] | map(.)", "- 3\n"),
+    ("# h\n\n# h2\n- 3 # c\n- 1\n# foot\n", &[], ". - [9] | map(.)", "- 3 # c\n- 1\n# foot\n"),
+    (MAP, &[], ". + {\"q\": 1} | map(.)", "- 1\n- 2\n- 1\n"),
     ("# h\nnull\n\n# f\n", &[], ". + [1]", "- 1\n"),
     ("# h\nnull\n\n# f\n", &[], ". - [1]", "- 1\n"),
     ("# h\nnull\n\n# f\n", &[], ". + {\"a\": 1}", "a: 1\n"),
@@ -102,14 +109,16 @@ const DROPPED: &[Row] = &[
 ];
 
 fn check(rows: &[Row]) -> Result<()> {
+    let mut wrong = Vec::new();
     for &(doc, flags, filter, expected) in rows {
         let (stdout, code) = run_yq_stdin(filter, doc, flags)?;
-        assert_eq!(
-            (stdout.as_str(), code),
-            (expected, 0),
-            "{doc:?} {flags:?} {filter}"
-        );
+        if (stdout.as_str(), code) != (expected, 0) {
+            wrong.push(format!(
+                "{doc:?} {flags:?} {filter}\n  yq:   {expected:?}\n  ours: {stdout:?} ({code})"
+            ));
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
 
