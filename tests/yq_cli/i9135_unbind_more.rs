@@ -101,16 +101,14 @@ fn test_9135_group_updates_after_unbind() -> Result<()> {
     ])
 }
 
-/// Soundness guards: chains that replace/delete an anchor or alias root, shift array items,
+/// Soundness guards: chains that delete an anchor, rewrite an alias in place, shift array items,
 /// overwrite a pending copy target, bind before a `del`, or touch nested aliases or `<<` merges
 /// fall back conservatively without misattributing comments or aliases.
 #[test]
 #[rustfmt::skip]
 fn test_9135_unbind_more_sound_bailouts() -> Result<()> {
     for (doc, filter, must, forbid) in [
-        (SHORT, ".x = 5 | .c as $v | .c2 = $v | del(.c)", "", "c2: *b # cc\n"),
         (SHORT, ".x = 5 | .c as $v | .c2 = $v | del(.b)", "", "c2: *b # cc\n"),
-        (SHORT, ".x = 5 | .c as $v | .c2 = $v | .c |= 7", "", "c2: *b # cc\n"),
         (SHORT, r#".x = 5 | .c as $v | .c2 = $v | .c2 |= (. + {"f": 3})"#, "", "c2: *b # cc\n"),
         (SHORT, ".x = 5 | .c as $v | .c2 = $v | with(.c2; .d = 9)", "", "c2: *b # cc\n"),
         (DOC_X, ".b as $x | del(.x) | .c = $x | .b.d = 9", "c: *b # cc\n", "c2: *b # cc\n"),

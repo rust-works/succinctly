@@ -11,8 +11,21 @@ use super::*;
 pub(super) struct PristineVarCopy {
     pub(super) target: Vec<MetaPathStep>,
     pub(super) source: Vec<MetaPathStep>,
+    /// The anchor `source` names, where that node is an alias (#9135).
+    pub(super) anchor: Option<Vec<MetaPathStep>>,
     /// Whether `target` was still untouched since the pristine document when this copy ran.
     pub(super) old_from_pristine: bool,
+}
+
+impl PristineVarCopy {
+    /// Whether this copy of an alias still reads as its anchor does in `value`: a later write through
+    /// the anchor or another alias changes both, and leaves the copy an alias (#9135).
+    fn follows_anchor(&self, value: &OwnedValue) -> bool {
+        self.anchor.as_ref().is_some_and(|anchor| {
+            owned_value_at(value, anchor)
+                .is_some_and(|held| owned_value_at(value, &self.target) == Some(held))
+        })
+    }
 }
 
 /// The result of resolving computed right sides and `as` bindings for the presentation passes.
@@ -1087,6 +1100,8 @@ enum VarNav {
 pub(super) struct UnbindState<'a, 'e> {
     pub(super) tree: &'a CommentTree,
     pub(super) cur_doc: OwnedValue,
+    /// The alias groups of the document as it came in.
+    pub(super) document_groups: &'a [alias_identity::AliasGroup],
     pub(super) alias_groups: Vec<(Vec<MetaPathStep>, Vec<Vec<MetaPathStep>>)>,
     pub(super) links: GroupLinks,
     /// Positions outside `alias_groups` that took an alias after an earlier write (#9135).
@@ -1103,6 +1118,9 @@ pub(super) struct UnbindState<'a, 'e> {
     /// [`unbound_assign_chain`] if their source is later mutated and their target is not
     /// overwritten (#9135).
     pub(super) pending_unlinked_copies: Vec<PristineVarCopy>,
+    /// Copies of a pristine alias, which [`Self::replace_aliases`] moves to `pristine_copies` once a
+    /// later stage replaces or deletes that alias (#9135).
+    pub(super) alias_copies: Vec<PristineVarCopy>,
 }
 
 impl<'e> UnbindState<'_, 'e> {
@@ -1133,6 +1151,83 @@ impl<'e> UnbindState<'_, 'e> {
                 src
             })
         })
+    }
+
+    /// The anchor that the alias at `path` of the document names, if there is one.
+    fn anchor_of(&self, path: &[MetaPathStep]) -> Option<Vec<MetaPathStep>> {
+        let is_path = |alias: &Vec<OwnedValue>| {
+            alias.len() == path.len() && owned_path_to_meta_path(alias).as_deref() == Some(path)
+        };
+        let (anchor, _) = self
+            .document_groups
+            .iter()
+            .find(|(_, aliases)| aliases.iter().any(is_path))?;
+        owned_path_to_meta_path(anchor)
+    }
+
+    /// The copies of the node at `source` that a write leaves at `targets`, asked before that write
+    /// is noted.
+    fn copies_to(
+        &self,
+        source: &[MetaPathStep],
+        targets: &[Vec<MetaPathStep>],
+    ) -> Vec<PristineVarCopy> {
+        let anchor = self.anchor_of(source);
+        targets
+            .iter()
+            .map(|target| PristineVarCopy {
+                target: target.clone(),
+                source: source.to_vec(),
+                anchor: anchor.clone(),
+                old_from_pristine: self.is_pristine(target),
+            })
+            .collect()
+    }
+
+    /// Let a write or mapping-key `del` pass that replaces aliases whole after an earlier write
+    /// (`.c as $v | .y = $v | del(.c)`, #9135). It reaches no other position, so the document and
+    /// the links stay as known as they were: the aliases leave their groups, unless the write puts
+    /// an alias of the same anchor back (`restores`). The passes read the finished document, where
+    /// an earlier copy no longer finds its source, so each copy of such an alias is taken from the
+    /// document as it came in. `false`, with nothing changed, for any other write, and where a
+    /// position took an alias in a way no copy tells of: its alias mark would be lost.
+    #[cold]
+    #[inline(never)]
+    fn replace_aliases(&mut self, targets: &[Vec<MetaPathStep>], restores: bool) -> bool {
+        if self.ensure_can_write(targets, false).is_some()
+            || self.ensure_can_write(targets, true).is_none()
+            || self.overlaps_linked(targets)
+        {
+            return false;
+        }
+        let told = |position: &Vec<MetaPathStep>| {
+            targets.contains(position)
+                || self.is_pristine(position)
+                || self
+                    .alias_copies
+                    .iter()
+                    .chain(&self.pristine_copies)
+                    .any(|copy| copy.target == *position)
+        };
+        let mut positions = self
+            .alias_groups
+            .iter()
+            .flat_map(|(_, aliases)| aliases)
+            .chain(&self.linked);
+        if !positions.all(told) {
+            return false;
+        }
+        if !restores {
+            for (_, aliases) in &mut self.alias_groups {
+                aliases.retain(|alias| !targets.contains(alias));
+            }
+        }
+        let (replaced, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.alias_copies)
+            .into_iter()
+            .partition(|copy| targets.contains(&copy.source));
+        self.pristine_copies.extend(replaced);
+        self.alias_copies = kept;
+        true
     }
 
     /// Whether `written` overlaps an anchor or an alias of the document; with `rebinds`, a write
@@ -1525,6 +1620,8 @@ impl<'e> UnbindState<'_, 'e> {
         self.pristine_copies
             .retain(|copy| !meta_paths_overlap(&copy.target, written));
         self.pending_unlinked_copies
+            .retain(|copy| !meta_paths_overlap(&copy.target, written));
+        self.alias_copies
             .retain(|copy| !meta_paths_overlap(&copy.target, written));
     }
 
@@ -2107,13 +2204,18 @@ impl<'e> UnbindState<'_, 'e> {
         } else {
             return None;
         };
-        self.admit_or_close(
-            &mut resolved_path,
-            &mut target_meta_paths,
-            false,
-            false,
-            has_int_bracket(path_expr),
-        )?;
+        let replaced = compound_op.is_none()
+            && pending_source.is_none()
+            && self.replace_aliases(&target_meta_paths, false);
+        if !replaced {
+            self.admit_or_close(
+                &mut resolved_path,
+                &mut target_meta_paths,
+                false,
+                false,
+                has_int_bracket(path_expr),
+            )?;
+        }
         let stage_expr = match compound_op {
             None => Expr::Assign {
                 path: Box::new(resolved_path),
@@ -2125,16 +2227,9 @@ impl<'e> UnbindState<'_, 'e> {
                 value: Box::new(rhs_expr),
             },
         };
-        let mut pending_copies = Vec::new();
-        if let Some(source) = pending_source {
-            for target in &target_meta_paths {
-                pending_copies.push(PristineVarCopy {
-                    target: target.clone(),
-                    source: source.clone(),
-                    old_from_pristine: self.is_pristine(target),
-                });
-            }
-        }
+        let pending_copies = pending_source
+            .map(|source| self.copies_to(&source, &target_meta_paths))
+            .unwrap_or_default();
         self.advance_stage(&stage_expr, compound_op, &target_meta_paths)?;
         if compound_op.is_none() {
             self.advance_int_keys_for_set(&target_meta_paths);
@@ -2180,6 +2275,7 @@ impl<'e> UnbindState<'_, 'e> {
                     .is_none()
                     .then(|| self.alias_read(value_expr, &rhs_expr, &target_meta_paths))
                     .flatten();
+                let copied_alias = alias.clone().filter(|source| self.is_pristine(source));
                 let scalar = matches!(strip_parens(value_expr), Expr::Literal(_));
                 let over_linked = self.overlaps_linked(&target_meta_paths);
                 let mut rebound = compound_op
@@ -2196,15 +2292,20 @@ impl<'e> UnbindState<'_, 'e> {
                     .ensure_can_write(&target_meta_paths, rebound.is_some())
                     .is_none()
                 {
-                    if over_linked || (!scalar && alias.is_none() && non_alias_read.is_none()) {
-                        return None;
+                    let replaced = scalar
+                        && compound_op.is_none()
+                        && self.replace_aliases(&target_meta_paths, false);
+                    if !replaced {
+                        if over_linked || (!scalar && alias.is_none() && non_alias_read.is_none()) {
+                            return None;
+                        }
+                        self.admit(
+                            &mut resolved_path,
+                            &mut target_meta_paths,
+                            alias,
+                            &mut rebound,
+                        )?;
                     }
-                    self.admit(
-                        &mut resolved_path,
-                        &mut target_meta_paths,
-                        alias,
-                        &mut rebound,
-                    )?;
                 } else {
                     if over_linked || !(scalar || alias.is_some() || copies_unlinked) {
                         self.forget_links()?;
@@ -2230,16 +2331,13 @@ impl<'e> UnbindState<'_, 'e> {
                     }
                     _ => non_alias_read.filter(|source| self.is_pristine(source)),
                 };
-                let mut pending_copies = Vec::new();
-                if let Some(source) = pending_source {
-                    for target in &target_meta_paths {
-                        pending_copies.push(PristineVarCopy {
-                            target: target.clone(),
-                            source: source.clone(),
-                            old_from_pristine: self.is_pristine(target),
-                        });
-                    }
-                }
+                let copies_of = |source: Option<Vec<MetaPathStep>>| {
+                    source
+                        .map(|source| self.copies_to(&source, &target_meta_paths))
+                        .unwrap_or_default()
+                };
+                let pending_copies = copies_of(pending_source);
+                let alias_copies = copies_of(copied_alias);
                 self.advance_stage(&stage_expr, compound_op, &target_meta_paths)?;
                 if compound_op.is_none() {
                     self.advance_int_keys_for_set(&target_meta_paths);
@@ -2251,12 +2349,23 @@ impl<'e> UnbindState<'_, 'e> {
                     self.note_mutation(target);
                 }
                 self.pending_unlinked_copies.extend(pending_copies);
+                self.alias_copies.extend(alias_copies);
                 self.out_stages.push(stage_expr);
                 Some(())
             }
             ResolvedRhs::PristineCopy { literal, source } => {
                 self.forget_links()?;
-                self.ensure_can_mutate(&target_meta_paths)?;
+                // An alias put back over one of the same anchor (`.c as $v | del(.c) | .c2 = $v`).
+                let restores = compound_op.is_none()
+                    && self.anchor_of(&source).is_some_and(|anchor| {
+                        target_meta_paths.iter().all(|target| {
+                            !self.touches_alias_group(target, false)
+                                || self.anchor_of(target).as_ref() == Some(&anchor)
+                        })
+                    });
+                if !(restores && self.replace_aliases(&target_meta_paths, true)) {
+                    self.ensure_can_mutate(&target_meta_paths)?;
+                }
                 let stage_expr = match compound_op {
                     None => Expr::Assign {
                         path: Box::new(resolved_path),
@@ -2268,18 +2377,12 @@ impl<'e> UnbindState<'_, 'e> {
                         value: Box::new(literal),
                     },
                 };
-                let new_copies: Vec<PristineVarCopy> = target_meta_paths
-                    .iter()
-                    .filter(|target| {
-                        compound_op.is_none()
-                            || owned_value_at(&self.cur_doc, target).is_none_or(OwnedValue::is_null)
-                    })
-                    .map(|target| PristineVarCopy {
-                        target: target.clone(),
-                        source: source.clone(),
-                        old_from_pristine: self.is_pristine(target),
-                    })
-                    .collect();
+                let mut new_copies = self.copies_to(&source, &target_meta_paths);
+                new_copies.retain(|copy| {
+                    compound_op.is_none()
+                        || owned_value_at(&self.cur_doc, &copy.target)
+                            .is_none_or(OwnedValue::is_null)
+                });
                 self.advance_stage(&stage_expr, compound_op, &target_meta_paths)?;
                 if compound_op.is_none() {
                     self.advance_int_keys_for_set(&target_meta_paths);
@@ -2348,13 +2451,18 @@ impl<'e> UnbindState<'_, 'e> {
                 }
                 let replaces = is_closed_literal(filter);
                 let rebinds = self.mutated_paths.is_empty() && replaces;
-                self.admit_or_close(
-                    &mut resolved_path,
-                    &mut target_meta_paths,
-                    rebinds,
-                    true,
-                    has_int_bracket(path),
-                )?;
+                let replaced = !rebinds
+                    && matches!(strip_parens(filter), Expr::Literal(_))
+                    && self.replace_aliases(&target_meta_paths, false);
+                if !replaced {
+                    self.admit_or_close(
+                        &mut resolved_path,
+                        &mut target_meta_paths,
+                        rebinds,
+                        true,
+                        has_int_bracket(path),
+                    )?;
+                }
                 let stage_expr = Expr::Update {
                     path: Box::new(resolved_path),
                     filter: filter.clone(),
@@ -2407,13 +2515,14 @@ impl<'e> UnbindState<'_, 'e> {
                     return (path_list.len() == 1 && self.alias_groups.is_empty()).then_some(());
                 }
                 let mut resolved_inner = inner.clone();
-                let redirected = self.admit_or_close(
-                    &mut resolved_inner,
-                    &mut target_meta_paths,
-                    false,
-                    false,
-                    has_int_bracket(inner),
-                )?;
+                let redirected = !self.replace_aliases(&target_meta_paths, false)
+                    && self.admit_or_close(
+                        &mut resolved_inner,
+                        &mut target_meta_paths,
+                        false,
+                        false,
+                        has_int_bracket(inner),
+                    )?;
                 if redirected
                     && target_meta_paths
                         .iter()
@@ -2484,6 +2593,7 @@ fn unbound_assign_chain(
     let mut state = UnbindState {
         tree,
         cur_doc: root.clone(),
+        document_groups: alias_groups,
         alias_groups: meta_alias_groups,
         links: GroupLinks::Known,
         linked: Vec::new(),
@@ -2495,6 +2605,7 @@ fn unbound_assign_chain(
         out_stages: Vec::new(),
         pristine_copies: Vec::new(),
         pending_unlinked_copies: Vec::new(),
+        alias_copies: Vec::new(),
     };
     state.walk(expr)?;
     let wrote_below_linked = state.linked.iter().any(|linked| {
@@ -2533,7 +2644,8 @@ pub(super) fn apply_pristine_var_copies(
         let Some(read) = owned_value_at(pristine_value, &copy.source) else {
             continue;
         };
-        if owned_value_at(value, &copy.target) != Some(read) {
+        let same_value = owned_value_at(value, &copy.target) == Some(read);
+        if !same_value && !copy.follows_anchor(value) {
             continue;
         }
         let src_steps = meta_path_to_tree_steps(&copy.source);
@@ -2544,6 +2656,15 @@ pub(super) fn apply_pristine_var_copies(
         let Some(target) = comment_tree_at_path_or_create_mut(tree, &dst_steps) else {
             continue;
         };
+        if !same_value {
+            // Written through its anchor since: printed as an alias, it has a comment and no more.
+            if source.meta().comment.is_some() {
+                let mut meta = target.meta().clone();
+                meta.comment.clone_from(&source.meta().comment);
+                *target.meta_mut() = meta;
+            }
+            continue;
+        }
         let old = if copy.old_from_pristine {
             comment_tree_at_path(pristine, &dst_steps)
                 .zip(owned_value_at(pristine_value, &copy.target))
@@ -2573,7 +2694,7 @@ pub(super) fn apply_pristine_var_copy_aliases(
         let Some(read) = owned_value_at(pristine_value, &copy.source) else {
             continue;
         };
-        if owned_value_at(value, &copy.target) != Some(read) {
+        if owned_value_at(value, &copy.target) != Some(read) && !copy.follows_anchor(value) {
             continue;
         }
         let src_steps = meta_path_to_tree_steps(&copy.source);
