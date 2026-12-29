@@ -11990,10 +11990,40 @@ pub mod alias_identity {
             .all(|(a, b)| a == b || matches!(a, OwnedValue::Null) || matches!(b, OwnedValue::Null))
     }
 
+    /// Whether an anchor or a merge source lies in `list`, or in a copy of it elsewhere in `doc`
+    /// (#6838). A `del` of an item would move or drop the node that its aliases name.
+    fn list_holds_a_source(table: &AliasTable, doc: &OwnedValue, list: &OwnedValue) -> bool {
+        let lies_in = |position: &[OwnedValue]| {
+            let mut node = Some(doc);
+            position.iter().any(|step| {
+                let here = matches!(step, OwnedValue::Int(_))
+                    && node.is_some_and(|node| node.identical(list));
+                node = child(node, step);
+                here
+            })
+        };
+        table.groups.iter().any(|(anchor, _)| lies_in(anchor))
+            || table
+                .external_groups
+                .iter()
+                .flatten()
+                .chain(&table.lent)
+                .any(|at| lies_in(at))
+            || table
+                .merged_mappings
+                .iter()
+                .flat_map(|mapping| &mapping.slots)
+                .any(|slot| {
+                    matches!(slot, MergedSlot::Merge(sources)
+                        if sources.iter().filter_map(|src| src.path.as_deref()).any(lies_in))
+                })
+    }
+
     /// Whether a write of an update body reaches a member that a `<<` merge brought in (#6838): `writes`
     /// are its paths, read from each of `targets`, with whether it is a `del`. `false` also where a
-    /// target is no mapping or sequence, or where a write deletes a list item or names no one slot,
-    /// unless it goes through the items of a list (`.t[]`, `.t[].p` where each item is a mapping).
+    /// target is no mapping or sequence, or where a write names no one slot, unless it goes through the
+    /// items of a list (`.t[]`, `.t[].p` where each item is a mapping). A `del` of a list item counts as
+    /// a write of every item, and is `false` where the list holds a source ([`list_holds_a_source`]).
     ///
     /// `uncovers`: whether a `del` among them is known to show a merged member
     /// ([`uncovers_a_merged_key`]), which counts as reaching one.
@@ -12030,7 +12060,7 @@ pub mod alias_identity {
                     let mut components = above.clone();
                     push_path_components(&mut components, path);
                     let (mut node, mut position) = (Some(doc), Vec::new());
-                    let mut through_list = false;
+                    let (mut through_list, mut holder) = (false, None);
                     for (at, component) in components.iter().enumerate() {
                         if at == above.len()
                             && !matches!(node, Some(OwnedValue::Object(_) | OwnedValue::Array(_)))
@@ -12067,12 +12097,20 @@ pub mod alias_identity {
                         let Some(step) = resolve_step_for_container(component, node, true) else {
                             return false;
                         };
+                        holder = node;
                         node = child(node, &step);
                         position.push(step);
                         reaches |= at >= above.len() && table.merged_at(doc, &position).is_some();
                     }
                     if *deletes && matches!(position.last(), Some(OwnedValue::Int(_))) {
-                        return false;
+                        if !lists || holder.is_none_or(|list| list_holds_a_source(table, doc, list))
+                        {
+                            return false;
+                        }
+                        // The items after it move.
+                        position.pop();
+                        position.push(OwnedValue::Null);
+                        through_list = true;
                     }
                     if earlier.iter().any(|(other, deleted)| {
                         positions_meet(other, &position)
@@ -72466,6 +72504,11 @@ fn collect_merged_body(expr: &Expr, plan: &mut MergedBodyPlan) -> bool {
                     plan.reads.push(path.clone());
                 }
                 plan.late_delete |= is_del && steps.len() > 1;
+                // Another mapping's turn deletes the item that moved into its place.
+                plan.in_place |= is_del
+                    && steps
+                        .last()
+                        .is_some_and(|s| matches!(unwrap_path_component(s).0, Expr::Index { .. }));
                 plan.writes.push((path, is_del));
             }
             true

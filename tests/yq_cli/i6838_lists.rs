@@ -1,7 +1,7 @@
 //! #6838: an update body that writes each item of a list (`.t[]`, `.t[].p`) changed only the
 //! merging mapping's copy, or the source once. yq runs it on the source's node, at each mapping in
-//! turn. A `del` of a list item, or below one, still runs on the copy. Every yq output was captured
-//! from yq v4.53.3.
+//! turn. A `del` that goes through `.t[]` still runs on the copy; one of an item (`.t[0]`) is in
+//! `i6838_item_deletes.rs`. Every yq output was captured from yq v4.53.3.
 
 use anyhow::Result;
 
@@ -67,7 +67,6 @@ const ROWS: &[(&str, &str, &str)] = &[
 #[rustfmt::skip]
 const STILL_DIVERGENT: &[(&str, &str, &str, &str)] = &[
     (OWN, ".m |= (.x = 3 | del(.t[]))", r#"{"base":{"x":3,"y":2},"m":{"x":3,"y":2,"t":[]},"n":4,"q":{"w":1}}"#, r#"{"base":{"x":1,"y":2},"m":{"x":3,"y":2,"t":[]},"n":4,"q":{"w":1}}"#),
-    (SHARED, ".l[] |= del(.t[0])", r#"{"base":{"x":1,"t":[7]},"l":[{"x":1,"t":[7],"i":0},{"x":1,"t":[7],"i":1}]}"#, r#"{"base":{"x":1,"t":[6,7]},"l":[{"x":1,"t":[6,7],"i":0},{"x":1,"t":[6,7],"i":1}]}"#),
     (ITEMS, ".l[] |= (.x = 3 | del(.t[].p))", r#"{"base":{"x":3,"t":[{},{}]},"l":[{"x":3,"t":[{},{}],"i":0},{"x":3,"t":[{},{}],"i":1}]}"#, r#"{"base":{"x":1,"t":[{"p":1},{"p":2}]},"l":[{"x":3,"t":[{},{}],"i":0},{"x":3,"t":[{},{}],"i":1}]}"#),
     (HIDDEN, ".m |= (del(.x) | .t[] = 3)", r#"{"a":{"t":[1,2]},"b":{"y":2,"t":[3,3]},"m":{"y":2,"t":[1,2],"i":0}}"#, r#"{"a":{"x":1,"t":[1,2]},"b":{"y":2,"t":[3,4]},"m":{"y":2,"t":[3,3],"i":0}}"#),
     (SHARED, ".l[] |= (del(.t) | .t[] = 3)", r#"{"base":{"x":1},"l":[{"x":1,"i":0,"t":[]},{"x":1,"i":1,"t":[]}]}"#, r#"{"base":{"x":1,"t":[5,6,7]},"l":[{"x":1,"i":0,"t":[]},{"x":1,"i":1,"t":[]}]}"#),
