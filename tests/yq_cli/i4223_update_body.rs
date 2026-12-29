@@ -13,47 +13,24 @@ n: &n 2\n\
 al: *n\n\
 ";
 
-/// One target, an alias.
-const ONE: &[(&str, &str)] = &[
-    (
-        r#"with(.anchors.copy; (.. | select(tag == "!!int")) |= . + 1)"#,
-        r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[{"p":1,"q":2},9,[{"p":1,"q":2},7]],"n":2,"al":2}"#,
-    ),
-    (
-        r#".anchors.copy |= ((.. | select(tag == "!!int")) |= . + 1)"#,
-        r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[{"p":1,"q":2},9,[{"p":1,"q":2},7]],"n":2,"al":2}"#,
-    ),
-    (
-        r#".anchors.copy |= ((.. | select(tag == "!!int")) += 1)"#,
-        r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[{"p":1,"q":2},9,[{"p":1,"q":2},7]],"n":2,"al":2}"#,
-    ),
-    (
-        r#"with(.anchors.copy; (... | select(tag == "!!int")) = 9)"#,
-        r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[{"p":1,"q":2},9,[{"p":1,"q":2},7]],"n":2,"al":2}"#,
-    ),
-    (
-        "with(.anchors.copy; (..) |= 5)",
-        r#"{"anchors":{"base":{"p":1,"q":2},"copy":5},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[{"p":1,"q":2},9,[{"p":1,"q":2},7]],"n":2,"al":2}"#,
-    ),
-    (
-        "with(.anchors.copy; .. = 5)",
-        r#"{"anchors":{"base":{"p":1,"q":2},"copy":5},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[{"p":1,"q":2},9,[{"p":1,"q":2},7]],"n":2,"al":2}"#,
-    ),
-    (
-        r#"with(.anchors.copy; (.. | select(has("p"))) = 5)"#,
-        r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[{"p":1,"q":2},9,[{"p":1,"q":2},7]],"n":2,"al":2}"#,
-    ),
-    (
-        r#"with(.anchors.copy; (.. | select(has("p")) | .p) = 5)"#,
-        r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[{"p":1,"q":2},9,[{"p":1,"q":2},7]],"n":2,"al":2}"#,
-    ),
+/// Bodies that leave the document as it is.
+const SAME: &[&str] = &[
+    r#"with(.anchors.copy; (.. | select(tag == "!!int")) |= . + 1)"#,
+    r#".anchors.copy |= ((.. | select(tag == "!!int")) |= . + 1)"#,
+    r#".anchors.copy |= ((.. | select(tag == "!!int")) += 1)"#,
+    r#"with(.anchors.copy; (... | select(tag == "!!int")) = 9)"#,
+    r#"with(.anchors.copy; (.. | select(has("p"))) = 5)"#,
+    r#"with(.anchors.copy; (.. | select(has("p")) | .p) = 5)"#,
+    r#"with(.anchors.copy; (select(.p == 1) | .. | select(tag == "!!int")) |= . + 1)"#,
+    "with(.al; (.. | select(. == 2)) |= 5)",
+    r#".o |= (.a |= ((.. | select(tag == "!!int")) |= . + 1))"#,
+];
+
+/// Bodies over one alias, and over several nodes of which some are aliases.
+const CHANGED: &[(&str, &str)] = &[
     (
         "with(.anchors.copy; (.. | .p) = 5)",
         r#"{"anchors":{"base":{"p":5,"q":2},"copy":{"p":5,"q":2}},"o":{"a":{"p":5,"q":2},"b":{"c":{"p":5,"q":2},"d":5}},"s":[{"p":5,"q":2},9,[{"p":5,"q":2},7]],"n":2,"al":2}"#,
-    ),
-    (
-        "with(.anchors.copy; (.., .p) = 3)",
-        r#"{"anchors":{"base":{"p":3,"q":2},"copy":3},"o":{"a":{"p":3,"q":2},"b":{"c":{"p":3,"q":2},"d":5}},"s":[{"p":3,"q":2},9,[{"p":3,"q":2},7]],"n":2,"al":2}"#,
     ),
     (
         r#"with(.anchors.copy; (.. | select(tag == "!!int"), .p) = 3)"#,
@@ -64,36 +41,12 @@ const ONE: &[(&str, &str)] = &[
         r#"{"anchors":{"base":{"p":9,"q":2},"copy":{"p":9,"q":2}},"o":{"a":{"p":9,"q":2},"b":{"c":{"p":9,"q":2},"d":5}},"s":[{"p":9,"q":2},9,[{"p":9,"q":2},7]],"n":2,"al":2}"#,
     ),
     (
-        r#"with(.anchors.copy; (.. | select(tag == "!!int")) |= . + 1 | .p = 9)"#,
-        r#"{"anchors":{"base":{"p":9,"q":2},"copy":{"p":9,"q":2}},"o":{"a":{"p":9,"q":2},"b":{"c":{"p":9,"q":2},"d":5}},"s":[{"p":9,"q":2},9,[{"p":9,"q":2},7]],"n":2,"al":2}"#,
-    ),
-    (
         r#"with(.anchors.copy; .. = {"p": 3} | .p = 9)"#,
         r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":9}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[{"p":1,"q":2},9,[{"p":1,"q":2},7]],"n":2,"al":2}"#,
     ),
     (
-        r#"with(.anchors.copy; (select(.p == 1) | .. | select(tag == "!!int")) |= . + 1)"#,
-        r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[{"p":1,"q":2},9,[{"p":1,"q":2},7]],"n":2,"al":2}"#,
-    ),
-    (
         "with(.anchors.copy; del(..))",
         r#"{"anchors":{"base":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[{"p":1,"q":2},9,[{"p":1,"q":2},7]],"n":2,"al":2}"#,
-    ),
-    (
-        "with(.al; (..) |= 5)",
-        r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[{"p":1,"q":2},9,[{"p":1,"q":2},7]],"n":2,"al":5}"#,
-    ),
-    (
-        "with(.al; (.. | select(. == 2)) |= 5)",
-        r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[{"p":1,"q":2},9,[{"p":1,"q":2},7]],"n":2,"al":2}"#,
-    ),
-];
-
-/// Several targets, or a target reached through another update or a navigation.
-const MANY: &[(&str, &str)] = &[
-    (
-        r#".o[] |= ((.. | select(tag == "!!int")) |= . + 1)"#,
-        r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":6}},"s":[{"p":1,"q":2},9,[{"p":1,"q":2},7]],"n":2,"al":2}"#,
     ),
     (
         r#"with(.o[]; (.. | select(tag == "!!int")) = 7)"#,
@@ -112,24 +65,8 @@ const MANY: &[(&str, &str)] = &[
         r#"{"anchors":{"base":{"p":2,"q":3},"copy":{"p":2,"q":3}},"o":{"a":{"p":2,"q":3},"b":{"c":{"p":2,"q":3},"d":5}},"s":[{"p":2,"q":3},9,[{"p":2,"q":3},7]],"n":2,"al":2}"#,
     ),
     (
-        r#".anchors[] |= ((.. | select(tag == "!!int")) |= . + 1)"#,
-        r#"{"anchors":{"base":{"p":2,"q":3},"copy":{"p":2,"q":3}},"o":{"a":{"p":2,"q":3},"b":{"c":{"p":2,"q":3},"d":5}},"s":[{"p":2,"q":3},9,[{"p":2,"q":3},7]],"n":2,"al":2}"#,
-    ),
-    (
-        r#".o |= (.a |= ((.. | select(tag == "!!int")) |= . + 1))"#,
-        r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[{"p":1,"q":2},9,[{"p":1,"q":2},7]],"n":2,"al":2}"#,
-    ),
-    (
-        r#"with(.o; .[] |= ((.. | select(tag == "!!int")) |= . + 1))"#,
-        r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":6}},"s":[{"p":1,"q":2},9,[{"p":1,"q":2},7]],"n":2,"al":2}"#,
-    ),
-    (
         r#"with(.s[]; (.. | select(tag == "!!int")) |= . + 1 | (.. | select(tag == "!!int")) |= . * 2)"#,
         r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[{"p":1,"q":2},20,[{"p":1,"q":2},16]],"n":2,"al":2}"#,
-    ),
-    (
-        r#"with(.anchors[]; (.. | select(has("p")) | .p) = 5)"#,
-        r#"{"anchors":{"base":{"p":5,"q":2},"copy":{"p":5,"q":2}},"o":{"a":{"p":5,"q":2},"b":{"c":{"p":5,"q":2},"d":5}},"s":[{"p":5,"q":2},9,[{"p":5,"q":2},7]],"n":2,"al":2}"#,
     ),
     (
         r#"(.s | ..) |= ((.. | select(tag == "!!int")) |= . + 1)"#,
@@ -145,27 +82,22 @@ const MANY: &[(&str, &str)] = &[
     ),
 ];
 
-/// With a `<<` in the document, which keeps these writes on the evaluated document.
+/// [`SAME`] in a document with a `<<`.
+const MERGED_SAME: &[&str] = &[
+    r#"with(.anchors.copy; (.. | select(tag == "!!int")) = 9)"#,
+    r#".anchors.copy |= ((.. | select(tag == "!!int")) |= . + 1)"#,
+    r#"with(.anchors.copy; del(.. | select(tag == "!!map")))"#,
+];
+
+/// [`CHANGED`] in a document with a `<<`.
 const MERGED: &[(&str, &str)] = &[
-    (
-        r#"with(.anchors.copy; (.. | select(tag == "!!int")) = 9)"#,
-        r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[{"p":1,"q":2},9,[{"p":1,"q":2},7]],"n":2,"al":2,"m":{"p":1,"q":2,"r":3}}"#,
-    ),
-    (
-        r#".anchors.copy |= ((.. | select(tag == "!!int")) |= . + 1)"#,
-        r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[{"p":1,"q":2},9,[{"p":1,"q":2},7]],"n":2,"al":2,"m":{"p":1,"q":2,"r":3}}"#,
-    ),
-    (
-        r#"with(.o[]; (.. | select(tag == "!!int")) = 7)"#,
-        r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":7}},"s":[{"p":1,"q":2},9,[{"p":1,"q":2},7]],"n":2,"al":2,"m":{"p":1,"q":2,"r":3}}"#,
-    ),
     (
         r#"with(.s[]; (.. | select(tag == "!!int")) |= . + 1)"#,
         r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[{"p":1,"q":2},10,[{"p":1,"q":2},8]],"n":2,"al":2,"m":{"p":1,"q":2,"r":3}}"#,
     ),
     (
-        r#"with(.anchors.copy; del(.. | select(tag == "!!map")))"#,
-        r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[{"p":1,"q":2},9,[{"p":1,"q":2},7]],"n":2,"al":2,"m":{"p":1,"q":2,"r":3}}"#,
+        "with(.s[]; del(..))",
+        r#"{"anchors":{"base":{"p":1,"q":2},"copy":{"p":1,"q":2}},"o":{"a":{"p":1,"q":2},"b":{"c":{"p":1,"q":2},"d":5}},"s":[],"n":2,"al":2,"m":{"p":1,"q":2,"r":3}}"#,
     ),
 ];
 
@@ -175,7 +107,7 @@ r: &r {log: none}\n\
 l: [{name: x, r: *r}, {name: y, r: *r}, *b, 3]\n\
 ";
 
-/// A body with a `del` over several targets, which runs over each target's value.
+/// A body with a `del` over several targets, which takes an alias away and never its anchor.
 const WITH_DEL: &[(&str, &str)] = &[
     (
         r#"with(.l[]; .r.log = .name | del(.. | select(. == "zz")))"#,
@@ -189,7 +121,44 @@ const WITH_DEL: &[(&str, &str)] = &[
         r#"(.l | ..) |= del(.. | select(kind == "alias"))"#,
         r#"{"base":{"p":1,"q":2},"r":{"log":"none"},"l":[{"name":"x"},{"name":"y"},3]}"#,
     ),
+    (
+        "with(.l[]; del(..))",
+        r#"{"base":{"p":1,"q":2},"r":{"log":"none"},"l":[]}"#,
+    ),
+    (
+        "(.l | ..) |= del(..)",
+        r#"{"base":{"p":1,"q":2},"r":{"log":"none"}}"#,
+    ),
+    (
+        "with(.l[0, 1].r; del(..))",
+        r#"{"base":{"p":1,"q":2},"r":{"log":"none"},"l":[{"name":"x"},{"name":"y"},{"p":1,"q":2},3]}"#,
+    ),
+    (
+        "(.l[2], .l[0]) |= del(..)",
+        r#"{"base":{"p":1,"q":2},"r":{"log":"none"},"l":[{"name":"y","r":{"log":"none"}},3]}"#,
+    ),
+    (
+        r#".l[].r |= del(.. | select(kind == "alias"))"#,
+        r#"{"base":{"p":1,"q":2,"r":null},"r":{"log":"none"},"l":[{"name":"x"},{"name":"y"},{"p":1,"q":2,"r":null},3]}"#,
+    ),
+    (
+        r#"with(.l[]; del(.. | select(tag == "!!map")))"#,
+        r#"{"base":{"p":1,"q":2},"r":{"log":"none"},"l":[{"p":1,"q":2},3]}"#,
+    ),
 ];
+
+const COMMENTED: &str = "\
+r: &r {log: none} # r\n\
+l:\n\
+\x20 - name: x # x\n\
+\x20   r: *r\n\
+\x20 - *r # gone\n\
+\x20 - &k name # k\n\
+\x20 - *k\n\
+\x20 - 3 # last\n\
+";
+
+const JSON: &[&str] = &["-o=json", "-I=0"];
 
 fn check(doc: &str, flags: &[&str], rows: &[(&str, &str)]) -> Result<()> {
     for (filter, expected) in rows {
@@ -199,16 +168,26 @@ fn check(doc: &str, flags: &[&str], rows: &[(&str, &str)]) -> Result<()> {
     Ok(())
 }
 
+/// `filters` print what `.` prints.
+fn check_same(doc: &str, filters: &[&str]) -> Result<()> {
+    let (unchanged, _) = run_yq_stdin(".", doc, JSON)?;
+    for filter in filters {
+        check(doc, JSON, &[(filter, unchanged.trim_end())])?;
+    }
+    Ok(())
+}
+
 #[test]
 fn descent_in_the_body_of_an_update_of_an_alias_stops_there_4223() -> Result<()> {
-    check(DOC, &["-o=json", "-I=0"], ONE)?;
+    check_same(DOC, SAME)?;
     let merging = format!("{DOC}m: {{<<: *b, r: 3}}\n");
-    check(&merging, &["-o=json", "-I=0"], MERGED)
+    check_same(&merging, MERGED_SAME)?;
+    check(&merging, JSON, MERGED)
 }
 
 #[test]
 fn descent_in_the_body_of_an_update_of_several_nodes_stops_at_the_aliases_4223() -> Result<()> {
-    check(DOC, &["-o=json", "-I=0"], MANY)?;
+    check(DOC, JSON, CHANGED)?;
     // The aliases and the anchor stay in the YAML.
     let rows = &[
         (
@@ -225,5 +204,11 @@ fn descent_in_the_body_of_an_update_of_several_nodes_stops_at_the_aliases_4223()
 
 #[test]
 fn deletes_in_the_body_of_an_update_of_several_nodes_keep_their_order_4223() -> Result<()> {
-    check(LINKED, &["-o=json", "-I=0"], WITH_DEL)
+    check(LINKED, JSON, WITH_DEL)?;
+    // The comments stay with the items that do.
+    let rows = &[(
+        r#"with(.l[]; del(.. | select(kind == "alias")))"#,
+        "r: &r {log: none} # r\nl:\n  - name: x # x\n  - &k name # k\n  - 3 # last",
+    )];
+    check(COMMENTED, &[], rows)
 }

@@ -70244,6 +70244,23 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // this flag.
     let scalar_noop = ScalarNoop::from(scalar_slice_noop).for_mode::<S>();
 
+    if S::TAG == EvalTag::Yq
+        && paths.len() > 1
+        && target_was_alias.contains(&true)
+        && alt_vivify_paths.is_empty()
+        && !yq_may_have_noop_write_target(path_expr)
+        && !any_subexpr(path_expr, &mut |e| {
+            matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
+        })
+    {
+        let named = (target_aliases.as_slice(), target_was_alias.as_slice());
+        match delete_descents_of_targets(&result, &paths, named, filter_expr, scalar_noop) {
+            Ok(Some(done)) => return QueryResult::Owned(done),
+            Ok(None) => {}
+            Err(escape) => return escape.into(),
+        }
+    }
+
     // #8935 / #8953: a yq `//` update target auto-creates its left-hand path(s) in left-to-right
     // order while evaluating the LHS. Redirect them through aliases against the pre-write
     // document, snapshot `result` for `run_yq_noop_target_update_filter` so inner `$v` bindings
@@ -72159,6 +72176,118 @@ fn keep_descents_at_aliases(
     any
 }
 
+/// The literal that a `select` compares `tag` (`true`) or another read of the node itself with.
+fn own_test(step: &Expr) -> Option<(bool, &Expr)> {
+    let Expr::Builtin(Builtin::Select(cond)) = step else {
+        return None;
+    };
+    let Expr::Compare { op, left, right } = unwrap_paren(cond) else {
+        return None;
+    };
+    let by_tag = match unwrap_paren(left) {
+        Expr::Builtin(Builtin::Tag) => *op == CompareOp::Eq,
+        Expr::Identity | Expr::Builtin(Builtin::Type | Builtin::Kind) => false,
+        _ => return None,
+    };
+    let literal = unwrap_paren(right);
+    (matches!(op, CompareOp::Eq | CompareOp::Ne) && matches!(literal, Expr::Literal(_)))
+        .then_some((by_tag, literal))
+}
+
+/// `P |= del(.. | select(..))` over several targets of which one is an alias, as one `del` on the
+/// document (#4223). The `..` yields such a target and stops, so what goes is the alias and never the
+/// anchor's node, which is where the redirect had sent the `del`. One `del` also names every node
+/// before the first one leaves its list. `named`: the alias each target was redirected from, and
+/// whether it is one. `None` for any other body, or where a target at a time has to answer.
+#[inline(never)]
+fn delete_descents_of_targets(
+    doc: &OwnedValue,
+    targets: &[Expr],
+    named: (&[Option<Expr>], &[bool]),
+    body: &Expr,
+    scalar_noop: ScalarNoop,
+) -> Result<Option<OwnedValue>, EvalEscape> {
+    let Expr::Builtin(Builtin::Del(below)) = unwrap_paren(body) else {
+        return Ok(None);
+    };
+    let mut steps = Vec::new();
+    push_path_components(&mut steps, below);
+    let own_nodes = |step| is_descent(step) || own_test(step).is_some();
+    if !steps.iter().any(is_descent) || !steps.iter().all(own_nodes) {
+        return Ok(None);
+    }
+    let table = alias_identity::checkpoint();
+    match delete_below_targets(doc, targets, named, below, scalar_noop) {
+        Ok(Some(out)) => Ok(Some(out)),
+        // An error is reported by the target that raises it.
+        Ok(None) | Err(EvalEscape::Error(_)) => {
+            alias_identity::restore_checkpoint(&table);
+            Ok(None)
+        }
+        Err(escape) => Err(escape),
+    }
+}
+
+/// The delete of [`delete_descents_of_targets`]. `None` for a target named twice, which yq deletes
+/// twice, and for a delete of the whole document.
+fn delete_below_targets(
+    doc: &OwnedValue,
+    targets: &[Expr],
+    (aliases, was_alias): (&[Option<Expr>], &[bool]),
+    below: &Expr,
+    scalar_noop: ScalarNoop,
+) -> Result<Option<OwnedValue>, EvalEscape> {
+    let mut out = doc.clone();
+    // yq creates every target first.
+    if vivify_absent_targets_in_order(&mut out, targets, scalar_noop)? {
+        alias_identity::mirror_after_write(doc, &mut out);
+    }
+    let (mut nodes, mut opened, mut seen) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
+    for ((target, alias), &is_alias) in targets.iter().zip(aliases).zip(was_alias) {
+        let at = alias.as_ref().unwrap_or(target);
+        let Some(steps) = alias_identity::concrete_steps(at, &out) else {
+            return Ok(None);
+        };
+        let Some(key) = alias_identity::position_key(&steps) else {
+            return Ok(None);
+        };
+        if !is_alias {
+            opened.insert(key.clone());
+        }
+        if seen.insert(key) {
+            nodes.push((at, steps));
+        } else if !is_alias {
+            return Ok(None);
+        }
+    }
+    // The descent from a target visits every target below it, but none below an alias.
+    nodes.retain(|(_, steps)| {
+        !(0..steps.len()).any(|len| {
+            alias_identity::position_key(&steps[..len]).is_some_and(|above| opened.contains(&above))
+        })
+    });
+    let mut dels: Vec<Expr> = nodes.iter().map(|(at, _)| path_below(at, below)).collect();
+    let del = if dels.len() == 1 {
+        dels.remove(0)
+    } else {
+        Expr::Comma(dels)
+    };
+    let mut gone = match resolve_del_path_branches::<YqSemantics>(&del, &out, false)? {
+        DelPaths::Branches(branches) => assemble_path_branches(branches),
+        DelPaths::Verbatim | DelPaths::Root => return Ok(None),
+    };
+    if gone.is_empty() {
+        return Ok(Some(out));
+    }
+    alias_identity::redirect_paths(&mut gone, &out, alias_identity::Redirect::SINGLE);
+    let before = out.clone();
+    let mut removed = Vec::new();
+    let out = delete_redirected_paths_recording(out, gone, &before, true, Some(&mut removed))?;
+    // The comments and anchors of what stays are matched by these.
+    yq_self_delete_log::record(removed);
+    Ok(Some(out))
+}
+
 /// The write `body` of `NAV[] |= body` over a list with aliases in it as one write to the document,
 /// `(NAV[] | .. | select(tag == "!!int")) |= . + 1` (#4223), so that a long list is walked once and
 /// not once per item. `None` where running the items one after another could differ: the items are
@@ -72170,23 +72299,6 @@ fn eval_descent_in_each_item<S: EvalSemantics>(
     path_expr: &Expr,
     body: &Expr,
 ) -> Result<Option<OwnedValue>, EvalEscape> {
-    /// The literal that a `select` compares `tag` (`true`) or another read of the node itself with.
-    fn own_test(step: &Expr) -> Option<(bool, &Expr)> {
-        let Expr::Builtin(Builtin::Select(cond)) = step else {
-            return None;
-        };
-        let Expr::Compare { op, left, right } = unwrap_paren(cond) else {
-            return None;
-        };
-        let by_tag = match unwrap_paren(left) {
-            Expr::Builtin(Builtin::Tag) => *op == CompareOp::Eq,
-            Expr::Identity | Expr::Builtin(Builtin::Type | Builtin::Kind) => false,
-            _ => return None,
-        };
-        let literal = unwrap_paren(right);
-        (matches!(op, CompareOp::Eq | CompareOp::Ne) && matches!(literal, Expr::Literal(_)))
-            .then_some((by_tag, literal))
-    }
     let stage = unwrap_paren(body);
     let (path, reads_node) = match stage {
         Expr::Assign { path, value } if reads_no_input(value) => (path, false),
