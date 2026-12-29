@@ -528,7 +528,7 @@ pub(super) fn drop_replaced_tagged_text(
 }
 
 /// The path of `expr` where it is `P += [x]` or `P |= . + [x]`.
-fn append_path(expr: &Expr) -> Option<&Expr> {
+pub(super) fn append_path(expr: &Expr) -> Option<&Expr> {
     match strip_parens(expr) {
         Expr::CompoundAssign {
             path,

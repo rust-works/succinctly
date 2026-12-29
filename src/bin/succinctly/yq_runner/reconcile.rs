@@ -2761,11 +2761,62 @@ fn reconcile_seq_at(
     Some(())
 }
 
+/// Whether `stage` is an append of new items: `P += [x]`, `P |= . + [x]` or `P = P + [x]`.
+fn appends_items(stage: &Expr) -> bool {
+    append_path(stage).is_some()
+        || matches!(
+            strip_parens(stage),
+            Expr::Assign { path, value }
+                if matches!(
+                    arith_parts(value),
+                    Some((ArithOp::Add, left, right))
+                        if strip_parens(left) == strip_parens(path)
+                            && matches!(strip_parens(right), Expr::Array(_))
+                )
+        )
+}
+
+/// Whether `stages`, more than one, hold a `del` that may move a sequence's items or an append, each
+/// of which keeps the text of every mis-tagged scalar it leaves only when it is reconciled on its own
+/// (#9215). Not beside a metadata write or a `sort_keys`, which other passes read as one filter.
+fn moves_or_appends_items(stages: &[&Expr]) -> bool {
+    let is_del = |stage: &Expr| matches!(strip_parens(stage), Expr::Builtin(Builtin::Del(_)));
+    stages.len() > 1
+        && stages.iter().all(|stage| {
+            count_meta_assigns(stage) == 0
+                && !jq::walk::contains_builtin(stage, |b| matches!(b, Builtin::SortKeys(_)))
+                && (is_del(stage) || !may_move_items(stage))
+        })
+        && stages
+            .iter()
+            .any(|stage| (is_del(stage) && may_move_items(stage)) || appends_items(stage))
+}
+
+/// The stages of `expr` where it is a pipe that [`moves_or_appends_items`] names, over a document with
+/// mis-tagged scalars and no anchor or alias: `.n += 1 | del(.d[0])`, `.n = 1 | .d += [6]` (#9215).
+/// Read as one filter, the `del` leaves no path that names the same node before and after it, so all
+/// the document's text was given up, and the append replaced its sequence.
+#[cold]
+#[inline(never)]
+pub(super) fn tagged_text_pipe<'e>(expr: &'e Expr, tree: &CommentTree) -> Option<Vec<&'e Expr>> {
+    if !matches!(strip_parens(expr), Expr::Pipe(_))
+        || !tree_has_any_mistagged_spelling(tree)
+        || tree_has_anchor_or_alias(tree)
+        || has_unfollowed_write(expr)
+        || rereads_differently(expr)
+    {
+        return None;
+    }
+    let mut stages = Vec::new();
+    flatten_plain_pipe(expr, &mut stages);
+    moves_or_appends_items(&stages).then_some(stages)
+}
+
 /// Reconcile a pipe that modifies or deletes elements inside an array before rewriting that array
 /// whole, or after moving its items (#5431), evaluating and reconciling one stage at a time so
 /// modified elements keep their own metadata and deleted elements' metadata is dropped before the
-/// rewrite runs. Declines with `None` if any stage emits != 1 value, fails, or diverges from
-/// `result_value`.
+/// rewrite runs. A pipe that [`tagged_text_pipe`] names needs no rewrite in it. Declines with `None`
+/// if any stage emits != 1 value, fails, or diverges from `result_value`.
 #[cold]
 #[inline(never)]
 pub(super) fn reconcile_array_rewrites_by_stage(
@@ -2780,7 +2831,7 @@ pub(super) fn reconcile_array_rewrites_by_stage(
     let mut cur_val = pristine_value.clone();
     let mut cur_tree = pristine_tree.clone();
     let mut live_int_keys: Vec<Vec<OwnedValue>> = int_keys.to_vec();
-    let mut saw_array_rewrite = false;
+    let mut saw_array_rewrite = exact_seq_rebuilds && moves_or_appends_items(stages);
     let all_keep_items = stages.iter().all(|s| keeps_items(s));
     let mut was_flow = vec![false; keep_flow.len()];
     let non_empty_array = |v: &OwnedValue, p: &[PathStep]| matches!(read_owned_at(v, p), Some(OwnedValue::Array(items)) if !items.is_empty());

@@ -428,6 +428,14 @@ impl<'e> WriteAnalysis<'e> {
                     };
                     array_rewrite_pipe(expr, pristine, tree, int_keys_slice)
                         .map(|stages| (stages, keep_flow))
+                        .or_else(|| {
+                            // #9215: a chain replayed above keeps the text of mis-tagged scalars.
+                            if chained_stages.is_some() {
+                                return None;
+                            }
+                            tagged_text_pipe(rewrites.pass_expr(), tree)
+                                .map(|stages| (stages, &[][..]))
+                        })
                 });
         Self {
             write_targets,
