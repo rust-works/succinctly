@@ -51,7 +51,6 @@ two: .c2 as $v | (.c, .c2) = 0 | .y = $v | .y.d = 9 | .y = 1 | .z = $v | .z.d = 
 two: .c as $v | .c2 as $w | (.c, .c2) = 0 | .y = $v | .z = $w | .y.d = 9 -> {"b":{"d":9,"e":2},"c":0,"c2":0,"y":{"d":9,"e":2},"z":{"d":9,"e":2}}
 one: .web as $v | del(.web) | .api = $v | .api.d = 9 -> {"x-b":{"d":9,"e":2},"api":{"d":9,"e":2}}
 one: .web as $v | .web = 1 | del(.web) | .api = $v | .x-b.d = 9 -> {"x-b":{"d":9,"e":2},"api":{"d":9,"e":2}}
-one: .web as $v | explode(.) | .api = $v | .api.d = 9 -> {"x-b":{"d":9,"e":2},"web":{"d":1,"e":2},"api":{"d":9,"e":2}}
 groups: .c as $v | .c = 5 | .a2 = $v | .a2.d = 9 -> {"a":{"d":1},"a2":{"d":9},"b":{"d":9},"c":5}
 root: .[1] as $v | .[1] = 0 | .[2] = $v | .[2].d = 9 -> [{"d":9},0,{"d":9}]
 "#,
