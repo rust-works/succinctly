@@ -1775,16 +1775,21 @@ fn overlay_clobbered_tags(
     }
 }
 
-/// The operands of `LEFT * RIGHT` where the merge copies nodes as a plain `*` does: `*n` drops
-/// comments of the nodes it adds, and `*c` has [`overlay_clobbered_tags`].
-fn merge_operands(expr: &Expr) -> Option<(&Expr, &Expr)> {
+/// The operands of `LEFT * RIGHT` where the merge copies nodes as a plain `*` does, or, with
+/// `only_new`, as `*n` does ([`overlay_new_entries`]). `*c` has [`overlay_clobbered_tags`].
+fn merge_operands(expr: &Expr, only_new: bool) -> Option<(&Expr, &Expr)> {
     match strip_parens(expr) {
         Expr::Arithmetic {
             op: ArithOp::Mul(flags),
             left,
             right,
             ..
-        } if !flags.only_new && !flags.clobber_tags => Some((left.as_ref(), right.as_ref())),
+        } if flags.only_new == only_new
+            && !flags.clobber_tags
+            && !(only_new && (flags.only_existing || flags.deep_merge_arrays)) =>
+        {
+            Some((left.as_ref(), right.as_ref()))
+        }
         _ => None,
     }
 }
@@ -1905,6 +1910,153 @@ fn overlay_merged_nodes(
     }
 }
 
+/// Give each entry that `added`, the right side of a `*n` merge, has and the target at `at` lacked
+/// the comment, quoting, tag and flow style of its node in `added` (`.g *=n .defaults`,
+/// `.items[] *=n .defaults`, #9967). The entries the target held stay as they are, down to those of
+/// the mappings both sides hold.
+#[cold]
+#[inline(never)]
+fn propagate_new_entries(
+    at: &[MetaPathStep],
+    value: &OwnedValue,
+    pristine_value: &OwnedValue,
+    (added, nodes): &ResultWithComments,
+    tree: &mut CommentTree,
+) {
+    let steps = meta_path_to_tree_steps(at);
+    // Below an alias or a `<<` merge the entry may belong to another node. A comment cannot be
+    // written on an entry's line inside a flow collection.
+    let in_flow = (0..steps.len()).any(|depth| {
+        comment_tree_at_path(tree, &steps[..depth]).is_some_and(|around| around.style() == "flow")
+    });
+    if in_flow || !reached_directly(tree, &steps) {
+        return;
+    }
+    let (Some(now), Some(held)) = (
+        owned_value_at(value, at),
+        owned_value_at(pristine_value, at),
+    ) else {
+        return;
+    };
+    if let Some(target) = comment_tree_at_path_or_create_mut(tree, &steps) {
+        overlay_new_entries(target, now, held, added, nodes);
+    }
+}
+
+/// [`propagate_new_entries`] for the node `target`, which held `held` and holds `value` now. A flow
+/// mapping with members is left alone, and so is an entry whose node a copy cannot carry
+/// ([`says_what_a_copy_loses`]) or holds a mis-tagged scalar.
+fn overlay_new_entries(
+    target: &mut CommentTree,
+    value: &OwnedValue,
+    held: &OwnedValue,
+    added: &OwnedValue,
+    nodes: &CommentTree,
+) {
+    let (OwnedValue::Object(members), OwnedValue::Object(held), OwnedValue::Object(added)) =
+        (value, held, added)
+    else {
+        return;
+    };
+    if members.has_shadows()
+        || held.has_shadows()
+        || added.has_shadows()
+        || target.alias_name().is_some()
+        || target.meta().merge_record().is_some()
+        || nodes.meta().merge_record().is_some()
+        || (target.style() == "flow" && !held.is_empty())
+    {
+        return;
+    }
+    if matches!(target, CommentTree::Leaf(_) | CommentTree::Silent(_)) {
+        *target = CommentTree::object(target.take_meta(), IndexMap::new(), IndexMap::new());
+    }
+    let CommentTree::Object(_, fields, keys) = target else {
+        return;
+    };
+    for (key, new) in added {
+        let node = nodes.field(key);
+        let Some(entry) = members.get(key) else {
+            continue;
+        };
+        if let Some(old) = held.get(key) {
+            if matches!(old, OwnedValue::Object(_)) && matches!(new, OwnedValue::Object(_)) {
+                let slot = fields
+                    .entry(key.to_owned())
+                    .or_insert_with(CommentTree::empty);
+                overlay_new_entries(slot, entry, old, new, node);
+            }
+            continue;
+        }
+        let plain_key = nodes.key_comment(key).is_none()
+            && matches!(nodes.key_style(key), "" | KEY_STYLE_STRING)
+            && nodes.key_tag(key).is_none();
+        if (plain_key && node.says_nothing())
+            || key == "<<"
+            || nodes.key_anchor(key).is_some()
+            || nodes.key_alias(key).is_some()
+            || says_what_a_copy_loses(node)
+            || tree_has_any_mistagged_spelling(node)
+            || fields.get(key).is_some_and(says_what_a_copy_loses)
+            || entry != new
+        {
+            continue;
+        }
+        let mut copy = node.clone();
+        fit_copy_to_value(&mut copy, entry);
+        as_new_entry(entry, &mut copy);
+        fields.insert(key.to_owned(), copy);
+        if let Some(meta) = nodes.key_meta(key) {
+            *keys.entry_or_default(key.to_owned()) = new_key(key, meta);
+        }
+    }
+}
+
+/// Make `node`, a copy, the value of a key that a `*n` merge adds. yq creates each such mapping and
+/// key anew: the lines around a key and on its own line are not copied, and a flow mapping with
+/// members turns block. Its comment stays on the node, which yq prints on a later line. A mapping
+/// with members also loses an explicit `!!map`, which only restates what yq creates, and keeps any
+/// other tag. An empty mapping, and a sequence with all it holds, is assigned as it is.
+fn as_new_entry(value: &OwnedValue, node: &mut CommentTree) {
+    if node.says_nothing() {
+        return;
+    }
+    let mut meta = node.meta().with_head_foot(Vec::new(), Vec::new());
+    if let OwnedValue::Object(members) = value {
+        meta = meta.with_value_head(Vec::new()).with_value_foot(Vec::new());
+        if !members.is_empty() {
+            if meta.style == "flow" {
+                meta.style = "";
+            }
+            if matches!(meta.tag(), Some("!!map" | "tag:yaml.org,2002:map")) {
+                meta = meta.with_tag(None);
+            }
+        }
+    }
+    node.set_meta(meta);
+    if let (OwnedValue::Object(members), CommentTree::Object(_, nodes, keys)) = (value, node) {
+        for (key, member) in members {
+            if let Some(meta) = keys.get_mut(key) {
+                *meta = new_key(key, meta);
+            }
+            if let Some(node) = nodes.get_mut(key) {
+                as_new_entry(member, node);
+            }
+        }
+    }
+}
+
+/// What the key `text` says that yq creates from one with `meta`, whose quoting and tag are not
+/// copied: that it is a string, where the bare text would read as another type.
+fn new_key(text: &str, meta: &KeyMeta) -> KeyMeta {
+    let was_string = meta.is_quoted() || meta.is_block() || meta.is_tagged();
+    if was_string && key_reads_as_non_string(text) {
+        KeyMeta::new(None, false, KEY_STYLE_STRING).unwrap_or_default()
+    } else {
+        KeyMeta::default()
+    }
+}
+
 /// Whether yq writes `merged`, a mapping or sequence that a `*` merge kept from its left side, in
 /// flow style because `added`, the node merged into it, is in flow (#9967). The left node takes the
 /// right one's style only where it has none of its own, and an explicit tag counts as one.
@@ -2014,6 +2166,18 @@ fn propagate_merge_write_keys(
             input.get_or_init(|| (pristine_value.clone(), pristine.clone())),
         )
     };
+    // The right side of a `*n` merge. A read in place copies only the node it names, and a literal
+    // has nothing for [`propagate_new_entries`].
+    let read_new = |right: &Expr| {
+        if is_closed_literal(right) {
+            return None;
+        }
+        let Some(steps) = static_nav_steps(right) else {
+            return trace_doc(right);
+        };
+        let read = owned_value_at(pristine_value, &meta_path_of(&steps))?;
+        Some((read.clone(), tree_node_at(pristine, &steps).clone()))
+    };
     // `added` is the right side of a merge that starts from the target itself.
     let overlay = |at: &[MetaPathStep],
                    (v, m): (&OwnedValue, &CommentTree),
@@ -2112,11 +2276,18 @@ fn propagate_merge_write_keys(
             Stage::Assign(path, r) => {
                 let traced = res.as_ref().unwrap_or(r);
                 if let Some((v, m)) = trace_doc(traced) {
-                    let added = merge_operands(traced)
-                        .filter(|(left, _)| same_static_node(path, left, pristine_value))
-                        .and_then(|(_, right)| trace_doc(right));
+                    let right = |only_new| {
+                        merge_operands(traced, only_new)
+                            .filter(|(left, _)| same_static_node(path, left, pristine_value))
+                            .map(|(_, right)| right)
+                    };
+                    let added = right(false).and_then(trace_doc);
+                    let new = right(true).and_then(read_new);
                     for at in cur.iter().filter(|at| is_box(at)) {
                         overlay(at, (&v, &m), tree, added.as_ref(), has_c(r), false);
+                        if let Some(new) = &new {
+                            propagate_new_entries(at, value, pristine_value, new, tree);
+                        }
                     }
                 }
             }
@@ -2124,11 +2295,30 @@ fn propagate_merge_write_keys(
                 let r = res.as_ref().unwrap_or(r);
                 let merge_onto = |l: Expr| Expr::arithmetic(ArithOp::Mul(flags), l, r.clone());
                 let onto_itself = merge_onto(Expr::Identity);
-                let added = merge_operands(&onto_itself)
-                    .filter(|_| rp::merge_write_supported(&onto_itself))
-                    .and_then(|(_, right)| trace_doc(right));
+                let right = |only_new| {
+                    merge_operands(&onto_itself, only_new)
+                        .filter(|_| rp::merge_write_supported(&onto_itself))
+                        .map(|(_, right)| right)
+                };
+                let added = right(false).and_then(trace_doc);
+                // yq reads the right side again for each target, after the writes before it.
+                let new = right(true)
+                    .filter(|right| {
+                        cur.len() == 1
+                            || !rhs_may_read_written(
+                                right,
+                                pristine_value,
+                                std::slice::from_ref(cur),
+                            )
+                    })
+                    .and_then(read_new);
                 if matches!(strip_parens(stage), Expr::CompoundAssign { path, .. } if has_dynamic_target(path))
                 {
+                    if let Some(new) = &new {
+                        for at in cur.iter().filter(|at| is_box(at)) {
+                            propagate_new_entries(at, value, pristine_value, new, tree);
+                        }
+                    }
                     // yq reads the right side again for each target, after the writes before it.
                     let Some(added) = added.as_ref().filter(|_| {
                         !rhs_may_read_written(r, pristine_value, std::slice::from_ref(cur))
@@ -2163,13 +2353,20 @@ fn propagate_merge_write_keys(
                     {
                         overlay(at, (&v, &m), tree, added.as_ref(), flags.clobber_tags, true);
                     }
+                    if let Some(new) = &new {
+                        propagate_new_entries(at, value, pristine_value, new, tree);
+                    }
                 }
             }
             Stage::Update(mf) => {
                 let clobber_root = matches!(mf, Cow::Owned(_));
-                let right = merge_operands(&mf)
-                    .filter(|(left, _)| matches!(strip_parens(left), Expr::Identity))
-                    .map(|(_, right)| right);
+                let right = |only_new| {
+                    merge_operands(&mf, only_new)
+                        .filter(|(left, _)| matches!(strip_parens(left), Expr::Identity))
+                        .map(|(_, right)| right)
+                };
+                let new_right = right(true).filter(|right| !is_closed_literal(right));
+                let right = right(false);
                 for at in cur.iter().filter(|at| is_box(at)) {
                     let sub_t = comment_tree_at_path(pristine, &meta_path_to_tree_steps(at))
                         .cloned()
@@ -2181,6 +2378,9 @@ fn propagate_merge_write_keys(
                     if let Some((v, m)) = rp::trace(&mf, &sub) {
                         let added = right.and_then(|right| rp::trace(right, &sub));
                         overlay(at, (&v, &m), tree, added.as_ref(), has_c(&mf), clobber_root);
+                    }
+                    if let Some(new) = new_right.and_then(|right| rp::trace(right, &sub)) {
+                        propagate_new_entries(at, value, pristine_value, &new, tree);
                     }
                 }
             }
