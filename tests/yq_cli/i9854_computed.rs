@@ -73,15 +73,3 @@ fn an_update_that_computes_beside_an_alias_9854() -> Result<()> {
         (".zz = 1 | (.a[] | select(line == 3 and column > 5)) |= upcase", "x: &k v\ny: *k\na: [p, Q]\ns: t\nzz: 1"),
     ])
 }
-
-/// An update that would lose the positions below a sequence it changes still runs as written, each
-/// `line` in its target being `0`. yq selects by the real lines in each.
-#[test]
-#[rustfmt::skip]
-fn an_update_of_a_sequence_by_line_runs_as_written_9854() -> Result<()> {
-    check(&["-o=json", "-I=0"], "s:\n  - [1]\n  - [2]\nb: 0\n", &[
-        (".b = 1 | (.s[] | select(line == 3)) |= . + [9] | .s", "[[1],[2]]"),
-        (".b = 1 | (.s[] | select(line == 3)) |= length | .s", "[[1],[2]]"),
-        (".b = 1 | (.s[] | select(line == 3)) -= [2] | .s", "[[1],[2]]"),
-    ])
-}

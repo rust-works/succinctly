@@ -7730,14 +7730,17 @@ Three narrower residuals of the same fix, each captured live from v4.53.3:
   A later `=` or `del` whose target steps down and selects on a node's own line or column (`del(.a[0]) | del(.a[] | select(line < 2))`) now selects by the positions the earlier write left.
   So does a later `|=`, `with`, `+=`, `-=` or `*=` (`.new = 5 | (.a[] | select(line == 3)) |= 9`), but only where all of these hold; otherwise each `line` and `column` in its target is still `0`, and yq selects by the real ones.
   There is no `load` or `eval` anywhere in the program.
-  Its target is a path of fields, `[]`, `[]?`, indexes and brackets with several literal keys (`.a[0, 2]`), then one or more `select`s and then any fields, and no mapping on the way to a selected node has a repeated key.
-  Or it is several such paths in a comma, with a `select` in at least one of them or after the comma.
+  Its target is a path of fields, `[]`, `[]?`, indexes and brackets with several literal keys (`.a[0, 2]`), with or without a `..` at its end, then one or more `select`s and then any fields, and no mapping on the way to a selected node has a repeated key.
+  Or it is several such paths without a `..` in a comma, with a `select` in at least one of them or after the comma.
   Each condition is made of `line`, `column`, `key`, `.`, literals, comparisons, `and`, `or` and `not`.
   Its right side is a literal, or a sequence or mapping of literals.
+  For `+=`, `-=` and `*=` (not `*=d`), it may also be any expression that reads only values (`(.a[] | select(line == 0)) += .b`): no position, style, comment, tag, `key`, `path` or `parent`, and no write or call of a `def`.
   For `|=`, it may also be computed from the node alone, by arithmetic, comparisons, `and`, `or`, `not`, `//`, fields, interpolation, literals, `upcase`, `downcase`, `trim`, `tostring`, `to_number`, `length`, `test`, `sub`, `env` or `strenv` (`(.a[] | select(line == 0)) |= upcase`).
-  Such an update has to write scalars only, except that `. + {..}` and `. * {..}` of literals may also write a mapping, in a document without an alias.
+  Such an update may write a sequence or mapping only in a document without an alias, and only where its value changes (`(.s[] | select(line == 3)) |= (. // [])` does not); `. + {..}` and `. * {..}` of literals may leave a mapping as it is.
+  A later write that selects by position among the items of a sequence that one of these changed is refused with the error below.
   For `with` and `|=`, it may also be `=`, `+=`, `-=` and `*=` of literals to fields.
-  `null` is not such a literal in `=`, `+=`, `-=` and `*=`, nor is a sequence or mapping in `-=`, `*=n` and `*=d`.
+  `null` is not such a literal there, nor is a sequence or mapping in `-=`, `*=n` and `*=d`.
+  An update other than `|=` of a literal may not select a node below another selected one, as a `..` can.
   The run does not read with `--eval-all`, and the document has no `<<`, or has an alias and meets the conditions for one below.
   Over an input that is not YAML, whose nodes have no line in yq, such an update runs as written too.
   For each of these writes, `=` and `del` among them, the paths of a comma (`del(.a, (.[] | select(line < 6)))`) are resolved together, and each `line` is the node's own (Part of [#4712](https://github.com/rust-works/succinctly/issues/4712)).
@@ -7752,6 +7755,7 @@ Three narrower residuals of the same fix, each captured live from v4.53.3:
   In a document with an alias, a write that selects by position reads each node's own line only where no node that its target steps to, selected or not, is below an alias or an anchor, or is a member that a `<<` brought in or below one.
   `.zz = 5 | del(.[] | select(line == 0))` and `del(.services.web.ports[] | select(line == 0))` are such writes; `del(.y[] | select(line == 0))` with `y: *x` is not.
   Nor may an earlier write have changed an alias, an anchor or a merged member, the program have stepped down from the document first (`.a | ...`), the target have a comma, or a condition ask for the line of another node or of the key (`select(.x | line == 3)`, `select(key | line == 3)`) or read a position before a `|` (`select(line == 3 | not)`).
+  Nor may a `+=`, `-=` or `*=` whose right side is not a literal write a `null`, a sequence or a mapping there.
   Nor may a `del` take an item of a sequence and leave a later one, or `+=`, `-=`, `*=` or a value computed in a `|=` or `with` be of a selected alias or anchor.
   Each `line` is still `0` in the others, so `line == 0` can take every node there.
   So does any such write inside a `|=` or `with` (`.a |= (.[0] = 5 | (.[] | select(line == 0)) = 9)`), and one straight after a write of a style or comment can (`.b style="double" | (.a[] | select(line == 0)) = 9`).

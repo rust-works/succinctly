@@ -19292,13 +19292,25 @@ mod update_pos {
                             }
                             (AssignOp::Mul(fl), _, _) => {
                                 if let Some(rv) = eval1(value, inp) {
+                                    let kept =
+                                        (fl.only_new && si == so).then(|| sn.children.clone());
                                     sync_merge(sn, Some(si), &rv, (fresh, *fl, false));
+                                    if let Some(kept) = kept {
+                                        sn.children = kept;
+                                    }
                                 }
                             }
+                            // Nothing was taken out, so each item is where it was.
+                            (AssignOp::Sub, OwnedValue::Array(_), OwnedValue::Array(_))
+                                if si == so => {}
                             (AssignOp::Sub, OwnedValue::Array(_), OwnedValue::Array(_)) => {
                                 sn.children = PosChildren::Lost;
                             }
                             _ => sn.children = fresh_children(fresh),
+                        }
+                        // A scalar has nothing below it whose position could be lost.
+                        if !matches!(so, OwnedValue::Array(_) | OwnedValue::Object(_)) {
+                            sn.children = PosChildren::None;
                         }
                     } else if !fresh {
                         node.mark_lost_at(&p, true);
@@ -91710,6 +91722,29 @@ fn yq_assigns_literal(op: &AssignOp, value: &Expr) -> bool {
         }
 }
 
+/// Whether an update by `op=` may take its nodes from the position tree with `value` on its right
+/// (#9854): a literal, or any expression that only reads values. It is evaluated as it is for a
+/// target of literal paths. Not `*=d` of more than a scalar: which items it leaves is not followed.
+fn yq_assigns_value(op: &AssignOp, value: &Expr) -> bool {
+    let follows = match op {
+        AssignOp::Add | AssignOp::Sub => true,
+        AssignOp::Mul(flags) => !flags.deep_merge_arrays,
+        _ => false,
+    };
+    yq_assigns_literal(op, value)
+        || (follows
+            && !yq_writes(value)
+            && !needs_path_context(value)
+            && !expr_reads_any_yq_node_getter(value)
+            && !has_an_effect(value)
+            && !any_subexpr(value, &mut |e| {
+                matches!(
+                    e,
+                    Expr::FuncDef { .. } | Expr::FuncCall { .. } | Expr::DefCall { .. }
+                )
+            }))
+}
+
 /// Whether `filter`, the right side of a `|=`, makes one value of the node's own value and of
 /// literals (`upcase`, `. + "x"`, `.k // 0`), so that it reads no position and nothing outside the
 /// node (#9854).
@@ -91842,11 +91877,12 @@ pub fn set_yq_line_updates(program: &Expr, reads_yaml: bool) {
 /// `0`, as in yq, and the others stay on their own. The evaluator and the CLI's comment passes both
 /// ask this. Any other update runs as written, each position in its target being `0`.
 ///
-/// - The target is fields, `[]`, `[]?` and indexes, then `select`s and then fields, or several of
-///   these in a `,` with or without `select`s after it. A condition is made of `line`, `column`,
-///   `key`, `.`, literals, comparisons, `and`, `or` and `not`.
-/// - The right side is a literal or a sequence or mapping of them, a value computed from the node
-///   alone ([`yq_computes_from_node`]), or `=`, `+=`, `-=` and `*=` of a literal to fields.
+/// - The target is fields, `[]`, `[]?` and indexes, a `..` or none, then `select`s and then fields,
+///   or several of these without a `..` in a `,` with or without `select`s after it. A condition is
+///   made of `line`, `column`, `key`, `.`, literals, comparisons, `and`, `or` and `not`.
+/// - The right side of a `|=` is a literal or a sequence or mapping of them, a value computed from
+///   the node alone ([`yq_computes_from_node`]), or `=`, `+=`, `-=` and `*=` of a literal to fields.
+///   That of a compound assignment only reads values ([`yq_assigns_value`]).
 #[doc(hidden)]
 #[cold]
 #[inline(never)]
@@ -91879,8 +91915,8 @@ fn yq_update_may_select_by_position(update: &Expr) -> bool {
         matches!(stage, Expr::Field(name) if !name.contains(['*', '?']))
     }
     // How many `select`s `path` has between its steps and the fields that may follow. `None` if it
-    // has anything else.
-    fn selections(path: &Expr) -> Option<usize> {
+    // has anything else. `descends`: a `..` may end the steps.
+    fn selections(path: &Expr, descends: bool) -> Option<usize> {
         let mut stages = Vec::new();
         yq_flat_stages(path, &mut stages);
         let step = |stage: &&&Expr| {
@@ -91889,7 +91925,10 @@ fn yq_update_may_select_by_position(update: &Expr) -> bool {
                 || yq_steps_to_an_item(stage)
                 || yq_listed_items(stage).is_some()
         };
-        let steps = stages.iter().take_while(step).count();
+        let mut steps = stages.iter().take_while(step).count();
+        if descends && matches!(stages.get(steps), Some(Expr::RecursiveDescent)) {
+            steps += 1;
+        }
         let rest = &stages[steps..];
         let count = rest.iter().take_while(|stage| selection(stage)).count();
         rest[count..].iter().all(field).then_some(count)
@@ -91899,10 +91938,11 @@ fn yq_update_may_select_by_position(update: &Expr) -> bool {
         yq_flat_stages(path, &mut stages);
         let (count, after) = match stages.split_first() {
             Some((Expr::Comma(paths), after)) if after.iter().all(selection) => {
-                let count = paths.iter().map(selections).sum::<Option<usize>>();
+                let count = paths.iter().map(|path| selections(path, false));
+                let count = count.sum::<Option<usize>>();
                 (count, after.len())
             }
-            _ => (selections(path), 0),
+            _ => (selections(path, true), 0),
         };
         count.is_some_and(|count| count + after > 0)
     }
@@ -91930,7 +91970,7 @@ fn yq_update_may_select_by_position(update: &Expr) -> bool {
         Expr::Update { path, filter } => {
             (yq_computes_from_node(filter) || writes(filter)) && target(path)
         }
-        Expr::CompoundAssign { op, path, value } => yq_assigns_literal(op, value) && target(path),
+        Expr::CompoundAssign { op, path, value } => yq_assigns_value(op, value) && target(path),
         _ => false,
     }
 }
@@ -92131,9 +92171,8 @@ fn yq_selects_apart_from_aliases<V: DocumentValue>(
 /// `,` (`.d, (.a[] | select(line == 3))`) are resolved together, unless one selects a node below one
 /// that another selects, or has a key missing on the way (see [`yq_steps_find_all`]). `asked`: for
 /// `path(..)`, which is not to raise where nothing is selected. `scalars`: the write is a `|=` that
-/// computes from the node, which loses the positions below it, so only where each node written is a
-/// scalar, or a mapping that a literal one is merged into. `write`: the write
-/// that `path` is the target of.
+/// computes from the node, which loses the positions below it, so not where it would write a sequence
+/// or mapping as it is already. `write`: the write that `path` is the target of.
 #[cold]
 #[inline(never)]
 fn resolve_yq_selected_target<V: DocumentValue>(
@@ -92304,8 +92343,24 @@ fn resolve_yq_selected_target<V: DocumentValue>(
     // Beside an alias, a mapping may hold one.
     let merges =
         no_aliases && matches!(write, Expr::Update { filter, .. } if yq_merges_literal(filter));
-    // Whether what the write replaces, `rest` below `node`, is no container, or keeps its members.
-    let writes_scalar = |node: &OwnedValue| {
+    // Beside an alias, a position that this write loses is `0` for a later one, which is not refused:
+    // only a scalar can be added to, or taken from, without that.
+    let loses = !no_aliases
+        && matches!(write, Expr::CompoundAssign { op, value, .. } if !yq_assigns_literal(op, value));
+    // Whether the `|=` gives `held` another value. If not, its positions are not to be given up.
+    let changes = |held: &OwnedValue| {
+        let Expr::Update { filter, .. } = write else {
+            return false;
+        };
+        let mut same = false;
+        let _ = eval_each_owned::<YqSemantics>(filter, held, false, Reentry::REBUILT, &mut |v| {
+            same = v == *held;
+            Demand::Stop
+        });
+        !same
+    };
+    // Whether the write may take what it replaces, `rest` below `node`, where `scalars` or `loses`.
+    let may_take = |node: &OwnedValue| {
         let mut at = Some(node);
         for step in rest {
             at = match (at, step) {
@@ -92315,10 +92370,19 @@ fn resolve_yq_selected_target<V: DocumentValue>(
             };
         }
         match at {
-            Some(OwnedValue::Object(_)) => merges,
-            Some(OwnedValue::Array(_)) => false,
+            None | Some(owned_null!()) => !loses,
+            Some(OwnedValue::Object(_)) if merges => true,
+            Some(held @ (OwnedValue::Array(_) | OwnedValue::Object(_))) => {
+                no_aliases && changes(held)
+            }
             _ => true,
         }
+    };
+    // Whether the write puts a value of its own in place of a node, and so of all below it.
+    let replaces = match write {
+        Expr::CompoundAssign { .. } => false,
+        Expr::Update { filter, .. } => yq_builds_literal(filter),
+        _ => true,
     };
     let mut selected: Vec<Vec<OwnedValue>> = Vec::new();
     let flow = with_owned_identity_origin::<YqSemantics, V, _>(id, || {
@@ -92333,14 +92397,14 @@ fn resolve_yq_selected_target<V: DocumentValue>(
                 exact &= !below.is_empty()
                     && below.iter().all(&spelled)
                     && steps_from(&node)
-                    && (!scalars || writes_scalar(&node));
+                    && (!(scalars || loses) || may_take(&node));
                 let steps: Vec<OwnedValue> = below.iter().map(|(_, step)| step.clone()).collect();
                 // Parents come before what is below them, but for a `,`.
                 let covered = !joined
                     && selected
                         .last()
                         .is_some_and(|above| steps.starts_with(above));
-                if covered && !rest.is_empty() {
+                if covered && !(replaces && rest.is_empty()) {
                     exact = false;
                 } else if !covered {
                     selected.push(steps);
