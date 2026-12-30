@@ -205,11 +205,13 @@ both.
   quiet-box figures. What remained of the 20 MiB `users` write then was the document as `OwnedValue` twice (#6879).
 - **The evaluator reads the snapshot's `OwnedValue` as #6879.** It built the document twice more itself, one after
   the other, each alive beside the runner's: once to write out the bridge text and once to read back out of it
-  for the write to change. `src/jq/write_snapshot.rs` names the runner's value for both, where a walk
+  for the write to change. `src/jq/write_snapshot.rs` names the runner's value for both. The first takes it for
+  any document that is not JSON-sourced, and the second where a walk
   shows that the bridge is the identity on it (no float spelled otherwise than in JSON, tagged or collection key, repeated
-  key or merge, no alias in the document, and no JSON-sourced input). Where it does, the write copies only the containers on the way
+  key or merge, and no alias in the document). Where it does, the write copies only the containers on the way
   to what it changes; a write that changes every record still copies every record, and a document the walk
-  declines is built as many times as before.
+  declines is built once more, out of the text.
+  The runner's own copy for the alias table is a handle on the same value.
 - **What #6879 measured.** AMD Ryzen 9 7950X (Linux), release builds with `--features cli`, `-o yaml` to a
   file, `succinctly yaml generate 20mb|100mb -p <pattern> -s 1`, each run under an 8 GiB address-space cap,
   peak RSS from `/usr/bin/time -v`. The builds are `834b1683a` (before), `3805ff12f` (the #9710 merge) and
