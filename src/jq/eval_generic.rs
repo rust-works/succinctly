@@ -42032,7 +42032,7 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
     //
     // #4696: or a `line`/`column` in `rest` after a stage that keeps the node's position, which a
     // kept value answers from its own node.
-    let identity_from_first = cursor.filter(|_| {
+    let identity_from_first = cursor.filter(|at| {
         if S::TAG == EvalTag::Jq {
             jq_ext
                 && rest.iter().any(expr_uses_jq_position_ext)
@@ -42041,7 +42041,9 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                 && owned_identity_rule(first).is_some()
                 && owned_identity_pipe_supported_in::<S>(rest)
         } else {
-            ((tail_reads_any_node_metadata(&tail) && leaves_node_metadata_to_owned(first, rest))
+            ((tail_reads_any_node_metadata(&tail)
+                && (leaves_node_metadata_to_owned(first, rest)
+                    || yq_reads_regrouped_nodes::<V, S>(first, rest, at)))
                 || (needs_path && rest.iter().any(needs_path_context)))
                 && !path_context_is_navigational(first)
                 && !path_context_stage_preserves_node(first)
@@ -82139,19 +82141,25 @@ impl<V: DocumentValue> OwnedIdentity<V> {
                         OwnedValue::String(k) => Some(Cow::Borrowed(k.as_str())),
                         other => yq_construction_key::<YqSemantics>(other).map(Cow::Owned),
                     };
-                    if let Some(k) = key {
-                        match es
-                            .iter()
-                            .find(|(ek, _)| ek.as_str() == k.as_ref())
-                            .map(|(_, s)| s)
-                        {
-                            Some(SliceSlot::Cursor(c)) => {
+                    // The slots stand in the order of the fields; a search per field would make
+                    // `.[]` quadratic. A parent that is no mapping is the list of its entries.
+                    let slot = key.zip(parent.as_object()).and_then(|(key, fields)| {
+                        let k: &str = &key;
+                        fields
+                            .get_index_of(k)
+                            .and_then(|at| es.get(at))
+                            .filter(|(ek, _)| ek.as_str() == k)
+                            .or_else(|| es.iter().find(|(ek, _)| ek.as_str() == k))
+                    });
+                    if let Some((_, slot)) = slot {
+                        match slot {
+                            SliceSlot::Cursor(c) => {
                                 (child.meta_cursor, child.exact_meta_cursor) = (Some(*c), true);
                                 child.meta =
                                     (child.meta & (META_UNPLACED | META_JQ_EXT)) | META_ALL;
                             }
-                            Some(SliceSlot::Nested(m)) => child.slice_members = Some(Rc::clone(m)),
-                            _ => {}
+                            SliceSlot::Nested(m) => child.slice_members = Some(Rc::clone(m)),
+                            SliceSlot::None => {}
                         }
                     }
                 }
@@ -83984,7 +83992,10 @@ fn owned_identity_pipe_applies(exprs: &[Expr]) -> bool {
             continue;
         }
         let rest = &exprs[i + 1..];
-        let reads_position = leaves_node_metadata_to_owned(stage, rest);
+        let reads_position = leaves_node_metadata_to_owned(stage, rest)
+            || (yq_stage_regroups_nodes(stage)
+                && !needs_path_context(stage)
+                && yq_reads_list_nodes(rest));
         if !rest.iter().any(needs_path_context) && !reads_position {
             return false;
         }
@@ -94288,7 +94299,9 @@ fn yq_reads_list_nodes(stages: &[Expr]) -> bool {
 /// (`wanted`, #4712): `.a | sort_by(.k) | .[0] | line`.
 ///
 /// No nodes for a list with an element that is none of the document's (`map(. + 1)`), `null` aside,
-/// and in a document with an alias, whose nodes can stand in more than one place.
+/// and in a document with an alias, whose nodes can stand in more than one place. The groups of a
+/// `group_by`, a flattened list and the mapping of a `with_entries` hold nodes too
+/// ([`yq_regrouped_nodes`]).
 fn owned_identity_materialize_list<V: DocumentValue, S: EvalSemantics>(
     item: GenericItem<V>,
     stage: &Expr,
@@ -94297,15 +94310,17 @@ fn owned_identity_materialize_list<V: DocumentValue, S: EvalSemantics>(
 ) -> YqBuiltSeq<V> {
     match item {
         GenericItem::LazySeq(seq)
-            if S::TAG == EvalTag::Yq
-                && !V::Cursor::HAS_DELIMITER_CHECKS
-                && yq_stage_picks_nodes(stage)
-                && update_pos::is_sourced_cursor(cursor)
-                && !cursor.document_has_aliases()
-                && !super::eval::alias_identity::has_written()
-                && wanted() =>
+            if yq_stage_picks_nodes(stage) && yq_nodes_can_be_told::<V, S>(cursor) && wanted() =>
         {
             yq_materialize_picked_nodes::<V, S>(*seq)
+        }
+        item if yq_stage_regroups_nodes(stage)
+            && yq_nodes_can_be_told::<V, S>(cursor)
+            && wanted() =>
+        {
+            let value = owned_identity_materialize::<V, S>(item)?;
+            let nodes = yq_regrouped_nodes::<V>(stage, cursor, &value);
+            Ok((value, nodes))
         }
         item => Ok((owned_identity_materialize::<V, S>(item)?, None)),
     }
@@ -94324,6 +94339,133 @@ fn yq_stage_picks_nodes(stage: &Expr) -> bool {
                 | Builtin::UniqueBy(_)
         )
     )
+}
+
+/// Whether the nodes that a list or mapping made of the node at `cursor` holds are the document's
+/// as it was read, each in one place.
+fn yq_nodes_can_be_told<V: DocumentValue, S: EvalSemantics>(cursor: &V::Cursor) -> bool {
+    S::TAG == EvalTag::Yq
+        && !V::Cursor::HAS_DELIMITER_CHECKS
+        && update_pos::is_sourced_cursor(cursor)
+        && !cursor.document_has_aliases()
+        && !super::eval::alias_identity::has_written()
+}
+
+/// Whether `stage` hands on nodes of its input in a value that [`yq_regrouped_nodes`] can find them
+/// in: `group_by`, `flatten`, and a `with_entries` whose body leaves the values alone.
+fn yq_stage_regroups_nodes(stage: &Expr) -> bool {
+    match strip_parens(stage) {
+        Expr::Builtin(Builtin::GroupBy(_) | Builtin::Flatten | Builtin::FlattenDepth(_)) => true,
+        Expr::Builtin(Builtin::WithEntries(f)) => yq_entries_body_renames(f).is_some(),
+        _ => false,
+    }
+}
+
+/// Whether the pipe `rest` reads the nodes that `stage` hands on from the node at `cursor`, so that
+/// it leaves the cursor domain with them (#4712).
+///
+/// Not where that node holds an integer yq refuses under `-o=json`, which the plain route reports.
+#[cold]
+#[inline(never)]
+fn yq_reads_regrouped_nodes<V: DocumentValue, S: EvalSemantics>(
+    stage: &Expr,
+    rest: &[Expr],
+    cursor: &V::Cursor,
+) -> bool {
+    yq_stage_regroups_nodes(stage)
+        && yq_nodes_can_be_told::<V, S>(cursor)
+        && yq_reads_list_nodes(rest)
+        && (!cursor.document_may_hold_bad_int()
+            || yq_cursor_json_int_error::<V>(&cursor.value(), Some(cursor)).is_none())
+}
+
+/// What the body of a `with_entries` does where each value it hands on is the node it was given:
+/// `Some(true)` where it writes the key of every entry (`.key |= f`), `Some(false)` where it only
+/// drops entries (`select(f)`, `.`), and `None` for any other body, or one that does both.
+fn yq_entries_body_renames(body: &Expr) -> Option<bool> {
+    let (mut renames, mut selects) = (false, false);
+    for stage in owned_identity_body_stages(body) {
+        match strip_parens(stage) {
+            Expr::Identity => {}
+            Expr::Builtin(Builtin::Select(cond)) if !yq_writes(cond) => selects = true,
+            Expr::Assign { path, value: rhs }
+            | Expr::Update { path, filter: rhs }
+            | Expr::CompoundAssign {
+                path, value: rhs, ..
+            } if matches!(strip_parens(path), Expr::Field(name) if name == "key")
+                && !yq_writes(rhs) =>
+            {
+                renames = true;
+            }
+            _ => return None,
+        }
+    }
+    (!(renames && selects)).then_some(renames)
+}
+
+/// The nodes of the document in `value`, which `stage` ([`yq_stage_regroups_nodes`]) made of the
+/// node at `cursor`.
+#[cold]
+#[inline(never)]
+fn yq_regrouped_nodes<V: DocumentValue>(
+    stage: &Expr,
+    cursor: &V::Cursor,
+    value: &OwnedValue,
+) -> Option<Rc<SliceMembers<V>>> {
+    let builtin = match strip_parens(stage) {
+        Expr::Builtin(Builtin::WithEntries(f)) => {
+            return yq_entry_nodes::<V>(yq_entries_body_renames(f)?, cursor, value);
+        }
+        Expr::Builtin(builtin) => builtin,
+        _ => return None, // patchcov: coverage tolerate-line reason="unreachable: yq_stage_regroups_nodes admits builtins only (#4712)"
+    };
+    // STYLE-0012: `cursor` was already materialized to produce `value`.
+    let input = to_owned_cursor::<YqSemantics, _>(cursor).ok()?;
+    let id = OwnedIdentity::<V>::kept(*cursor);
+    let (made, nodes) = eval_yq_alias_renest::<V>(builtin, &input, &id, false)?.ok()?;
+    let (made, value) = (made.as_array()?, value.as_array()?);
+    let len = |v: &OwnedValue| v.as_array().map(<[OwnedValue]>::len);
+    let alike = made.len() == value.len() && made.iter().zip(value).all(|(a, b)| len(a) == len(b));
+    nodes.filter(|_| alike)
+}
+
+/// The value nodes of the mapping at `cursor` that are the fields of `out`, which a `with_entries`
+/// made of it ([`yq_entries_body_renames`]). `None` where a key of either is written twice, or a
+/// `<<` may stand among them.
+fn yq_entry_nodes<V: DocumentValue>(
+    renames: bool,
+    cursor: &V::Cursor,
+    out: &OwnedValue,
+) -> Option<Rc<SliceMembers<V>>> {
+    let OwnedValue::Object(out) = out else {
+        return None;
+    };
+    if out.has_shadows() || out.json_merge_view().is_some() || cursor.may_have_merge_keys() {
+        return None;
+    }
+    let mut source = cursor.value().as_object_listed()?;
+    let mut fields = out.iter_stored();
+    let mut next = fields.next();
+    let mut nodes = vec_with_capacity(out.len());
+    while let Some((key, node, rest)) = source.uncons_cursors() {
+        source = rest;
+        // The entries keep their order, so one that is not the next field was dropped.
+        let kept = renames || {
+            let key = key.value();
+            let text = key_display_string(&key)?;
+            let text: &str = &text;
+            let kept = next.is_some_and(|(name, _)| name.as_str() == text);
+            if !kept && out.contains_key(text) {
+                return None;
+            }
+            kept
+        };
+        if kept {
+            nodes.push((next?.0.clone(), SliceSlot::Cursor(node)));
+            next = fields.next();
+        }
+    }
+    (next.is_none() && !nodes.is_empty()).then(|| Rc::new(SliceMembers::Object(nodes)))
 }
 
 /// `item`, which `first` made of the node at `cursor`, continued as an owned value with the identity
