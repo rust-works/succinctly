@@ -426,7 +426,7 @@ fn keeps_root(stage: &Expr) -> bool {
 fn flat_stages<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
     match unwrap_paren(expr) {
         Expr::Pipe(stages) => {
-            for stage in stages.iter() {
+            for stage in stages {
                 flat_stages(stage, out);
             }
         }
