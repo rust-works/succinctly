@@ -7758,13 +7758,14 @@ Three narrower residuals of the same fix, each captured live from v4.53.3:
   There is no `load` or `eval` anywhere in the program.
   Its target is a path of fields, `[]`, `[]?`, indexes and brackets with several literal keys (`.a[0, 2]`), with or without a `..` at its end, then one or more `select`s and then any fields, and no mapping on the way to a selected node has a repeated key.
   Or it is several such paths without a `..` in a comma, with a `select` in at least one of them or after the comma.
-  Each condition is made of `line`, `column`, `key`, `.`, literals, comparisons, `and`, `or` and `not`.
+  Each condition is made of `line`, `column`, `key`, `has` and what a `|=` may compute from the node alone, listed below (`select(.name == "a" and line > 3)`), so not of `tag`, `kind`, `contains`, `[]` or a variable.
   Its right side is a literal, or a sequence or mapping of literals.
   For `+=`, `-=` and `*=` (not `*=d`), it may also be any expression that reads only values (`(.a[] | select(line == 0)) += .b`): no position, style, comment, tag, `key`, `path` or `parent`, and no write or call of a `def`.
   For `|=`, it may also be computed from the node alone, by arithmetic, comparisons, `and`, `or`, `not`, `//`, fields, interpolation, literals, `upcase`, `downcase`, `trim`, `tostring`, `to_number`, `length`, `test`, `sub`, `env` or `strenv` (`(.a[] | select(line == 0)) |= upcase`).
   Such an update may write a sequence or mapping only in a document without an alias, and only where its value changes (`(.s[] | select(line == 3)) |= (. // [])` does not); `. + {..}` and `. * {..}` of literals may leave a mapping as it is.
   A later write that selects by position among the items of a sequence that one of these changed is refused with the error below.
-  For `with` and `|=`, it may also be `=`, `+=`, `-=` and `*=` of literals to fields.
+  For `with` and `|=`, it may also be `=`, `+=`, `-=` and `*=` of literals to fields, and `del` of fields (`with(.a[] | select(line == 0); del(.x))`), but not `del(.)`.
+  After an earlier `del` of an item, a `del` of fields in such a `with` leaves the right values but can put the comments of one item on another, as it does behind any other `select` (`del(.a[0]) | with(.a[] | select(.n == "b"); del(.x))`).
   `null` is not such a literal there, nor is a sequence or mapping in `-=`, `*=n` and `*=d`.
   An update other than `|=` of a literal may not select a node below another selected one, as a `..` can.
   The run does not read with `--eval-all`, and the document has no `<<`, or has an alias and meets the conditions for one below.
@@ -7775,14 +7776,15 @@ Three narrower residuals of the same fix, each captured live from v4.53.3:
   Every other target still reads `0` in a `select` after an earlier write: one with a slice, a second bracket with several keys, one with such a key that is negative, missing, there twice or computed (`.a[0, -1]`), a variable or `getpath` in its pipe, or a step after `..`; and one whose steps after the `select` cannot start at the node (`(.a[] | select(line == 3) | .x) = 9` over a scalar).
   So does one with a `[]?`, a negative index or an index past the end in a path of a comma, or with a quoted number that indexes a sequence (`.a["0"]`), in the target or in the condition.
   Where the steps after the `select` go through a `[]` over a node that is `null` or missing (`(.s[] | select(line > 5) | .v[]) = 9`), the write is refused with `Cannot iterate over null`, and with `[]?` nothing is created; yq makes the node `[]`.
-  For `=` and `del`, a condition may also ask for the line of a node below (`select((.x | line) == 3)`), and may read `path` or `parent` beside `line`; for the updates each `line` is then still `0`.
+  A condition may also ask for the line of a node below (`select((.x | line) == 3)`).
+  For `=` and `del`, it may read `path` or `parent` beside `line`; for the updates each `line` is then still `0`.
   So is each `line` that is read behind a `parent` (`select(parent | line == 3)`), for `=` and `del` too, and each in a target that reads `key`, `path` or `parent` where the right side of the write reads one of them as well (`(.m[] | select(key == "k" and line == 0)) |= key`).
   So does one that selects the input itself, a key with `*` or `?` in its name or a member of a mapping with a repeated key, and one over a document of more than 65,536 nodes.
   In a document with an alias, a write that selects by position reads each node's own line only where no node that its target steps to, selected or not, is below an alias or an anchor, or is a member that a `<<` brought in or below one.
   `.zz = 5 | del(.[] | select(line == 0))` and `del(.services.web.ports[] | select(line == 0))` are such writes; `del(.y[] | select(line == 0))` with `y: *x` is not.
   Nor may an earlier write have changed an alias, an anchor or a merged member, the program have stepped down from the document first (`.a | ...`), the target have a comma, or a condition ask for the line of another node or of the key (`select(.x | line == 3)`, `select(key | line == 3)`) or read a position before a `|` (`select(line == 3 | not)`).
   Nor may a `+=`, `-=` or `*=` whose right side is not a literal write a `null`, a sequence or a mapping there.
-  Nor may a `del` take an item of a sequence and leave a later one, or `+=`, `-=`, `*=` or a value computed in a `|=` or `with` be of a selected alias or anchor.
+  Nor may a `del` take an item of a sequence and leave a later one, or `+=`, `-=`, `*=`, a `del` of fields or a value computed in a `|=` or `with` be of a selected alias or anchor.
   Each `line` is still `0` in the others, so `line == 0` can take every node there.
   So does any such write inside a `|=` or `with` (`.a |= (.[0] = 5 | (.[] | select(line == 0)) = 9)`), and one straight after a write of a style or comment can (`.b style="double" | (.a[] | select(line == 0)) = 9`).
   A write whose target starts with the `select`, run on an item that the program stepped down to (`.s[] | select(line == 9).n = "z"`, `with(.a[]; select(key == 1) = 9)`), reads the item's own `line`, `column` and `key`.
