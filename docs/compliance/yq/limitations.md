@@ -4564,7 +4564,18 @@ The source document stays immutable, so three narrower differences remain:
   A comparison of a literal with one field (`.l[] | select(.k == 1) | .nope`) counts too where every node the condition is asked of is a mapping.
   On a null or missing node a field is not read: yq turns the node into a mapping for `.["q"]` and not for `.q`, which the parser does not tell apart, so `select(.["q"] == null and . == null)` holds for no such node in yq.
   For a node that is present and null our `select` reads the bracket as `.q`, so `.a.nope | select(.["q"] == null and . == null) | .x = 9 | parent` over `a: {nope: null}` writes `x` where yq prints nothing.
-  With any other condition (`select(.q == null)`, `select(.[0] == null)` or `select(key == "nope")` on a missing node), under `--eval-all`, in a document with aliases or merge keys, and for an integer step into an existing mapping (`.a[5]`), `parent` still reads the document from before the write.
+  With any other condition (`select(.q == null)`, `select(.[0] == null)` or `select(key == "nope")` on a missing node), under `--eval-all`, in a document with merge keys, and for an integer step into an existing mapping (`.a[5]`), `parent` still reads the document from before the write.
+- **A write behind a navigation in a document with aliases:** `.services[0] | .port = 9 | parent(2)` (or `| root`) shows the write and keeps the aliases, as in yq, since [#9110](https://github.com/rust-works/succinctly/issues/9110).
+  It does so for one shape: keys, indexes and `.[]`, optionally with `select`; then writes; then nothing but `parent`, `parent(n)` with a literal `n` above 0, and `root`.
+  A write there is `=` or `+=` (and its kin) with a literal, `|=` with a body that writes nothing, or `del`, each at a path of keys and indexes.
+  A `select` there compares the node, one field of it, or its `length`, `tag` or `type` with a literal by `==` or `!=`, joined by `and` or `or`.
+  In any other filter over a document with aliases (`| root | .services`, `| parent | [.[].name]`, `with(..)`, `.a = .b`, `select(.port > 0)`, `.[]?`, a path with `..` or `<<`), `parent` still reads the document from before the write, and `-i` saves it without the write.
+  So it does in that shape where:
+  - The document has a merge key (`<<: *base`), because a write there can put a merged value in place of a mapping's own ([#9310](https://github.com/rust-works/succinctly/issues/9310)).
+  - `select` picks more than 16 nodes, because each write goes over the document once for each.
+  - `select` is asked of an alias, or its condition reads one (`select(.port == 80)` over `port: *p`), because yq does not follow the alias in every comparison and ours does.
+  - An alias itself is updated from its own value (`.env += {"Z": 1}` at `env: *env`), which yq drops, so only the aliases are lost there.
+  - `del` is below a node that is no mapping or sequence, or an index follows `.[]` (`.a[] | .[0] = 9`).
 
 ### An absent key read inside a read-only context — resolved (#2470); two neighbouring shapes remain
 
