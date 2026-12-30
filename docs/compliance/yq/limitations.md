@@ -4559,7 +4559,14 @@ The source document stays immutable, so three narrower differences remain:
   A comparison of a literal with one field (`.l[] | select(.k == 1) | .nope`) counts too where every node the condition is asked of is a mapping.
   On a null or missing node a field is not read: yq turns the node into a mapping for `.["q"]` and not for `.q`, which the parser does not tell apart, so `select(.["q"] == null and . == null)` holds for no such node in yq.
   For a node that is present and null our `select` reads the bracket as `.q`, so `.a.nope | select(.["q"] == null and . == null) | .x = 9 | parent` over `a: {nope: null}` writes `x` where yq prints nothing.
-  With any other condition (`select(.q == null)`, `select(.[0] == null)` or `select(key == "nope")` on a missing node), under `--eval-all`, in a document with aliases or merge keys, and for an integer step into an existing mapping (`.a[5]`), `parent` still reads the document from before the write.
+  With any other condition (`select(.q == null)`, `select(.[0] == null)` or `select(key == "nope")` on a missing node), under `--eval-all`, in a document with merge keys, and for an integer step into an existing mapping (`.a[5]`), `parent` still reads the document from before the write.
+- **A write behind a navigation in a document with aliases:** `.services[0] | .port = 9 | parent(2)` (or `| root`) shows the write and keeps the aliases, as in yq, since [#9110](https://github.com/rust-works/succinctly/issues/9110).
+  `parent` still reads the document from before the write for a write that replaces the node itself (`. = 5`), `setpath` and `sort_keys`, and a right side that reads the node where `select` picks several.
+  It does so too for a computed update of an alias itself (`.env += {"Z": 1}` at `env: *env`), which yq drops, so only the aliases are lost there.
+  The same holds for `del` below a node that is no mapping or sequence, an index after `.[]` (`.a[] | .[0] = 9`), and a navigation with `?` (`.a[]?` is fine).
+  A `select` asked of an alias, or whose condition reads one (`select(.port == 80)` over `port: *p`), is left alone, because yq does not follow the alias in every comparison and ours does.
+  A second write after `parent` (`... | root | .new = 1`) is made on top of the first, but prints the aliases as values.
+  So is a filter with a metadata write, `explode` for each of several nodes, and, where the document has merge keys, `..` or a read of a node's anchor, alias, style or comments.
 
 ### An absent key read inside a read-only context — resolved (#2470); two neighbouring shapes remain
 

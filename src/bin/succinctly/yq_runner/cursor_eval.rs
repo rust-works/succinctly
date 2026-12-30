@@ -646,6 +646,22 @@ pub(super) fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
             return Ok(results);
         }
     }
+    // The same in a document with an alias (#9110): the writes, spelled from the root, reach the
+    // shared nodes as any write does, and the navigation reads what they leave.
+    if cursor.index().has_aliases() {
+        if let Some(split) = split_write_then_parent(expr) {
+            if let Some(moved) = split.written_first(cursor)? {
+                return evaluate_yaml_cursor_in_document(
+                    cursor,
+                    &moved,
+                    sink,
+                    need_comments,
+                    strip_style,
+                    sort_keys,
+                );
+            }
+        }
+    }
     // #9141, #9172: a slice or node bound before a write is read on the document it was bound in,
     // both on aliased documents and for YAML output / YAML encoding (keeping original presentation).
     if (cursor.index().has_aliases()
@@ -946,7 +962,7 @@ pub(super) fn writes_only_closed_values(rest: &Expr) -> bool {
 }
 
 /// Whether a write's target is the node it runs on (`.`, `(.)`, `.?`).
-fn is_the_node(path: &Expr) -> bool {
+pub(super) fn is_the_node(path: &Expr) -> bool {
     match strip_parens(path) {
         Expr::Identity => true,
         Expr::Optional(inner) => is_the_node(inner),
@@ -1236,6 +1252,22 @@ pub(super) fn reaches_containers<W: AsRef<[u64]> + Clone>(
     ran.is_none() && any && all
 }
 
+/// Whether a node `nav` answers on `cursor` is an alias itself (#9110).
+pub(super) fn leads_to_an_alias<W: AsRef<[u64]> + Clone>(
+    nav: &Expr,
+    cursor: YamlCursor<'_, W>,
+) -> bool {
+    let mut found = false;
+    let _ = eval_each_with_cursor_using::<YqSemantics, _>(nav, cursor, &mut |result| {
+        found |= matches!(
+            result,
+            GenericResult::OneCursor(node) if matches!(node.value(), YamlValue::Alias { .. })
+        );
+        !found
+    });
+    found
+}
+
 /// Whether writing out every alias of the document stays within a few times its own size, or
 /// within a size that is small anyway (#9321).
 ///
@@ -1333,7 +1365,7 @@ fn keeps_position(stage: &Expr) -> bool {
 }
 
 /// Whether `stage` steps to a member of the node before it (`.a`, `.[-1]`), or to each (`.[]`).
-fn is_one_navigation(stage: &Expr) -> bool {
+pub(super) fn is_one_navigation(stage: &Expr) -> bool {
     match strip_parens(stage) {
         Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
         Expr::Optional(inner) => is_one_navigation(inner),
@@ -1342,7 +1374,7 @@ fn is_one_navigation(stage: &Expr) -> bool {
 }
 
 /// Whether the navigation `stage` leads to each member of a node (`.[]`, `.[]?`).
-fn iterates(stage: &Expr) -> bool {
+pub(super) fn iterates(stage: &Expr) -> bool {
     match strip_parens(stage) {
         Expr::Iterate => true,
         Expr::Optional(inner) => iterates(inner),
@@ -1357,7 +1389,11 @@ fn iterates(stage: &Expr) -> bool {
 /// - whose right side or target writes as well;
 /// - whose right side reads the node, where `nav` leads to several;
 /// - that deletes, unless `may_del` says `nav` reaches mappings and sequences.
-fn write_below_navigation(stage: &Expr, nav: &[Expr], may_del: &dyn Fn() -> bool) -> Option<Expr> {
+pub(super) fn write_below_navigation(
+    stage: &Expr,
+    nav: &[Expr],
+    may_del: &dyn Fn() -> bool,
+) -> Option<Expr> {
     let below = |path: &Expr| {
         let mut steps = Vec::new();
         flatten_plain_pipe(path, &mut steps);
