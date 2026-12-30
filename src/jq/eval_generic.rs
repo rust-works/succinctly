@@ -19353,17 +19353,18 @@ mod update_pos {
         tree.lookup(ancestors, at_key).map(check_pos).transpose()
     }
 
-    /// `tree` with the node at `anc`, that of `value`, as the list its `to_entries` makes: an entry
-    /// is on line `0`, and its `value` and a mapping's `key` are the nodes they were (#9854).
-    /// Beside that list the tree holds only the way to it. `None` where the members of `value` are
-    /// not those of the node: a key written twice, a `<<`, or a document past the node cap.
+    /// The entries that `to_entries` makes of `value`, whose node in `tree` is at `anc`: an entry is
+    /// on line `0`, and its `value` and a mapping's `key` are the nodes they were (#9854). Each has a
+    /// tree of its own, with only the way to it: a write copies the tree of the entry it is run on,
+    /// which for a tree of all entries is quadratic. `None` where the members of `value` are not
+    /// those of the node: a key written twice, a `<<`, or a document past the node cap.
     #[cold]
     #[inline(never)]
     pub(super) fn entries_at(
         tree: &PosNode,
         anc: Anc<'_>,
         value: &OwnedValue,
-    ) -> Option<Rc<PosNode>> {
+    ) -> Option<Vec<Rc<PosNode>>> {
         let tok = tree.meta.0;
         let mut above = alloc::vec![tree];
         for (_, step) in anc {
@@ -19421,14 +19422,23 @@ mod update_pos {
             }
             _ => return None,
         };
-        let mut node = PosNode::new(at.pos, PosChildren::Seq(entries));
-        node.meta.0 = tok;
-        for (parent, (_, step)) in above.iter().zip(anc).rev() {
-            let members = alloc::vec![(map_key(step)?.into_owned(), (0, 0), node)];
-            node = PosNode::new(parent.pos, PosChildren::Map(members));
-            node.meta.0 = tok;
+        above.push(at);
+        // A step to an index finds the member of that name in a mapping.
+        let mut steps: Vec<String> = Vec::new();
+        for (_, step) in anc {
+            steps.push(map_key(step)?.into_owned());
         }
-        Some(Rc::new(node))
+        let place = |(i, entry): (usize, PosNode)| {
+            let names = steps.iter().cloned().chain([i.to_string()]);
+            let way = above.iter().zip(names.collect::<Vec<_>>());
+            Rc::new(way.rev().fold(entry, |node, (parent, name)| {
+                let members = alloc::vec![(name, (0, 0), node)];
+                let mut parent = PosNode::new(parent.pos, PosChildren::Map(members));
+                parent.meta.0 = tok;
+                parent
+            }))
+        };
+        Some(entries.into_iter().enumerate().map(place).collect())
     }
 
     pub(super) fn lookup_node(
@@ -20130,7 +20140,7 @@ mod update_pos {
         _: &NodePos,
         _: &[(Rc<OwnedValue>, OwnedValue)],
         _: &OwnedValue,
-    ) -> Option<Rc<NodePos>> {
+    ) -> Option<Vec<Rc<NodePos>>> {
         None
     }
     pub(super) fn is_fresh_expr(_: &Expr) -> bool {
@@ -87954,16 +87964,27 @@ fn eval_map_family_positioned<S: EvalSemantics, V: DocumentValue>(
     let write_rhs = matches!(family, MapFamily::MapValues).then(super::eval::yq_write_rhs::enter);
     // #8488, #7062: `with_entries` runs its body over the `to_entries` entries of a slice, live
     // sequence, or live mapping, so each entry's `.key` and `.value` keep their live cursors.
-    let entries_id = if S::TAG == EvalTag::Yq && matches!(family, MapFamily::WithEntries) {
-        yq_to_entries_slice_members::<V>(id, &parent)
-            .map(|members| {
+    let (entries_id, entry_trees) =
+        if S::TAG == EvalTag::Yq && matches!(family, MapFamily::WithEntries) {
+            if let Some(members) = yq_to_entries_slice_members::<V>(id, &parent) {
                 let mut eid = id.clone();
                 eid.slice_members = Some(members);
-                eid
-            })
-            .or_else(|| yq_entries_pos_identity(id, f, container))
-    } else {
-        None
+                (Some(eid), Vec::new())
+            } else if let Some((eid, trees)) = yq_entries_pos_identity(id, f, container) {
+                (Some(eid), trees)
+            } else {
+                (None, Vec::new())
+            }
+        } else {
+            (None, Vec::new())
+        };
+    let yq_member_id = |component: &OwnedValue| {
+        let of = entries_id.as_ref().unwrap_or(id);
+        let mut member_id = of.child_for::<S>(&parent, component.clone());
+        if let Some(tree) = owned_int_index(component).and_then(|i| entry_trees.get(i)) {
+            member_id.pos_tree = Some(Rc::clone(tree));
+        }
+        member_id
     };
     // `f` over one member: its outputs, or the control it escaped with.
     let run_member =
@@ -87976,10 +87997,7 @@ fn eval_map_family_positioned<S: EvalSemantics, V: DocumentValue>(
                     }
                 }
             } else {
-                entries_id
-                    .as_ref()
-                    .unwrap_or(id)
-                    .child_for::<S>(&parent, component.clone())
+                yq_member_id(component)
             };
             let kept = reemits.then(|| member.clone());
             let mut outputs: Vec<OwnedValue> = Vec::new();
@@ -88011,10 +88029,7 @@ fn eval_map_family_positioned<S: EvalSemantics, V: DocumentValue>(
                     yq_positioned_prefix_yields::<S, V>(
                         prefix,
                         &kept,
-                        entries_id
-                            .as_ref()
-                            .unwrap_or(id)
-                            .child_for::<S>(&parent, component.clone()),
+                        yq_member_id(component),
                         optional,
                     )
                 });
@@ -88107,8 +88122,8 @@ fn eval_map_family_positioned<S: EvalSemantics, V: DocumentValue>(
     })
 }
 
-/// `id`, where `value` stands, for the entries that a `with_entries(body)` makes of it: with the
-/// position tree of the entries, so that `.value | line` and `.key | line` answer after an earlier
+/// `id`, where `value` stands, for the entries that a `with_entries(body)` makes of it, and the
+/// position tree of each entry, so that `.value | line` and `.key | line` answer after an earlier
 /// write and in the body of a `|=`, where they were `0` (#9854). `None` where `body` reads no
 /// position, or reads a `parent`, whose other members that tree does not hold, and where `value` is
 /// an alias or has nodes of its own to ask.
@@ -88118,7 +88133,7 @@ fn yq_entries_pos_identity<V: DocumentValue>(
     id: &OwnedIdentity<V>,
     body: &Expr,
     value: &OwnedValue,
-) -> Option<OwnedIdentity<V>> {
+) -> Option<(OwnedIdentity<V>, Vec<Rc<NodePos>>)> {
     if !id.has_yq_pos_children()
         || id.has_yq_exact_cursor_node()
         || id.alias_home.is_some()
@@ -88129,13 +88144,12 @@ fn yq_entries_pos_identity<V: DocumentValue>(
     {
         return None;
     }
-    let tree = update_pos::entries_at(id.pos_tree.as_deref()?, &id.ancestors, value)?;
+    let trees = update_pos::entries_at(id.pos_tree.as_deref()?, &id.ancestors, value)?;
     let mut entries = id.clone();
-    entries.pos_tree = Some(tree);
     // The cursor is that of `value`, whose members are not the entries.
     entries.meta_cursor = None;
     entries.meta |= META_POS | META_CHILD;
-    Some(entries)
+    Some((entries, trees))
 }
 
 /// The key filter of `stage` when it is a `sort_by`, `group_by` or `unique_by` whose key reads where

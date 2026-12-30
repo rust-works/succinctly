@@ -35,6 +35,9 @@ fn a_with_entries_after_a_write_reads_each_line_9854() -> Result<()> {
         (".a.q = 1 | .a |= with_entries(.value = (.value | line)) | .a", r#"{"x":2,"y":3,"z":5,"q":0}"#),
         (".a.q = 1 | .a |= with_entries(.value = [(.key | line), (.value | column)]) | .a", r#"{"x":[2,6],"y":[3,6],"z":[4,5],"q":[0,0]}"#),
         (".a.q = 1 | .a | with_entries(.value = (.value | line))", r#"{"x":2,"y":3,"z":5,"q":0}"#),
+        (".a.q = 1 | .a | with_entries((.value | select(line == 3)) = 9)", r#"{"x":1,"y":9,"z":{"k":4},"q":1}"#),
+        (".a.q = 1 | .a | with_entries(.value = 9 | select(.value | line == 3))", r#"{"y":9}"#),
+        (".a.q = 1 | .a |= with_entries(.value = 9 | select(.value | line > 2)) | .a", r#"{"y":9,"z":9}"#),
         (".s += [9] | .s |= with_entries(select(.value | line != 0)) | .s", r#"{"0":1,"1":2,"2":3}"#),
         (".s += [9] | .s |= with_entries(select(.key | line != 0)) | .s", "{}"),
         ("del(.s[0]) | .s |= with_entries(.value = (.value | line)) | .s", r#"{"0":9,"1":10}"#),
@@ -79,6 +82,20 @@ fn several_keys_in_a_bracket_select_by_line_9854() -> Result<()> {
         (".zz = 5 | del((.s[0], .a.x) | select(line == 8)) | [.s, .a.x]", "[[2,3],1]"),
         (".zz = 5 | (.b, (.s[1] | select(line == 0))) = 9 | [.b, .s]", "[9,[1,2,3]]"),
     ])
+}
+
+/// A write in the body copies the positions of its own entry, not of every entry: with those, this
+/// takes time quadratic in the entries.
+#[test]
+fn a_write_in_a_with_entries_over_many_entries_9854() -> Result<()> {
+    let mut doc = String::from("a:\n");
+    for i in 0..5000 {
+        doc.push_str(&format!("  k{i}: 0\n"));
+    }
+    let filter = ".a |= with_entries(.value = (.value | line)) | .a.k4999";
+    let (out, err, code) = run_yq_stdin_with_stderr(filter, &doc, &["-o=json", "-I=0"])?;
+    assert_eq!((code, out.trim_end()), (0, "5001"), "{err}");
+    Ok(())
 }
 
 /// The items that `reverse` moved have lines in yq, which are not known here.
