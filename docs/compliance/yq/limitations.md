@@ -8136,15 +8136,16 @@ Residual divergences remain, all in cases yq itself reaches through its node mod
   A mapping that grew from a `{}` literal keeps `{}` as its text in yq (`{({}): 1}` is `{"{}": 1}`).
   yq tells keys apart by their node, so an object with a second entry can hold two `""` keys (`{(.m): 1, (.s): 2}` over `m: *x` is `{"": 1, "": 2}`) or drop one spelled otherwise (`{(.y): 1, "x": 2}` with `y: *x` is `{"x": 2}`).
   A container built from an empty context differs: over `[]`, `.[] | [.] as $k | {($k): 2}` is `{"": 2}` here where yq prints `{"[]": 2}`, and `.[] | {([.]): 1}` answers nothing where yq answers `{"[]": 1}`.
-- **A `~` key** ([#8125](https://github.com/rust-works/succinctly/issues/8125)). A key written `~` (also in parentheses or a union of literals) is the key `~`, as in yq, where it was `null`, only in a filter that only reads and builds (above): `{(~): 1}` is `{"~": 1}`.
-  The object also has to go to the output as it was built, and its computed keys all have to be literals; `--split-exp` turns this off.
-  Unlike a container key, it applies under `ea` and `-i` too.
+- **A `~` key** ([#8125](https://github.com/rust-works/succinctly/issues/8125)). A key written `~` (also in parentheses or a union of literals) is the key `~`, as in yq, where it was `null`: `{(~): 1}` is `{"~": 1}`.
+  Since [#8182](https://github.com/rust-works/succinctly/issues/8182) that holds wherever the filter finds a key only by its text, as yq does: one made of reads and constructions (above), `=`, `|=`, `*` and `*=`, `del`, `select`, comparisons, `and`, `or`, `not` and `//`, so `.x = {(~): 1}` writes `~: 1`.
+  `--split-exp` turns this off; `ea` and `-i` do not.
   It is all of an object's `~` keys or none: one whose key also holds a `null` written `null`, as in `{(~, null): .a, ~: .b}`, leaves every key of that object `null`.
-  "Goes to the output" means the filter's answer, also through parentheses, a union, a collection, an object value, a binding's body or a later pipe stage.
-  yq's key is a null node and this one a string, so everywhere else the key stays `null`: `{(~): 1} | keys` is `["null"]` (yq `[null]`), `.x = {(~): 1}` writes a `null` key, and so does any filter holding a write, a builtin or an operator.
+  yq's key is a null node and this one a string, so in a filter that holds anything else the key stays `null`: `{(~): 1} | keys` is `["null"]` (yq `[null]`), and `.y = .a + 1 | .x = {(~): 1}` writes a `null` key.
+  yq's `+`, `pick` and `contains` take any two null keys for the same key, however spelled, so `.m + {(~): 5}` over `m: {null: c}` is `{null: 5}` in both.
+  Written over a mapping that has the string key `"~"`, the key can keep that key's quotes in YAML output: `.m = {(~): 1}` over `m: {"~": c}` can print `m: {"~": 1}` (yq `m: {~: 1}`); JSON output agrees.
   A null that does not stand in the key as written keys `null` still, where yq keeps its spelling: `~ as $y | {($y): 1}`, `{((.m, ~)): 1}` and `[{"key": ~, "value": 1}] | from_entries`.
   A document's `~`, `Null` or empty value keys its own text since ADR-0028 P2 (`{(.a): 1}` over `a: ~` is `~: 1`, [#2802](https://github.com/rust-works/succinctly/issues/2802)).
-  An object that also has a key read at run time keeps `null` for its `~` too, apart from the `~` the run-time key reads: `{(~): 1, (.a): 2}` over `a: ~` is `{"null": 1, "~": 2}` (yq `{"~": 2}`), and so does `.q = {(~): 1, (.a): 2}`.
+  A key read at run time beside it changes nothing: `{(~): 1, (.a): 2}` over `a: ~` is `{"~": 2}`, as in yq.
   Under `-p json -o yaml` the key is quoted (`"~": 1`, yq `~: 1`).
 - **A `Null` or `NULL` key** ([#8182](https://github.com/rust-works/succinctly/issues/8182)). yq's lexer reads the null literal in any case, so `Null`, `NULL` and `nULL` are `null` too, where they raised `Null/0 is not defined`.
   As a key each follows the `~` key's rule above, keyed by its own text: `{(Null): 1}` is `{"Null": 1}` and `{(Null): 1, (null): 2}` has two entries, as in yq.

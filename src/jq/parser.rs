@@ -10732,20 +10732,17 @@ impl<'a> Parser<'a> {
 
     /// Spell the `~` keys of one object's `entries` (#8125), and those written `Null`, `NULL` or
     /// another case of `null` (#8182), given for each entry that took one its index and the range
-    /// of `spellings` it took. All of them or none, and only in an object every computed key of
-    /// which is nothing but literals: beside a key whose null still spells `null` (one read at run
-    /// time, or a `null` in a key with a `~`, `(~, null)`), a key `~` can make two members where
-    /// one was before and yq has one.
+    /// of `spellings` it took. All of them or none: beside a `~` whose key also holds a `null`
+    /// (`(~, null)`) or is not only literals (`(.a, ~)`), and so still spells `null`, a key `~`
+    /// can make two members where one was before and yq has one. A key read at run time has its
+    /// document's spelling (#2802), so it takes nothing from the others.
     fn spell_tilde_entries(
         entries: &mut [ObjectEntry],
         tilde_entries: &[(usize, Range<usize>)],
         spellings: &[&str],
     ) {
-        let literal_keys = entries.iter().all(|entry| match &entry.key {
-            ObjectKey::Literal(_) => true,
-            ObjectKey::Expr(key) => Self::null_literal_count(key).is_some(),
-            ObjectKey::Bare => false,
-        });
+        // A bare entry (#2783) merges what it holds with the pairs.
+        let only_pairs = !entries.iter().any(|e| matches!(e.key, ObjectKey::Bare));
         // Whether no `null` of a key that took a `~` was written `null`.
         let all_tildes = tilde_entries
             .iter()
@@ -10753,7 +10750,7 @@ impl<'a> Parser<'a> {
                 ObjectKey::Expr(key) => Self::null_literal_count(key) == Some(tildes.len()),
                 ObjectKey::Literal(_) | ObjectKey::Bare => false,
             });
-        if !literal_keys || !all_tildes {
+        if !only_pairs || !all_tildes {
             return;
         }
         for (index, tildes) in tilde_entries {
@@ -20155,9 +20152,8 @@ pub fn parse_program_with_extra_shadowable_defs_all(
 /// [`parse_program_with_mode_and_extensions`] in yq mode, reading an object key written `~` as the
 /// key `~` rather than the `null` the literal is (#8125): `{(~): 1}` is `{"~": 1}`, as in yq.
 ///
-/// For a filter that [only reads and builds](crate::jq::walk::yq_only_reads_and_builds) and whose
-/// computed keys [go straight to the output](crate::jq::walk::yq_computed_keys_reach_output), and
-/// no other: yq's key is still a null, which anything else can tell from the string `~` held here.
+/// For a filter that [finds keys by their text](crate::jq::walk::yq_keys_are_found_by_text), and no
+/// other: yq's key is still a null, which anything else can tell from the string `~` held here.
 pub fn parse_program_spelling_yq_tilde_keys(
     input: &str,
     jq_extensions: bool,

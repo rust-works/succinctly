@@ -29,8 +29,8 @@ use std::rc::Rc;
 
 use super::expr::ArithSettleMemo;
 use super::{
-    BoundBody, Builtin, Expr, FuncDefBound, MetaSlot, ObjectEntry, ObjectKey, Pattern,
-    PatternEntry, StringPart, YqAsWithOuter,
+    ArithOp, AssignOp, BoundBody, Builtin, Expr, FuncDefBound, MetaSlot, ObjectEntry, ObjectKey,
+    Pattern, PatternEntry, StringPart, YqAsWithOuter,
 };
 #[cfg(test)]
 use super::{FuncDefData, Param};
@@ -1722,8 +1722,8 @@ pub(crate) fn count_subexpr(expr: &Expr, pred: &mut dyn FnMut(&Expr) -> bool, ca
 /// Such an object is the filter's own answer, possibly through parentheses, unions, a collection,
 /// an object value, a binding's body or a later pipe stage.
 ///
-/// yq's `~` and container keys are nodes of their own, which a string key only prints like: a later
-/// stage (`| keys`, `| .null`) can tell the two apart, the printer cannot. Anything not named above
+/// yq's container keys are nodes of their own, which a string key only prints like: a later stage
+/// (`| keys`) can tell the two apart, the printer cannot. Anything not named above
 /// answers `false` when it holds such an object.
 pub fn yq_computed_keys_reach_output(expr: &Expr) -> bool {
     match expr {
@@ -1769,28 +1769,63 @@ fn builds_computed_key(expr: &Expr) -> bool {
 /// steps, literals, variables, bindings, pipes, unions, parentheses, arrays and objects.
 ///
 /// An allow-list, so it answers `false` for every write, builtin and operator. Any of them can
-/// leave succinctly printing something yq does not around a `~` or container key: a write grows a
+/// leave succinctly printing something yq does not around a container key: a write grows a
 /// collection from a null, which keeps the null's text (`.z.a = 1 | {(.z): 1}` is `{"null": 1}`),
 /// and adds members of its own; a builtin runs where yq refuses (`with_entries` over an alias), or
 /// builds a collection where yq keeps the scalar (`.z | map(.)` over `z: null`).
 pub fn yq_only_reads_and_builds(expr: &Expr) -> bool {
+    !any_subexpr(expr, &mut |node| !reads_or_builds(node))
+}
+
+/// Whether `node` itself, whatever is below it, is one [`yq_only_reads_and_builds`] allows.
+fn reads_or_builds(node: &Expr) -> bool {
+    matches!(
+        node,
+        Expr::Identity
+            | Expr::Field(_)
+            | Expr::Index { .. }
+            | Expr::Iterate
+            | Expr::Literal(_)
+            | Expr::Var(_)
+            | Expr::As { .. }
+            | Expr::YqAsWithOuter(_)
+            | Expr::Pipe(_)
+            | Expr::Comma(_)
+            | Expr::Paren(_)
+            | Expr::Array(_)
+            | Expr::Object(_)
+    )
+}
+
+/// Whether the key `~` of an object that `expr` builds can be held as the text `~` (#8182): `expr`
+/// only finds a key by its text, as yq does for a read, an assignment, a deletion and a `*`.
+///
+/// An allow-list, so it answers `false` for the rest. yq's `+`, `pick` and `contains` take any two
+/// null keys for the same key, so there `~` is the document's key `null` (`.m + {(~): 5}` over
+/// `m: {null: c}` is `{null: 5}`), which the text `~` is not; `has(~)` would not find that text;
+/// and `keys` and `to_entries` give yq's null, which `"~"` is no nearer to than `"null"`.
+pub fn yq_keys_are_found_by_text(expr: &Expr) -> bool {
     !any_subexpr(expr, &mut |node| {
-        !matches!(
-            node,
-            Expr::Identity
-                | Expr::Field(_)
-                | Expr::Index { .. }
-                | Expr::Iterate
-                | Expr::Literal(_)
-                | Expr::Var(_)
-                | Expr::As { .. }
-                | Expr::YqAsWithOuter(_)
-                | Expr::Pipe(_)
-                | Expr::Comma(_)
-                | Expr::Paren(_)
-                | Expr::Array(_)
-                | Expr::Object(_)
-        )
+        !(reads_or_builds(node)
+            || matches!(
+                node,
+                Expr::Assign { .. }
+                    | Expr::Update { .. }
+                    | Expr::CompoundAssign {
+                        op: AssignOp::Mul(_),
+                        ..
+                    }
+                    | Expr::Arithmetic {
+                        op: ArithOp::Mul(_),
+                        ..
+                    }
+                    | Expr::Compare { .. }
+                    | Expr::And(..)
+                    | Expr::Or(..)
+                    | Expr::Not
+                    | Expr::Alternative(..)
+                    | Expr::Builtin(Builtin::Select(_) | Builtin::Del(_))
+            ))
     })
 }
 
