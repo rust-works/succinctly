@@ -106,7 +106,6 @@ fn an_update_outside_the_listed_shapes_runs_as_written_4712() -> Result<()> {
     check(JSON, DOC, &[
         // The right side.
         (".b = 5 | (.a[] | select(line == 7)) |= line | .a", left),
-        (r#".b = 5 | (.a[] | select(line == 3)) |= {"z": 1} | .a"#, left),
         (".b = 5 | (.a[] | select(line == 5)) |= . + 1 | .a", left),
         (".b = 5 | with(.a[] | select(line == 3); .[] = 1) | .a", left),
         (".b = 5 | (.a[] | select(line == 7)) += .b | .a", left),

@@ -91584,7 +91584,7 @@ fn resolve_yq_write_path_meta<V: DocumentValue>(
                 value: rhs.clone(),
             }),
         Expr::Update { path, filter } if has_meta(path) => {
-            let scalars = matches!(strip_parens(filter), Expr::Arithmetic { .. });
+            let scalars = !yq_builds_literal(filter) && !yq_writes(filter);
             update_selects()
                 .then(|| {
                     resolve_yq_selected_target(path, value, id, (false, scalars), raw, escaped)
@@ -91623,7 +91623,95 @@ fn yq_flat_stages<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
 }
 
 fn is_non_null_literal(expr: &Expr) -> bool {
-    matches!(strip_parens(expr), Expr::Literal(literal) if *literal != Literal::Null)
+    !matches!(strip_parens(expr), Expr::Literal(Literal::Null)) && yq_builds_literal(expr)
+}
+
+/// Whether `expr` is a literal, or a sequence or mapping of literals (`{"k": [1, -2]}`).
+fn yq_builds_literal(expr: &Expr) -> bool {
+    match strip_parens(expr) {
+        Expr::Literal(_) => true,
+        Expr::Negate(inner) | Expr::Array(inner) => yq_builds_literal(inner),
+        Expr::Comma(items) => items.iter().all(yq_builds_literal),
+        Expr::Object(entries) => entries.iter().all(|entry| {
+            yq_builds_literal(&entry.value)
+                && match &entry.key {
+                    ObjectKey::Literal(_) => true,
+                    ObjectKey::Expr(key) => yq_builds_literal(key),
+                    ObjectKey::Bare => false,
+                }
+        }),
+        _ => false,
+    }
+}
+
+/// Whether `value` is a literal that `op=` can take without losing the position of an item that it
+/// leaves in place (#9854).
+fn yq_assigns_literal(op: &AssignOp, value: &Expr) -> bool {
+    let container = matches!(strip_parens(value), Expr::Array(_) | Expr::Object(_));
+    is_non_null_literal(value)
+        && match op {
+            AssignOp::Add => true,
+            AssignOp::Sub => !container,
+            AssignOp::Mul(flags) => !(container && (flags.only_new || flags.deep_merge_arrays)),
+            _ => false,
+        }
+}
+
+/// Whether `filter`, the right side of a `|=`, makes one value of the node's own value and of
+/// literals (`upcase`, `. + "x"`, `.k // 0`), so that it reads no position and nothing outside the
+/// node (#9854).
+fn yq_computes_from_node(filter: &Expr) -> bool {
+    match strip_parens(filter) {
+        Expr::Identity | Expr::Not => true,
+        Expr::Field(name) => !name.contains(['*', '?']),
+        Expr::Arithmetic { left, right, .. }
+        | Expr::Compare { left, right, .. }
+        | Expr::And(left, right)
+        | Expr::Or(left, right)
+        | Expr::Alternative(left, right) => {
+            yq_computes_from_node(left) && yq_computes_from_node(right)
+        }
+        pipe @ Expr::Pipe(stages) => {
+            !pipe.is_yq_dotless_sentinel() && stages.iter().all(yq_computes_from_node)
+        }
+        Expr::StringInterpolation(parts) => parts.iter().all(|part| match part {
+            StringPart::Literal(_) => true,
+            StringPart::Expr(inner) => yq_computes_from_node(inner),
+        }),
+        Expr::Builtin(builtin) => match builtin {
+            Builtin::Upcase
+            | Builtin::Downcase
+            | Builtin::Trim
+            | Builtin::ToString
+            | Builtin::ToNumber
+            | Builtin::Length
+            | Builtin::EnvObject(_)
+            | Builtin::StrEnv(_) => true,
+            Builtin::Test(re) => yq_builds_literal(re),
+            Builtin::Sub(re, with) => yq_builds_literal(re) && yq_builds_literal(with),
+            _ => false,
+        },
+        literal => yq_builds_literal(literal),
+    }
+}
+
+/// Whether `filter` is `. + {..}` or `. * {..}` of literals, which leaves the members of a mapping
+/// where they are (#9854).
+fn yq_merges_literal(filter: &Expr) -> bool {
+    let Expr::Arithmetic {
+        op, left, right, ..
+    } = strip_parens(filter)
+    else {
+        return false;
+    };
+    matches!(strip_parens(left), Expr::Identity)
+        && matches!(strip_parens(right), Expr::Object(_))
+        && yq_builds_literal(right)
+        && match op {
+            ArithOp::Add => true,
+            ArithOp::Mul(flags) => *flags == super::expr::MergeFlags::default(),
+            _ => false,
+        }
 }
 
 /// Whether the run's input carries YAML source positions (#9645): `false` for transcoded
@@ -91704,8 +91792,8 @@ pub fn set_yq_line_updates(program: &Expr, reads_yaml: bool) {
 /// - The target is fields, `[]`, `[]?` and indexes, then `select`s and then fields, or several of
 ///   these in a `,` with or without `select`s after it. A condition is made of `line`, `column`,
 ///   `key`, `.`, literals, comparisons, `and`, `or` and `not`.
-/// - The right side is a literal, `. + LITERAL` (or `-`, `*`), or `=`, `+=`, `-=` and `*=` of a
-///   literal to fields.
+/// - The right side is a literal or a sequence or mapping of them, a value computed from the node
+///   alone ([`yq_computes_from_node`]), or `=`, `+=`, `-=` and `*=` of a literal to fields.
 #[doc(hidden)]
 #[cold]
 #[inline(never)]
@@ -91768,12 +91856,7 @@ fn yq_update_may_select_by_position(update: &Expr) -> bool {
     fn writes(filter: &Expr) -> bool {
         match strip_parens(filter) {
             Expr::Pipe(stages) => stages.iter().all(writes),
-            Expr::Assign { path, value }
-            | Expr::CompoundAssign {
-                op: AssignOp::Add | AssignOp::Sub | AssignOp::Mul(_),
-                path,
-                value,
-            } => {
+            write @ (Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. }) => {
                 let mut steps = Vec::new();
                 yq_flat_stages(path, &mut steps);
                 let plain = |step: &&Expr| match step {
@@ -91781,27 +91864,20 @@ fn yq_update_may_select_by_position(update: &Expr) -> bool {
                     Expr::Field(name) => !name.contains(['*', '?']),
                     _ => false,
                 };
-                steps.iter().all(plain) && is_non_null_literal(value)
+                steps.iter().all(plain)
+                    && match write {
+                        Expr::CompoundAssign { op, .. } => yq_assigns_literal(op, value),
+                        _ => is_non_null_literal(value),
+                    }
             }
             _ => false,
         }
     }
     match strip_parens(update) {
         Expr::Update { path, filter } => {
-            let computes = matches!(strip_parens(filter),
-                Expr::Arithmetic {
-                    op: ArithOp::Add | ArithOp::Sub | ArithOp::Mul(_),
-                    left,
-                    right,
-                    ..
-                } if matches!(strip_parens(left), Expr::Identity) && is_non_null_literal(right));
-            (is_non_null_literal(filter) || computes || writes(filter)) && target(path)
+            (yq_computes_from_node(filter) || writes(filter)) && target(path)
         }
-        Expr::CompoundAssign {
-            op: AssignOp::Add | AssignOp::Sub | AssignOp::Mul(_),
-            path,
-            value,
-        } => is_non_null_literal(value) && target(path),
+        Expr::CompoundAssign { op, path, value } => yq_assigns_literal(op, value) && target(path),
         _ => false,
     }
 }
@@ -92001,8 +92077,9 @@ fn yq_selects_apart_from_aliases<V: DocumentValue>(
 /// yq writes it too, where the write above it has already replaced or removed it. The paths of a
 /// `,` (`.d, (.a[] | select(line == 3))`) are resolved together, unless one selects a node below one
 /// that another selects, or has a key missing on the way (see [`yq_steps_find_all`]). `asked`: for
-/// `path(..)`, which is not to raise where nothing is selected. `scalars`: only where each node
-/// written is one, as arithmetic in a `|=` loses the positions below the node. `write`: the write
+/// `path(..)`, which is not to raise where nothing is selected. `scalars`: the write is a `|=` that
+/// computes from the node, which loses the positions below it, so only where each node written is a
+/// scalar, or a mapping that a literal one is merged into. `write`: the write
 /// that `path` is the target of.
 #[cold]
 #[inline(never)]
@@ -92171,7 +92248,10 @@ fn resolve_yq_selected_target<V: DocumentValue>(
         Some(Expr::Index { .. }) => matches!(node, OwnedValue::Array(_)),
         Some(_) => matches!(node, OwnedValue::Array(_) | OwnedValue::Object(_)),
     };
-    // Whether what the write replaces, `rest` below `node`, is no container.
+    // Beside an alias, a mapping may hold one.
+    let merges =
+        no_aliases && matches!(write, Expr::Update { filter, .. } if yq_merges_literal(filter));
+    // Whether what the write replaces, `rest` below `node`, is no container, or keeps its members.
     let writes_scalar = |node: &OwnedValue| {
         let mut at = Some(node);
         for step in rest {
@@ -92181,7 +92261,11 @@ fn resolve_yq_selected_target<V: DocumentValue>(
                 _ => return false,
             };
         }
-        !matches!(at, Some(OwnedValue::Array(_) | OwnedValue::Object(_)))
+        match at {
+            Some(OwnedValue::Object(_)) => merges,
+            Some(OwnedValue::Array(_)) => false,
+            _ => true,
+        }
     };
     let mut selected: Vec<Vec<OwnedValue>> = Vec::new();
     let flow = with_owned_identity_origin::<YqSemantics, V, _>(id, || {
@@ -92244,9 +92328,11 @@ fn resolve_yq_selected_target<V: DocumentValue>(
             }
             // yq discards arithmetic on an alias, and shows that on an anchor at its aliases.
             Expr::CompoundAssign { .. } | Expr::Update { .. } => {
-                any_subexpr(write, &mut |e| {
-                    matches!(e, Expr::CompoundAssign { .. } | Expr::Arithmetic { .. })
-                }) && update_pos::ends_at_shared(tree, base, &selected)
+                (scalars
+                    || any_subexpr(write, &mut |e| {
+                        matches!(e, Expr::CompoundAssign { .. } | Expr::Arithmetic { .. })
+                    }))
+                    && update_pos::ends_at_shared(tree, base, &selected)
             }
             _ => false,
         };
