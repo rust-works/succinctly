@@ -187,13 +187,13 @@ pub(super) fn evaluate_yaml_direct_keeping(
                     None => true,
                 };
 
-                let written = should_eval
-                    && texts
-                        .as_deref_mut()
-                        .is_some_and(|texts| texts.write_document(cursor, expr, doc_results.len()));
-                if written {
+                let written = match texts.as_deref_mut().filter(|_| should_eval) {
+                    Some(texts) => texts.write_document(cursor, expr, doc_results.len()),
+                    None => Written::Left,
+                };
+                if written == Written::Results {
                     doc_results.push((cursor.node_id(), Vec::new(), Vec::new()));
-                } else if should_eval {
+                } else if should_eval && written == Written::Left {
                     let _g = split.map(|enc| {
                         let tok = DocumentCursor::document_token(&cursor);
                         SPLIT_NODES.with(|s| *s.borrow_mut() = Some((tok, enc, Vec::new())));
