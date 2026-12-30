@@ -1130,6 +1130,103 @@ fn eval_alias_object_construction<W: AsRef<[u64]> + Clone>(
     Ok(Some(out))
 }
 
+/// The value and tree of the node `path` names in a written document. `None` where `path` is not
+/// static, names nothing, or goes through an alias, whose anchor's node it then reaches.
+fn written_node<'v>(
+    path: &Expr,
+    value: &'v OwnedValue,
+    tree: &'v CommentTree,
+) -> Option<(&'v OwnedValue, &'v CommentTree)> {
+    if matches!(strip_parens(path), Expr::Identity) {
+        return Some((value, tree));
+    }
+    let steps = static_nav_steps_in(path, Some(value))?;
+    let node = owned_value_at(value, &meta_path_of(&steps))?;
+    let mut at = tree;
+    for step in &steps {
+        if at.alias_name().is_some() {
+            return None;
+        }
+        at = match step {
+            TreeStep::Key(key) => at.field(key),
+            TreeStep::Index(slot) => at.at_index(*slot),
+        };
+    }
+    Some((node, at))
+}
+
+/// Whether merging `rhs` into the node of `tree` may replace an alias still marked there. `deep` is
+/// whether nested mappings merge too (`*=`), rather than replace the member (`+=`).
+fn merge_may_replace_alias(rhs: &Expr, tree: &CommentTree, deep: bool) -> bool {
+    match strip_parens(rhs) {
+        // `+=` appends to a sequence and leaves its items as they are.
+        Expr::Array(_) if !deep => false,
+        Expr::Object(entries) => entries.iter().any(|entry| {
+            let ObjectKey::Literal(key) = &entry.key else {
+                return holds_alias_mark(tree);
+            };
+            let member = tree.field(key);
+            if deep && member.alias_name().is_none() {
+                merge_may_replace_alias(&entry.value, member, true)
+            } else {
+                holds_alias_mark(member)
+            }
+        }),
+        _ => holds_alias_mark(tree),
+    }
+}
+
+/// Whether `write` may have put a new node where `tree`, the document it left, still marks an alias
+/// (#10005).
+///
+/// A write below its target's own node (`. *= {"b": 1}`) keeps the `*x` of a member whose new value
+/// equals the anchor's. yq has a plain node there, so nothing may refuse it as an alias. Any mark at
+/// or below a target counts, unless the write is sure to have left it alone.
+fn may_mark_replaced_alias(write: &Expr, value: &OwnedValue, tree: &CommentTree) -> bool {
+    let holds_at = |path: &Expr| {
+        holds_alias_mark(written_node(path, value, tree).map_or(tree, |(_, node)| node))
+    };
+    match strip_parens(write) {
+        Expr::Pipe(stages) => stages
+            .iter()
+            .any(|stage| may_mark_replaced_alias(stage, value, tree)),
+        Expr::Identity | Expr::Builtin(Builtin::Del(_) | Builtin::Select(_)) => false,
+        // A scalar written at one node takes its mark away and has nothing below it.
+        Expr::Assign { path, value: rhs }
+            if matches!(strip_parens(rhs), Expr::Literal(_))
+                && static_nav_steps_in(path, Some(value)).is_some() =>
+        {
+            false
+        }
+        // A copied alias (`.d = .b`) is one in yq too.
+        Expr::Assign { path, value: rhs } => {
+            written_node(rhs, value, tree).is_none_or(|(_, from)| from.alias_name().is_none())
+                && holds_at(path)
+        }
+        Expr::Update { path, filter } if is_alias_sensitive_assign(filter) => {
+            written_node(path, value, tree).map_or_else(
+                || holds_alias_mark(tree),
+                |(value, node)| may_mark_replaced_alias(filter, value, node),
+            )
+        }
+        // `n` never replaces a node that is there.
+        Expr::CompoundAssign {
+            op: AssignOp::Mul(flags),
+            ..
+        } if flags.only_new => false,
+        Expr::CompoundAssign {
+            op: op @ (AssignOp::Add | AssignOp::Mul(_)),
+            path,
+            value: rhs,
+        } => written_node(path, value, tree).map_or_else(
+            || holds_alias_mark(tree),
+            |(_, node)| merge_may_replace_alias(rhs, node, matches!(op, AssignOp::Mul(_))),
+        ),
+        Expr::Update { path, .. } | Expr::CompoundAssign { path, .. } => holds_at(path),
+        _ => holds_alias_mark(tree),
+    }
+}
+
 /// Handle the remaining `#8717` shapes where a write through an alias is followed by, wrapped in,
 /// or joined beside another stage of the same program:
 /// - `as` and `def` wrappers (`. as $r | .y[0] = 9 | .x`, `def f: .y[0] = 9; f | .x`),
@@ -1386,9 +1483,12 @@ pub(super) fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
             return Ok(None);
         }
         let tail_slice = core::slice::from_ref(&tail);
-        let _tail_alias = (jq::alias_stage_may_refuse_after_write(&prefix, tail_slice)
+        let tail_alias = (jq::alias_stage_may_refuse_after_write(&prefix, tail_slice)
             || jq::alias_stage_may_read_after_write(&prefix, tail_slice))
-        .then(|| jq::enter_alias_refusal_scope(Some(&tail)));
+            && !docs
+                .iter()
+                .any(|(value, tree)| may_mark_replaced_alias(&prefix, value, tree));
+        let _tail_alias = tail_alias.then(|| jq::enter_alias_refusal_scope(Some(&tail)));
         return eval_tail_over_docs(docs, &tail, sink, flags, reports_start).map(Some);
     }
     Ok(None)
