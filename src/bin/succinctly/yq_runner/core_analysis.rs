@@ -323,6 +323,17 @@ impl<'e> Rewrites<'e> {
         } else {
             None
         };
+        // #5431: `.env = [.env[] | select(..)] | .env += ["D=4"]` is matched a stage at a time.
+        let filters_first = rewrites.resolved_chain.is_some()
+            && presentation_sync_ctx.is_some_and(|(pristine_value, tree)| {
+                let read = rewrites.analysed();
+                let merged = alias_sync_ctx.map_or(&[][..], |ctx| ctx.merged_mappings.as_slice());
+                starts_by_filtering(read, pristine_value, tree, int_keys_slice)
+                    && (!has_aliases || writes_clear_of_aliases(read, tree, merged))
+            });
+        if filters_first {
+            rewrites.resolved_chain = None;
+        }
         // Not in a document with an alias or a `<<`, through which a path reaches another node.
         if let Some((pristine_value, tree)) = presentation_sync_ctx.filter(|_| {
             need_comments && !has_aliases && !succinctly::yaml::may_hold_merge_keys(cursor)

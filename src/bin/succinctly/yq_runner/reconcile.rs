@@ -1763,51 +1763,78 @@ fn writes_scalars_in_place(
     }
 }
 
-/// Whether `filter` selects items by a pure value predicate (`map(select(c))` / `filter(c)`) (#5431).
+/// Whether `cond`, the condition of a `select`, reads nothing but the value it is asked of (#5431).
+fn is_value_condition(cond: &Expr) -> bool {
+    use Builtin as B;
+    use Expr as E;
+    let mut impure = |e: &Expr| {
+        matches!(
+            e,
+            E::Comma(_)
+                | E::Iterate
+                | E::RecursiveDescent
+                | E::RecursiveDescentWithKeys
+                | E::MetaAssign { .. }
+                | E::Var(_)
+                | E::Builtin(
+                    B::Key
+                        | B::Path(_)
+                        | B::PathNoArg
+                        | B::IsKey
+                        | B::Empty
+                        | B::Parent
+                        | B::ParentN(_)
+                        | B::Select(_)
+                        | B::Type
+                        | B::SortKeys(_)
+                )
+        )
+    };
+    !rereads_differently(cond) && !holds_a_write(cond) && !jq::walk::any_subexpr(cond, &mut impure)
+}
+
+/// Whether `value` is `[P[] | select(c)]`, with `P` the path `read` and `c` a pure value predicate:
+/// the items of the sequence at `P` without some of them, as `map(select(c))` gives them (#5431).
+fn collects_items(read: &[PathStep], value: &Expr) -> bool {
+    let Expr::Array(body) = strip_parens(value) else {
+        return false;
+    };
+    let mut parts = Vec::new();
+    pipe_parts(body, &mut parts);
+    let Some(at) = parts.iter().position(|part| matches!(part, Expr::Iterate)) else {
+        return false;
+    };
+    let mut source = Vec::new();
+    let conditions = &parts[at + 1..];
+    parts[..at]
+        .iter()
+        .all(|step| static_path_steps(step, &mut source))
+        && source == read
+        && !conditions.is_empty()
+        && conditions
+            .iter()
+            .all(|part| matches!(part, Expr::Builtin(Builtin::Select(c)) if is_value_condition(c)))
+}
+
+/// Whether `filter` selects items by a pure value predicate (`map(select(c))`, `filter(c)` or
+/// `[.[] | select(c)]`) (#5431).
 #[cold]
 #[inline(never)]
 pub(super) fn filters_items(filter: &Expr) -> bool {
     use Builtin as B;
     use Expr as E;
-    let pure_cond = |cond: &Expr| {
-        let mut impure = |e: &Expr| {
-            matches!(
-                e,
-                E::Comma(_)
-                    | E::Iterate
-                    | E::RecursiveDescent
-                    | E::RecursiveDescentWithKeys
-                    | E::MetaAssign { .. }
-                    | E::Var(_)
-                    | E::Builtin(
-                        B::Key
-                            | B::Path(_)
-                            | B::PathNoArg
-                            | B::IsKey
-                            | B::Empty
-                            | B::Parent
-                            | B::ParentN(_)
-                            | B::Select(_)
-                            | B::Type
-                            | B::SortKeys(_)
-                    )
-            )
-        };
-        !rereads_differently(cond)
-            && !holds_a_write(cond)
-            && !jq::walk::any_subexpr(cond, &mut impure)
-    };
     match strip_parens(filter) {
         E::Builtin(B::Map(inner)) => {
-            matches!(strip_parens(inner), E::Builtin(B::Select(c)) if pure_cond(c))
+            matches!(strip_parens(inner), E::Builtin(B::Select(c)) if is_value_condition(c))
         }
         E::Builtin(B::Filter(inner)) => matches!(
             strip_parens(inner),
             E::Array(body) if matches!(
                 strip_parens(body),
-                E::Pipe(p) if matches!(p.as_slice(), [E::Iterate, E::Builtin(B::Select(c))] if pure_cond(c))
+                E::Pipe(p) if matches!(p.as_slice(), [E::Iterate, E::Builtin(B::Select(c))] if is_value_condition(c))
             )
         ),
+        array @ E::Array(_) => collects_items(&[], array),
         _ => false,
     }
 }
@@ -2062,7 +2089,8 @@ fn all_add_cleanly(stages: &[&Expr], pristine: &OwnedValue) -> bool {
 /// - `P = LITERAL` with a sequence or mapping, and `P = P2`, neither of them the root;
 /// - `P += P2`, `P = P + P2` and the same with a list of nodes ([`adds_nodes`]);
 /// - `Q[] = LITERAL` and `Q[] |= LITERAL` with a scalar literal;
-/// - `del(P)`, plus pure `map(select(..))`/`filter(..)`, scalar transforms and `map` key writes.
+/// - `del(P)`, plus pure `map(select(..))`/`filter(..)`, scalar transforms and `map` key writes;
+/// - `P = [P[] | select(..)]` and `P |= [.[] | select(..)]` ([`collects_items`]).
 ///
 /// `P` is a static path. Anything else may wrap, unwrap or copy the items (`map([.])`,
 /// `[P[1], P[0]]`), which only the whole query at once can match with the document's own.
@@ -2156,6 +2184,7 @@ pub(super) fn keeps_items(stage: &Expr) -> bool {
         }
         Expr::Assign { path, value } => steps_of(path).is_some_and(|written| {
             resizes(value, &written)
+                || collects_items(&written, value)
                 || copies_node(stage)
                 || adds_nodes(stage)
                 || (!written.is_empty()
@@ -2177,8 +2206,8 @@ pub(super) fn keeps_items(stage: &Expr) -> bool {
 }
 
 /// The static path of the array whose items `stage`, one that [`keeps_items`] names, puts at other
-/// slots: `reverse`, a sort, a `unique`, a slice, `map(select(..))`/`filter(..)`, a prepend or the
-/// `-` of an array (#5431).
+/// slots: `reverse`, a sort, a `unique`, a slice, `map(select(..))`/`filter(..)`, the same spelled
+/// `[P[] | select(..)]`, a prepend or the `-` of an array (#5431).
 fn moved_items_path(stage: &Expr) -> Option<Vec<PathStep>> {
     use Builtin as B;
     let is_array = |e: &Expr| matches!(strip_parens(e), Expr::Array(_));
@@ -2195,7 +2224,14 @@ fn moved_items_path(stage: &Expr) -> Option<Vec<PathStep>> {
         }
         _ => return None,
     };
+    let mut steps = Vec::new();
+    if !static_path_steps(path, &mut steps) {
+        return None;
+    }
     let moves = match strip_parens(rhs) {
+        // `P = [P[] | select(..)]`, or `P |= [.[] | select(..)]`
+        Expr::Array(_) if is_assign => collects_items(&steps, rhs),
+        Expr::Array(_) => filters_items(rhs),
         // `P - [LITERALS]`
         Expr::Arithmetic {
             op: ArithOp::Sub,
@@ -2223,8 +2259,7 @@ fn moved_items_path(stage: &Expr) -> Option<Vec<PathStep>> {
         }
         _ => false,
     };
-    let mut steps = Vec::new();
-    (moves && static_path_steps(path, &mut steps)).then_some(steps)
+    moves.then_some(steps)
 }
 
 /// The static path of the array that stage `at` adds literal items after by rewriting it whole,
@@ -2398,6 +2433,38 @@ pub(super) fn array_rewrite_pipe<'e>(
             && !stages.iter().any(|stage| may_del_int_key(stage, int_keys))
     };
     ((rewritten || moved() || appended()) && all_add_cleanly(&stages, pristine)).then_some(stages)
+}
+
+/// Whether `expr` starts with `P = [P[] | select(..)]` over an array and is a pipe that is matched a
+/// stage at a time with that stage as it is written (#5431).
+///
+/// The passes otherwise read the first right side as the nodes it names (`[P[0], P[2]]`), which says
+/// where each item was only until a later stage writes. Not where a stage is asked for its nodes: one
+/// that fans out, or any in a document with mis-tagged text.
+#[cold]
+#[inline(never)]
+pub(super) fn starts_by_filtering(
+    expr: &Expr,
+    pristine: &OwnedValue,
+    tree: &CommentTree,
+    int_keys: &[Vec<OwnedValue>],
+) -> bool {
+    let mut stages = Vec::new();
+    flatten_plain_pipe(expr, &mut stages);
+    let filtered = stages.first().and_then(|first| match strip_parens(first) {
+        Expr::Assign { path, value } => {
+            let mut steps = Vec::new();
+            (static_path_steps(path, &mut steps) && collects_items(&steps, value)).then_some(steps)
+        }
+        _ => None,
+    });
+    filtered
+        .is_some_and(|path| matches!(read_owned_at(pristine, &path), Some(OwnedValue::Array(_))))
+        && stages
+            .iter()
+            .all(|stage| keeps_items(stage) && fan_out_write_steps(stage).is_none())
+        && !tree_has_any_mistagged_spelling(tree)
+        && array_rewrite_pipe(expr, pristine, tree, int_keys).is_some()
 }
 
 /// The mappings of a document that hold a `<<`, each by its path (`None` for a step into a sequence)
@@ -3298,6 +3365,11 @@ pub(super) fn reconcile_array_rewrites_by_stage(
     keep_flow: &[KeepFlowWindow],
     int_keys: &[Vec<OwnedValue>],
 ) -> Option<CommentTree> {
+    // A root that ends empty has no item to match, and a stage that writes to one emptied before it
+    // moves its line comment.
+    if matches!(result_value, OwnedValue::Array(items) if items.is_empty()) {
+        return None;
+    }
     let exact_seq_rebuilds = tree_has_any_mistagged_spelling(pristine_tree);
     let mut cur_val = pristine_value.clone();
     let mut cur_tree = pristine_tree.clone();
