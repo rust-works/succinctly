@@ -17,7 +17,7 @@ use super::{
 };
 use crate::jq::deferred_bind::reads_yq_position_or_metadata;
 use crate::jq::eval_generic::yq_body_style;
-use crate::jq::expr::{ArithOp, CompareOp, FormatType, Literal, MetaSlot};
+use crate::jq::expr::{ArithOp, AssignOp, CompareOp, FormatType, Literal, MetaSlot};
 use crate::jq::parser::with_meta_stages;
 
 /// Writes to make first, and the expression that is left.
@@ -660,7 +660,6 @@ impl Scope<'_> {
         let doc = self.doc?;
         let (nav, writes, rest) = leading_writes(value, is_step)?;
         if !nav.is_empty()
-            || rest.is_empty()
             || matches!(
                 slot,
                 MetaSlot::Tag | MetaSlot::Style | MetaSlot::Anchor | MetaSlot::Alias
@@ -668,9 +667,17 @@ impl Scope<'_> {
         {
             return None;
         }
-        // `.s[1]` is two stages.
-        let text = flatten_components(cloned(&rest));
         let place = |path: &Expr| Place::new(path_below(&self.at, path), doc);
+        let text = if rest.is_empty() {
+            // The text is that of the input itself, and a collection has none.
+            if place(&Expr::Identity)?.is_scalar(doc, false) {
+                return None;
+            }
+            Expr::Literal(Literal::String("".into()))
+        } else {
+            // `.s[1]` is two stages.
+            flatten_components(cloned(&rest))
+        };
         // One scalar that is there.
         let scalar =
             |expr: &Expr| place(expr).filter(|at| is_fixed_path(expr) && at.is_scalar(doc, false));
@@ -690,9 +697,15 @@ impl Scope<'_> {
         let mut places: Vec<(&Expr, Place)> = vec_with_capacity(writes.len());
         for &write in &writes {
             let at = place(&write_target_path(write)?)?;
-            let value = match write {
-                Expr::Assign { value, .. } => Some(unwrap_paren(value)),
-                Expr::Builtin(Builtin::Del(_)) => None,
+            // What is written, and whether it is computed from what is there.
+            let (value, updates) = match write {
+                Expr::Assign { value, .. } => (Some(unwrap_paren(value)), false),
+                // A string divided by a string is a list.
+                Expr::CompoundAssign { op, value, .. } if !matches!(op, AssignOp::Div) => {
+                    (Some(unwrap_paren(value)), true)
+                }
+                Expr::Update { filter, .. } => (Some(unwrap_paren(filter)), true),
+                Expr::Builtin(Builtin::Del(_)) => (None, false),
                 _ => return None,
             };
             if !at.lands(doc)
@@ -715,12 +728,26 @@ impl Scope<'_> {
             let leaves_targets = targets
                 .as_ref()
                 .is_some_and(|targets| targets.iter().all(leaves));
-            may_interact &= leaves_targets && value.is_none_or(reads_no_input);
-            // A scalar written over a scalar leaves every node, and its comments, in place.
-            let in_place = matches!(value, Some(Expr::Literal(_)))
-                && at.is_scalar(doc, true)
-                && !at.shares_node_with(&at, doc);
+            may_interact &= leaves_targets && !updates && value.is_none_or(reads_no_input);
+            // The node that is written.
+            let own = |expr: &Expr| {
+                if matches!(write, Expr::Update { .. }) {
+                    matches!(expr, Expr::Identity)
+                } else {
+                    scalar(expr).is_some_and(|read| read.overlaps(&at))
+                }
+            };
+            // A scalar written over a scalar leaves every node, and its comments, in place, and so
+            // does the removal of a mapping key for the nodes that are left.
+            let in_place = !at.shares_node_with(&at, doc)
+                && match value {
+                    Some(value) => at.is_scalar(doc, true) && computes_scalar(value, &own),
+                    None => !at.removes_list_item(write),
+                };
             if !in_place {
+                if updates {
+                    return None;
+                }
                 let targets = targets.as_ref()?;
                 // What is assigned may not be a node that gets the comment.
                 let assignable = value.is_none_or(|value| {
@@ -865,6 +892,20 @@ fn push_target_parts(target: &Expr, out: &mut Vec<TargetPart>) -> bool {
         }),
     });
     true
+}
+
+/// Whether `value` is a scalar, or an error, made of literals and of the scalar that `own` accepts.
+fn computes_scalar(value: &Expr, own: &dyn Fn(&Expr) -> bool) -> bool {
+    match unwrap_paren(value) {
+        Expr::Literal(_) => true,
+        // A string divided by a string is a list.
+        Expr::Arithmetic {
+            op, left, right, ..
+        } => {
+            !matches!(op, ArithOp::Div) && computes_scalar(left, own) && computes_scalar(right, own)
+        }
+        value => own(value),
+    }
 }
 
 /// Whether `target` writes itself, or may.
