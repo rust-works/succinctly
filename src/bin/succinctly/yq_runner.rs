@@ -821,6 +821,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         args.jq_extensions,
     )
     .map_err(|e| anyhow::anyhow!("parse error: {e}"))?;
+    if args.eval_all && jq::yq_binds_by_reference(&program.expr) {
+        anyhow::bail!("`ref` is not supported with --eval-all (#7069)");
+    }
     // #9406: that layout holds a value's comment at its key, where a write to the value's own
     // (`.. head_comment = ""`) does not reach it. Comment reads consult the TOML decoder's
     // comment tree directly (#9494), so only comment writes take the layout off.

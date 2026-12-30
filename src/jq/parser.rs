@@ -54,6 +54,9 @@ use super::expr::{
 use super::value::{parse_i64_exact, parse_i64_or_f64_in, NumberRepr, OwnedValue};
 use super::walk::{any_subexpr, map_subexprs};
 
+mod ref_binding;
+pub use ref_binding::yq_binds_by_reference;
+
 /// The builtins that answer from the *node* their input is, which a fold's loop variable loses:
 /// the fold binds the element's value, and a value has no position, comments, style or anchor.
 fn is_node_read(stage: &Expr) -> bool {
@@ -19103,6 +19106,10 @@ impl<'a> Parser<'a> {
             if let Some(op) = self.yq_forty_op.take() {
                 return self.finish_ireduce_non_var_lhs(expr, op);
             }
+        }
+
+        if self.mode == ParserMode::Yq && self.matches_keyword("ref") {
+            return self.parse_ref_binding(&expr);
         }
 
         Ok(expr)

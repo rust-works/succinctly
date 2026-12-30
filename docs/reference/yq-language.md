@@ -101,6 +101,20 @@ a trailing line break, `to_json(N)` takes the indent (`0` is compact with no lin
 as two). The indent must be a non-negative integer literal directly after the name, as in yq.
 `tojson` is `to_json` (#6158).
 
+### `ref` (#7069)
+
+`PATH ref $x | BODY` binds `$x` to the node at `PATH`, where `as` binds a copy, so a write through `$x`
+changes the document:
+
+```bash
+printf 'a:\n  b: 1 # n\n' | succinctly yq '.a.b ref $x | $x = 2 | $x style="double"'   # b: "2" # n
+printf 'a:\n  b: 1 # n\n' | succinctly yq '.a.b as $x | $x = 2'                         # b: 1 # n
+```
+
+`ref` has to start the filter, and `PATH` is fields and indexes that name one node of the document. The
+stages of `BODY` it takes are listed in
+[limitations.md](../compliance/yq/limitations.md); any other is an error.
+
 ### `envsubst` (#4872)
 
 ```bash
