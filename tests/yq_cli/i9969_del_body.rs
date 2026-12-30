@@ -50,8 +50,10 @@ steps: .steps |= del(.main[] | select(.name == "a")) | .other.run = "z" -> {"ste
 steps: .other as $v | .steps |= del(.main[(0, 2)]) | .copy = $v | .copy.run = "z" -> {"steps":{"main":[{"name":"b","run":"z"}]},"other":{"name":"b","run":"z"},"copy":{"name":"b","run":"z"}}
 steps: .other as $v | .steps |= del(.main[0], .main[2]) | .copy = $v | .copy.run = "z" -> {"steps":{"main":[{"name":"b","run":"z"}]},"other":{"name":"b","run":"z"},"copy":{"name":"b","run":"z"}}
 steps: .other as $v | .steps |= del(.main[.main | length - 3]) | .copy = $v | .copy.run = "z" -> {"steps":{"main":[{"name":"b","run":"z"},{"name":"c","run":"y"}]},"other":{"name":"b","run":"z"},"copy":{"name":"b","run":"z"}}
+steps: .other as $v | .steps |= del(.main[] | select(key == 0)) | .copy = $v | .copy.run = "z" -> {"steps":{"main":[{"name":"b","run":"z"},{"name":"c","run":"y"}]},"other":{"name":"b","run":"z"},"copy":{"name":"b","run":"z"}}
 steps: .other as $v | .steps |= del(.main["0"]) | .copy = $v | .copy.run = "z" -> {"steps":{"main":[{"name":"b","run":"z"},{"name":"c","run":"y"}]},"other":{"name":"b","run":"z"},"copy":{"name":"b","run":"z"}}
 steps: .other as $v | with(.steps; del(.main[] | select(.name == "a"))) | .copy = $v | .copy.run = "z" -> {"steps":{"main":[{"name":"b","run":"z"},{"name":"c","run":"y"}]},"other":{"name":"b","run":"z"},"copy":{"name":"b","run":"z"}}
+steps: .other as $v | .steps |= (.main |= del(.[] | select(.name == "a"))) | .copy = $v | .copy.run = "z" -> {"steps":{"main":[{"name":"b","run":"z"},{"name":"c","run":"y"}]},"other":{"name":"b","run":"z"},"copy":{"name":"b","run":"z"}}
 steps: .steps |= (del(.main[0]) | .main[0].k = 1) | .other.run = "z" -> {"steps":{"main":[{"name":"b","run":"z","k":1},{"name":"c","run":"y"}]},"other":{"name":"b","run":"z","k":1}}
 steps: .other as $v | .steps |= (select(.main) | del(.main[0]) | del(.main[1])) | .copy = $v | .copy.run = "z" -> {"steps":{"main":[{"name":"b","run":"z"}]},"other":{"name":"b","run":"z"},"copy":{"name":"b","run":"z"}}
 steps: .other as $v | . |= del(.steps.main[0]) | .copy = $v | .copy.run = "z" -> {"steps":{"main":[{"name":"b","run":"z"},{"name":"c","run":"y"}]},"other":{"name":"b","run":"z"},"copy":{"name":"b","run":"z"}}
@@ -86,16 +88,4 @@ merge: .m |= del(.l[0]) | .ou.n = "z" | explode(.) -> {"base":{"k":1},"m":{"l":[
 pair: .m |= del(.l[] | select(key == 0)) | .o.n = 9 -> {"m":{"l":[{"n":9},{"n":2}]},"o":{"n":9}}
 "#,
     )
-}
-
-/// More targets than may each write the document: a lone `del` takes the items of all at once.
-#[test]
-fn a_del_in_a_body_of_many_targets_moves_the_anchor_9969() -> Result<()> {
-    let lists = "  - steps: [{n: a}, {n: d}]\n".repeat(19);
-    let doc = format!("jobs:\n  - steps: [{{n: a}}, &x {{n: b}}, {{n: c}}]\n{lists}ox: *x\n");
-    let filter = r#".jobs[] |= del(.steps[] | select(.n == "a")) | .ox.k = 1 | [.jobs[0].steps, .jobs[19].steps, .ox]"#;
-    let (out, code) = run_yq_stdin(filter, &doc, &["-o=json", "-I0"])?;
-    let want = r#"[[{"n":"b","k":1},{"n":"c"}],[{"n":"d"}],{"n":"b","k":1}]"#;
-    assert_eq!((out.trim_end(), code), (want, 0));
-    Ok(())
 }

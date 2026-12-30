@@ -71669,8 +71669,10 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         collapse_slices: true,
     };
     let mut targeted = alias_identity::redirect_paths_marked(paths, &result, update_redirect);
-    let mut shifts = lists_a_body_shifts(filter_expr, body_on_document, &result);
-    if let Some(items) = items_above_tracked_lists(&targeted, filter_expr, &shifts, &result) {
+    // #9969: each run at one target copies and rebases the whole table, so only for a few of them.
+    let few_targets = targeted.len() <= MAX_MERGED_BODY_COPIES;
+    let shifts = lists_a_body_shifts(filter_expr, body_on_document && few_targets, &result);
+    if let Some(items) = items_above_tracked_lists(&targeted, &shifts, &result) {
         targeted = items;
     }
     let descends_at_alias = body_on_document
@@ -71720,19 +71722,13 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 body_needs_document(target, alias.is_some(), positioned, filter_expr, &result)
             }));
     // #9969: and one that takes items out of a list in which the alias table tracks a position.
-    // Each run at one target copies and rebases the table, so many targets only take it all at once.
-    let few_targets = targeted.len() <= MAX_MERGED_BODY_COPIES;
-    if needs_document && !few_targets {
-        shifts.clear();
-    }
-    let one_del = !needs_document
-        && !rewrites_members
-        && targeted.iter().any(|(target, alias)| {
-            shifts_a_tracked_item(target, &shifts, alias.is_some() && positioned, &result)
-        });
-    let mut body_on_document = needs_document || rewrites_members || one_del;
+    let shifts_items = targeted.iter().any(|(target, alias)| {
+        shifts_a_tracked_item(target, &shifts, alias.is_some() && positioned, &result)
+    });
+    let mut body_on_document = needs_document || rewrites_members || shifts_items;
     // #6838: one pass over all the targets or, where that raises, the run over their copies.
-    let one_pass_only = (rewrites_members || one_del) && !needs_document && !few_targets;
+    let one_pass_only =
+        rewrites_members && !needs_document && targeted.len() > MAX_MERGED_BODY_COPIES;
     // yq runs an update's targets from the last to the first and a `with`'s from the first to the
     // last (#8209), which shows once two of them write one node. The parser keeps a group around
     // a `|=` write body (`finish_update`) and drops it from a `with`'s (`with_update_effect`).
@@ -71984,7 +71980,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             &result,
         );
     if body_on_document && !merge_chain_on_doc {
-        match eval_update_body_for_all::<S>(&result, &paths, filter_expr, checks_alias, one_del) {
+        match eval_update_body_for_all::<S>(&result, &paths, filter_expr, checks_alias) {
             Ok(Some(done)) => return QueryResult::Owned(done),
             Ok(None) => {}
             Err(escape) => return escape.into(),
@@ -73909,12 +73905,11 @@ fn lists_a_body_shifts(body: &Expr, on_document: bool, doc: &OwnedValue) -> BTre
 /// The items that a lone target `.jobs[]` iterates over, each as a target of its own, where one of
 /// them is above a list in `shifts` ([`lists_a_body_shifts`]). The redirect only takes a `.[]` apart
 /// over a container that holds an alias, and an anchor's aliases may all lie outside it (#9969).
-/// `None` for any other path, for one that meets an absent node or a scalar, and for more items
-/// than may each write the document, unless the body is a `del` alone.
+/// `None` for any other path, for one that meets an absent node or a scalar, and for more than
+/// [`MAX_MERGED_BODY_COPIES`] items.
 #[inline(never)]
 fn items_above_tracked_lists(
     targeted: &[(Expr, Option<Expr>)],
-    body: &Expr,
     shifts: &BTreeSet<Vec<u8>>,
     doc: &OwnedValue,
 ) -> Option<Vec<(Expr, Option<Expr>)>> {
@@ -73952,12 +73947,11 @@ fn items_above_tracked_lists(
             let longer =
                 |(step, node): (Expr, &OwnedValue)| ([&path[..], &[step]].concat(), node.clone());
             below.extend(found.into_iter().map(longer));
+            if below.len() > MAX_MERGED_BODY_COPIES {
+                return None;
+            }
         }
         nodes = below;
-    }
-    let lone_del = matches!(unwrap_paren(body), Expr::Builtin(Builtin::Del(_)));
-    if nodes.len() > MAX_MERGED_BODY_COPIES && !lone_del {
-        return None;
     }
     let items: Vec<_> = nodes
         .into_iter()
@@ -73985,28 +73979,6 @@ fn shifts_a_tracked_item(
         && alias_identity::concrete_steps(target, doc)
             .and_then(|steps| alias_identity::position_key(&steps))
             .is_some_and(|key| shifts.contains(&key))
-}
-
-/// Whether every one of `targets` is there, and none is, or lies in, another.
-fn targets_lie_apart(doc: &OwnedValue, targets: &[Expr]) -> bool {
-    let mut at = vec_with_capacity(targets.len());
-    let mut keys = BTreeSet::new();
-    for target in targets {
-        let Some(steps) = alias_identity::concrete_steps(target, doc)
-            .filter(|steps| get_value_at_path(doc, steps).is_some())
-        else {
-            return false;
-        };
-        if !alias_identity::position_key(&steps).is_some_and(|key| keys.insert(key)) {
-            return false;
-        }
-        at.push(steps);
-    }
-    at.iter().all(|steps| {
-        (0..steps.len()).all(|len| {
-            alias_identity::position_key(&steps[..len]).is_some_and(|above| !keys.contains(&above))
-        })
-    })
 }
 
 /// Whether `body`, which [`body_runs_on_document`], descends from one of `targeted` that is an alias
@@ -74466,16 +74438,13 @@ fn eval_update_body_for_one<S: EvalSemantics>(
 /// [`eval_update_body_for_one`] for every target at once, a write of the body at a time, so that a
 /// fan-out mirrors the document once per write and not once per target (#9311). `None` where running
 /// the targets one after another could differ ([`body_writes_commute`]). The `select`s a body starts
-/// with are asked of every target first, where no write can change an answer (#9326). `one_del`: no
-/// target is there for an alias or a merged member, so a lone `del` of list items is one `del` of
-/// what it takes from each of them, if they lie apart (#9969).
+/// with are asked of every target first, where no write can change an answer (#9326).
 #[inline(never)]
 fn eval_update_body_for_all<S: EvalSemantics>(
     doc: &OwnedValue,
     targets: &[Expr],
     filter_expr: &Expr,
     checks_alias: bool,
-    one_del: bool,
 ) -> Result<Option<OwnedValue>, EvalEscape> {
     if targets.len() < 2 || checks_alias {
         return Ok(None);
@@ -74496,8 +74465,7 @@ fn eval_update_body_for_all<S: EvalSemantics>(
     if targets.is_empty() {
         return Ok(Some(doc.clone()));
     }
-    let one_del = one_del && matches!(stages[..], [Expr::Builtin(Builtin::Del(_))]);
-    if !(body_writes_commute(doc, targets, &stages) || one_del && targets_lie_apart(doc, targets)) {
+    if !body_writes_commute(doc, targets, &stages) {
         return Ok(None);
     }
     let table = alias_identity::checkpoint();
