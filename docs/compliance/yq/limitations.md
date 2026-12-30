@@ -6924,6 +6924,7 @@ ruled out), even though real yq supports every one of them:
   The foot of a block mapping or sequence goes where yq prints it: below the *next* entry's line (`b: 1` / `# x`), above the entries of a block value there (`b:` / `# x` / `  c: 1`), and after a blank line at the end of the document; `comments` holds its line comment for a later line, as `line_comment` does.
   Still refused is the foot (or `comments`) of a block collection that is a sequence item or the last entry of a nested mapping, that stands beside a `<<` or before a collection key, that ends (or follows one that ends) in a collection with a foot, or whose next entry takes a comment of its own in the same expression.
   So is one before a flow or empty collection, where yq writes `b:` / `# x` / `[2]` and cannot read it back (ADR-0018 rule 4(a)).
+  A text is placed after the whole pipe has run, so a later stage that copies or renames the node does not carry it: `.a foot_comment = "y" | .b = .a` prints `# y` below `a` only, and `.c = .a | del(.a)` loses it, where yq keeps it on the copy; scalar targets behave the same.
   With `-c`, a comment written into a nested flow collection sits two columns left of yq's, and the blank line yq leaves above a sequence below such a foot is missing.
   An alias target (`c: *x`) is refused too, and so is clearing the head of a
   container whose head the same expression just wrote (it sits on the first entry, which the

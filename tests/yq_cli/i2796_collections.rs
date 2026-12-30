@@ -55,6 +55,7 @@ fn a_foot_and_comments_on_a_block_collection_2796() -> Result<()> {
         ("z: &z 1\na:\n  k: 1\nb: *z\nc: 4\n", ".a foot_comment = \"x\"", "z: &z 1\na:\n  k: 1\nb: *z\n# x\n\nc: 4\n"),
         ("a:\n  k: 1\nb:\n  j: 2\nc: 4\n", ".a foot_comment = \"x\" | .b foot_comment = \"y\"", "a:\n  k: 1\nb:\n# x\n  j: 2\nc: 4\n# y\n"),
         ("a:\n  k: 1\nb:\n  - 2\n", ".[] comments = \"x\"", "a:\n  # x\n  k: 1\nb: # x\n# x\n  # x\n  - 2\n\n# x\n"),
+        ("a:\n  - k: 1\n  # f\nb: 3\nc: 4\n", ".a foot_comment = \"x\"", "a:\n  - k: 1\n    # f\nb: 3\n# x\n\nc: 4\n"),
         ("a: 1\n", ".a foot_comment = \"x\" | .a = {\"k\": 1}", "a:\n  k: 1\n\n# x\n"),
         ("a:\n  k: 1\nb: 3\nc: 4\n", ".a foot_comment = \"x\" | .a", "k: 1\n# x\n"),
     ])
@@ -80,7 +81,7 @@ fn a_text_on_a_collection_it_cannot_place_is_refused_2796() -> Result<()> {
         ("a:\n  k: 1\nb: 3\nc: 4\n", ".[] foot_comment = \"x\"", "takes a comment of its own"),
         ("- k: 1\n- 2\n", ".[0] foot_comment = \"x\"", "sequence item that is a block"),
         ("a: {k: 1}\nb: 3\n", ".a.k foot_comment = \"x\"", "flow style"),
-        ("a:\n  - k: 1\n  # f\nb: 3\nc: 4\n", ".a foot_comment = \"x\"", "has foot comment lines"),
+        ("a:\n  t:\n    - 1\n    # m\n  # n\nb: 3\nc: 4\n", ".a foot_comment = \"x\"", "has foot comment lines"),
         ("a:\n  k: 1\nb: 3\nc: 4\n", "(.a, .a.k) foot_comment = \"x\"", "an entry inside it"),
         ("a: []\n# h\nb: 3\n", ".a head_comment = \"x\"", "the next entry already has head"),
         ("a: [\n  # h\n  1]\nb: 3\n", ".a head_comment = \"x\"", "the first entry already has head"),
