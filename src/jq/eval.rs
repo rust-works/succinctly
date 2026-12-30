@@ -618,8 +618,9 @@ pub use alias_operand::stage_may_read_after_write as alias_stage_may_read_after_
 #[cfg(feature = "std")]
 pub use alias_operand::stage_may_refuse_after_write as alias_stage_may_refuse_after_write;
 pub(crate) use alias_operand::{
-    alias_division_error, alias_operand_error, is_alias_read_expr, is_reordering_alias_builtin,
-    may_read_alias as alias_may_read, read_as_yq_after_write as alias_read_after_write,
+    alias_division_error, alias_operand_error, alias_product_error, is_alias_read_expr,
+    is_reordering_alias_builtin, may_read_alias as alias_may_read,
+    read_as_yq_after_write as alias_read_after_write,
     rewrite_as_after_write as alias_rewrite_as_after_write,
     rewrite_expr_after_write as alias_rewrite_expr_after_write,
 };
@@ -16913,7 +16914,7 @@ pub(crate) struct BinaryFanoutRules {
     /// right one (`.z as $v | [$v + .n]` is `- 5 # n`, `[$v + null]` is a plain `- null`), so
     /// only `*` sets it. An empty right operand keeps the left node either way (`$v + .zz`).
     pub(crate) null_left_keeps_node: bool,
-    /// `true` for a yq `+`/`-` whose left cannot be a cursorless alias (#9511).
+    /// `true` for a yq `+`, `-` or `*` whose left cannot be a cursorless alias (#9511).
     pub(crate) alias_after_any: bool,
 }
 
