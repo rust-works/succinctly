@@ -10303,6 +10303,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     );
                 }
                 let own_before_colon = self.flow_own_comments.len();
+                let colon = self.pos;
                 self.advance(); // Skip `:`
                                 // Comments on lines of their own between the colon and the value go to a scalar
                                 // value, a collection's first element, or past an empty value to the next entry.
@@ -10317,9 +10318,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 let value_bp = self.bp_pos;
                 if has_value {
                     // Those above a scalar are its own head, which `render_flow` prints below it
-                    // (#9970).
+                    // (#9970). Those above the alias of a `<<` stay held for the next entry: a write
+                    // keeps no value of a merge entry to hang them on.
                     if !self.flow_own_comments.is_empty()
                         && !matches!(self.peek(), Some(b'[' | b'{'))
+                        && !self.input[key_start..colon].windows(2).any(|w| w == b"<<")
                     {
                         self.take_flow_head(value_bp);
                     }

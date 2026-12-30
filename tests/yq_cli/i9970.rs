@@ -85,6 +85,22 @@ const FIRST_ENTRY: &[Row] = &[
     ("---\nm: [1,\n  2]\n# end\n", ".zz = 1", &[], "---\nm: [1, 2]\n# end\n\nzz: 1\n"),
 ];
 
+/// Above the alias of a merge key they are held for the next entry, which a write keeps.
+#[rustfmt::skip]
+const MERGE_KEY: &[Row] = &[
+    ("b: &b {p: 1}\nv: {<<:\n  # c\n  *b, q: 2}\n", ".", &[], "b: &b {p: 1}\nv: {!!merge <<: *b,\n  # c\n  q: 2}\n"),
+    ("b: &b {p: 1}\nv: {<<:\n  # c\n  *b, q: 2}\n", ".w = 7", &[], "b: &b {p: 1}\nv: {!!merge <<: *b,\n  # c\n  q: 2}\nw: 7\n"),
+    ("b: &b {p: 1}\nv: {<<:\n  # c\n  *b, q: 2}\n", ".v.q = 9", &[], "b: &b {p: 1}\nv: {!!merge <<: *b,\n  # c\n  q: 9}\n"),
+    ("b: &b {p: 1}\nv: {<<:\n  # c\n  *b, q: 2}\n", ".v.n = 9", &[], "b: &b {p: 1}\nv: {!!merge <<: *b,\n  # c\n  q: 2, n: 9}\n"),
+    ("b: &b {p: 1}\nv: {<<:\n  # c\n  *b, q: 2}\n", ".w = 7", &["-P"], "b: &b\n  p: 1\nv:\n  !!merge <<: *b\n  # c\n  q: 2\nw: 7\n"),
+    ("b: &b {p: 1}\nv: {q: 2, <<:\n  # c\n  *b}\n", ".", &[], "b: &b {p: 1}\nv: {q: 2, !!merge <<: *b,\n  # c\n}\n"),
+    ("b: &b {p: 1}\nv: {q: 2, <<:\n  # c\n  *b}\n", ".w = 7", &[], "b: &b {p: 1}\nv: {q: 2, !!merge <<: *b,\n  # c\n}\nw: 7\n"),
+    ("b: &b {p: 1}\nv: {!!merge <<:\n  # c\n  *b, q: 2}\n", ".w = 7", &[], "b: &b {p: 1}\nv: {!!merge <<: *b,\n  # c\n  q: 2}\nw: 7\n"),
+    ("b: &b {p: 1}\nv: {? <<\n  :\n  # c\n  *b, q: 2}\n", ".w = 7", &[], "b: &b {p: 1}\nv: {!!merge <<: *b,\n  # c\n  q: 2}\nw: 7\n"),
+    // A member merged from the anchor brings its value's comment along.
+    ("b: &b {p:\n    # c\n    1, r: 2}\nv: {<<: *b, q: 2}\n", "explode(.)", &[], "b: {p: 1,\n  # c\n  r: 2}\nv: {p: 1,\n  # c\n  r: 2, q: 2}\n"),
+];
+
 fn check(rows: &[Row]) -> Result<()> {
     for (doc, filter, flags, expected) in rows {
         let (stdout, code) = run_yq_stdin(filter, doc, flags)?;
@@ -100,6 +116,11 @@ fn check(rows: &[Row]) -> Result<()> {
 #[test]
 fn test_flow_comments_before_a_scalar_value_9970() -> Result<()> {
     check(SCALAR_VALUE)
+}
+
+#[test]
+fn test_flow_comments_before_a_merge_alias_9970() -> Result<()> {
+    check(MERGE_KEY)
 }
 
 #[test]
