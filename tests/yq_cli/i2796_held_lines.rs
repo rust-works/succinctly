@@ -113,9 +113,9 @@ fn a_sequence_item_head_replaces_the_one_it_had_2796() -> Result<()> {
 fn a_text_stands_beside_one_an_earlier_write_left_2796() -> Result<()> {
     check(&[
         (
-            "a: 1\nb: 2\nc: 3\n",
-            ".a comments = \"x\" | .b comments = \"y\"",
-            "a: 1 # x\n# x\n\n# x\nb: 2 # y\n# y\n\n# y\nc: 3\n",
+            "r:\n  a: 1\n  b: 2\n  c: 3\n",
+            ".r.a comments = \"x\" | .r.b comments = \"y\"",
+            "r:\n  a: 1 # x\n  # x\n\n  # x\n  b: 2 # y\n  # y\n\n  # y\n  c: 3\n",
         ),
         (
             "a: 1\nb: 2\nc: 3\n",
@@ -128,9 +128,9 @@ fn a_text_stands_beside_one_an_earlier_write_left_2796() -> Result<()> {
             "a: 1 # x\n# x\n\n# x\nb: 2 # x\n# x\n\n# x\nc: 3\n",
         ),
         (
-            "a: 1\nb: 2\nc: 3\n",
-            ".a foot_comment = \"x\" | .a head_comment = \"y\"",
-            "a: 1\n# x\n\n# y\nb: 2\nc: 3\n",
+            "r:\n  a: 1\n  b: 2\n  c: 3\n",
+            ".r.a foot_comment = \"x\" | .r.a head_comment = \"y\"",
+            "r:\n  a: 1\n  # x\n\n  # y\n  b: 2\n  c: 3\n",
         ),
         (
             "- 1\n- 2\n",
