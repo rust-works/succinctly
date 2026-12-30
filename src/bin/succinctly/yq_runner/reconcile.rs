@@ -2227,6 +2227,37 @@ fn moved_items_path(stage: &Expr) -> Option<Vec<PathStep>> {
     (moves && static_path_steps(path, &mut steps)).then_some(steps)
 }
 
+/// The static path of the array that stage `at` adds literal items after by rewriting it whole,
+/// `P = P + [LITERALS]` or `P |= . + [LITERALS]`, where a later stage deletes inside `P` and none
+/// copies or adds a node of the document (#5431).
+///
+/// The items stay where they are until the `del`, which the whole pipe read at once takes for part of
+/// the rewrite. `P += [LITERALS]` is a write that [`chained_write_stages`] replays.
+fn appended_then_deleted_path(stages: &[&Expr], at: usize) -> Option<Vec<PathStep>> {
+    let (Expr::Assign { value: sum, .. } | Expr::Update { filter: sum, .. }) =
+        strip_parens(stages[at])
+    else {
+        return None;
+    };
+    let (op, _, added) = arith_parts(sum)?;
+    let added = strip_parens(added);
+    if op != ArithOp::Add || !matches!(added, Expr::Array(_)) || !is_closed_literal(added) {
+        return None;
+    }
+    let path = array_rewrite_target(stages[at])?;
+    let deletes_inside = |stage: &&Expr| match strip_parens(stage) {
+        Expr::Builtin(Builtin::Del(target)) => safe_del_paths(target).is_some_and(|paths| {
+            paths
+                .iter()
+                .any(|steps| path_prefix_may_overlap(steps, &path))
+        }),
+        _ => false,
+    };
+    let applies = stages[at + 1..].iter().any(deletes_inside)
+        && !stages.iter().any(|s| copies_node(s) || adds_nodes(s));
+    applies.then_some(path)
+}
+
 /// Whether `stage` is a `del` of a path as long as one of `int_keys`. Those are the document's
 /// paths, so once an array's items have moved they no longer say which key is an integer (#5431).
 fn may_del_int_key(stage: &Expr, int_keys: &[Vec<OwnedValue>]) -> bool {
@@ -2250,7 +2281,8 @@ fn may_del_int_key(stage: &Expr, int_keys: &[Vec<OwnedValue>]) -> bool {
 /// `[]` does too, where the document holds an array at `P`, and so does such a write or
 /// a `del` inside `P` before or after a stage that moved its items (`.arr |= reverse | .arr[0] = "z"`,
 /// `.arr |= .[1:] | .arr += ["n"]`), or a stage that adds nodes, which may be such items, anywhere
-/// (`.arr |= reverse | .n += .arr`).
+/// (`.arr |= reverse | .n += .arr`). So does a `del` inside `P` after literal items were added to `P`
+/// (`.arr = .arr + ["n"] | del(.arr[0])`), where no stage copies or adds a node of the document.
 #[inline(never)]
 pub(super) fn array_rewrite_pipe<'e>(
     expr: &'e Expr,
@@ -2296,8 +2328,11 @@ pub(super) fn array_rewrite_pipe<'e>(
         .enumerate()
         .filter_map(|(i, stage)| moved_items_path(stage).map(|path| (i, path)))
         .collect();
+    let appends: Vec<Vec<PathStep>> = (0..stages.len())
+        .filter_map(|at| appended_then_deleted_path(&stages, at))
+        .collect();
     let has_map_drop = stages.iter().any(|s| is_map_drop(s));
-    if rewrites.is_empty() && moves.is_empty() && !has_map_drop {
+    if rewrites.is_empty() && moves.is_empty() && appends.is_empty() && !has_map_drop {
         return None;
     }
     let overlaps = stages.iter().enumerate().any(|(j, stage)| {
@@ -2358,7 +2393,11 @@ pub(super) fn array_rewrite_pipe<'e>(
             }))
             && !stages.iter().any(|stage| may_del_int_key(stage, int_keys))
     };
-    ((rewritten || moved()) && all_add_cleanly(&stages, pristine)).then_some(stages)
+    let appended = || {
+        appends.iter().any(|path| holds_array(path))
+            && !stages.iter().any(|stage| may_del_int_key(stage, int_keys))
+    };
+    ((rewritten || moved() || appended()) && all_add_cleanly(&stages, pristine)).then_some(stages)
 }
 
 /// The mappings of a document that hold a `<<`, each by its path (`None` for a step into a sequence)
@@ -3283,7 +3322,11 @@ pub(super) fn reconcile_array_rewrites_by_stage(
             } else {
                 None
             };
-            let moved = || moved_items_path(stage).filter(|_| all_keep_items);
+            let moved = || {
+                moved_items_path(stage)
+                    .or_else(|| appended_then_deleted_path(stages, idx))
+                    .filter(|_| all_keep_items)
+            };
             saw_array_rewrite = rewritten.or_else(moved).is_some_and(|path| {
                 matches!(read_owned_at(&cur_val, &path), Some(OwnedValue::Array(_)))
             });
