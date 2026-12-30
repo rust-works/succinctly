@@ -3021,6 +3021,7 @@ pub mod alias_identity {
     use crate::jq::expr::{BindStamp, BoundAlias, BoundLink, LiveAlias, LiveOrigs, OrigEntry};
     use alloc::borrow::Cow;
     use alloc::boxed::Box;
+    use alloc::collections::BTreeSet;
     use alloc::rc::{Rc, Weak};
     use alloc::vec::Vec;
     use std::cell::RefCell;
@@ -12549,6 +12550,70 @@ pub mod alias_identity {
         with_table(|table| table.has_merges || !table.merged.is_empty()).unwrap_or(false)
     }
 
+    /// The positions at or above each list with a tracked position in it (#9969): an anchor, an
+    /// alias, a mapping with a `<<` or a source of one.
+    ///
+    /// None where a `del` could move an alias to where its anchor was (`[&x 1, *x]`) and a variable
+    /// follows that anchor: the table forgets the variable's link with the anchor, where the index
+    /// it kept before names the shared node still.
+    pub(crate) fn above_tracked_items() -> BTreeSet<Vec<u8>> {
+        let reaches = |from: &OwnedValue, to: &OwnedValue| match (from, to) {
+            (OwnedValue::Int(from), OwnedValue::Int(to)) => from >= to,
+            _ => from == to,
+        };
+        let may_move_to = |alias: &[OwnedValue], anchor: &[OwnedValue]| {
+            alias.len() == anchor.len()
+                && alias.iter().zip(anchor).all(|(from, to)| reaches(from, to))
+        };
+        with_table(|table| {
+            let mut groups = table.orig_defs.iter().zip(&table.groups);
+            if groups.any(|(orig, (anchor, aliases))| {
+                aliases.iter().any(|alias| may_move_to(alias, anchor)) && table.is_followed(orig)
+            }) {
+                return BTreeSet::new();
+            }
+            let mut above = BTreeSet::new();
+            let mut add = |position: &[OwnedValue]| {
+                let is_item = |step: &OwnedValue| matches!(step, OwnedValue::Int(_));
+                let Some(list) = position.iter().rposition(is_item) else {
+                    return;
+                };
+                let mut key = Vec::new();
+                for step in &position[..=list] {
+                    if !above.contains(&key) {
+                        above.insert(key.clone());
+                    }
+                    if push_step_key(&mut key, step).is_none() {
+                        return;
+                    }
+                }
+            };
+            for (anchor, aliases) in &table.groups {
+                add(anchor);
+                for alias in aliases {
+                    add(alias);
+                }
+            }
+            let solo = table.solo_anchors.iter().flat_map(|(_, homes, _)| homes);
+            let external = table.external_groups.iter().flatten();
+            for at in external.chain(&table.lent).chain(solo) {
+                add(at);
+            }
+            for mapping in &table.merged_mappings {
+                add(&mapping.mapping);
+                for slot in &mapping.slots {
+                    if let MergedSlot::Merge(sources) = slot {
+                        for at in sources.iter().filter_map(|source| source.path.as_deref()) {
+                            add(at);
+                        }
+                    }
+                }
+            }
+            above
+        })
+        .unwrap_or_default()
+    }
+
     /// The members of the container at `steps` that hold a node with more than one position, each as
     /// the [`position_key`] of its own step (#9455). `None` where the container has more than one
     /// position itself, so that every member does.
@@ -16234,6 +16299,10 @@ pub mod alias_identity {
         _writes: &[(Expr, bool)],
     ) -> bool {
         false
+    }
+
+    pub(crate) fn above_tracked_items() -> alloc::collections::BTreeSet<Vec<u8>> {
+        alloc::collections::BTreeSet::new()
     }
 
     pub(crate) fn leaves_target_through_alias(
@@ -71626,7 +71695,14 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             || targeted.iter().any(|(target, alias)| {
                 body_needs_document(target, alias.is_some(), positioned, filter_expr, &result)
             }));
-    let mut body_on_document = needs_document || rewrites_members;
+    // #9969: and one that takes items out of a list in which the alias table tracks a position.
+    let shifts = lists_a_body_shifts(filter_expr, body_on_document);
+    let one_del = !needs_document
+        && !rewrites_members
+        && targeted.iter().any(|(target, alias)| {
+            shifts_a_tracked_item(target, &shifts, alias.is_some() && positioned, &result)
+        });
+    let mut body_on_document = needs_document || rewrites_members || one_del;
     // #6838: one pass over all the targets or, where that raises, the run over their copies.
     let one_pass_only =
         rewrites_members && !needs_document && targeted.len() > MAX_MERGED_BODY_COPIES;
@@ -71881,7 +71957,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             &result,
         );
     if body_on_document && !merge_chain_on_doc {
-        match eval_update_body_for_all::<S>(&result, &paths, filter_expr, checks_alias) {
+        match eval_update_body_for_all::<S>(&result, &paths, filter_expr, checks_alias, one_del) {
             Ok(Some(done)) => return QueryResult::Owned(done),
             Ok(None) => {}
             Err(escape) => return escape.into(),
@@ -71919,6 +71995,12 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     target_was_alias[idx],
                     positioned,
                     filter_expr,
+                    &result,
+                )
+                || shifts_a_tracked_item(
+                    &paths[idx],
+                    &shifts,
+                    target_aliases[idx].is_some() && positioned,
                     &result,
                 )
                 || (replaces_members
@@ -72870,7 +72952,8 @@ fn flush_alias_update_range(
     }
     if !targets.is_empty() && below && contains_del(filter_expr) {
         let mut del_paths = Vec::new();
-        for target in targets {
+        // #9969: a body at the root ran with the table, which its own `del` has rebased.
+        for target in targets.iter().filter(|target| !is_root_path(target)) {
             collect_below_target_del_paths(filter_expr, target, &mut del_paths);
         }
         let mut del_ops = Vec::new();
@@ -73680,6 +73763,161 @@ fn body_descends_from_target(body: &Expr) -> bool {
     }
 }
 
+/// The branches of a `del` path, and whether each takes items out of a list (`true`) or only a key
+/// out of a mapping. `None` where one may name the node that the path starts at (`..`, `select(..)`).
+fn del_branches<'e>(path: &'e Expr, out: &mut Vec<(&'e Expr, bool)>) -> Option<()> {
+    match path {
+        Expr::Paren(inner) => del_branches(inner, out),
+        Expr::Comma(branches) => branches
+            .iter()
+            .try_for_each(|branch| del_branches(branch, out)),
+        branch => {
+            let mut steps = Vec::new();
+            push_path_components(&mut steps, branch);
+            let mut named = steps
+                .iter()
+                .map(|step| unwrap_path_component(step).0)
+                .filter(|step| !matches!(step, Expr::Builtin(Builtin::Select(_))));
+            if !matches!(
+                named.next()?,
+                Expr::Field(_)
+                    | Expr::Index { .. }
+                    | Expr::IndexExpr { .. }
+                    | Expr::Iterate
+                    | Expr::Slice { .. }
+                    | Expr::SliceExpr { .. }
+            ) {
+                return None;
+            }
+            let takes_key = matches!(steps.last().map(|step| unwrap_path_component(step).0),
+                Some(Expr::Field(name)) if yq_field_name_as_index::<YqSemantics>(name).is_none());
+            out.push((branch, !takes_key));
+            Some(())
+        }
+    }
+}
+
+/// Whether a `del` of the update body `body` takes items out of a list, or `None` where one may
+/// delete the body's own target, which only the run over the target's value reports to its caller.
+fn body_takes_items(body: &Expr) -> Option<bool> {
+    match body {
+        Expr::Paren(inner) => body_takes_items(inner),
+        Expr::Pipe(stages) => stages.iter().try_fold(false, |takes, stage| {
+            Some(body_takes_items(stage)? || takes)
+        }),
+        Expr::If {
+            then_branch: left,
+            else_branch: right,
+            ..
+        }
+        | Expr::Alternative(left, right) => {
+            let takes = body_takes_items(left)?;
+            Some(body_takes_items(right)? || takes)
+        }
+        Expr::Update { filter, .. } => body_takes_items(filter),
+        Expr::Builtin(Builtin::Del(path)) => {
+            let mut branches = Vec::new();
+            del_branches(path, &mut branches)?;
+            Some(branches.iter().any(|(_, takes_items)| *takes_items))
+        }
+        _ => Some(false),
+    }
+}
+
+/// Whether [`flush_alias_update_range`] cannot name what the `del`s of `body` take out of lists
+/// (#9969): it only knows a lone `del` of one written-out slot (`del(.a[0])`), and not `.a[]` before
+/// a `select`, a computed key, several paths, or a `del` next to another write or in a nested `|=`.
+///
+/// Where a mapping merges another, a shifted member is also taken for an edited one, so any lone
+/// `del` of items counts, and a body that does more is left to the run over the target's value.
+fn body_takes_unnamed_items(body: &Expr) -> bool {
+    let merges = alias_identity::merges_mappings();
+    let Expr::Builtin(Builtin::Del(path)) = unwrap_paren(body) else {
+        return !merges && body_takes_items(body) == Some(true);
+    };
+    let mut branches = Vec::new();
+    if del_branches(path, &mut branches).is_none() {
+        return false;
+    }
+    if merges {
+        return branches.iter().all(|(_, takes_items)| *takes_items);
+    }
+    let named = |branch: &Expr| {
+        let mut steps = Vec::new();
+        push_path_components(&mut steps, branch);
+        let last = steps.pop();
+        steps
+            .iter()
+            .map(|step| unwrap_path_component(step).0)
+            .all(|step| matches!(step, Expr::Field(_) | Expr::Index { key: None, .. }))
+            && last.is_some_and(|step| {
+                matches!(
+                    unwrap_path_component(&step).0,
+                    Expr::Field(_) | Expr::Index { key: None, .. } | Expr::Iterate
+                )
+            })
+    };
+    match branches[..] {
+        [(branch, takes_items)] => takes_items && !named(branch),
+        _ => branches.iter().any(|(_, takes_items)| *takes_items),
+    }
+}
+
+/// The positions at or above each list that holds a tracked position, for an update body whose
+/// removals the alias table would not hear of ([`body_takes_unnamed_items`]). Empty for any other.
+#[inline(never)]
+fn lists_a_body_shifts(body: &Expr, on_document: bool) -> BTreeSet<Vec<u8>> {
+    if on_document
+        && alias_identity::active()
+        && body_runs_on_document(body)
+        && body_takes_unnamed_items(body)
+    {
+        alias_identity::above_tracked_items()
+    } else {
+        BTreeSet::new()
+    }
+}
+
+/// Whether the update body behind `shifts` ([`lists_a_body_shifts`]) has to run on the document at
+/// `target` (#9969): its `del` then rebases the table, which otherwise kept naming the old index, so
+/// that a later copy of an alias wrote a neighbour of the anchor. The root's body does so already.
+/// `reads_alias`: the target is an alias, and the body reads its position (#9320).
+fn shifts_a_tracked_item(
+    target: &Expr,
+    shifts: &BTreeSet<Vec<u8>>,
+    reads_alias: bool,
+    doc: &OwnedValue,
+) -> bool {
+    !shifts.is_empty()
+        && !reads_alias
+        && !is_root_path(target)
+        && alias_identity::concrete_steps(target, doc)
+            .and_then(|steps| alias_identity::position_key(&steps))
+            .is_some_and(|key| shifts.contains(&key))
+}
+
+/// Whether every one of `targets` is there, and none is, or lies in, another.
+fn targets_lie_apart(doc: &OwnedValue, targets: &[Expr]) -> bool {
+    let mut at = vec_with_capacity(targets.len());
+    let mut keys = BTreeSet::new();
+    for target in targets {
+        let Some(steps) = alias_identity::concrete_steps(target, doc)
+            .filter(|steps| get_value_at_path(doc, steps).is_some())
+        else {
+            return false;
+        };
+        if !alias_identity::position_key(&steps).is_some_and(|key| keys.insert(key)) {
+            return false;
+        }
+        at.push(steps);
+    }
+    at.iter().all(|steps| {
+        (0..steps.len()).all(|len| {
+            alias_identity::position_key(&steps[..len]).is_some_and(|above| !keys.contains(&above))
+        })
+    })
+}
+
 /// Whether `body`, which [`body_runs_on_document`], descends from one of `targeted` that is an alias
 /// (#4223). yq's `..` yields that alias and stops there, so the body's writes are read from the alias's
 /// own position, where a descent stops too, and not from the anchor's node that the redirect put in
@@ -74137,13 +74375,16 @@ fn eval_update_body_for_one<S: EvalSemantics>(
 /// [`eval_update_body_for_one`] for every target at once, a write of the body at a time, so that a
 /// fan-out mirrors the document once per write and not once per target (#9311). `None` where running
 /// the targets one after another could differ ([`body_writes_commute`]). The `select`s a body starts
-/// with are asked of every target first, where no write can change an answer (#9326).
+/// with are asked of every target first, where no write can change an answer (#9326). `one_del`: no
+/// target is there for an alias or a merged member, so a lone `del` of list items is one `del` of
+/// what it takes from each of them, if they lie apart (#9969).
 #[inline(never)]
 fn eval_update_body_for_all<S: EvalSemantics>(
     doc: &OwnedValue,
     targets: &[Expr],
     filter_expr: &Expr,
     checks_alias: bool,
+    one_del: bool,
 ) -> Result<Option<OwnedValue>, EvalEscape> {
     if targets.len() < 2 || checks_alias {
         return Ok(None);
@@ -74164,7 +74405,9 @@ fn eval_update_body_for_all<S: EvalSemantics>(
     if targets.is_empty() {
         return Ok(Some(doc.clone()));
     }
-    if !body_writes_commute(doc, targets, &stages) {
+    let one_del = one_del && matches!(stages[..], [Expr::Builtin(Builtin::Del(_))]);
+    if !body_writes_commute(doc, targets, &stages) && !(one_del && targets_lie_apart(doc, targets))
+    {
         return Ok(None);
     }
     let table = alias_identity::checkpoint();
