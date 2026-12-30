@@ -253,8 +253,8 @@ both.
   snapshot (`to_owned_with_comments_sparse`) and the reconciled tree (`reconcile_presentation_sparse`) leave
   out the scalar fields that say nothing, whose key says nothing either. They are one `=` or `|=` of a
   literal or of `strenv(NAME)`, `del` of one path or several, `+=`/`-=` of a literal, `|=` arithmetic or a
-  string transform (`|= upcase`), and a pipe of scalar literals or `strenv(NAME)` to static paths that
-  cannot share a node (`.a = 1 | .b.c = 2`). Other writes keep the entries: copies and merges take an absent node for a new target, and a chain that writes one node twice is
+  string transform (`|= upcase`), and a pipe of scalar literals or `strenv(NAME)` to static paths and of
+  `del`s of a mapping's keys, none of which can share a node (`.a = 1 | .b.c = 2 | del(.d)`). Other writes keep the entries: copies and merges take an absent node for a new target, and a chain that writes one node twice is
   replayed in place on a copy of the snapshot. What stays in each tree is an entry for each field that says
   something, with its cloned key and an 80-byte `NodeMeta`; the snapshot also keeps one for each collection.
 
