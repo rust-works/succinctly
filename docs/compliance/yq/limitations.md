@@ -333,6 +333,11 @@ An alias with no declaration of its name emitted before it is dropped, so that n
 `load("f.yaml") | pick(["c"])` over `b: &a 1` / `c: *a` prints `c: 1`, where yq prints `c: *a` with no anchor, and `pick(["c", "b"])` prints `c: 1` / `b: &a 1`, where yq writes the alias first.
 Anchor soundness also runs after arithmetic or merge operators (`+`, `*`, `*=`, `+=`, `|=` with `+`) and over loaded documents that redeclare an anchor name ([#8273](https://github.com/rust-works/succinctly/issues/8273)): `load("f.yaml") * {"c": 2}`, `load("f.yaml") | .c = 2 | .z = 1 + 1`, and `load("m.yaml") | .c = 2` drop their stale aliases and match yq.
 Where an operator detaches alias identity before a write (such as `(load("f1.yaml") + {"z": 1}) | .b.q = 9` over `a: &x {p: 1, q: 2}` / `b: *x`), `succinctly yq` drops the stale `*x` and prints `b:` with `p: 1` / `q: 9`, whereas yq prints `b: *x` (which reads back with `q: 2`, silently discarding the write — a permitted divergence under [ADR-0018](../../adrs/adr-0018.md)).
+The same holds for a write to the anchor after a `+` or `*` that adds to the document or replaces its anchor ([#2505](https://github.com/rust-works/succinctly/issues/2505)): over `a: &x 1` / `b: *x`, `. *= {"n": 1} | .a = 9` prints `b: 1` here and `b: *x` in yq.
+yq's own value of `b` is 1 there (`-o=json`, `explode(.)` and `.b == 9` all say so), because its merge copies the anchor and leaves the alias on the old node; its YAML text reads back as 9.
+succinctly prints the value both tools compute, so a file written with `-i` holds 1 where yq's holds an alias of 9.
+Write the anchor first (`.a = 9 | . *= {"n": 1}`), or add the key with `.n = 1`, to keep the alias: both tools then print `b: *x` with the value 9.
+Pinned by `tests/yq_cli/i2505_merge_then_anchor.rs`.
 
 The same soundness gate also governs `.c = .b`-style plain assignments
 (split out of #1351 as [#2497](https://github.com/rust-works/succinctly/issues/2497)):
