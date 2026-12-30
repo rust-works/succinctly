@@ -1,8 +1,8 @@
 //! A whole-document write reads the document the presentation snapshot already holds (#6879).
 //!
 //! Outputs are from yq v4.53.3. `PLAIN` is a document the evaluator shares with the snapshot,
-//! `SPELLED` one it reads for itself (its key `1`), and `SHARED` one whose spelled scalars do not keep it from
-//! being shared.
+//! `SPELLED` one it reads for itself (its float `.5`), and `SHARED` and `TYPED` ones whose spelled
+//! scalars and typed keys do not keep them from being shared.
 
 use crate::run_yq_stdin;
 use anyhow::Result;
@@ -10,11 +10,14 @@ use anyhow::Result;
 const PLAIN: &str = "users:\n  - name: ann # first\n    age: 31\n    score: 1.50\n    \
                      tags: [a, \"b\"]\n  - name: \"bob\"\n    age: 7\n    ok: true\n    \
                      big: 9007199254740993\n";
-const SPELLED: &str = "a: ~\nb: 0x1f\nc: !!str 5\n1: one\nd: .inf\ne: \"x\"\n";
+const SPELLED: &str = "a: ~\nb: 0x1f\nc: !!str 5\n1: one\nd: .inf\ne: \"x\"\nh: .5\n";
 const SHARED: &str = "a: ~\nb:\nmode: 0644\nusers:\n  - name: ann # first\n    note: Null\n    \
                       gone:\n    ok: True\n    hex: 0x1F\n  - name: \"bob\"\n    \
                       tags: [~, NULL, FALSE, 0o17]\n    \
                       m: {k: ~, l: False, i: -.INF, n: .NaN}\n    age:\n";
+const TYPED: &str = "paths:\n  /users:\n    200:\n      text: ok # fine\n    \
+                     \"404\": {text: gone}\nports: {80: web, \"443\": tls, 1.5: x}\n\
+                     true: on\n~: nil\n\"null\": quoted\n0x1F: hex\n";
 
 fn check(doc: &str, rows: &[(&str, String)]) -> Result<()> {
     for (filter, want) in rows {
@@ -116,6 +119,71 @@ fn a_write_to_a_shared_document_keeps_and_reads_its_spellings_6879() -> Result<(
                     .replace("[~, NULL", "[0, 0")
                     .replace("{k: ~", "{k: 0")
                     .replace("age:", "age: 0"),
+            ),
+        ],
+    )
+}
+
+#[test]
+fn a_write_to_a_document_with_typed_keys_keeps_their_types_6879() -> Result<()> {
+    let ports = "{80: web, \"443\": tls, 1.5: x}";
+    check(
+        TYPED,
+        &[
+            (".zzz = 1", format!("{TYPED}zzz: 1\n")),
+            (
+                ".ports.a = 1 | .zzz = 1",
+                format!("{}zzz: 1\n", TYPED.replace("1.5: x", "1.5: x, a: 1")),
+            ),
+            (
+                "del(.ports)",
+                TYPED.replace(&format!("ports: {ports}\n"), ""),
+            ),
+            (".ports[80] = \"w\"", TYPED.replace("web", "w")),
+            (".ports[\"443\"] = \"w\"", TYPED.replace("tls", "w")),
+            (
+                ".ports[\"9\"] = \"w\"",
+                TYPED.replace("1.5: x", "1.5: x, \"9\": w"),
+            ),
+            (".ports[9] = \"w\"", TYPED.replace("1.5: x", "1.5: x, 9: w")),
+            ("del(.ports[\"443\"])", TYPED.replace("\"443\": tls, ", "")),
+            (
+                ".paths[\"/users\"][200].text |= upcase",
+                TYPED.replace("ok #", "OK #"),
+            ),
+            (".t = .ports", format!("{TYPED}t: {ports}\n")),
+            (
+                ".t = (.[] | select(key == \"true\"))",
+                format!("{TYPED}t: on\n"),
+            ),
+        ],
+    )
+}
+
+/// A key that changes type and keeps its text is another key to the next stage.
+#[test]
+fn a_retyped_key_is_what_the_next_write_reads_6879() -> Result<()> {
+    let doc = "1: one\nb: 2\nc: {2: x}\n";
+    let quoted = doc.replace("1: one", "\"1\": one");
+    check(
+        doc,
+        &[
+            ("(.[1] | key) = \"1\"", quoted.clone()),
+            (
+                "(.[1] | key) = \"1\" | .zzz = 1",
+                format!("{quoted}zzz: 1\n"),
+            ),
+            (
+                "(.[1] | key) |= to_string | .b = 3",
+                quoted.replace("b: 2", "b: 3"),
+            ),
+            (
+                "(.[1] | key) = \"1\" | del(.b)",
+                quoted.replace("b: 2\n", ""),
+            ),
+            (
+                "(.c[] | key) = \"2\" | .zzz = 1",
+                format!("{}zzz: 1\n", doc.replace("2: x", "\"2\": x")),
             ),
         ],
     )

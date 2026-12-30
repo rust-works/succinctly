@@ -24,9 +24,9 @@ use super::value::OwnedValue;
 ///
 /// Only what is plainly the same on every side is let through. A null or boolean spelled `~` or
 /// `True`, an integer spelled `0x1f` and an `.inf` cross under a token that the reader decodes to
-/// the same text ([`spelling_crosses`]). A spelled float (`.5`, `08`), a repeated key, a copied `<<`
-/// and a key that could be read as another type than a string all have rules of their own on the
-/// bridge, and leave the document to the evaluator.
+/// the same text ([`spelling_crosses`]). A key that reads as a number, boolean or null crosses with
+/// its note ([`key_crosses`]). A spelled float (`.5`, `08`), a repeated key and a copied `<<` all
+/// have rules of their own on the bridge, and leave the document to the evaluator.
 #[cfg(feature = "std")]
 fn crosses_unchanged(value: &OwnedValue) -> bool {
     use super::value::NumberRepr;
@@ -58,13 +58,40 @@ fn crosses_unchanged(value: &OwnedValue) -> bool {
         OwnedValue::Array(items) => items.source().is_none() && items.iter().all(crosses_unchanged),
         OwnedValue::Object(map) => {
             map.source().is_none()
-                && map.key_notes().is_none()
                 && !map.has_shadows()
                 && !map.has_copied_merge()
-                && map.occurrences().all(|(key, member)| {
-                    !super::key_text_may_mislead(key) && crosses_unchanged(member)
-                })
+                && map
+                    .occurrences()
+                    .all(|(key, member)| key_crosses(map, key) && crosses_unchanged(member))
         }
+    }
+}
+
+/// Whether the key `key` of `map`, which repeats none, is read alike on every side: a string, or a
+/// plain scalar whose text says what it is (`80`, `true`, `~`). The bridge writes the text of
+/// either and carries beside it which one it is ([`KeyNote`](super::value::KeyNote)), and every
+/// reader makes the note the same way. A key with a tag, an alias, a collection and `<<`, quoted or
+/// not, are left to the evaluator.
+#[cfg(feature = "std")]
+fn key_crosses(map: &super::value::ObjectMap, key: &str) -> bool {
+    use super::value::KeyNote;
+    match map.key_note(key) {
+        None => !super::key_text_may_mislead(key),
+        Some(KeyNote::Str | KeyNote::Plain) => key != "<<",
+        Some(_) => false,
+    }
+}
+
+/// Whether the keys of `named` and `source`, two handles on one storage, are the same keys. The
+/// storage holds their text alone, so a rename of `1` to `"1"` leaves a handle on it that is
+/// another mapping. Only the root can differ: a change further down copies the containers above it.
+#[cfg(feature = "std")]
+fn same_root_keys(named: &OwnedValue, source: &OwnedValue) -> bool {
+    match (named, source) {
+        (OwnedValue::Object(named), OwnedValue::Object(source)) => {
+            named.key_notes() == source.key_notes()
+        }
+        _ => true,
     }
 }
 
@@ -82,7 +109,7 @@ fn spelling_crosses(repr: &super::value::NumberRepr, text: &str) -> bool {
 
 #[cfg(feature = "std")]
 mod imp {
-    use super::{crosses_unchanged, DocumentCursor, OwnedValue};
+    use super::{crosses_unchanged, same_root_keys, DocumentCursor, OwnedValue};
     use crate::jq::eval::{EvalSemantics, EvalTag};
     use crate::jq::value::ReindexedDoc;
     use std::cell::RefCell;
@@ -162,7 +189,8 @@ mod imp {
     }
 
     /// Record that `doc` was written from the named value, where `source`, what it was written
-    /// from, is still that value's own storage: a handle that was written to has its own.
+    /// from, is still that value's own storage: a handle that was written to has its own, except
+    /// for a change to a key's type alone ([`same_root_keys`]).
     #[inline]
     pub(crate) fn enter_bridge<S: EvalSemantics>(
         source: &OwnedValue,
@@ -174,7 +202,8 @@ mod imp {
         CURRENT.with(|c| {
             let mut current = c.borrow_mut();
             let snapshot = current.as_mut().filter(|s| s.checked)?;
-            if !snapshot.value.as_ref()?.shares_storage_with(source) {
+            let named = snapshot.value.as_ref()?;
+            if !named.shares_storage_with(source) || !same_root_keys(named, source) {
                 return None;
             }
             snapshot.text = Some(doc.text().as_ptr() as usize);
@@ -283,6 +312,24 @@ mod tests {
                            f: TRUE\n    g: [False, FALSE]\n    h: [0x1F, 0o17, 0644, +5, .inf, \
                            -.INF, .NaN]\nmeta: {a: 1}\n";
 
+    /// Keys that read as another type, plain and quoted, beside others and on their own.
+    const TYPED_KEYS: &str =
+        "users:\n  200: {a: 1}\n  \"404\": {80: x, 1.5: y, 0x1F: z}\n  c: 1\n  ~: n\n  \
+                              \"true\": s\nmeta: {a: 1, \"1\": {\"2\": q}}\ntrue: b\n\"\": e\n";
+
+    /// Whether the mappings of two trees of one shape have the same key notes.
+    fn same_notes(a: &OwnedValue, b: &OwnedValue) -> bool {
+        match (a, b) {
+            (OwnedValue::Array(a), OwnedValue::Array(b)) => {
+                a.iter().zip(b.iter()).all(|(a, b)| same_notes(a, b))
+            }
+            (OwnedValue::Object(x), OwnedValue::Object(y)) => {
+                same_root_keys(a, b) && x.values().zip(y.values()).all(|(a, b)| same_notes(a, b))
+            }
+            _ => true,
+        }
+    }
+
     /// A document the snapshot stands for is what each of the evaluator's two reads builds.
     #[test]
     fn an_accepted_document_is_what_both_reads_build_6879() {
@@ -291,6 +338,10 @@ mod tests {
         for yaml in [
             PLAIN,
             SPELLED,
+            TYPED_KEYS,
+            "1: a\n",
+            "\"1\": a\n2: b\n",
+            "~: a\n",
             "~\n",
             "- 1\n- -2.25\n- a b\n- ''\n",
             "{}\n",
@@ -303,24 +354,27 @@ mod tests {
             let root = index.root(yaml.as_bytes()).first_child().expect("a root");
             let read = to_owned_cursor::<YqSemantics, _>(&root).expect("materializes");
             assert!(same_tree(&snapshot, &read), "{yaml:?}");
+            assert!(same_notes(&snapshot, &read), "{yaml:?}");
             let doc = snapshot.reindexed::<YqSemantics>().expect("indexes");
             let back = to_owned_cursor::<YqSemantics, _>(&doc.root()).expect("materializes");
             assert!(same_tree(&snapshot, &back), "{yaml:?}");
+            assert!(same_notes(&snapshot, &back), "{yaml:?}");
         }
     }
 
     /// Whatever the bridge has a rule for is left to the evaluator, however deep it sits.
     #[test]
-    fn a_document_with_a_spelled_float_or_a_typed_key_is_turned_down_6879() {
+    fn a_document_with_a_spelled_float_or_a_tagged_key_is_turned_down_6879() {
         for member in [
             "x: 08",
             "x: !!int 08",
             "x: +2.0",
-            "1: x",
-            "\"1\": x",
-            "true: x",
+            "!!int 1: x",
+            "!!foo k: x",
+            "? [1, 2]\n    : x",
             "\"<<\": x",
             "x: 1\n    x: 2",
+            "1: x\n    \"1\": y",
         ] {
             let yaml = format!("a:\n  - b: 0\n    {member}\n");
             assert!(!crosses_unchanged(&snapshot_of(&yaml)), "{yaml:?}");
@@ -342,10 +396,16 @@ mod tests {
         ]
         .into_iter()
         .flat_map(|(filter, untouched)| [(PLAIN, filter, untouched), (SPELLED, filter, untouched)])
-        {
+        .chain([
+            (TYPED_KEYS, ".zzz = 1", "users"),
+            (TYPED_KEYS, "del(.meta)", "users"),
+            (TYPED_KEYS, ".meta.a |= . + 1", "users"),
+            (TYPED_KEYS, ".users[\"404\"].k = 1", "meta"),
+        ]) {
             let (plain, apart) = written(yaml, filter, false);
             let (named, snapshot) = written(yaml, filter, true);
             assert!(same_tree(&named, &plain), "{filter}");
+            assert!(same_notes(&named, &plain), "{filter}");
             let member = |value: &OwnedValue| {
                 value
                     .as_object()
@@ -366,6 +426,31 @@ mod tests {
                 "{filter} leaves the snapshot as it was"
             );
         }
+    }
+
+    /// A key retyped in place leaves the storage shared, and the text written then is another one.
+    #[test]
+    fn a_text_of_a_retyped_root_key_is_not_the_named_value_6879() {
+        use crate::jq::value::KeyNote;
+        let yaml = "1: a\nb: 2\n";
+        let index = YamlIndex::build(yaml.as_bytes()).expect("valid YAML");
+        let root = index.root(yaml.as_bytes()).first_child().expect("a root");
+        let snapshot = snapshot_of(yaml);
+        let _scope = enter(&root, &snapshot);
+        let mut retyped = of_node(&root).expect("accepted");
+        let doc = retyped.reindexed::<YqSemantics>().expect("indexes");
+        assert!(enter_bridge::<YqSemantics>(&retyped, &doc).is_some());
+        let OwnedValue::Object(map) = &mut retyped else {
+            panic!("a mapping");
+        };
+        map.set_key_note("1", Some(KeyNote::Str));
+        assert!(retyped.shares_storage_with(&snapshot));
+        assert!(
+            !same_notes(&retyped, &snapshot),
+            "the snapshot keeps its key"
+        );
+        let doc = retyped.reindexed::<YqSemantics>().expect("indexes");
+        assert!(enter_bridge::<YqSemantics>(&retyped, &doc).is_none());
     }
 
     /// The value is handed out for its own node alone, and the scope before comes back.
