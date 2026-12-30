@@ -3685,6 +3685,15 @@ pub mod alias_identity {
                 })
         }
 
+        /// Whether a write that replaces the node at `key` is noted in `rebuilt_paths`: one that
+        /// [`Self::affects_alias_or_merge_key`], or the whole document while a followed anchor has
+        /// no alias left (#9969). Nothing else tells that the anchor's node is gone where the new
+        /// document is equal to the old (`. += {}`).
+        fn notes_rebuild(&self, key: &[u8]) -> bool {
+            self.affects_alias_or_merge_key(key)
+                || (key.is_empty() && !self.solo_anchors.is_empty())
+        }
+
         /// Whether `path` sits at or below a path replaced by an earlier write stage (#8139).
         fn is_rebuilt(&self, path: &[OwnedValue]) -> bool {
             if self.rebuilt_keys.is_empty() {
@@ -3816,7 +3825,8 @@ pub mod alias_identity {
         /// [`position_key`] is in `cut` are plain copies from then on, neither redirected onto their
         /// anchor nor mirrored from it, and each position in `link` is an alias of the group it
         /// names, since the write put that group's alias node there. A group left with no alias is
-        /// dropped. An external-anchor group keeps its place with fewer members, because
+        /// dropped, and an anchor that had none left is a group again once linked (#9969). An
+        /// external-anchor group keeps its place with fewer members, because
         /// [`Self::external_written`] names groups by index.
         fn relinked(&self, cut: &HashSet<Vec<u8>>, link: &[LinkedPosition]) -> Self {
             let kept = |members: &Vec<Vec<OwnedValue>>| -> Vec<Vec<OwnedValue>> {
@@ -3837,7 +3847,9 @@ pub mod alias_identity {
             let mut solo_anchors: Vec<SoloAnchor> = self
                 .solo_anchors
                 .iter()
-                .filter_map(|(od, hs, ia)| {
+                .enumerate()
+                .filter(|(idx, _)| !link.iter().any(|(to, _)| *to == AliasLink::Solo(*idx)))
+                .filter_map(|(_, (od, hs, ia))| {
                     let hs = if *ia { kept(hs) } else { hs.clone() };
                     (!hs.is_empty()).then(|| (od.clone(), hs, *ia))
                 })
@@ -3854,6 +3866,14 @@ pub mod alias_identity {
                     && !solo_anchors.iter().any(|(d, _, _)| d == orig_def)
                 {
                     solo_anchors.push((orig_def.clone(), vec![def.clone()], false));
+                }
+            }
+            for (idx, (orig_def, homes, _)) in self.solo_anchors.iter().enumerate() {
+                let mut aliases = Vec::new();
+                push_links(&mut aliases, AliasLink::Solo(idx));
+                if let (Some(home), false) = (homes.first(), aliases.is_empty()) {
+                    groups.push((home.clone(), aliases));
+                    orig_defs.push(orig_def.clone());
                 }
             }
             let external = self
@@ -10962,11 +10982,13 @@ pub mod alias_identity {
         Compound(ArithOp, &'e Expr),
     }
 
-    /// An alias group of the table, by its index in `groups` or in `external_groups`.
+    /// An alias group of the table, by its index in `groups` or in `external_groups`, or a followed
+    /// anchor with no alias left, by its index in `solo_anchors` ([`bound_alias_link`], #9969).
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(super) enum AliasLink {
         Group(usize),
         External(usize),
+        Solo(usize),
     }
 
     /// A position that shares the node of an alias group.
@@ -11098,7 +11120,9 @@ pub mod alias_identity {
                     ValueSource::Built
                 } else {
                     match value_source(rhs, step.source_doc, &slots) {
-                        ValueSource::Read(None) if is_anchor_var(rhs) => ValueSource::Built,
+                        ValueSource::Read(None) if is_anchor_copy(rhs) => ValueSource::Built,
+                        ValueSource::Read(None) => bound_alias_link(table, rhs, step.source_doc)
+                            .map_or(ValueSource::Read(None), ValueSource::Linked),
                         source => source,
                     }
                 }
@@ -11109,7 +11133,20 @@ pub mod alias_identity {
                 // writes as `=` does (`.c |= $x`); any other read is relative to the target.
                 Rebind::Update(filter) => (
                     matches!(unwrap_paren(filter), Expr::TrackedVar(_)).then_some(filter),
-                    match (unwrap_paren(filter), source_of(filter)) {
+                    // `|=` keeps the first of several outputs, where [`is_anchor_copy`] reads
+                    // the last, so it is asked only where the first is such a copy too.
+                    match (
+                        unwrap_paren(filter),
+                        match unwrap_paren(filter) {
+                            Expr::Comma(parts)
+                                if is_anchor_copy(filter)
+                                    && !parts.first().is_some_and(is_anchor_copy) =>
+                            {
+                                ValueSource::Read(None)
+                            }
+                            _ => source_of(filter),
+                        },
+                    ) {
                         (_, ValueSource::Built) => Some(ValueSource::Built),
                         (Expr::TrackedVar(_), src) => Some(src),
                         _ => None,
@@ -11231,9 +11268,14 @@ pub mod alias_identity {
                     }
                 }
                 if current != effect || (effect.is_none() && table.solo_alias_at(&steps)) {
-                    if let Some(to) = effect.filter(
-                        |to| !matches!(to, AliasLink::Group(idx) if table.groups[*idx].0 == steps),
-                    ) {
+                    if let Some(to) = effect.filter(|to| match to {
+                        AliasLink::Group(idx) => table.groups[*idx].0 != steps,
+                        AliasLink::Solo(idx) => {
+                            let homes = &table.solo_anchors[*idx].1;
+                            !homes.iter().any(|home| positions_meet(home, &steps))
+                        }
+                        AliasLink::External(_) => true,
+                    }) {
                         link.push((to, steps.clone()));
                     }
                     if current.is_some() || table.solo_alias_at(&steps) {
@@ -11556,7 +11598,7 @@ pub mod alias_identity {
 
     /// Whether `expr` is a variable alone that is bound to an anchored node (#9135). In yq it holds
     /// a copy of the node, so a write of it puts no alias at the target, whatever was written since
-    /// the binding. An expression over it may hand on another node (`$v // .c`), so it is not one.
+    /// the binding. An expression over it may hand on another node (`$v // .c`): [`is_anchor_copy`].
     fn is_anchor_var(expr: &Expr) -> bool {
         let Expr::TrackedVar(marker) = unwrap_paren(expr) else {
             return false;
@@ -11568,6 +11610,64 @@ pub mod alias_identity {
             },
             _ => false,
         }
+    }
+
+    /// Whether every write of `expr` puts a copy of an anchored node, or a node built from it, at
+    /// the target (#9969): a variable [`is_anchor_var`] accepts, `//` or an operator between one
+    /// and a closed literal, which hand on either side but no alias, and a comma that ends in one,
+    /// since the last of several outputs is the one yq leaves.
+    #[cold]
+    #[inline(never)]
+    fn is_anchor_copy(expr: &Expr) -> bool {
+        match unwrap_paren(expr) {
+            Expr::Arithmetic { left, right, .. } | Expr::Alternative(left, right) => {
+                is_closed_literal(right) && is_anchor_copy(left)
+            }
+            Expr::Comma(parts) => parts.last().is_some_and(is_anchor_copy),
+            var => is_anchor_var(var),
+        }
+    }
+
+    /// The link of an alias node that `expr`, a variable alone, was bound to, where a write since
+    /// changed what its anchor holds or replaced the anchor's last alias (#9969). yq's variable
+    /// holds the alias node, which names the anchor's node whatever is written to it.
+    ///
+    /// `doc` has to hold at the anchor's position what the variable reads now. Only an anchor
+    /// that is a member of the document itself is told: a write that replaces a container above
+    /// another one by an equal value takes the anchor's node away, and leaves nothing to tell.
+    #[cold]
+    #[inline(never)]
+    fn bound_alias_link(table: &AliasTable, expr: &Expr, doc: &OwnedValue) -> Option<AliasLink> {
+        let Expr::TrackedVar(marker) = unwrap_paren(expr) else {
+            return None;
+        };
+        let Some(YqBindSlot::Live(_, stamp)) = &marker.yq_bind_slot else {
+            return None;
+        };
+        let BoundLink::Alias(bound) = &stamp.link else {
+            return None;
+        };
+        let written = bound.1 .0.borrow();
+        let now = written.as_ref().unwrap_or(&marker.value);
+        let is_bound = |at: &[OwnedValue]| position_key(at).as_ref() == Some(&bound.0);
+        let holds = |home: &[OwnedValue]| {
+            home.len() == 1
+                && !table.is_rebuilt(&[])
+                && get_value_at_path(doc, home).as_ref() == Some(now)
+        };
+        if let Some(idx) = table.orig_defs.iter().position(|at| is_bound(at)) {
+            return holds(&table.groups[idx].0).then_some(AliasLink::Group(idx));
+        }
+        if table.has_merges {
+            return None;
+        }
+        let idx = table
+            .solo_anchors
+            .iter()
+            .position(|(at, homes, is_alias)| {
+                !*is_alias && is_bound(at) && matches!(homes.as_slice(), [home] if holds(home))
+            })?;
+        Some(AliasLink::Solo(idx))
     }
 
     /// Whether `expr` is a variable alone that holds a scalar computed from a node: a write of it
@@ -13252,7 +13352,7 @@ pub mod alias_identity {
                 let Some(key) = position_key(&steps) else {
                     continue;
                 };
-                if !cur.affects_alias_or_merge_key(&key) || cur.is_rebuilt(&steps) {
+                if !cur.notes_rebuild(&key) || cur.is_rebuilt(&steps) {
                     continue;
                 }
                 if seen.insert(key.clone()) {
@@ -13281,7 +13381,7 @@ pub mod alias_identity {
         TABLE.with(|t| {
             let mut borrow = t.borrow_mut();
             if let Some(cur) = borrow.as_ref() {
-                if cur.affects_alias_or_merge_key(&key) && !cur.is_rebuilt(path) {
+                if cur.notes_rebuild(&key) && !cur.is_rebuilt(path) {
                     let mut next = (**cur).clone();
                     next.rebuilt_paths.push(path.to_vec());
                     next.rebuilt_keys.insert(key);
