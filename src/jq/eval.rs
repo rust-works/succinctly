@@ -3130,6 +3130,10 @@ pub mod alias_identity {
         followed: Rc<RefCell<Vec<Followed>>>,
         /// Anchors referenced inside `Subtree`/`Computed` bindings, noted after writes (#9657).
         followed_origs: LiveOrigs,
+        /// The values that variables bound outside this scope read, for a table that only the anchors
+        /// above it make follow them. Those are named by document positions, and what a variable
+        /// bound here registers in `followed_origs` by positions in the scope (#9201).
+        outer_origs: Option<LiveOrigs>,
         /// Live homes of followed anchors whose alias groups have no in-document peers left (#9201).
         solo_anchors: Vec<SoloAnchor>,
         /// Followed anchors that this table's root lies strictly below, which a write here changes
@@ -3203,6 +3207,7 @@ pub mod alias_identity {
                 root_depth: 0,
                 followed: Rc::default(),
                 followed_origs: LiveOrigs::default(),
+                outer_origs: None,
                 solo_anchors: Vec::new(),
                 followed_above: Vec::new(),
                 split_sources: Vec::new(),
@@ -3211,12 +3216,28 @@ pub mod alias_identity {
         }
 
         fn is_followed(&self, od: &[OwnedValue]) -> bool {
+            (self.outer_origs.is_none() && self.has_followed_cell(od))
+                || position_key(od)
+                    .is_some_and(|k| self.followed_origs.0.borrow().iter().any(|e| e.0 == k))
+        }
+
+        fn has_followed_cell(&self, od: &[OwnedValue]) -> bool {
             self.followed
                 .borrow()
                 .iter()
                 .any(|(d, w)| d == od && w.strong_count() > 0)
+        }
+
+        /// The values of the anchors that this table names by document positions (#9201).
+        fn document_origs(&self) -> &LiveOrigs {
+            self.outer_origs.as_ref().unwrap_or(&self.followed_origs)
+        }
+
+        /// [`Self::is_followed`] for an anchor named by its document position (#9201).
+        fn is_followed_in_document(&self, od: &[OwnedValue]) -> bool {
+            self.has_followed_cell(od)
                 || position_key(od)
-                    .is_some_and(|k| self.followed_origs.0.borrow().iter().any(|e| e.0 == k))
+                    .is_some_and(|k| self.document_origs().0.borrow().iter().any(|e| e.0 == k))
         }
 
         /// The [`position_key`]s of the sources that a mapping still merges and that give it no key
@@ -3252,7 +3273,7 @@ pub mod alias_identity {
 
         /// Whether any variable follows an anchor of this table (#9201).
         fn follows_any(&self) -> bool {
-            !self.followed.borrow().is_empty() || !self.followed_origs.0.borrow().is_empty()
+            !self.followed.borrow().is_empty() || !self.document_origs().0.borrow().is_empty()
         }
 
         /// Whether nothing but the anchors above its root keeps this table: it knows no alias or
@@ -3279,7 +3300,13 @@ pub mod alias_identity {
                 return (above, split);
             }
             let sole = self.sole_merge_sources();
-            for (orig, cur) in &self.orig_merge_sources {
+            // Below the document's root, a merge source is named by its position in the scope.
+            let sources = if self.root_depth == 0 {
+                &self.orig_merge_sources[..]
+            } else {
+                &[][..]
+            };
+            for (orig, cur) in sources {
                 if !position_key(cur).is_some_and(|key| sole.contains(&key))
                     && !split.contains(orig)
                 {
@@ -3294,15 +3321,11 @@ pub mod alias_identity {
                         .iter()
                         .flat_map(|(orig, homes, _)| homes.iter().map(move |home| (orig, home))),
                 )
-                .chain(
-                    self.orig_merge_sources
-                        .iter()
-                        .map(|source| (&source.0, &source.1)),
-                );
+                .chain(sources.iter().map(|source| (&source.0, &source.1)));
             for (orig, home) in homes {
                 if home.len() < resolved.len()
                     && path_starts_with(resolved, home)
-                    && self.is_followed(orig)
+                    && self.is_followed_in_document(orig)
                     && !above.iter().any(|(at, _, _)| at == orig)
                     && !self.shares_outside(home, resolved)
                 {
@@ -3311,7 +3334,7 @@ pub mod alias_identity {
                 }
             }
             for (orig, rel, held) in &self.followed_above {
-                if self.is_followed(orig)
+                if self.is_followed_in_document(orig)
                     && !above.iter().any(|(at, _, _)| at == orig)
                     && !self.shares_outside(&[], resolved)
                 {
@@ -3418,24 +3441,38 @@ pub mod alias_identity {
                     *live.borrow_mut() = Some(value);
                 }
             }
-            let mut origs = self.followed_origs.0.borrow_mut();
-            if !origs.is_empty() {
-                let bases = self.live_base_map();
+            let bases = {
+                let mut origs = self.followed_origs.0.borrow_mut();
+                let bases = (!origs.is_empty()).then(|| self.live_base_map());
                 for (orig, slot) in origs.iter_mut() {
-                    let named =
-                        |at: &[OwnedValue]| position_key(at).as_deref() == Some(orig.as_slice());
-                    if let Some(at) = self.followed_above.iter().find(|at| named(&at.0)) {
-                        if !self.split_sources.contains(&at.0) {
-                            if let Some(v) = above(at, slot.as_ref()) {
-                                *slot = Some(v);
-                            }
-                        }
-                        continue;
-                    }
                     if let Some(v) = bases
-                        .get(orig.as_slice())
+                        .as_ref()
+                        .and_then(|bases| bases.get(orig.as_slice()))
                         .and_then(|&b| get_value_at_path(doc, b).filter(|v| dirty(b, v)))
                     {
+                        *slot = Some(v);
+                    }
+                }
+                bases.filter(|_| self.outer_origs.is_none())
+            };
+            if root.is_none() {
+                return;
+            }
+            for (orig, slot) in self.document_origs().0.borrow_mut().iter_mut() {
+                // A name that this scope has too may be that of a variable bound in it.
+                if bases
+                    .as_ref()
+                    .is_some_and(|bases| bases.contains_key(orig.as_slice()))
+                {
+                    continue;
+                }
+                let named =
+                    |at: &AnchorAbove| position_key(&at.0).as_deref() == Some(orig.as_slice());
+                let Some(at) = self.followed_above.iter().find(|at| named(at)) else {
+                    continue;
+                };
+                if !self.split_sources.contains(&at.0) {
+                    if let Some(v) = above(at, slot.as_ref()) {
                         *slot = Some(v);
                     }
                 }
@@ -3495,6 +3532,7 @@ pub mod alias_identity {
                 root_depth: self.root_depth,
                 followed: Rc::clone(&self.followed),
                 followed_origs: self.followed_origs.clone(),
+                outer_origs: self.outer_origs.clone(),
                 solo_anchors: next.solo_anchors,
                 followed_above: self.followed_above.clone(),
                 split_sources: self.split_sources.clone(),
@@ -3732,6 +3770,7 @@ pub mod alias_identity {
             table.root_depth = self.root_depth;
             table.followed = Rc::clone(&self.followed);
             table.followed_origs = self.followed_origs.clone();
+            table.outer_origs.clone_from(&self.outer_origs);
             table.solo_anchors = new_solo_anchors;
             // Not once the root itself is deleted.
             if rebase_path(&[], ops).is_some() {
@@ -4698,12 +4737,12 @@ pub mod alias_identity {
             table.external_merged = new_external_merged;
             table.root_is_alias = root_is_alias;
             table.root_depth = self.root_depth + resolved.len();
-            if !table.groups.is_empty()
-                || !new_solo_anchors.is_empty()
-                || !followed_above.is_empty()
-            {
+            if !table.groups.is_empty() || !new_solo_anchors.is_empty() {
                 table.followed = Rc::clone(&self.followed);
                 table.followed_origs = self.followed_origs.clone();
+            } else if !followed_above.is_empty() {
+                table.followed = Rc::clone(&self.followed);
+                table.outer_origs = Some(self.document_origs().clone());
             }
             table.solo_anchors = new_solo_anchors;
             table.followed_above = followed_above;
@@ -5201,13 +5240,19 @@ pub mod alias_identity {
     /// Whether the installed table still says which positions share a node: every `explode` that has
     /// run is recorded in it ([`explode_at`]).
     pub(crate) fn unexploded() -> bool {
-        with_table(|table| !table.exploded.get()).unwrap_or(false)
+        ask_in_scope(|table| !table.exploded.get())
+    }
+
+    /// What `ask` says of the table, or `false` as with no table where it is kept only for the
+    /// anchors above the scope: it knows of no alias or merge in the nodes asked about (#9201).
+    fn ask_in_scope(ask: impl FnOnce(&AliasTable) -> bool) -> bool {
+        with_table(|table| !table.only_follows_above() && ask(table)).unwrap_or(false)
     }
 
     /// Whether the table is of a node of the document (#9511); per-mapping `<<` merges are checked
     /// by [`has_merge_at`].
     pub(crate) fn shows_what_yq_reads() -> bool {
-        with_table(|table| table.pristine.is_some()).unwrap_or(false)
+        ask_in_scope(|table| table.pristine.is_some())
     }
 
     /// Whether the currently installed table has been rebased past a `del` or `delpaths` (#8762).
@@ -7506,7 +7551,7 @@ pub mod alias_identity {
         table: Option<Rc<AliasTable>>,
         flags: Option<(bool, bool)>,
         live: Vec<FollowedLiveSnap>,
-        origs: Option<(LiveOrigs, Vec<OrigEntry>)>,
+        origs: Vec<(LiveOrigs, Vec<OrigEntry>)>,
     }
 
     impl FollowedState {
@@ -7524,11 +7569,12 @@ pub mod alias_identity {
                         Some((cell, val))
                     })
                     .collect();
-                let entries = tbl.followed_origs.0.borrow().clone();
-                (
-                    live,
-                    (!entries.is_empty()).then(|| (tbl.followed_origs.clone(), entries)),
-                )
+                let origs = core::iter::once(&tbl.followed_origs)
+                    .chain(&tbl.outer_origs)
+                    .map(|cell| (cell.clone(), cell.0.borrow().clone()))
+                    .filter(|(_, entries)| !entries.is_empty())
+                    .collect();
+                (live, origs)
             });
             Self {
                 table,
@@ -7548,8 +7594,9 @@ pub mod alias_identity {
                 .collect();
             let origs = snap
                 .origs
-                .as_ref()
-                .map(|(cell, _)| (cell.clone(), cell.0.borrow().clone()));
+                .iter()
+                .map(|(cell, _)| (cell.clone(), cell.0.borrow().clone()))
+                .collect();
             Self {
                 table,
                 flags,
@@ -7568,7 +7615,7 @@ pub mod alias_identity {
             for (cell, value) in &self.live {
                 (*cell.borrow_mut()).clone_from(value);
             }
-            if let Some((cell, entries)) = &self.origs {
+            for (cell, entries) in &self.origs {
                 (*cell.0.borrow_mut()).clone_from(entries);
             }
         }
@@ -9111,7 +9158,21 @@ pub mod alias_identity {
             return None;
         }
         let bound = stale_aliases(tv)?;
+        let link = &tv.yq_bind_slot.as_ref()?.stamp()?.link;
         with_table(|tbl| {
+            // A variable bound outside the scope names no node in it: `followed_value` has what it
+            // reads after a write (#9201).
+            if let Some(outer) = &tbl.outer_origs {
+                let of = match link {
+                    BoundLink::Alias(_) => return None,
+                    BoundLink::Subtree(b) => b.1.as_ref(),
+                    BoundLink::Computed(b) => b.1.as_ref().and_then(|(_, origs)| origs.as_ref()),
+                    _ => None,
+                };
+                if of.is_some_and(|of| Rc::ptr_eq(&of.0, &outer.0)) {
+                    return None;
+                }
+            }
             let (bases, mut seen, mut out) =
                 (tbl.live_base_map(), HashSet::new(), tv.value.clone());
             let origs = tbl.followed_origs.0.borrow();
@@ -9157,10 +9218,9 @@ pub mod alias_identity {
         active() && with_table(|t| t.wrote.get()).unwrap_or(false)
     }
 
-    /// [`has_written`], for a stage that asks about the nodes of the scope it runs in: a table kept
-    /// only for the anchors above that scope knows of none, as if there were no table (#9201).
+    /// [`has_written`], for a stage that asks about the nodes of the scope it runs in (#9201).
     pub(crate) fn has_written_in_scope() -> bool {
-        active() && with_table(|t| t.wrote.get() && !t.only_follows_above()).unwrap_or(false)
+        ask_in_scope(|table| table.wrote.get())
     }
 
     #[cold]
@@ -9192,7 +9252,9 @@ pub mod alias_identity {
                     match found {
                         Some((path, rehomed)) => AnchorHome::Live(path, rehomed, val),
                         // The anchor's node is where it was read, outside this scope (#9201).
-                        None if tbl.followed_above.iter().any(|at| eq(&at.0)) => {
+                        None if tbl.outer_origs.is_some()
+                            || tbl.followed_above.iter().any(|at| eq(&at.0)) =>
+                        {
                             AnchorHome::DetachedPristine
                         }
                         None if val.is_some()
@@ -14018,7 +14080,7 @@ pub mod alias_identity {
     /// resolves its targets: one that runs after another write is not reading the document the
     /// table was read from, even where the values are the same (`.m.a = .x | .m *=? {...}`).
     pub(crate) fn nothing_written() -> bool {
-        with_table(|table| !table.wrote.get()).unwrap_or(false)
+        ask_in_scope(|table| !table.wrote.get())
     }
 
     /// How many writes of the filter have run, stamped on a variable's slot when it is bound
@@ -14283,7 +14345,10 @@ pub mod alias_identity {
         {
             return None;
         }
-        let (target, table) = (concrete_steps(left, &doc)?, snapshot()?);
+        let (target, table) = (
+            concrete_steps(left, &doc)?,
+            snapshot().filter(|table| !table.only_follows_above())?,
+        );
         let key = position_key(&target)?;
         if is_live_alias(&table, &doc, None, &target, &key)
             || table.merged_by_member.contains_key(&key)

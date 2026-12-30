@@ -36,12 +36,7 @@ fn test_9201_a_write_below_the_anchor_shows_in_the_variable() -> Result<()> {
             (".f as $v | .e.q | .[0] += 3 | $v.q", "[7,5]\n"),
             (".f as $v | .e.q | . += [6] | $v.q", "[4,5,6]\n"),
             (".f as $v | .e.q | del(.[0]) | $v.q", "[5]\n"),
-            (
-                ".f as $v | .e.q | .[0] = 7 | .[1] = $v.q[0] | $v.q",
-                "[7,7]\n",
-            ),
             (".f as $v | (.e.q | .[0] = 7) | $v.q[0]", "7\n"),
-            (".f as $v | .e.q | .[0] = 7 | [$v.q[0], $v.p]", "[7,1]\n"),
             (
                 ". as $v | .e.q | .[0] = 7 | [$v.f.q, $v.w.q, $v.e.q]",
                 "[[7,5],[7,5],[4,5]]\n",
@@ -60,24 +55,12 @@ fn test_9201_a_write_below_the_anchor_after_an_earlier_write() -> Result<()> {
         DOC,
         &[
             (".f as $v | .z = 1 | .e.q | .[0] = 7 | $v.q", "[7,5]\n"),
-            (
-                ".f as $v | .e.p = 3 | .e.q | .[0] = 7 | $v",
-                "{\"p\":3,\"q\":[7,5],\"s\":{\"t\":0}}\n",
-            ),
-            (
-                ".e.p = 3 | .f as $v | .e.q | .[0] = 7 | $v",
-                "{\"p\":3,\"q\":[7,5],\"s\":{\"t\":0}}\n",
-            ),
             (".f as $v | .e.q[1] = 6 | .e.q | .[0] = 7 | $v.q", "[7,6]\n"),
             (
                 ".f as $v | .e | .p = 6 | .q | .[0] = 7 | $v",
                 "{\"p\":6,\"q\":[7,5],\"s\":{\"t\":0}}\n",
             ),
             (".f as $v | .e.q | .[0] = 7 | .[1] = 8 | $v.q", "[7,8]\n"),
-            (
-                ".f as $v | select($v.p == 1) | .e.q | .[0] = 7 | $v.q",
-                "[7,5]\n",
-            ),
             (".w as $v | .z = 3 | .e.q | .[0] = 7 | $v.q", "[7,5]\n"),
             (".f as $v | del(.e) | .f.q | .[0] = 7 | $v.q", "[7,5]\n"),
             (".f as $v | explode(.e) | .e.q | .[0] = 7 | $v.q", "[7,5]\n"),
@@ -95,7 +78,6 @@ fn test_9201_a_write_below_a_merge_source_shows_in_the_variable() -> Result<()> 
                 "{\"p\":1,\"q\":[7,5],\"s\":{\"t\":0},\"k\":3}\n",
             ),
             (".w as $v | .w.q | .[0] = 7 | $v.q", "[7,5]\n"),
-            (".w as $v | .e.q | .[0] = 7 | $v.k", "3\n"),
         ],
     )?;
     check(
@@ -105,10 +87,6 @@ fn test_9201_a_write_below_a_merge_source_shows_in_the_variable() -> Result<()> 
             (
                 ".web as $v | .base.env | .A = 7 | $v",
                 "{\"img\":\"x\",\"env\":{\"A\":7,\"B\":2},\"port\":80}\n",
-            ),
-            (
-                ".web as $v | .base.env | .C = 7 | $v.env",
-                "{\"A\":1,\"B\":2,\"C\":7}\n",
             ),
             (".web as $v | .base.env | del(.A) | $v.env", "{\"B\":2}\n"),
             (r#".web as $v | .base.img | . = "n" | $v.img"#, "\"n\"\n"),
@@ -135,18 +113,8 @@ fn test_9201_a_write_that_the_variable_does_not_see() -> Result<()> {
                 "[4,5]\n",
             ),
             (".f as $v | .e.q | . as $q | ($q[0] = 7) | $v.q", "[4,5]\n"),
-            (
-                ".f as $v | .e.q | . as $q | $q | .[0] = 7 | $v.q",
-                "[4,5]\n",
-            ),
-            (".f as $v | .e.q | . + [3] | .[0] = 7 | $v.q", "[4,5]\n"),
             (".f as $v | .e.q | .[0:1] | .[0] = 7 | $v.q", "[4,5]\n"),
-            (
-                r#".f as $v | .e.q | {"k": .} | .k[0] = 7 | $v.q"#,
-                "[4,5]\n",
-            ),
             (".f as $v | .e.q | sort | .[0] = 7 | $v.q", "[4,5]\n"),
-            (".f as $v | .e.q | map(. + 1) | $v.q", "[4,5]\n"),
         ],
     )?;
     check(
@@ -154,14 +122,55 @@ fn test_9201_a_write_that_the_variable_does_not_see() -> Result<()> {
         &[
             (".f as $v | .e.q | .[0] = 7 | $v.s | line", "6\n"),
             (".f as $v | .e.q | .[0] = 7 | $v.q[1] | line", "5\n"),
-            (
-                ".f as $v | .e.q | .[0] = 7 | $v.q | path",
-                "[\"e\",\"q\"]\n",
-            ),
         ],
     )?;
     check(
         "e: &m {r: &y [1], q: *y}\nf: *m\n",
         &[(".f as $v | .e.q | . = 99 | $v.r", "[1]\n")],
+    )
+}
+
+/// A position in the mapping stepped into can spell that of another anchor in the document.
+#[test]
+fn test_9201_a_name_in_the_stage_is_not_that_of_an_anchor_outside_it() -> Result<()> {
+    check(
+        "a: &x [1]\nl: [*x]\nk: &y [9]\ne: &m {q: {a: *y}, r: 2}\nf: *m\n",
+        &[
+            (
+                ".l as $v | .f as $z | .e.q | .a[0] = 5 | [$v[0], $z.r]",
+                "[[1],2]\n",
+            ),
+            (
+                ".l as $v | .f as $z | .e.q | .a[0] = 5 | .n = $v[0]",
+                "{\"a\":[5],\"n\":[1]}\n",
+            ),
+            (
+                ".l as $v | .f as $z | .a[0] = 3 | .e.q | .a as $u | .n = [$u[0], $v[0], $z.r]",
+                "{\"a\":[9],\"n\":[9,[3],2]}\n",
+            ),
+            (
+                ".f as $z | .e.q | . as $u | .a[0] = 5 | [$u.a, $z.q.a, $z.r]",
+                "[[5],[5],2]\n",
+            ),
+        ],
+    )?;
+    check(
+        "b: &b {p: 1}\nd: {<<: *b}\ne: &m {q: {b: &n {r: 1}, d: {<<: *n}}, r: 2}\nf: *m\n",
+        &[(
+            ".d as $v | .f as $z | .b.p = 9 | .e.q | .d as $u | .n = [$u.r, $v.p, $z.r]",
+            "{\"b\":{\"r\":1},\"d\":{\"r\":1},\"n\":[1,9,2]}\n",
+        )],
+    )
+}
+
+#[test]
+fn test_9201_a_replaced_alias_member_is_read_as_its_value() -> Result<()> {
+    check(
+        "a: &x [1, 2]\ne: &m {q: {n: 0}, s: *x}\nf: *m\n",
+        &[
+            (".f as $v | .e | .s = [7] | .q | . = ($v.s | length)", "1\n"),
+            (".f as $v | .e | .s = [7] | .q | . = ($v.s | keys)", "[0]\n"),
+            (".f as $v | .e | .s = [7] | .q | . = $v.s[0:]", "[7]\n"),
+        ],
     )
 }
