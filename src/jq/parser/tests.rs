@@ -5240,6 +5240,7 @@ fn every_parsed_keyword_is_classified_for_the_jq_extensions_gate_1887() {
         "parents",
         "pick",
         "pivot",
+        "ref",
         "reverse",
         "root",
         "select",
