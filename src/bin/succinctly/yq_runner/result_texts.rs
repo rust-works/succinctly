@@ -26,6 +26,17 @@ pub(super) struct ResultTexts<'a> {
     texts: Vec<DocumentText>,
 }
 
+/// What [`ResultTexts::write_document`] did with a document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Written {
+    /// It has results, and their text is kept.
+    Results,
+    /// It was evaluated and has no result, so nothing is left to do for it.
+    Nothing,
+    /// It is for [`evaluate_yaml_cursor`], as if it had not been looked at.
+    Left,
+}
+
 struct NoWrappedEmptyLineGuard(bool);
 
 impl NoWrappedEmptyLineGuard {
@@ -68,18 +79,19 @@ impl<'a> ResultTexts<'a> {
 
     /// Writes the results of `expr` over the document at `cursor`, the `place`-th with results.
     ///
-    /// `false` leaves the document to [`evaluate_yaml_cursor`] as if this had not run: one with an
-    /// alias or a merge key, whose expansion the printer reads from the presentation tree, one
-    /// with no result, and one where anything failed, whose error is then reported in its place.
-    /// `expr` is one [`streams_json_results`] accepts, so running it twice has no effect.
+    /// [`Written::Left`] is a document with an alias or a merge key, whose expansion the printer
+    /// reads from the presentation tree, or one where anything failed, whose error is then reported
+    /// in its place. `expr` is one [`streams_json_results`] accepts, so running it twice has no
+    /// effect. A document with no result is not run twice: a `select` that keeps nothing reads as
+    /// much as one that keeps everything.
     pub(super) fn write_document<W: AsRef<[u64]> + Clone>(
         &mut self,
         cursor: YamlCursor<'_, W>,
         expr: &Expr,
         place: usize,
-    ) -> bool {
+    ) -> Written {
         if cursor.index().has_aliases() || succinctly::yaml::may_hold_merge_keys(cursor) {
-            return false;
+            return Written::Left;
         }
         let is_yaml = self.config.output_format == OutputFormat::Yaml;
         let yaml_comments = is_yaml && !cursor.canonicalize_numbers();
@@ -101,8 +113,11 @@ impl<'a> ResultTexts<'a> {
             out.any_result = true;
             written
         });
-        if control.is_some() || !written || !out.any_result {
-            return false;
+        if control.is_some() || !written {
+            return Written::Left;
+        }
+        if !out.any_result {
+            return Written::Nothing;
         }
         self.texts.push(DocumentText {
             place,
@@ -110,7 +125,7 @@ impl<'a> ResultTexts<'a> {
             truthy: out.truthy,
             own_marker: out.own_marker,
         });
-        true
+        Written::Results
     }
 
     fn write_result<W: AsRef<[u64]> + Clone>(
@@ -314,26 +329,43 @@ fn is_read_list(expr: &Expr) -> bool {
 fn is_read_value(expr: &Expr) -> bool {
     match strip_parens(expr) {
         Expr::Identity | Expr::Literal(_) => true,
-        Expr::Pipe(steps) => is_static_path(steps) || is_length_of_path(steps),
+        Expr::Pipe(steps) => is_static_path(steps) || is_piped_from_path(steps, is_length),
         value => is_static_step(value) || is_value_of_reads(value),
     }
 }
 
-/// Whether `steps` is a static path piped to `length`: one number per node, with no presentation
-/// of its own. A path of several steps is a pipe inside this one (`.a.b | length`).
-fn is_length_of_path(steps: &[Expr]) -> bool {
+/// Whether `steps` is a static path piped to a stage `is_last` accepts. A path of several steps is
+/// a pipe inside this one (`.a.b | length`).
+fn is_piped_from_path(steps: &[Expr], is_last: fn(&Expr) -> bool) -> bool {
     steps.split_last().is_some_and(|(last, path)| {
-        matches!(strip_parens(last), Expr::Builtin(Builtin::Length))
-            && !path.is_empty()
-            && path.iter().all(|step| match strip_parens(step) {
-                Expr::Pipe(steps) => is_static_path(steps),
-                step => is_static_step(step),
-            })
+        is_last(last) && !path.is_empty() && path.iter().all(is_path_stage)
     })
 }
 
+/// Whether `expr` is a static step or a pipe of them.
+fn is_path_stage(expr: &Expr) -> bool {
+    match strip_parens(expr) {
+        Expr::Pipe(steps) => is_static_path(steps),
+        step => is_static_step(step),
+    }
+}
+
+/// Whether `expr` is `length`: one number per node, with no presentation of its own.
+fn is_length(expr: &Expr) -> bool {
+    matches!(strip_parens(expr), Expr::Builtin(Builtin::Length))
+}
+
+/// Whether `expr` is `length` or `has` of a literal: one answer per node, read from it alone.
+fn is_length_or_has(expr: &Expr) -> bool {
+    match strip_parens(expr) {
+        Expr::Builtin(Builtin::Has(key)) => matches!(strip_parens(key), Expr::Literal(_)),
+        other => is_length(other),
+    }
+}
+
 /// Whether `expr` is a pure, single-valued predicate over the current node: comparisons,
-/// `and`/`or`, `not`, literals, `.` and static paths.
+/// `and`/`or`, `not`, literals, `.`, static paths, `length` and `has`, and such a predicate over
+/// the node a static path leads to (`.tags | length > 0`).
 fn is_pure_predicate(expr: &Expr) -> bool {
     match strip_parens(expr) {
         Expr::Compare { left, right, .. } => {
@@ -343,21 +375,32 @@ fn is_pure_predicate(expr: &Expr) -> bool {
             is_pure_predicate(left) && is_pure_predicate(right)
         }
         Expr::Pipe(steps) => {
+            let is_not = |step: &Expr| matches!(strip_parens(step), Expr::Not);
+            let mut rest = steps.iter().skip_while(|step| is_path_stage(step));
             !steps.is_empty()
-                && steps
-                    .iter()
-                    .all(|step| is_static_step(step) || matches!(strip_parens(step), Expr::Not))
+                && rest
+                    .next()
+                    .is_none_or(|stage| is_not(stage) || is_computed_predicate(stage))
+                && rest.all(|step| is_static_step(step) || is_not(step))
         }
         leaf => is_predicate_operand(leaf),
     }
+}
+
+/// Whether `expr` is a pure predicate that computes its answer, as opposed to a read or a literal.
+fn is_computed_predicate(expr: &Expr) -> bool {
+    matches!(
+        strip_parens(expr),
+        Expr::Compare { .. } | Expr::And(..) | Expr::Or(..) | Expr::Builtin(_)
+    ) && is_pure_predicate(expr)
 }
 
 fn is_predicate_operand(expr: &Expr) -> bool {
     match strip_parens(expr) {
         Expr::Identity | Expr::Literal(_) => true,
         Expr::Negate(inner) => matches!(strip_parens(inner), Expr::Literal(_)),
-        Expr::Pipe(steps) => is_static_path(steps),
-        step => is_static_step(step),
+        Expr::Pipe(steps) => is_static_path(steps) || is_piped_from_path(steps, is_length_or_has),
+        step => is_static_step(step) || is_length_or_has(step),
     }
 }
 
@@ -402,6 +445,15 @@ mod tests {
             ".users[] | {\"t\": (.a.b[0].c | length), \"u\": {\"v\": ((.a.b) | length)}}",
             ".users[] | [.name, (.tags[-1] | length)]",
             ".users[] | select(.a == 1) | [(.tags | length)]",
+            ".users[] | select((.tags | length) > 0) | {\"n\": .name}",
+            ".users[] | select(.tags | length > 0) | {\"n\": .name}",
+            ".users[] | select(.a.b[0].c | length == 2 | not) | .name",
+            ".users[] | select(.tags | (length > 0 and length < 3)) | .name",
+            ".users[] | select(length > 1 or 0 < (.a.b | length)) | .name",
+            ".users[] | select(.a | length) | {\"n\": .name}",
+            ".users[] | select(.a == (.b | length)) | .name",
+            ".users[] | select(has(\"a\") and (.b | has(0) | not)) | [.name]",
+            ".users[] | select((.b.c | has(\"a\")) == false) | [.name]",
         ] {
             assert!(streams_json_results(&yq(program)), "{program}");
         }
@@ -425,10 +477,14 @@ mod tests {
             ".users[] | {\"n\": (.tags | keys)}",
             ".users[] | .tags | length",
             ".users[] | {\"n\": key}",
-            ".users[] | select(.a | length) | {\"n\": .name}",
             ".users[] | select(.tags[]) | .name",
+            ".users[] | select(.tags[] | length > 0) | .name",
+            ".users[] | select(.tags | length | length) | .name",
+            ".users[] | select((.tags | length) + 1 > 2) | .name",
+            ".users[] | select(.tags | 1) | .name",
+            ".users[] | select(has(.k)) | .name",
+            ".users[] | {\"n\": has(\"a\")}",
             ".users[] | select(key == \"a\") | .name",
-            ".users[] | select(.a == (.b | length)) | .name",
             ".users[] | {\"n\": .name} | .n",
             ".users | select(.a) | .b[]",
         ] {
@@ -469,7 +525,7 @@ mod tests {
         let mut texts = ResultTexts::new(config, later, strip_style);
         let done = texts.write_document(cursor, expr, 0);
         let texts = texts.into_texts();
-        assert_eq!(done, texts.len() == 1);
+        assert_eq!(done == Written::Results, texts.len() == 1);
         texts.into_iter().next().map(|doc| {
             (
                 String::from_utf8(doc.bytes).unwrap(),
@@ -585,6 +641,19 @@ mod tests {
             written("u: [{a: 1}]\n", ".u[] | .missing"),
             Some(("null\n".to_string(), false))
         );
+        let counted = "u: [{n: a, t: [1, 2]}, {n: b, t: []}, {n: c, t: xyz}]\n";
+        for (cond, want) in [
+            ("(.t | length) > 0", "[\"a\"]\n[\"c\"]\n"),
+            (".t | length == 0", "[\"b\"]\n"),
+            (".t | (length > 1 and length < 3)", "[\"a\"]\n"),
+            (".t | has(1)", "[\"a\"]\n"),
+        ] {
+            assert_eq!(
+                written(counted, &format!(".u[] | select({cond}) | [.n]")),
+                Some((want.to_string(), true)),
+                "{cond}"
+            );
+        }
         let raw_join = OutputConfig {
             output_format: OutputFormat::Json,
             compact: true,
