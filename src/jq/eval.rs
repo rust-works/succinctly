@@ -7673,7 +7673,7 @@ pub mod alias_identity {
             (true, Some(saved))
         } else {
             let state = FollowedState::capture();
-            if !state.live.is_empty() || state.origs.is_some() {
+            if !state.live.is_empty() || !state.origs.is_empty() {
                 (false, Some(state))
             } else if FOLLOWED_SNAPS.with(|s| !s.borrow().is_empty()) {
                 (false, None)
