@@ -10,7 +10,7 @@ use super::*;
 
 /// What the filter raises over a document without the bound node.
 const NODE_NOT_THERE: &str =
-    "`ref` to a path that is not in the document is not supported: yq drops the writes to it (#7069)";
+    "`ref` to a path that is not in the document is not supported (yq drops most writes to it, #7069)";
 
 /// What a stage of the body does to the binding.
 enum Role {
