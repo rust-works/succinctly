@@ -1,7 +1,7 @@
 //! #4712: the first field of a mapping the filter constructs is the document's node as it is, for
 //! `line`, `column`, comments, `style` and `anchor`.
 //!
-//! Every expected line was captured from yq v4.53.3 (`-o=json -I=0`), but for the last test's.
+//! Every expected line was captured from yq v4.53.3 (`-o=json -I=0`), but for `other_constructions_have_no_node`'s.
 
 use crate::run_yq_stdin_with_stderr;
 use anyhow::Result;
