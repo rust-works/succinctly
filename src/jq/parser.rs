@@ -2713,6 +2713,10 @@ fn with_key_rename_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Exp
     let one_node = at
         .iter()
         .all(|step| matches!(step, Expr::Field(_) | Expr::Index { .. }));
+    // `|=` runs its body once per visit, and a mapping two aliases share is visited twice.
+    if !in_with && !one_node {
+        return None;
+    }
     if writes.len() > 1 && !one_node {
         return None;
     }

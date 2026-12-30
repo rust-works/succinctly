@@ -44,7 +44,6 @@ const EXACT: &[(&str, &str, &str)] = &[
     // A scalar has no key to rename.
     (MAP, r#"with(.z; (.old | key) = "new")"#, MAP),
     (LIST, r#"with(.l[]; (.old | key) = "new")"#, LIST_NEW),
-    (LIST, r#".l[] |= ((.old | key) = "new")"#, LIST_NEW),
     (LIST, r#"with(.l; (.[].old | key) = "new")"#, LIST_NEW),
     (LIST, r#"with(.l[1]; (.old | key) = "new")"#, LIST_NEW_2),
     (LIST, r#".l[1] |= ((.old | key) = "new")"#, LIST_NEW_2),
@@ -72,6 +71,7 @@ const DATA: &[(&str, &str, &str)] = &[
     (MAP, r#"with(.m; select(.k == 2) | (.old | key) = "new")"#, "{\"m\":{\"new\":1,\"k\":2},\"z\":3}\n"),
     (MAP, r#"with(.m; select(.k == 9) | (.old | key) = "new")"#, "{\"m\":{\"old\":1,\"k\":2},\"z\":3}\n"),
     (MAP, r#".m |= ((.old | key) = "new", .k = 7)"#, "{\"m\":{\"new\":1,\"k\":7},\"z\":3}\n"),
+    (LIST, r#".l[] |= ((.old | key) = "new")"#, "{\"l\":[{\"new\":1,\"k\":2},{\"new\":3,\"k\":4}],\"z\":3}\n"),
     (LIST, "with(.l[]; (.old | key) = .k)", "{\"l\":[{\"2\":1,\"k\":2},{\"4\":3,\"k\":4}],\"z\":3}\n"),
     (LIST, r#"with(.l[]; (.old | key) = "new" | .k = 9)"#, "{\"l\":[{\"new\":1,\"k\":9},{\"new\":3,\"k\":9}],\"z\":3}\n"),
 ];

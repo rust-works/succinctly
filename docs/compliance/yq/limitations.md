@@ -6893,7 +6893,8 @@ ruled out), even though real yq supports every one of them:
   With any other step in the path (`parent`, `..`, a `select` that reads `key`, `path` or `parent`) every write to such a target is still dropped, where yq writes it: `(.c[] | (select(key != "d") | key)) line_comment = "x"`.
   An operator assignment to one (`+=`), and a write to its `style`, `tag` or `anchor`, were dropped too and are refused now, as to `(.c.d | key)`, though yq writes them.
   A rename in a `with` or `|=` body, `with(.c; (.d | key) = "z")` or `.c |= ((.d | key) = "z")`, is the plain `(.c.d | key) = "z"`, and keeps the key's quotes and the comments ([#8132](https://github.com/rust-works/succinctly/issues/8132), `tests/yq_cli/i8132_with_key_rename.rs`).
-  That covers a path of fields, indexes, `.[]`, and a `select` of field comparisons or `has("k")` behind a `.[]` or `..`.
+  That covers a path of fields and indexes, and in a `with` also `.[]` and a `select` of field comparisons or `has("k")` behind a `.[]` or `..`; a `|=` over several nodes keeps its own route.
+  A mapping that several aliases share is renamed once by `with(.c[]; (.[] | key) |= "x_" + .)`, where yq renames it once for each alias.
   The new name there is a literal, a `|=` that reads the key alone, or, below fixed steps, a path from the node.
   Below fixed steps the body may also write literals and `del`.
   With any other path, name or stage (`with(.l[]; (.d | key) = .k)`, `with(.c; .k = .d | (.d | key) = "z")`) the key is renamed, but the nodes the path names lose their comments and styles, which yq keeps.
