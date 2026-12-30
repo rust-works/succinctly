@@ -89,3 +89,15 @@ pair: .m |= del(.l[] | select(key == 0)) | .o.n = 9 -> {"m":{"l":[{"n":9},{"n":2
 "#,
     )
 }
+
+/// More targets than may each write the document: a lone `del` takes the items of all at once.
+#[test]
+fn a_del_in_a_body_of_many_targets_moves_the_anchor_9969() -> Result<()> {
+    let lists = "  - steps: [{n: a}, {n: d}]\n".repeat(19);
+    let doc = format!("jobs:\n  - steps: [{{n: a}}, &x {{n: b}}, {{n: c}}]\n{lists}ox: *x\n");
+    let filter = r#".jobs[] |= del(.steps[] | select(.n == "a")) | .ox.k = 1 | [.jobs[0].steps, .jobs[19].steps, .ox]"#;
+    let (out, code) = run_yq_stdin(filter, &doc, &["-o=json", "-I0"])?;
+    let want = r#"[[{"n":"b","k":1},{"n":"c"}],[{"n":"d"}],{"n":"b","k":1}]"#;
+    assert_eq!((out.trim_end(), code), (want, 0));
+    Ok(())
+}

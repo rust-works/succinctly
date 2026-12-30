@@ -71696,7 +71696,12 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 body_needs_document(target, alias.is_some(), positioned, filter_expr, &result)
             }));
     // #9969: and one that takes items out of a list in which the alias table tracks a position.
-    let shifts = lists_a_body_shifts(filter_expr, body_on_document);
+    // Each run at one target copies and rebases the table, so many targets only take it all at once.
+    let few_targets = targeted.len() <= MAX_MERGED_BODY_COPIES;
+    let shifts = lists_a_body_shifts(
+        filter_expr,
+        body_on_document && (few_targets || !needs_document),
+    );
     let one_del = !needs_document
         && !rewrites_members
         && targeted.iter().any(|(target, alias)| {
@@ -71704,8 +71709,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         });
     let mut body_on_document = needs_document || rewrites_members || one_del;
     // #6838: one pass over all the targets or, where that raises, the run over their copies.
-    let one_pass_only =
-        rewrites_members && !needs_document && targeted.len() > MAX_MERGED_BODY_COPIES;
+    let one_pass_only = (rewrites_members || one_del) && !needs_document && !few_targets;
     // yq runs an update's targets from the last to the first and a `with`'s from the first to the
     // last (#8209), which shows once two of them write one node. The parser keeps a group around
     // a `|=` write body (`finish_update`) and drops it from a `with`'s (`with_update_effect`).
