@@ -21,6 +21,7 @@ fn run(filter: &str, args: &[&str]) -> Result<(String, String, i32, String)> {
         .arg(&file)
         .env("T8180_BOGUS", "bogus")
         .env("T8180_NULL", "null")
+        .env("T8180_FALSE", "false")
         .env("T8180_LIST", "[1]")
         .env("T8180_FLOW", "flow")
         .env("T8180_QUOTED", "\"flow\"")
@@ -124,6 +125,40 @@ fn an_environment_style_yq_takes_or_never_runs_raises_nothing_8180() -> Result<(
                 "{filter} {args:?}: {got:?}"
             );
         }
+    }
+    Ok(())
+}
+
+/// `//` passes over a `false` or `null`, read from the environment or not.
+#[test]
+fn a_falsy_left_side_of_an_alternative_asks_the_right_8180() -> Result<()> {
+    for args in [&[][..], &["--eval-all"][..]] {
+        for filter in [
+            "select(.z) | .b style = (env(T8180_FALSE) // \"flow\")",
+            "select(.z) | .b style = (env(T8180_FALSE) // \"flow\") | 1",
+            "select(.z) | .b style = (env(T8180_NULL) // \"flow\")",
+            "select(.z) | .b style = (env(T8180_NULL) // \"flow\") | 1",
+            "select(.z) | .b style = ((env(T8180_FALSE), \"flow\") // \"double\")",
+            "select(.z) | .b style = ((false, \"flow\") // \"double\")",
+        ] {
+            let got = run(filter, args)?;
+            assert_eq!(
+                (got.1.as_str(), got.2),
+                ("", 0),
+                "{filter} {args:?}: {got:?}"
+            );
+        }
+    }
+    for args in [&["-i"][..], &["--eval-all", "-i"][..]] {
+        for name in ["T8180_FALSE", "T8180_NULL"] {
+            let filter = format!("select(.z) | .b style = (env({name}) // \"bogus\")");
+            assert_raises(&filter, args, "unknown style bogus")?;
+        }
+        assert_raises(
+            "select(.z) | .b style = (strenv(T8180_FALSE) // \"flow\")",
+            args,
+            "unknown style false",
+        )?;
     }
     Ok(())
 }

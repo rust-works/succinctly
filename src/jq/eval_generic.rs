@@ -45114,6 +45114,19 @@ fn yq_env_style_refused(_read: &Expr) -> bool {
     false
 }
 
+/// Whether `expr` is a `false` or `null` that `//` passes over: the constant, or `env(NAME)` of one
+/// spelled in lower case (#8180).
+fn yq_is_falsy_style(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(Literal::Bool(false) | Literal::Null) => true,
+        #[cfg(feature = "std")]
+        Expr::Builtin(Builtin::EnvObject(name)) => {
+            std::env::var(name).is_ok_and(|text| text == "false" || text == "null")
+        }
+        _ => false,
+    }
+}
+
 /// Whether `rhs` is the right side of a `style =` as [`yq_body_style`] marks it (#8180).
 fn yq_is_body_style(rhs: &Expr) -> bool {
     matches!(rhs, Expr::Paren(inner) if matches!(**inner, Expr::Paren(_)))
@@ -45153,10 +45166,13 @@ pub fn yq_refused_style(rhs: &Expr) -> Option<&Expr> {
             .split_first()
             .filter(|(_, later)| later.iter().all(yq_empty_rhs_harmless))
             .and_then(|(first, _)| yq_refused_style(first)),
-        Expr::Alternative(left, right) => match unwrap_paren(left) {
-            Expr::Literal(Literal::Bool(false) | Literal::Null) => yq_refused_style(right),
-            _ => yq_refused_style(left),
-        },
+        Expr::Alternative(left, right) if yq_is_falsy_style(unwrap_paren(left)) => {
+            yq_refused_style(right)
+        }
+        // A falsy constant found inside the left side (`(false, "flow") // "x"`) is not its answer.
+        Expr::Alternative(left, _) => {
+            yq_refused_style(left).filter(|found| !yq_is_falsy_style(found))
+        }
         _ => None,
     }
 }
