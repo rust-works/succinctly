@@ -7778,7 +7778,7 @@ Three narrower residuals of the same fix, each captured live from v4.53.3:
   `.zz = 5 | del(.[] | select(line == 0))` and `del(.services.web.ports[] | select(line == 0))` are such writes; `del(.y[] | select(line == 0))` with `y: *x` is not.
   Nor may an earlier write have changed an alias, an anchor or a merged member, the program have stepped down from the document first (`.a | ...`), the target have a comma, or a condition ask for the line of another node or of the key (`select(.x | line == 3)`, `select(key | line == 3)`) or read a position before a `|` (`select(line == 3 | not)`).
   Nor may a `+=`, `-=` or `*=` whose right side is not a literal write a `null`, a sequence or a mapping there.
-  Nor may a `del` take an item of a sequence and leave a later one, or `+=`, `-=`, `*=` a `del` of fields or a value computed in a `|=` or `with` be of a selected alias or anchor.
+  Nor may a `del` take an item of a sequence and leave a later one, or `+=`, `-=`, `*=`, a `del` of fields or a value computed in a `|=` or `with` be of a selected alias or anchor.
   Each `line` is still `0` in the others, so `line == 0` can take every node there.
   So does any such write inside a `|=` or `with` (`.a |= (.[0] = 5 | (.[] | select(line == 0)) = 9)`), and one straight after a write of a style or comment can (`.b style="double" | (.a[] | select(line == 0)) = 9`).
   A write whose target starts with the `select`, run on an item that the program stepped down to (`.s[] | select(line == 9).n = "z"`, `with(.a[]; select(key == 1) = 9)`), reads the item's own `line`, `column` and `key`.
