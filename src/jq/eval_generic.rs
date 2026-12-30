@@ -92314,7 +92314,7 @@ fn try_yq_alias_descent_sink<V: DocumentValue>(
             matches!(e, Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys)
         })
     })?;
-    if crate::jq::eval::alias_identity::has_written()
+    if crate::jq::eval::alias_identity::has_written_in_scope()
         || exprs.len() < 2
         || !exprs[..at].iter().any(yq_stage_builds)
         || exprs.iter().any(writes)
@@ -92406,7 +92406,7 @@ fn yq_slice_stage_keeps_nodes<V: DocumentValue>(
     };
     (id.slice_members.is_some() || (of_element && id.exact_meta_cursor))
         && (filters || later || rest.iter().any(expr_reads_any_yq_node_getter))
-        && !super::eval::alias_identity::has_written()
+        && !super::eval::alias_identity::has_written_in_scope()
         && !rest.iter().any(yq_writes)
         && yq_stage_rebuilds_list(stage)
 }

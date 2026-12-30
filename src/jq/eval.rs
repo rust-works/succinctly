@@ -3040,6 +3040,9 @@ pub mod alias_identity {
     type Followed = (Vec<OwnedValue>, Weak<RefCell<Option<OwnedValue>>>);
     /// Pristine anchor path, surviving home(s) after peers vanished, and whether homes are aliases (#9201).
     type SoloAnchor = (Vec<OwnedValue>, Vec<Vec<OwnedValue>>, bool);
+    /// An anchor that holds a table's root strictly below it: its pristine position, the path from
+    /// it to the root, and what it held when the root was navigated to, if known (#9201).
+    type AnchorAbove = (Vec<OwnedValue>, Vec<OwnedValue>, Option<OwnedValue>);
     /// Followed alias cell and its snapshotted value (#9201).
     type FollowedLiveSnap = (Rc<RefCell<Option<OwnedValue>>>, Option<OwnedValue>);
 
@@ -3129,6 +3132,12 @@ pub mod alias_identity {
         followed_origs: LiveOrigs,
         /// Live homes of followed anchors whose alias groups have no in-document peers left (#9201).
         solo_anchors: Vec<SoloAnchor>,
+        /// Followed anchors that this table's root lies strictly below, which a write here changes
+        /// too (`.e.q | .[0] = 7` over `e: &m {q: [4]}`, #9201).
+        followed_above: Vec<AnchorAbove>,
+        /// The pristine positions of `<<` sources with a key that another source of the same list
+        /// has: a variable's merged members do not follow one from below it (#9201).
+        split_sources: Vec<Vec<OwnedValue>>,
         /// `(orig_path, current_path)` of `<<` merge sources tracked across rebases (#9141).
         orig_merge_sources: Vec<(Vec<OwnedValue>, Vec<OwnedValue>)>,
     }
@@ -3195,6 +3204,8 @@ pub mod alias_identity {
                 followed: Rc::default(),
                 followed_origs: LiveOrigs::default(),
                 solo_anchors: Vec::new(),
+                followed_above: Vec::new(),
+                split_sources: Vec::new(),
                 orig_merge_sources: Vec::new(),
             }
         }
@@ -3239,6 +3250,120 @@ pub mod alias_identity {
             sole
         }
 
+        /// Whether any variable follows an anchor of this table (#9201).
+        fn follows_any(&self) -> bool {
+            !self.followed.borrow().is_empty() || !self.followed_origs.0.borrow().is_empty()
+        }
+
+        /// Whether nothing but the anchors above its root keeps this table: it knows no alias or
+        /// merge inside the root (#9201).
+        fn only_follows_above(&self) -> bool {
+            !self.followed_above.is_empty()
+                && self.groups.is_empty()
+                && self.solo_anchors.is_empty()
+                && self.external_groups.is_empty()
+                && self.merged.is_empty()
+                && self.external_merged.is_empty()
+                && self.merged_mappings.is_empty()
+        }
+
+        /// The followed anchors that `resolved` lies strictly below, for a table rooted there, and
+        /// its `split_sources` (#9201). `doc` is the document navigated, where it is known.
+        fn anchors_above(
+            &self,
+            resolved: &[OwnedValue],
+            doc: Option<&OwnedValue>,
+        ) -> (Vec<AnchorAbove>, Vec<Vec<OwnedValue>>) {
+            let (mut above, mut split) = (Vec::<AnchorAbove>::new(), self.split_sources.clone());
+            if !self.follows_any() {
+                return (above, split);
+            }
+            let sole = self.sole_merge_sources();
+            for (orig, cur) in &self.orig_merge_sources {
+                if !position_key(cur).is_some_and(|key| sole.contains(&key))
+                    && !split.contains(orig)
+                {
+                    split.push(orig.clone());
+                }
+            }
+            let grouped = self.orig_defs.iter().zip(&self.groups);
+            let homes = grouped
+                .map(|(orig, (def, _))| (orig, def))
+                .chain(
+                    self.solo_anchors
+                        .iter()
+                        .flat_map(|(orig, homes, _)| homes.iter().map(move |home| (orig, home))),
+                )
+                .chain(
+                    self.orig_merge_sources
+                        .iter()
+                        .map(|source| (&source.0, &source.1)),
+                );
+            for (orig, home) in homes {
+                if home.len() < resolved.len()
+                    && path_starts_with(resolved, home)
+                    && self.is_followed(orig)
+                    && !above.iter().any(|(at, _, _)| at == orig)
+                    && !self.shares_outside(home, resolved)
+                {
+                    let held = doc.and_then(|doc| get_value_at_path(doc, home));
+                    above.push((orig.clone(), resolved[home.len()..].to_vec(), held));
+                }
+            }
+            for (orig, rel, held) in &self.followed_above {
+                if self.is_followed(orig)
+                    && !above.iter().any(|(at, _, _)| at == orig)
+                    && !self.shares_outside(&[], resolved)
+                {
+                    let rel = [rel.as_slice(), resolved].concat();
+                    above.push((orig.clone(), rel, held.clone()));
+                }
+            }
+            (above, split)
+        }
+
+        /// Whether a node at or around `resolved` also stands elsewhere below `home`, as an alias
+        /// or a merged member: a write at `resolved` then changes more of `home` than that (#9201).
+        fn shares_outside(&self, home: &[OwnedValue], resolved: &[OwnedValue]) -> bool {
+            let near = |at: &[OwnedValue]| {
+                path_starts_with(at, resolved) || path_starts_with(resolved, at)
+            };
+            let elsewhere =
+                |at: &[OwnedValue]| path_starts_with(at, home) && !path_starts_with(at, resolved);
+            self.groups
+                .iter()
+                .any(|(def, aliases)| near(def) && aliases.iter().any(|at| elsewhere(at)))
+                || self.merged.iter().any(|m| {
+                    elsewhere(&m.member)
+                        && (near(&m.write_home)
+                            || near(&m.render_home)
+                            || m.fallbacks.iter().any(|at| near(at)))
+                })
+        }
+
+        /// Whether the static navigation `stage` goes strictly below an anchor or alias that a
+        /// variable may follow, whose value the table needs then (#9201).
+        fn navigates_below_followed(&self, stage: &Expr) -> bool {
+            if !self.follows_any() {
+                return false;
+            }
+            let Some(steps) = resolve_nav_steps(stage, None) else {
+                return false;
+            };
+            !self.followed_above.is_empty()
+                || (0..steps.len()).any(|cut| {
+                    let at = &steps[..cut];
+                    let solo = &self.solo_anchors;
+                    self.anchor_for(at).is_some()
+                        || self.groups.iter().any(|(def, _)| def.as_slice() == at)
+                        || solo.iter().any(|a| a.1.iter().any(|h| h.as_slice() == at))
+                        || self
+                            .orig_merge_sources
+                            .iter()
+                            .any(|(_, cur)| cur.as_slice() == at)
+                })
+        }
+
         fn solo_alias_at(&self, path: &[OwnedValue]) -> bool {
             self.solo_anchors
                 .iter()
@@ -3264,10 +3389,23 @@ pub mod alias_identity {
                     self.is_rebuilt(p) || get_value_at_path(b, p).is_none_or(|x| !x.identical(v))
                 })
             };
+            // The root of a table navigated to below an anchor is a part of what the anchor holds.
+            let root = (!self.followed_above.is_empty() && dirty(&[], doc)).then_some(doc);
+            let above = |(_, rel, held): &AnchorAbove, noted: Option<&OwnedValue>| {
+                let mut value = noted.or(held.as_ref())?.clone();
+                replace_existing_at_path(&mut value, rel, root?.clone()).then_some(value)
+            };
             for (def, live) in self.followed.borrow().iter() {
                 let Some(live) = live.upgrade() else {
                     continue;
                 };
+                if let Some(at) = self.followed_above.iter().find(|at| at.0 == *def) {
+                    let value = above(at, live.borrow().as_ref());
+                    if value.is_some() {
+                        *live.borrow_mut() = value;
+                    }
+                    continue;
+                }
                 let home = self
                     .orig_defs
                     .iter()
@@ -3284,6 +3422,16 @@ pub mod alias_identity {
             if !origs.is_empty() {
                 let bases = self.live_base_map();
                 for (orig, slot) in origs.iter_mut() {
+                    let named =
+                        |at: &[OwnedValue]| position_key(at).as_deref() == Some(orig.as_slice());
+                    if let Some(at) = self.followed_above.iter().find(|at| named(&at.0)) {
+                        if !self.split_sources.contains(&at.0) {
+                            if let Some(v) = above(at, slot.as_ref()) {
+                                *slot = Some(v);
+                            }
+                        }
+                        continue;
+                    }
                     if let Some(v) = bases
                         .get(orig.as_slice())
                         .and_then(|&b| get_value_at_path(doc, b).filter(|v| dirty(b, v)))
@@ -3348,6 +3496,8 @@ pub mod alias_identity {
                 followed: Rc::clone(&self.followed),
                 followed_origs: self.followed_origs.clone(),
                 solo_anchors: next.solo_anchors,
+                followed_above: self.followed_above.clone(),
+                split_sources: self.split_sources.clone(),
                 orig_merge_sources: self
                     .orig_merge_sources
                     .iter()
@@ -3583,6 +3733,11 @@ pub mod alias_identity {
             table.followed = Rc::clone(&self.followed);
             table.followed_origs = self.followed_origs.clone();
             table.solo_anchors = new_solo_anchors;
+            // Not once the root itself is deleted.
+            if rebase_path(&[], ops).is_some() {
+                table.followed_above.clone_from(&self.followed_above);
+            }
+            table.split_sources.clone_from(&self.split_sources);
             table.orig_merge_sources = self
                 .orig_merge_sources
                 .iter()
@@ -4300,8 +4455,13 @@ pub mod alias_identity {
 
         /// Restricts this table to the subtree rooted at `prefix` (following aliases along
         /// `prefix`), returning `None` when no tracked alias groups or merged members remain under
-        /// it (#8281, #9438).
-        fn descend_prefix(&self, prefix: &[OwnedValue], pre: Option<&OwnedValue>) -> Option<Self> {
+        /// it (#8281, #9438). `above` keeps the followed anchors that hold the subtree (#9201).
+        fn descend_prefix(
+            &self,
+            prefix: &[OwnedValue],
+            pre: Option<&OwnedValue>,
+            above: bool,
+        ) -> Option<Self> {
             fn strip_prefix(path: &[OwnedValue], prefix: &[OwnedValue]) -> Option<Vec<OwnedValue>> {
                 if path.len() < prefix.len() {
                     return None;
@@ -4411,6 +4571,13 @@ pub mod alias_identity {
                     }
                 }
             }
+            // Not at an alias, where a write of the root itself replaces the alias.
+            let (followed_above, split_sources) = if above && !root_is_alias {
+                let read = self.pristine.as_ref().filter(|_| !self.wrote.get());
+                self.anchors_above(&resolved, pre.or(read))
+            } else {
+                (Vec::new(), self.split_sources.clone())
+            };
             let mut new_external_groups = Vec::new();
             for members in &src.external_groups {
                 let kept: Vec<Vec<OwnedValue>> = members
@@ -4518,6 +4685,7 @@ pub mod alias_identity {
                 && new_external_merged.is_empty()
                 && new_mappings.is_empty()
                 && new_solo_anchors.is_empty()
+                && followed_above.is_empty()
                 && !root_is_alias
             {
                 return None;
@@ -4530,11 +4698,16 @@ pub mod alias_identity {
             table.external_merged = new_external_merged;
             table.root_is_alias = root_is_alias;
             table.root_depth = self.root_depth + resolved.len();
-            if !table.groups.is_empty() || !new_solo_anchors.is_empty() {
+            if !table.groups.is_empty()
+                || !new_solo_anchors.is_empty()
+                || !followed_above.is_empty()
+            {
                 table.followed = Rc::clone(&self.followed);
                 table.followed_origs = self.followed_origs.clone();
             }
             table.solo_anchors = new_solo_anchors;
+            table.followed_above = followed_above;
+            table.split_sources = split_sources;
             // The sources above are named from this scope, where a followed name is another node's.
             table
                 .orig_merge_sources
@@ -4807,6 +4980,7 @@ pub mod alias_identity {
         match ok
             .then(|| descend_active_table_for_stage(path, Some(doc)))
             .flatten()
+            .filter(|sub| !sub.only_follows_above())
         {
             Some(sub) => (Some(enter_rc(sub)), None),
             None => (None, Some(enter_update_body())),
@@ -7539,7 +7713,9 @@ pub mod alias_identity {
         !stage_keeps_alias_root(stage)
             && ((is_static_nav_stage(stage)
                 && (nav_stage_needs_pre_doc(stage)
-                    || with_table(|t| t.wrote.get() && !t.merged.is_empty()) == Some(true)))
+                    || with_table(|t| {
+                        t.wrote.get() && (!t.merged.is_empty() || t.navigates_below_followed(stage))
+                    }) == Some(true)))
                 || stage_may_carry_aliases(stage))
             && (accepting_loaded() || stages_may_write_alias(rest))
     }
@@ -8981,6 +9157,12 @@ pub mod alias_identity {
         active() && with_table(|t| t.wrote.get()).unwrap_or(false)
     }
 
+    /// [`has_written`], for a stage that asks about the nodes of the scope it runs in: a table kept
+    /// only for the anchors above that scope knows of none, as if there were no table (#9201).
+    pub(crate) fn has_written_in_scope() -> bool {
+        active() && with_table(|t| t.wrote.get() && !t.only_follows_above()).unwrap_or(false)
+    }
+
     #[cold]
     #[inline(never)]
     pub(crate) fn live_anchor_info(orig_path: &[OwnedValue]) -> AnchorHome {
@@ -9009,6 +9191,10 @@ pub mod alias_identity {
                     };
                     match found {
                         Some((path, rehomed)) => AnchorHome::Live(path, rehomed, val),
+                        // The anchor's node is where it was read, outside this scope (#9201).
+                        None if tbl.followed_above.iter().any(|at| eq(&at.0)) => {
+                            AnchorHome::DetachedPristine
+                        }
                         None if val.is_some()
                             || tbl.followed.borrow().iter().any(|(d, w)| {
                                 eq(d) && w.upgrade().is_some_and(|c| c.borrow().is_some())
@@ -9076,7 +9262,7 @@ pub mod alias_identity {
     ) -> Option<Rc<AliasTable>> {
         if is_static_nav_stage(stage) {
             return table
-                .descend_prefix(&resolve_nav_steps(stage, pre_doc)?, pre_doc)
+                .descend_prefix(&resolve_nav_steps(stage, pre_doc)?, pre_doc, true)
                 .map(Rc::new);
         }
         if !stage_may_carry_aliases(stage) {
@@ -9162,7 +9348,8 @@ pub mod alias_identity {
         guard
     }
 
-    /// Descends `table` by relative `steps` from its root (#8193).
+    /// Descends `table` by relative `steps` from its root (#8193). The steps may be those of one item
+    /// of an iteration, whose writes yq makes before any later stage reads: no anchor above is kept.
     #[cold]
     #[inline(never)]
     pub(crate) fn descend_table_by_rel(
@@ -9173,7 +9360,7 @@ pub mod alias_identity {
             return LoadedTable::Table(Rc::clone(table));
         }
         table
-            .descend_prefix(steps, None)
+            .descend_prefix(steps, None, false)
             .map_or(LoadedTable::Cleared, |sub| LoadedTable::Table(Rc::new(sub)))
     }
 
@@ -15947,6 +16134,9 @@ pub mod alias_identity {
         DetachedModified,
     }
     pub(crate) fn has_written() -> bool {
+        false
+    }
+    pub(crate) fn has_written_in_scope() -> bool {
         false
     }
     pub(crate) fn live_anchor_info(_: &[OwnedValue]) -> AnchorHome {

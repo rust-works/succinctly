@@ -247,8 +247,8 @@ fn test_9201_recorded_limitations() -> Result<()> {
     check(
         DOC,
         &[
-            // yq: `7`. Write made strictly below a followed anchor after navigation.
-            (".f as $v | .e.q | .[0] = 7 | $v.q[0]", "4\n"),
+            // yq: `1`. The write makes a key that the anchor did not have, from below the anchor.
+            (".f as $v | .e.zz | . = 1 | $v.zz", "null\n"),
         ],
     )
 }
