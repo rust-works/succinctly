@@ -572,7 +572,7 @@ pub(super) fn resolve_one_meta_assign(
                     });
                     continue;
                 }
-                // A scalar mapping value or sequence item takes a text too (#2796); where it
+                // A mapping value or sequence item takes a text too (#2796); where it
                 // lands, and whether the surrounding comments allow it, is decided against the
                 // result's comment tree when the write is applied.
                 let sets_entry = !s.is_empty()
@@ -580,9 +580,7 @@ pub(super) fn resolve_one_meta_assign(
                     && !path.is_empty()
                     && !matches!(slot, WritableSlot::KeyLineComment)
                     && meta_comment_text(&s).is_some()
-                    && (scalar_entry_in_collection(current, &path)
-                        || (matches!(slot, WritableSlot::HeadComment)
-                            && container_entry_in_collection(current, &path)));
+                    && owned_value_at(current, &path).is_some();
                 if sets_entry {
                     let text = meta_comment_text(&s).unwrap_or_default();
                     let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
@@ -603,10 +601,8 @@ pub(super) fn resolve_one_meta_assign(
                 // Only the empty string clears. A text of newlines alone is not that: yq writes
                 // blank comment lines for it, which `meta_comment_text` would trim to nothing.
                 if !s.is_empty() {
-                    // Only the clearing form is written so far (#2796): where yq prints a
-                    // set head/foot comment depends on go-yaml's emitter state (a scalar
-                    // value's head lands after its line, a container's foot after the next
-                    // entry), which the emitter here does not model yet.
+                    // Only the clearing form is written so far (#2796): several targets with the
+                    // root among them, a key among values, a target that is no entry, or newlines.
                     let (keyword, detail) = match slot {
                         WritableSlot::HeadComment => ("head_comment", ""),
                         WritableSlot::FootComment => ("foot_comment", ""),
@@ -823,14 +819,7 @@ pub(super) fn apply_meta_assign_writes(
         {
             before_batch = Some((write.batch, tree.clone()));
         }
-        let steps: Vec<TreeStep<'_>> = write
-            .path
-            .iter()
-            .map(|s| match s {
-                MetaPathStep::Key(k) => TreeStep::Key(k.as_str()),
-                MetaPathStep::Index(i) => TreeStep::Index(*i),
-            })
-            .collect();
+        let steps = tree_steps_of(&write.path);
         let Some(node_value) = owned_value_at_mut(value, &write.path) else {
             continue;
         };
@@ -847,8 +836,7 @@ pub(super) fn apply_meta_assign_writes(
         }
         if let MetaEffect::SetEntry { head, foot, line } = &write.effect {
             // A later stage can have replaced the scalar this was resolved against with a
-            // container, or the reverse: only a head is placed for a non-empty container, and
-            // only where yq prints it (above its first child, or above the sequence item).
+            // container, or the reverse.
             let container = match node_value {
                 OwnedValue::Object(o) => Some(o.is_empty()),
                 OwnedValue::Array(a) => Some(a.is_empty()),
@@ -878,14 +866,10 @@ pub(super) fn apply_meta_assign_writes(
                 }
                 comment_tree_at_path_or_create_mut(tree, &grown);
             }
-            if let Some(empty) = container {
-                if empty || foot.is_some() || line.is_some() {
-                    return Err(set_entry_unsupported(
-                        "a foot or line comment on a mapping or sequence, or any text on an empty one",
-                    ));
-                }
-            }
-            if container == Some(false) && matches!(write.path.last(), Some(MetaPathStep::Key(_))) {
+            if container == Some(false)
+                && head.is_some()
+                && matches!(write.path.last(), Some(MetaPathStep::Key(_)))
+            {
                 container_heads.push(write.path.as_slice());
             }
             let Some((_, before)) = &before_batch else {
@@ -908,7 +892,8 @@ pub(super) fn apply_meta_assign_writes(
                 &steps,
                 tree,
                 before,
-                container.is_some(),
+                owned_value_at(value, &write.path)
+                    .filter(|node| matches!(node, OwnedValue::Object(_) | OwnedValue::Array(_))),
                 first_key.as_deref(),
                 by_null,
                 EntryText {
@@ -1044,7 +1029,7 @@ pub(super) fn apply_meta_assign_writes(
     if followers_dirty {
         following.follow(value, tree);
     }
-    Ok(())
+    container_feet_placed(writes, value, tree)
 }
 
 /// The error of a `... style = "x"` whose keys this cannot write as yq does (#7069).
@@ -1374,41 +1359,132 @@ pub(super) fn apply_tag(tag: &str, value: &mut OwnedValue, node: &mut CommentTre
     *node.meta_mut() = current.with_tag(explicit);
 }
 
-/// Whether `path` addresses a scalar that is a value of a mapping or an item of a sequence in
-/// `root` (#2796): the only inner nodes a text write is modelled for.
-fn scalar_entry_in_collection(root: &OwnedValue, path: &[MetaPathStep]) -> bool {
-    let Some((last, parent_path)) = path.split_last() else {
-        return false;
-    };
-    let target_is_scalar = matches!(
-        owned_value_at(root, path),
-        Some(v) if !matches!(v, OwnedValue::Object(_) | OwnedValue::Array(_))
-    );
-    target_is_scalar
-        && matches!(
-            (owned_value_at(root, parent_path), last),
-            (Some(OwnedValue::Object(_)), MetaPathStep::Key(_))
-                | (Some(OwnedValue::Array(_)), MetaPathStep::Index(_))
-        )
+/// Refuse a foot written to a collection whose place in yq's output the emitter does not model
+/// (#2796). Run on the finished tree, since a later write or `-P` decides which collections are
+/// written as blocks.
+///
+/// go-yaml prints the foot of a flow or empty collection below its line, and holds that of a block
+/// one: it goes below the next entry's line (`b: 1` / `# x`), above the entries of a block value
+/// there (`b:` / `# x` / `  c: 1`), and after a blank line where the document ends.
+fn container_feet_placed(
+    writes: &[ResolvedMetaWrite],
+    value: &OwnedValue,
+    tree: &CommentTree,
+) -> Result<(), EvalError> {
+    let feet: BTreeSet<&[MetaPathStep]> = writes
+        .iter()
+        .filter(|write| matches!(write.effect, MetaEffect::SetEntry { foot: Some(_), .. }))
+        .map(|write| write.path.as_slice())
+        .collect();
+    if feet.is_empty() {
+        return Ok(());
+    }
+    if writes.iter().any(|write| {
+        matches!(write.effect, MetaEffect::SetEntry { .. })
+            && (1..write.path.len()).any(|len| feet.contains(&write.path[..len]))
+    }) {
+        return Err(set_entry_unsupported(
+            "a foot on a mapping or sequence and a text on an entry inside it",
+        ));
+    }
+    let pretty = PRETTY_PRINT.load(std::sync::atomic::Ordering::Relaxed);
+    feet.iter()
+        .find_map(|path| foot_refusal(path, &feet, value, tree, pretty))
+        .map_or(Ok(()), |why| Err(set_entry_unsupported(why)))
 }
 
-/// Whether `path` addresses a non-empty mapping or sequence that is a value of a mapping or an
-/// item of a sequence in `root` (#2796): a head can be written to one (the foot cannot).
-fn container_entry_in_collection(root: &OwnedValue, path: &[MetaPathStep]) -> bool {
-    let Some((last, parent_path)) = path.split_last() else {
-        return false;
+/// Why the foot written to the node at `path` is refused, if it is ([`container_feet_placed`]).
+fn foot_refusal(
+    path: &[MetaPathStep],
+    feet: &BTreeSet<&[MetaPathStep]>,
+    value: &OwnedValue,
+    tree: &CommentTree,
+    pretty: bool,
+) -> Option<&'static str> {
+    let collection = |v: &OwnedValue| matches!(v, OwnedValue::Object(_) | OwnedValue::Array(_));
+    let target = owned_value_at(value, path).filter(|v| collection(v))?;
+    let (last, parent_path) = path.split_last()?;
+    let parent = comment_tree_at_path(tree, &tree_steps_of(parent_path))?;
+    let (key, fields, members) = match (last, parent, owned_value_at(value, parent_path)?) {
+        (
+            MetaPathStep::Key(key),
+            CommentTree::Object(_, fields, _),
+            OwnedValue::Object(members),
+        ) => (key, fields, members),
+        (MetaPathStep::Index(i), ..) => {
+            return is_written_as_block(target, parent.at_index(*i), pretty).then_some(
+                "a foot or line comment on a sequence item that is a block mapping or sequence",
+            );
+        }
+        _ => return None,
     };
-    let non_empty_container = match owned_value_at(root, path) {
-        Some(OwnedValue::Object(o)) => !o.is_empty(),
-        Some(OwnedValue::Array(a)) => !a.is_empty(),
-        _ => false,
+    let entry = |at: usize| {
+        let (key, node) = fields.get_index(at)?;
+        Some((key, members.get(key)?, node))
     };
-    non_empty_container
-        && matches!(
-            (owned_value_at(root, parent_path), last),
-            (Some(OwnedValue::Object(_)), MetaPathStep::Key(_))
-                | (Some(OwnedValue::Array(_)), MetaPathStep::Index(_))
-        )
+    let index = fields.get_index_of(key.as_str())?;
+    let node = &fields[index];
+    let block = is_written_as_block(target, node, pretty);
+    // A foot go-yaml already holds when it reaches the target competes for the same slot.
+    let before = index.checked_sub(1).and_then(entry);
+    if before.is_some_and(|(_, value, node)| ends_in_held_foot(value, node, pretty))
+        || (block && ends_in_held_foot(target, node, pretty))
+    {
+        return Some("a mapping or sequence there ends in one that has foot comment lines");
+    }
+    if !block {
+        return None;
+    }
+    if parent.meta().merge_record().is_some() || node.meta().merge_record().is_some() {
+        return Some("a foot on a block mapping or sequence beside a merge key");
+    }
+    let Some((next_key, next_value, next)) = entry(index + 1) else {
+        return (!parent_path.is_empty() || !tree.meta().foot_comment().is_empty())
+            .then_some("a foot on a block mapping or sequence that ends the one around it");
+    };
+    if matches!(members.key_note(next_key), Some(KeyNote::Collection(_))) {
+        return Some("the next entry's key is a mapping or sequence");
+    }
+    if is_written_as_block(next_value, next, pretty) {
+        return None;
+    }
+    if next.alias_name().is_none() && collection(next_value) {
+        // yq writes `b:` / `# x` / `[1]`, which it cannot read back.
+        return Some("the entry after a block mapping or sequence is a flow or empty one");
+    }
+    let mut next_path = parent_path.to_vec();
+    next_path.push(MetaPathStep::Key(next_key.clone()));
+    (feet.contains(next_path.as_slice())
+        || !next.meta().value_head().is_empty()
+        || !next.meta().value_foot().is_empty())
+    .then_some("the entry after a block mapping or sequence takes a comment of its own")
+}
+
+/// Whether the last entry of the block collection `value`, or the last of that one and so on, is a
+/// block collection with a foot, which go-yaml holds until after the lines of `value`.
+fn ends_in_held_foot(mut value: &OwnedValue, mut tree: &CommentTree, pretty: bool) -> bool {
+    while is_written_as_block(value, tree, pretty) {
+        let last = match (value, tree) {
+            (OwnedValue::Array(items), CommentTree::Array(_, slots)) => {
+                items.last().zip(slots.get(items.len() - 1))
+            }
+            (OwnedValue::Object(members), CommentTree::Object(_, fields, _)) => fields
+                .last()
+                .and_then(|(key, node)| Some((members.get(key)?, node))),
+            _ => None,
+        };
+        let Some((child, node)) = last else {
+            return false;
+        };
+        let meta = node.meta();
+        if is_written_as_block(child, node, pretty)
+            && !(meta.foot_comment().is_empty() && meta.value_foot().is_empty())
+        {
+            return true;
+        }
+        (value, tree) = (child, node);
+    }
+    false
 }
 
 /// The refusal for a text write the comment tree cannot place exactly.
@@ -1572,8 +1648,8 @@ fn beside_held_lines(held: &HeldLines<'_>) -> Result<(), EvalError> {
     refused.map_or(Ok(()), |why| Err(set_entry_unsupported(why)))
 }
 
-/// Apply a text write to a scalar mapping value or sequence item (`.a.b head_comment = "x"`,
-/// #2796), or refuse it.
+/// Apply a text write to a mapping value or sequence item (`.a.b head_comment = "x"`, #2796), or
+/// refuse it.
 ///
 /// yq does not print such a comment above or below the node. go-yaml's emitter keeps one
 /// pending slot per kind and flushes it at the next event that processes it, so, in a block
@@ -1595,13 +1671,18 @@ fn beside_held_lines(held: &HeldLines<'_>) -> Result<(), EvalError> {
 /// the write ([`beside_held_lines`]), and the write is refused elsewhere. So is anything under a
 /// flow collection.
 ///
+/// A mapping value that is itself a collection (`container`) keeps its lines on its own node, where
+/// [`emit_yaml_value`] writes them as go-yaml does: the head above its first entry, inside the
+/// brackets of a flow one, and the foot where [`container_feet_placed`] says. One that is a sequence
+/// item takes them as a scalar item does.
+///
 /// `by_null` says the target is a sequence item that is null or follows one: yq moves the
 /// comments around a bare `-` to the next item, which this tree does not.
 pub(super) fn apply_set_entry(
     steps: &[TreeStep<'_>],
     tree: &mut CommentTree,
     before: &CommentTree,
-    container: bool,
+    container: Option<&OwnedValue>,
     first_key: Option<&str>,
     by_null: bool,
     text: EntryText<'_>,
@@ -1660,43 +1741,10 @@ pub(super) fn apply_set_entry(
     }
     let last_entry = index + 1 == count;
     let mut members = members;
-    if container && members[index].style() == "flow" {
-        return Err(set_entry_unsupported(
-            "the collection is written in flow style",
-        ));
-    }
-    if container && matches!(members[index].meta().anchor, Some(AnchorMark::Aliases(_))) {
+    if container.is_some() && matches!(members[index].meta().anchor, Some(AnchorMark::Aliases(_))) {
         return Err(set_entry_unsupported(
             "the collection is an alias (yq prints the head after the alias line)",
         ));
-    }
-    if container && is_map {
-        // A mapping value that is itself a collection: its head waits for the first key inside
-        // it, which prints it just above at that key's indent (a head that key owns wins).
-        debug_assert!(
-            foot.is_none() && line.is_none(),
-            "a container takes only a head: the caller refuses its foot and line comment"
-        );
-        let first = match &mut *members[index] {
-            CommentTree::Object(_, fields, _) => first_key.and_then(|key| fields.get_mut(key)),
-            CommentTree::Array(_, items) => items.first_mut(),
-            CommentTree::Leaf(_) | CommentTree::Silent(_) => None,
-        };
-        let Some(first) = first else {
-            return Err(set_entry_unsupported(
-                "the collection's first entry has no comment node",
-            )); // patchcov: coverage tolerate-line reason="unreachable: the caller grew the comment tree to the value's first entry (#2796)"
-        };
-        if !first.meta().head_comment().is_empty() {
-            return Err(set_entry_unsupported(
-                "the first entry already has head comment lines (in the document or from an earlier write)",
-            ));
-        }
-        if let Some(head) = head {
-            let meta = first.meta();
-            *first.meta_mut() = meta.with_head_foot(head.clone(), meta.foot_comment().to_vec());
-        }
-        return Ok(());
     }
     // What each member of the parent held when this assignment began: lines a target of the same
     // assignment deposited are not what yq's emitter would find there.
@@ -1716,8 +1764,9 @@ pub(super) fn apply_set_entry(
         _ => None,
     };
     let target = held_before(index);
-    // A sequence item that is a collection takes only a head, which never touches the next entry.
-    let next = if container || last_entry {
+    // The head of a sequence item that is a collection never touches the next entry.
+    let apart = container.is_some() && !is_map && foot.is_none() && line.is_none();
+    let next = if apart || last_entry {
         None
     } else {
         held_before(index + 1)
@@ -1729,6 +1778,9 @@ pub(super) fn apply_set_entry(
         CommentTree::Leaf(_) | CommentTree::Silent(_) => None,
     }
     .filter(|_| parent_steps.is_empty() && index <= 1);
+    if let (Some(collection), true) = (container, is_map) {
+        return set_collection_value(members[index], collection, next, first, first_key, text);
+    }
     beside_held_lines(&HeldLines {
         target,
         next,
@@ -1773,6 +1825,59 @@ pub(super) fn apply_set_entry(
             meta.foot_comment().to_vec()
         };
         *members[index].meta_mut() = meta.with_head_foot(own_head, own_foot);
+    }
+    Ok(())
+}
+
+/// Write the texts of an entry write to the mapping value `node`, a `collection` (#2796). `next` is
+/// the entry after it, and `first` the document's first entry where the target is it or the second,
+/// both as the assignment found them; `first_key` is the collection's own first key.
+fn set_collection_value(
+    node: &mut CommentTree,
+    collection: &OwnedValue,
+    next: Option<&CommentTree>,
+    first: Option<&CommentTree>,
+    first_key: Option<&str>,
+    text: EntryText<'_>,
+) -> Result<(), EvalError> {
+    let EntryText { head, foot, line } = text;
+    let holds = |why| Err(set_entry_unsupported(why));
+    if foot.is_some() && first.is_some_and(|n| !n.meta().foot_comment().is_empty()) {
+        return holds("the document's first entry has comment lines below it");
+    }
+    if let Some(head) = head {
+        let empty = !is_non_empty_collection(collection);
+        let flow = node.style() == "flow";
+        // An empty `[]` has no entry to print a head above: it waits for the next key, as a
+        // scalar's does. `{}` prints it between its braces.
+        if empty
+            && matches!(collection, OwnedValue::Array(_))
+            && next.is_some_and(|n| !n.meta().head_comment().is_empty())
+        {
+            return holds("the next entry already has head comment lines");
+        }
+        let own_first = match &mut *node {
+            CommentTree::Object(_, fields, _) => first_key.and_then(|key| fields.get_mut(key)),
+            CommentTree::Array(_, items) => items.first_mut(),
+            CommentTree::Leaf(_) | CommentTree::Silent(_) => None,
+        };
+        match own_first {
+            Some(own) if !own.meta().head_comment().is_empty() => {
+                return holds("the first entry already has head comment lines");
+            }
+            // In a block collection the head is the first entry's, at that entry's indent.
+            Some(own) if !empty && !flow => {
+                let meta = own.meta();
+                *own.meta_mut() = meta.with_head_foot(head.clone(), meta.foot_comment().to_vec());
+            }
+            _ => *node.meta_mut() = node.meta().with_value_head(head.clone()),
+        }
+    }
+    if let Some(foot) = foot {
+        *node.meta_mut() = node.meta().with_value_foot(foot.clone());
+    }
+    if let Some(line) = line {
+        node.meta_mut().comment = Some(line.clone());
     }
     Ok(())
 }

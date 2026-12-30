@@ -160,7 +160,7 @@ fn self_modifying_head_foot_comments_keep_rhs_writes() -> Result<()> {
     let (stdout, stderr, code) =
         run_yq_stdin_with_stderr(r#".n foot_comment = (.n = {"a": 1} | "c")"#, DOC, &[])?;
     assert_eq!((stdout.as_str(), code), ("", 1));
-    assert!(stderr.contains("foot_comment = ..."), "{stderr}");
+    assert!(stderr.contains("not yet supported here"), "{stderr}");
     Ok(())
 }
 

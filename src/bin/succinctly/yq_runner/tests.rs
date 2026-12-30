@@ -4568,8 +4568,8 @@ fn scalar_entry_text_lands_where_the_emitter_flushes_it_2796() {
 }
 
 /// #2796: what the comment tree cannot place exactly is refused, never merged or dropped:
-/// a head where the next key has its own or a foot where the node has one, a flow collection, a
-/// container target, and a newline-only text.
+/// a head where the next key has its own or a foot where the node has one, an entry of a flow
+/// collection, and a newline-only text.
 #[test]
 fn scalar_entry_text_refuses_what_it_cannot_place_2796() {
     for (yaml, filter) in [
@@ -4581,10 +4581,7 @@ fn scalar_entry_text_refuses_what_it_cannot_place_2796() {
         ),
         ("a: {b: 1, c: 2}\n", ".a.b head_comment = \"x\""),
         ("a: [1, 2]\n", ".a[0] foot_comment = \"x\""),
-        ("a: {b: 1}\nc: 2\n", ".a head_comment = \"x\""),
         ("a: 1\n", ".a head_comment = \"\\n\""),
-        // A later stage replaced the scalar with a container, and the write has a foot.
-        ("a: 1\n", ".a foot_comment = \"y\" | .a = {\"x\": 1}"),
     ] {
         let expr = jq::parse_with_mode(filter, jq::ParserMode::Yq).unwrap();
         let mut sink = ErrorSink::default();
@@ -4702,8 +4699,7 @@ fn key_node_text_refuses_what_it_cannot_place_2796() {
 
 /// #2796: a head written to a non-empty mapping or sequence value prints inside it, above
 /// its first entry at that entry's indent, and above the dash for a sequence item; a head
-/// the first entry owns wins and the write is refused, and a foot, a line comment or any
-/// text on an empty collection is not placed at all.
+/// the first entry owns wins and the write is refused.
 #[test]
 fn container_head_lands_above_its_first_entry_2796() {
     let nested = "a:\n  b: 1\n  c: 2\ns:\n  - x\n  - y\n";
@@ -4763,10 +4759,7 @@ fn container_head_lands_above_its_first_entry_2796() {
     );
     for (yaml, filter) in [
         ("a:\n  # own\n  b: 1\n", ".a head_comment = \"x\""),
-        ("a:\n  b: 1\nc: 2\n", ".a foot_comment = \"x\""),
-        ("a:\n  b: 1\nc: 2\n", ".a comments = \"x\""),
-        ("a: {}\nc: 2\n", ".a head_comment = \"x\""),
-        ("a: {b: 1}\nc: 2\n", ".a head_comment = \"x\""),
+        ("a:\n  b: 1\nc: [2]\n", ".a foot_comment = \"x\""),
         // The head lives on the first entry, which a clear of the container's own slot
         // would not reach.
         (

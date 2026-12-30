@@ -6902,8 +6902,7 @@ ruled out), even though real yq supports every one of them:
   blank, `# x`, `b:`), and after a last entry head, a blank line and foot. In this tree the
   lines are the member's own head and foot (what `# mid` above `b:` is): the next member's
   head for a value head, this member's foot for the rest. Refused are anything under a flow
-  collection, a container target's foot or line comment (its head is part 5, below) and a text of
-  newlines alone.
+  collection and a text of newlines alone.
   Where the entry or the next one already has comment lines, a mapping value takes the text beside them as yq prints it (`tests/yq_cli/i2796_held_lines.rs`): the entry's own head stays, a head goes below a foot the entry has, and a foot goes above a head the next key has.
   A sequence item's head replaces the one it had.
   Still refused there, where yq writes: a head (or `comments`) where the next key has a head, since yq discards the text (ADR-0018 rule 4), and a foot, `comments`, or any text on the last entry, where the entry has a foot.
@@ -6920,9 +6919,13 @@ ruled out), even though real yq supports every one of them:
   part 5): `.a head_comment = "x"` on a non-empty block mapping or sequence prints inside it,
   above its first entry at that entry's indent (`a:\n  # x\n  b: 1`), and above the dash for a
   sequence item (`# x\n- a: 1`); a head the first entry already owns wins in yq, and the write
-  is refused here instead. Its foot and line comment, an empty collection and a flow one
-  stay `not yet supported` (yq prints a container's foot after the *next* entry's first
-  line). An alias target (`c: *x`) is refused too, and so is clearing the head of a
+  is refused here instead.
+  A flow collection prints its head inside its brackets and its foot below its line, and the head of an empty `[]` waits for the next key, as a scalar's does (`tests/yq_cli/i2796_collections.rs`).
+  The foot of a block mapping or sequence goes where yq prints it: below the *next* entry's line (`b: 1` / `# x`), above the entries of a block value there (`b:` / `# x` / `  c: 1`), and after a blank line at the end of the document; `comments` holds its line comment for a later line, as `line_comment` does.
+  Still refused is the foot (or `comments`) of a block collection that is a sequence item or the last entry of a nested mapping, that stands beside a `<<` or before a collection key, that ends (or follows one that ends) in a collection with a foot, or whose next entry takes a comment of its own in the same expression.
+  So is one before a flow or empty collection, where yq writes `b:` / `# x` / `[2]` and cannot read it back (ADR-0018 rule 4(a)).
+  With `-c`, a comment written into a nested flow collection sits two columns left of yq's, and the blank line yq leaves above a sequence below such a foot is missing.
+  An alias target (`c: *x`) is refused too, and so is clearing the head of a
   container whose head the same expression just wrote (it sits on the first entry, which the
   clear does not reach). Checked by 7 `meta_assign_container_head_*_2796` goldens and a differential fuzz
   (~2,800 accepted writes, none differing).
