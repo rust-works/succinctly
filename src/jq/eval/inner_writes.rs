@@ -659,10 +659,8 @@ impl Scope<'_> {
     fn comment_first(&self, target: &Expr, slot: MetaSlot, value: &Expr) -> Option<Lifted> {
         let doc = self.doc?;
         let (nav, writes, rest) = leading_writes(value, is_step)?;
-        let [text] = rest.as_slice() else {
-            return None;
-        };
         if !nav.is_empty()
+            || rest.is_empty()
             || matches!(
                 slot,
                 MetaSlot::Tag | MetaSlot::Style | MetaSlot::Anchor | MetaSlot::Alias
@@ -670,6 +668,8 @@ impl Scope<'_> {
         {
             return None;
         }
+        // `.s[1]` is two stages.
+        let text = flatten_components(cloned(&rest));
         let place = |path: &Expr| Place::new(path_below(&self.at, path), doc);
         // One scalar that is there.
         let scalar =
@@ -681,7 +681,7 @@ impl Scope<'_> {
         } else {
             None
         };
-        let literal_text = matches!(unwrap_paren(text), Expr::Literal(_));
+        let literal_text = matches!(text, Expr::Literal(_));
         // Writes that change what a later one finds run in their own order, so they may be made
         // after the comment where every one of them leaves a plain path's nodes in place.
         let mut may_interact =
@@ -738,7 +738,7 @@ impl Scope<'_> {
             places.push((write, at));
         }
         let same_text = literal_text
-            || scalar(text).is_some_and(|read| {
+            || scalar(&text).is_some_and(|read| {
                 places
                     .iter()
                     .all(|(write, at)| !at.overlaps(&read) && keeps(write, at, &read, doc))
@@ -749,7 +749,7 @@ impl Scope<'_> {
         let comment = Expr::MetaAssign {
             target: Box::new(target.clone()),
             slot,
-            value: Box::new((*text).clone()),
+            value: Box::new(text),
             is_update: false,
         };
         let writes = writes.into_iter().map(without_missing_keys).collect();
