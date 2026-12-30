@@ -43602,7 +43602,8 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
                         && tail_start == 0
                         && owned_identity_pipe_supported(tail))
                         || (tail_start > 0
-                            && yq_leaving_cursor_split::<S, V>(stages, inputs).is_some()));
+                            && yq_leaving_cursor_split::<S, V>(stages, inputs, cur.list_nodes)
+                                .is_some()));
                 if !tail.is_empty()
                     && (tail.iter().any(stage_builds_a_slice)
                         || (!defer_to_owned_with_id
@@ -43766,7 +43767,7 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
                 );
             }
             if let Some(leave_at) = (keep_positions != KeepPositions::None)
-                .then(|| yq_leaving_cursor_split::<S, V>(stages, inputs))
+                .then(|| yq_leaving_cursor_split::<S, V>(stages, inputs, cur.list_nodes))
                 .flatten()
             {
                 return collect_yq_context_leaving_cursor::<S, V>(
@@ -44072,9 +44073,13 @@ fn collect_yq_context_owned_with_id<S: EvalSemantics, V: DocumentValue>(
 /// Split index of the first cursor-leaving stage in `stages` that can transition through
 /// [`collect_yq_context_leaving_cursor`] without losing slice/absent or path-reading context
 /// (#4712, #8944, #8959).
+///
+/// `with_entries` starts a detached tree, which only the nodes of its values (`list_nodes`) are worth
+/// the transition for: `.m | with_entries(.) | (.b, .c) | line`.
 fn yq_leaving_cursor_split<S: EvalSemantics, V: DocumentValue>(
     stages: &[Expr],
     inputs: &[YqContextItem<V>],
+    list_nodes: bool,
 ) -> Option<usize> {
     let has_cursor = inputs
         .iter()
@@ -44101,10 +44106,15 @@ fn yq_leaving_cursor_split<S: EvalSemantics, V: DocumentValue>(
                 && !stages[at..]
                     .iter()
                     .any(|stage| matches!(unwrap_paren(stage), Expr::Builtin(Builtin::WithDtf(..))))
-                && !matches!(
+                && (!matches!(
                     owned_identity_rule(leaving),
                     Some(OwnedIdentityRule::Detaches)
-                )
+                ) || (list_nodes
+                    && yq_stage_regroups_nodes(leaving)
+                    && inputs.iter().all(|item| {
+                        item.unshadowed_cursor::<S>()
+                            .is_some_and(|at| yq_regrouped_nodes_can_be_told::<V, S>(&at))
+                    })))
                 && (binary_stage
                     || (owned_identity_leaving_stage_supported(leaving)
                         && (!has_positioned || owned_identity_pipe_supported(&stages[at..]))))
@@ -50373,7 +50383,7 @@ fn with_yq_root_context<S: EvalSemantics, V: DocumentValue, T>(
     let track_pos = yq_reads_node_position(flat);
     let mut cur = YqContextCursor::new(root_tag, anchors, track_pos);
     cur.reads_pos = track_pos && reads_node_metadata(flat) != 0;
-    cur.list_nodes = cur.reads_pos && yq_reads_list_nodes(flat);
+    cur.list_nodes = cur.reads_pos && yq_reads_list_nodes(yq_past_entries(flat));
     run(&root, &cur)
 }
 
@@ -94363,8 +94373,6 @@ fn yq_stage_regroups_nodes(stage: &Expr) -> bool {
 
 /// Whether the pipe `rest` reads the nodes that `stage` hands on from the node at `cursor`, so that
 /// it leaves the cursor domain with them (#4712).
-///
-/// Not where that node holds an integer yq refuses under `-o=json`, which the plain route reports.
 #[cold]
 #[inline(never)]
 fn yq_reads_regrouped_nodes<V: DocumentValue, S: EvalSemantics>(
@@ -94373,10 +94381,33 @@ fn yq_reads_regrouped_nodes<V: DocumentValue, S: EvalSemantics>(
     cursor: &V::Cursor,
 ) -> bool {
     yq_stage_regroups_nodes(stage)
-        && yq_nodes_can_be_told::<V, S>(cursor)
         && yq_reads_list_nodes(rest)
+        && yq_regrouped_nodes_can_be_told::<V, S>(cursor)
+}
+
+/// [`yq_nodes_can_be_told`] for the node at `cursor`, or one below it, that such a stage is given:
+/// not where it holds an integer yq refuses under `-o=json`, which the plain route reports.
+fn yq_regrouped_nodes_can_be_told<V: DocumentValue, S: EvalSemantics>(cursor: &V::Cursor) -> bool {
+    yq_nodes_can_be_told::<V, S>(cursor)
         && (!cursor.document_may_hold_bad_int()
             || yq_cursor_json_int_error::<V>(&cursor.value(), Some(cursor)).is_none())
+}
+
+/// The stages of a pipe after a `with_entries` that leaves the values alone and that only a
+/// navigation precedes, whose writes of the keys touch no node; otherwise all of them.
+fn yq_past_entries(stages: &[Expr]) -> &[Expr] {
+    let at = stages
+        .iter()
+        .position(|stage| !path_context_is_navigational(stage));
+    match at.map(|at| stages[at..].split_at(1)) {
+        Some(([first], rest))
+            if matches!(strip_parens(first), Expr::Builtin(Builtin::WithEntries(_)))
+                && yq_stage_regroups_nodes(first) =>
+        {
+            rest
+        }
+        _ => stages,
+    }
 }
 
 /// What the body of a `with_entries` does where each value it hands on is the node it was given:

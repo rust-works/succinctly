@@ -36,12 +36,15 @@ dup: {a: 1, b: 2, a: 3}
 "#;
 
 fn check(rows: &[(&str, &[&str])]) -> Result<()> {
+    let mut wrong = Vec::new();
     for (filter, lines) in rows {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, DOC, &["-o=json", "-I=0"])?;
-        assert_eq!(code, 0, "{filter}: {stderr}");
         let got: Vec<&str> = stdout.lines().collect();
-        assert_eq!(&got, lines, "{filter}");
+        if code != 0 || got != *lines {
+            wrong.push(format!("{filter}: {got:?}, expected {lines:?} {stderr}"));
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
 
@@ -112,7 +115,6 @@ fn with_entries_keeps_the_nodes_of_its_values() -> Result<()> {
         (".m | with_entries(.) | .[] | select(line > 17) | path", &[r#"["c"]"#, r#"["f"]"#, r#"["g"]"#]),
         (".m | with_entries(.) | map(line)", &["[17,18,20,23]"]),
         (".m | with_entries(.) | map_values(line)", &[r#"{"b":17,"c":18,"f":20,"g":23}"#]),
-        (".m | with_entries(.) | (.b, .c) | line", &["17", "18"]),
         (r#".m | with_entries(select(.key != "b")) | .[] | [line, column, line_comment, style, anchor, key, path]"#, &[r#"[18,6,"","flow","cc","c",["c"]]"#, r#"[20,8,"sf","double","","f",["f"]]"#, r#"[23,5,"","","","g",["g"]]"#]),
         (r#".m | with_entries(select(.value | tag == "!!map")) | .[] | [line, anchor, path]"#, &[r#"[18,"cc",["c"]]"#, r#"[23,"",["g"]]"#]),
         (r#".m | with_entries(select(.key != "b") | select(.key != "f")) | .[] | line"#, &["18", "23"]),
@@ -122,6 +124,45 @@ fn with_entries_keeps_the_nodes_of_its_values() -> Result<()> {
         ("with_entries(.) | .m.b | line", &["17"]),
         (r#"with_entries(select(.key == "nums")) | .nums | .[] | line"#, &["12", "13", "14"]),
         ("with_entries(.) | .items[1].g | line_comment", &[r#""na""#]),
+    ])
+}
+
+#[test]
+fn a_comma_after_the_stage_keeps_the_nodes() -> Result<()> {
+    check(&[
+        (".m | with_entries(.) | (.b, .c) | line", &["17", "18"]),
+        (
+            ".m | with_entries(.) | (.b, .c) | [line, column, line_comment, style, anchor]",
+            &[r#"[17,6,"one","",""]"#, r#"[18,6,"","flow","cc"]"#],
+        ),
+        (
+            ".m | with_entries(.) | (.b, .zz, .c.e[1]) | line",
+            &["17", "0", "18"],
+        ),
+        (".m | with_entries(.) | (., .c) | line", &["0", "18"]),
+        (
+            ".m | with_entries(.) | (.b, .c) | (line, column)",
+            &["17", "18", "6", "6"],
+        ),
+        (
+            ".m | with_entries(.) | (.b, .c) | select(line > 17)",
+            &[r#"{"d":"q","e":[1,2]}"#],
+        ),
+        (
+            r#".m | with_entries(select(.key != "b")) | (.b, .c, .g.h) | line"#,
+            &["0", "18", "23"],
+        ),
+        (
+            r#".m | with_entries(.key |= "z" + .) | (.zb, .zc) | line"#,
+            &["17", "18"],
+        ),
+        (".m | (with_entries(.), .) | .b | line", &["17", "17"]),
+        ("with_entries(.) | (.m, .items[1]) | line", &["17", "7"]),
+        (
+            ".items | group_by(.g) | (.[0][1], .[1][0]) | line",
+            &["10", "7"],
+        ),
+        (".nums | flatten | (.[0], .[3]) | line", &["12", "14"]),
     ])
 }
 
@@ -142,6 +183,8 @@ fn what_was_right_is_unchanged() -> Result<()> {
         (".m | with_entries(.) | .zz | line", &["0"]),
         (r#".m | with_entries(select(.key == "nope")) | .b | line"#, &["0"]),
         (r#".m | with_entries(.key |= "z" + .) | .b | line"#, &["0"]),
+        (".zz | with_entries(.) | (.b, .c) | [line, path]", &["[]"]),
+        (".m | with_entries(.) | (.b, .c) | tag", &[r#""!!int""#, r#""!!map""#]),
         (".m | with_entries(.) | to_entries | .[] | line", &["0", "0", "0", "0"]),
         (".m | with_entries(.) | select(line == 0) | .b", &["1"]),
     ])
