@@ -260,15 +260,20 @@ impl<'a> ResultTexts<'a> {
 /// Whether `expr` is a fan-out whose results [`ResultTexts`] can write one by one: static steps
 /// ([`is_static_step`]), `[]` (at least one) and pure `select(PRED)` filters (after an iteration),
 /// optionally ending in a field read, a non-empty `{...}` of literal non-merge keys or a non-empty
-/// `[...]` over static paths, their `length`, literals, `.`, other such constructions and, in an
-/// array, a fan-out of its own (`[.tags[]]`). Each result is built from one node and does not depend
-/// on the other nodes of the list yq evaluates a stage over.
+/// `[...]` over static paths, their `length`, literals, `.`, arithmetic and `//` of these
+/// ([`is_computed_value`]), other such constructions and, in an array, a fan-out of its own
+/// (`[.tags[]]`). Each result is built from one node and does not depend on the other nodes of the
+/// list yq evaluates a stage over.
+///
+/// A fan-out that ends in arithmetic or `//` itself (`.u[] | .a // "d"`) is not one. Its answer can
+/// be an operand's own node, and the other route keeps that node's style and comments only where
+/// every result of the document is a node.
 pub(super) fn streams_json_results(expr: &Expr) -> bool {
     is_fan_out(expr, false)
 }
 
 /// Whether `expr` is a fan-out as [`streams_json_results`] describes it. `in_array` is one that
-/// lists the elements of an array: it can also end in `.[n]` or in `length`.
+/// lists the elements of an array: it can also end in `.[n]`, `length` or a computed value.
 fn is_fan_out(expr: &Expr, in_array: bool) -> bool {
     let mut stages = Vec::new();
     flatten_plain_pipe(expr, &mut stages);
@@ -286,7 +291,11 @@ fn is_fan_out(expr: &Expr, in_array: bool) -> bool {
             Expr::Iterate => true,
             Expr::Field(_) => saw_iterate,
             Expr::Builtin(Builtin::Select(cond)) => saw_iterate && is_pure_predicate(cond),
-            step if in_array && (is_static_step(step) || is_length(step)) => saw_iterate,
+            step if in_array
+                && (is_static_step(step) || is_length(step) || is_computed_value(step)) =>
+            {
+                saw_iterate
+            }
             built => saw_iterate && is_value_of_reads(built),
         }
     })
@@ -332,13 +341,41 @@ fn is_read_list(expr: &Expr) -> bool {
     }
 }
 
-/// Whether `expr` is a static path, the `length` of one, a literal, `.`, or a nested object/array
-/// of the same.
+/// Whether `expr` is a static path, `length` or the `length` of a path, a literal, `.`, a computed
+/// value, or a nested object/array of the same.
 fn is_read_value(expr: &Expr) -> bool {
     match strip_parens(expr) {
         Expr::Identity | Expr::Literal(_) => true,
         Expr::Pipe(steps) => is_static_path(steps) || is_piped_from_path(steps, is_length),
-        value => is_static_step(value) || is_value_of_reads(value),
+        value => {
+            is_static_step(value)
+                || is_length(value)
+                || is_computed_value(value)
+                || is_value_of_reads(value)
+        }
+    }
+}
+
+/// Whether `expr` is arithmetic or `//` over read values: at most one answer per node, computed from
+/// that node alone. Not `*` with merge flags.
+fn is_computed_value(expr: &Expr) -> bool {
+    match strip_parens(expr) {
+        Expr::Arithmetic {
+            op: ArithOp::Mul(flags),
+            ..
+        } if *flags != MergeFlags::default() => false,
+        Expr::Arithmetic { left, right, .. } | Expr::Alternative(left, right) => {
+            is_operand(left) && is_operand(right)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `expr` is a read value or a negated literal.
+fn is_operand(expr: &Expr) -> bool {
+    match strip_parens(expr) {
+        Expr::Negate(inner) => matches!(strip_parens(inner), Expr::Literal(_)),
+        value => is_read_value(value),
     }
 }
 
@@ -469,6 +506,13 @@ mod tests {
             ".users[] | {\"t\": [(.a[] | .b.c)], \"l\": [.a[] | length]}",
             ".users[] | [.a[] | select(.b == 1 and (.c | length) > 0) | .d]",
             ".users[] | {\"a\": [.a[] | {\"n\": .b, \"t\": [.c[]]}]}",
+            ".users[] | [length]",
+            ".users[] | {\"n\": .a + 1, \"m\": (.a.b - .c) * 2 / 3 % 4}",
+            ".users[] | {\"n\": ((.tags | length) + 1), \"s\": \"x-\" + .s + \"-y\"}",
+            ".users[] | {\"n\": .a.b // .c // \"none\", \"t\": .t + [\"x\"]}",
+            ".users[] | [.a * -1, {\"n\": .b // 0}]",
+            ".users[] | [.tags[] | . + 1]",
+            ".users[] | {\"t\": [.a[] | select(.b) | .c // \"d\"]}",
         ] {
             assert!(streams_json_results(&yq(program)), "{program}");
         }
@@ -487,7 +531,7 @@ mod tests {
             ".users[0] | {\"n\": .name}",
             ".users[] | {\"n\": (.tags[] | length)}",
             ".users[] | [.tags[] + 1]",
-            ".users[] | [.tags[] | . + 1]",
+            ".users[] | [.tags[] | . + key]",
             ".users[] | [.tags[] | key]",
             ".users[] | [.tags[1:][]]",
             ".users[] | [.tags[] | select(.a[])]",
@@ -495,7 +539,14 @@ mod tests {
             ".users[] | [.tags[] | length | length]",
             ".users[] | [.tags[]] | length",
             ".users[] | {\"n\": (.tags | length | length)}",
-            ".users[] | {\"n\": ((.tags | length) + 1)}",
+            ".users[] | .a + 1",
+            ".users[] | .a // \"d\"",
+            ".users[] | {\"n\": .a + .tags[]}",
+            ".users[] | {\"n\": .a // .tags[]}",
+            ".users[] | {\"n\": .a *+ .b}",
+            ".users[] | {\"n\": .a + key}",
+            ".users[] | {\"n\": (.a = 1) + 1}",
+            ".users[] | {\"n\": .a + 1 | . + 2}",
             ".users[] | {\"n\": (.tags | keys)}",
             ".users[] | .tags | length",
             ".users[] | {\"n\": key}",
@@ -607,6 +658,12 @@ mod tests {
             ".u[] | {\"n\": .n, \"1\": [.t[]]}",
             "n: \"a\"\n\"1\":\n  - 0x1f\n  - \"b\"\n  - {k: [1]}\nn: null\n\"1\": []\n",
         );
+        y(
+            false,
+            "u: [{n: \"a\", a: 1}, {a: 2}]\n",
+            ".u[] | {\"n\": .n // \"d\", \"1\": 1 + .a}",
+            "n: \"a\"\n\"1\": 2\nn: d\n\"1\": 3\n",
+        );
         y(false, "u: [{n: &x !!str \"a\"}]\n", ".u[] | .n", "a\n");
         y(true, "u: [{a: 1, b: 2} # fc\n]\n", ".u[]", "a: 1\nb: 2\n");
         y(
@@ -704,6 +761,20 @@ mod tests {
                 "{list}"
             );
         }
+        let sums = "u: [{a: 1, b: 2, t: [1, 2]}, {}, {a: 3}]\n";
+        for (built, want) in [
+            // yq's `+` of two nulls is nothing, and an object with no value for a key is none.
+            ("{\"x\": .a + .b}", "{\"x\":3}\n{\"x\":3}\n"),
+            ("[.a + .b]", "[3]\n[]\n[3]\n"),
+            ("[.a // \"d\"]", "[1]\n[\"d\"]\n[3]\n"),
+            ("[.t[] | . + 1]", "[2,3]\n[]\n[]\n"),
+        ] {
+            assert_eq!(
+                written(sums, &format!(".u[] | {built}")),
+                Some((want.to_string(), true)),
+                "{built}"
+            );
+        }
         // yq collects the elements of no node into one empty array.
         assert_eq!(
             written("u: []\n", ".u[] | {\"x\": [.t[]]}"),
@@ -740,6 +811,8 @@ mod tests {
             ("u: [{t: [{n: 1}]}, {t: [[1]]}]\n", ".u[] | [.t[].n]"),
             ("u: [{t: [1, .nan]}]\n", ".u[] | [.t[]]"),
             ("u: [{t: &x [1]}, {t: *x}]\n", ".u[] | [.t[]]"),
+            ("u: [{n: 1}, {n: [1]}]\n", ".u[] | [1 + .n]"),
+            ("u: [{n: 1}, {n: 0}]\n", ".u[] | [1 / .n]"),
         ] {
             assert_eq!(written(input, prog), None, "{input} | {prog}");
         }
