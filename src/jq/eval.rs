@@ -14003,7 +14003,7 @@ pub mod alias_identity {
     ///   holds `null` in `doc` for the merge, which writes the same there.
     ///
     /// Anything else at an alias (a scalar, `null` or a sequence without `d` written over it, and
-    /// the `n` merge, which [`new_anchor_merges`] makes in the anchor) merges as before, and
+    /// the `n` merge, which [`new_anchor_merges`] makes in a plain anchor) merges as before, and
     /// nothing below an alias is looked at. A target that is itself an alias or a merged member is
     /// left alone (yq raises there).
     pub(crate) fn merge_over_nodes(
@@ -14074,8 +14074,8 @@ pub mod alias_identity {
     }
 
     /// The most anchors one `*=n` merges into ([`new_anchor_merges`]): each is a write of its own
-    /// over the document, so an unbounded count would be quadratic.
-    const MAX_ANCHOR_MERGES: usize = 64;
+    /// over the document, so more of them cost a copy of it each.
+    const MAX_ANCHOR_MERGES: usize = 8;
 
     /// The anchors a `*=n` merge of `rhs` at `targets` reaches through live aliases, each with the
     /// part of `rhs` merged there (#8193).
@@ -14086,11 +14086,12 @@ pub mod alias_identity {
     /// aliases that already hold the result, writes the same.
     ///
     /// The parts come in the order yq reaches them, which decides between two values for one key.
-    /// None are given, and the aliases take copies as before, where that order or the node is not
-    /// certain: an anchor inside a target (yq merges over a copy of the target, so it writes to an
-    /// anchor it then drops), a target inside an anchor, one anchor inside another, a right side
-    /// that may hold an alias, several targets whose right side reads the document, or a table
-    /// that is not the whole document's.
+    /// None are given, and the aliases take copies as before, where a node is or may be shared in
+    /// another way too: an anchor merged into that holds an anchor, an alias or a `<<`; a target
+    /// that holds an anchor or a merge source (the write itself then finds its aliases already
+    /// merged, so it changes less and would not detach what yq's copy of the target does); a
+    /// target at or inside such an anchor; a right side that may hold an alias; several targets
+    /// whose right side reads the document; or a table that is not the whole document's.
     pub(crate) fn new_anchor_merges(
         doc: &OwnedValue,
         targets: &[Expr],
@@ -14101,6 +14102,7 @@ pub mod alias_identity {
         let whole = with_table(|table| {
             !table.groups.is_empty()
                 && table.external_groups.is_empty()
+                && table.solo_anchors.is_empty()
                 && !table.exploded.get()
                 && !table.root_is_alias
                 && table.root_depth == 0
@@ -14127,6 +14129,8 @@ pub mod alias_identity {
                 flags,
                 merges: Vec::new(),
             };
+            // The targets with an alias below them and the anchors merged into.
+            let mut nodes: HashSet<Vec<u8>> = HashSet::new();
             for target in &at {
                 let key = position_key(target)?;
                 if table.alias_group.contains_key(&key) || table.merged_by_member.contains_key(&key)
@@ -14136,20 +14140,40 @@ pub mod alias_identity {
                 if table.alias_prefixes.contains(&key) {
                     let left = get_value_at_path(doc, target)?;
                     walk.below(doc, &mut target.clone(), &left, rhs, 0)?;
+                    nodes.insert(key);
                 }
             }
-            let mut defs: Vec<&[OwnedValue]> = Vec::new();
-            for &(group, _) in &walk.merges {
-                defs.push(&table.groups[group].0);
+            if walk.merges.is_empty() {
+                return None;
             }
-            let apart = defs.iter().all(|def| {
-                at.iter()
-                    .all(|t| !path_starts_with(def, t) && !path_starts_with(t, def))
-                    && defs
+            for &(group, _) in &walk.merges {
+                let def = &table.groups[group].0;
+                let key = position_key(def)?;
+                if table.alias_prefixes.contains(&key)
+                    || table
+                        .merged_mappings
                         .iter()
-                        .all(|d| d.len() >= def.len() || !path_starts_with(def, d))
+                        .any(|mm| path_starts_with(&mm.mapping, def))
+                    || at.iter().any(|target| path_starts_with(target, def))
+                {
+                    return None;
+                }
+                nodes.insert(key);
+            }
+            let inside = |path: &[OwnedValue]| {
+                (0..path.len())
+                    .any(|len| position_key(&path[..len]).is_some_and(|key| nodes.contains(&key)))
+            };
+            let mut sources = table.merged_mappings.iter().flat_map(|mm| {
+                let slots = mm.slots.iter().flat_map(|slot| match slot {
+                    MergedSlot::Merge(srcs) => srcs.as_slice(),
+                    MergedSlot::Own(_) => &[],
+                });
+                slots
+                    .filter_map(|src| src.path.as_deref())
+                    .chain(mm.list_alias.as_deref())
             });
-            if !apart {
+            if table.groups.iter().any(|(def, _)| inside(def)) || sources.any(inside) {
                 return None;
             }
             walk.merges
@@ -14249,15 +14273,11 @@ pub mod alias_identity {
             {
                 return Some(());
             }
-            let def = &table.groups[group].0;
-            // The aliases inside the anchor first: its own merge then finds their keys there.
-            self.below(doc, &mut def.clone(), held, part, depth)?;
-            // A merge that adds nothing is no write, but one over a `<<` may add an inherited key.
-            // One that raises is left to the write itself, which names the alias's path.
-            let merging = table.merging_by_position.contains_key(&position_key(def)?);
+            // A merge that adds nothing is no write, and one that raises is left to the write
+            // itself, which names the alias's path.
             let op = super::ArithOp::Mul(self.flags);
             let adds = super::arith_combine::<YqSemantics>(op, held.clone(), part.clone())
-                .is_ok_and(|merged| merging || !merged.identical(held));
+                .is_ok_and(|merged| !merged.identical(held));
             if adds {
                 if self.merges.len() == MAX_ANCHOR_MERGES {
                     return None;
@@ -79574,8 +79594,9 @@ fn merge_new_into_anchors<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             AliasReread(false),
             Some(flags),
             Some(op),
-            true,
-            DetachOnEqual::Always,
+            // `n` adds to the anchor's node where it stands: nothing is replaced.
+            false,
+            DetachOnEqual::OnChange,
             compound_filter(op),
         ) {
             QueryResult::Owned(doc) => targets.doc = doc,
