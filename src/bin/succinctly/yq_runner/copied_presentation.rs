@@ -515,10 +515,35 @@ pub(super) fn propagate_assign_copied_presentation(
                                         *copy.meta_mut() = meta;
                                     }
                                 }
+                                if let Some((source, _)) = sources.last() {
+                                    let at = meta_path_of(path_steps);
+                                    copy_merge_record(
+                                        expr,
+                                        &stages[stage + 1..],
+                                        &at,
+                                        source,
+                                        &mut copy,
+                                    );
+                                }
                                 *target = copy;
                                 copied_any = true;
                             }
                         } // patchcov: coverage tolerate-line reason="unreachable: the value at the target exists (checked above), and the tree stops short of it only at a leaf, which the lookup grows (#5249)"
+                    }
+                    if compound_op.is_none() && stage + 1 < stage_count {
+                        if let Some((source, _)) = sources.last() {
+                            for steps in active_targets.iter().filter(|s| !onto_itself(s)) {
+                                copied_any |= copy_merging_node_written_below(
+                                    expr,
+                                    &stages[stage + 1..],
+                                    steps,
+                                    (source, read),
+                                    value,
+                                    (pristine_value, pristine),
+                                    tree,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -599,6 +624,13 @@ pub(super) fn propagate_assign_copied_presentation(
                                     &traced_tree,
                                     &traced_val,
                                     old,
+                                );
+                                copy_merge_record(
+                                    expr,
+                                    &stages[stage + 1..],
+                                    &meta_path_of(path_steps),
+                                    &traced_tree,
+                                    target,
                                 );
                             } // patchcov: coverage tolerate-line reason="unreachable: the value at the target exists (checked above), and the tree stops short of it only at a leaf, which the lookup grows (#5249)"
                         }
@@ -2779,6 +2811,142 @@ pub(super) fn copied_node(
     }
     *copy.meta_mut() = meta;
     copy
+}
+
+/// Give `copy`, made from the mapping `source`, the `<<: *anchor` entries `source` was written with
+/// (#2505): yq copies them as they stand (`.new = .web` over `web: {<<: *base}`). Only what may be
+/// written: [`enforce_anchor_soundness`] writes the keys out instead where the anchor does not come
+/// first, or where the text would not read back as the value.
+///
+/// Not when a stage of `later` may replace the copy, at `at`, and not for an `expr` that writes
+/// metadata: `explode` leaves the merges it wrote out listed here, and a style or a comment set on
+/// a merged key of the copy is the anchor's in yq.
+fn copy_merge_record(
+    expr: &Expr,
+    later: &[CopyStage<'_>],
+    at: &[MetaPathStep],
+    source: &CommentTree,
+    copy: &mut CommentTree,
+) {
+    if let Some(record) = source.meta().merge_record() {
+        if only_written_below(later, at)
+            && !jq::walk::any_subexpr(expr, &mut |e| matches!(e, Expr::MetaAssign { .. }))
+        {
+            copy.meta_mut().set_merge_record(record.clone());
+        }
+    }
+}
+
+/// The copy of a mapping with a `<<: *anchor` that the stages `later` go on to write below
+/// (`.new = .web | .new.port = 9`, #2505): `source`, which read as `read`, brought to the value the
+/// target at `steps` ends with. `before` is the document the filter found.
+///
+/// A member those stages add, and what a mapping or a sequence that they write whole holds, is left
+/// as the reconcile made it: which of its nodes are new is not known here.
+#[cold]
+#[inline(never)]
+fn copy_merging_node_written_below(
+    expr: &Expr,
+    later: &[CopyStage<'_>],
+    steps: &[TreeStep<'_>],
+    (source, read): (&CommentTree, &OwnedValue),
+    value: &OwnedValue,
+    before: (&OwnedValue, &CommentTree),
+    tree: &mut CommentTree,
+) -> bool {
+    let at = meta_path_of(steps);
+    let Some(now) = owned_value_at(value, &at) else {
+        return false;
+    };
+    let (OwnedValue::Object(held), OwnedValue::Object(members)) = (read, now) else {
+        return false;
+    };
+    // A key twice, or a `<<` that the anchor itself merges, is more than a member at a time.
+    let plain = |map: &ObjectMap| !map.has_shadows() && !map.contains_key("<<");
+    if source.meta().merge_record().is_none() || now == read || !plain(held) || !plain(members) {
+        return false;
+    }
+    let old = comment_tree_at_path(before.1, steps).zip(owned_value_at(before.0, &at));
+    let Some(target) = comment_tree_at_path_or_create_mut(tree, steps) else {
+        return false; // patchcov: coverage tolerate-line reason="unreachable: the value at the target exists (checked above), and the tree stops short of it only at a leaf, which the lookup grows (#2505)"
+    };
+    let mut copy = copied_node(target.meta().clone(), source, read, old);
+    copy_merge_record(expr, later, &at, source, &mut copy);
+    {
+        let mut meta = copy.meta_mut();
+        let Some(record) = meta.merge_record_mut() else {
+            return false;
+        };
+        record.slots.retain(|slot| match slot {
+            MergeSlotRecord::Local(key) => members.contains_key(key),
+            MergeSlotRecord::Merge(_) => true,
+        });
+    }
+    // Whether a stage deletes the member `path` or, with `below`, something in it.
+    let deletes = |path: &[MetaPathStep], below: bool| {
+        later.iter().any(|stage| {
+            matches!(stage, CopyStage::Del(steps) if meta_path_of_path_steps(steps)
+                .is_some_and(|gone| gone.starts_with(path) && (below || gone.len() == path.len())))
+        })
+    };
+    let mut node = reconcile_presentation(read, &copy, now, &[]);
+    if let CommentTree::Object(_, nodes, keys) = &mut node {
+        for (key, member) in members {
+            let mut path = at.clone();
+            path.push(MetaPathStep::Key(key.to_owned()));
+            // A key deleted and written again is a new member.
+            let copied = held.get(key).filter(|_| !deletes(&path, false));
+            let containers = matches!(
+                (copied, member),
+                (Some(OwnedValue::Object(_)), OwnedValue::Object(_))
+                    | (Some(OwnedValue::Array(_)), OwnedValue::Array(_))
+            );
+            let written_whole = || deletes(&path, true) || !only_written_below(later, &path);
+            if copied.is_none() {
+                nodes.insert(key.to_owned(), target.field(key).clone());
+                if let Some(meta) = target.key_meta(key) {
+                    *keys.entry_or_default(key.to_owned()) = meta.clone();
+                }
+            } else if containers && copied != Some(member) && written_whole() {
+                // The node stays, with its comment and style, and what it holds is new.
+                let mut whole = target.field(key).clone();
+                if let Some(kept) = nodes.get(key) {
+                    let mut meta = kept.meta().clone();
+                    meta.clear_merge_record();
+                    *whole.meta_mut() = meta;
+                }
+                nodes.insert(key.to_owned(), whole);
+            }
+        }
+    }
+    *target = node;
+    true
+}
+
+/// Whether each stage of `later` leaves the node at `at` in place: it writes elsewhere, or a member
+/// or an item below it other than a `<<`.
+fn only_written_below(later: &[CopyStage<'_>], at: &[MetaPathStep]) -> bool {
+    let below = |path: &[MetaPathStep]| {
+        !same_node_or_under(path, at)
+            || path
+                .get(at.len())
+                .is_some_and(|step| !matches!(step, MetaPathStep::Key(key) if key == "<<"))
+    };
+    later.iter().all(|stage| {
+        let path = match stage {
+            CopyStage::Update(_, filter) if matches!(strip_parens(filter), Expr::Identity) => {
+                return true;
+            }
+            CopyStage::Assign(path, _)
+            | CopyStage::AddSub(_, path, _)
+            | CopyStage::Update(path, _) => *path,
+            CopyStage::Del(steps) => {
+                return meta_path_of_path_steps(steps).is_some_and(|path| below(&path));
+            }
+        };
+        write_regions(path, None)
+            .is_some_and(|regions| regions.iter().all(|(steps, _)| below(&meta_path_of(steps))))
+    })
 }
 
 /// `expr` with the steps of its static navigation that only `root` can name resolved: each spelled
