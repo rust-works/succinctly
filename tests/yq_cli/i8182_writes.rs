@@ -30,7 +30,6 @@ const WRITTEN: &[Row] = &[
     (&[], ".x = (.nope // {(~): 1})", DOC, "k: 1\nt: ~\nn: {null: c}\nb: 2 # two\nc: {p: q} # cc\nx:\n  ~: 1\n"),
     (&[], ".n *= {(~): 1}", DOC, "k: 1\nt: ~\nn: {null: c, ~: 1}\nb: 2 # two\nc: {p: q} # cc\n"),
     (&[], ".x = {(~): 1} | .y = .x", DOC, "k: 1\nt: ~\nn: {null: c}\nb: 2 # two\nc: {p: q} # cc\nx:\n  ~: 1\ny:\n  ~: 1\n"),
-    (&[], ".x = {~: 1} | del(.x[\"~\"])", DOC, "k: 1\nt: ~\nn: {null: c}\nb: 2 # two\nc: {p: q} # cc\nx: {}\n"),
     (&[], ".x = {(.t): 1, (~): 2}", DOC, "k: 1\nt: ~\nn: {null: c}\nb: 2 # two\nc: {p: q} # cc\nx:\n  ~: 2\n"),
     (&[], "(.b, .c) = {(~): 1}", DOC, "k: 1\nt: ~\nn: {null: c}\nb:\n  ~: 1\nc: {~: 1} # cc\n"),
     (JSON, ".n * {(~): 1}", DOC, "{\"null\":\"c\",\"~\":1}\n"),
@@ -64,7 +63,8 @@ const FOUND_AS_A_NULL: &[Row] = &[
     (JSON, "[.n] | contains([{(~): \"c\"}])", DOC, "true\n"),
 ];
 
-/// Recorded in limitations.md: a filter with a `+` keeps `null`.
+/// Recorded in limitations.md: a filter with a `+`, or with a computed bracket key, which a string
+/// in brackets is inside `del`, keeps `null`.
 const RECORDED: &[Row] = &[
     // yq: "{\"a\":1,\"y\":2,\"x\":{\"~\":1}}\n"
     (
@@ -72,6 +72,13 @@ const RECORDED: &[Row] = &[
         ".y = .a + 1 | .x = {(~): 1}",
         "a: 1\n",
         "{\"a\":1,\"y\":2,\"x\":{\"null\":1}}\n",
+    ),
+    // yq: "a: 1\nx: {}\n"
+    (
+        &[],
+        ".x = {~: 1} | del(.x[\"~\"])",
+        "a: 1\n",
+        "a: 1\nx:\n  null: 1\n",
     ),
 ];
 

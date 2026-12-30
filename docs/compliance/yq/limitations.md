@@ -8137,10 +8137,11 @@ Residual divergences remain, all in cases yq itself reaches through its node mod
   yq tells keys apart by their node, so an object with a second entry can hold two `""` keys (`{(.m): 1, (.s): 2}` over `m: *x` is `{"": 1, "": 2}`) or drop one spelled otherwise (`{(.y): 1, "x": 2}` with `y: *x` is `{"x": 2}`).
   A container built from an empty context differs: over `[]`, `.[] | [.] as $k | {($k): 2}` is `{"": 2}` here where yq prints `{"[]": 2}`, and `.[] | {([.]): 1}` answers nothing where yq answers `{"[]": 1}`.
 - **A `~` key** ([#8125](https://github.com/rust-works/succinctly/issues/8125)). A key written `~` (also in parentheses or a union of literals) is the key `~`, as in yq, where it was `null`: `{(~): 1}` is `{"~": 1}`.
-  Since [#8182](https://github.com/rust-works/succinctly/issues/8182) that holds wherever the filter finds a key only by its text, as yq does: one made of reads and constructions (above), `=`, `|=`, `*` and `*=`, `del`, `select`, comparisons, `and`, `or`, `not` and `//`, so `.x = {(~): 1}` writes `~: 1`.
+  Since [#8182](https://github.com/rust-works/succinctly/issues/8182) that holds in a filter made only of reads and constructions (above), `=`, `|=`, `*` and `*=`, `del`, `select`, comparisons, `and`, `or`, `not` and `//`, so `.x = {(~): 1}` writes `~: 1`.
   `--split-exp` turns this off; `ea` and `-i` do not.
   It is all of an object's `~` keys or none: one whose key also holds a `null` written `null`, as in `{(~, null): .a, ~: .b}`, leaves every key of that object `null`.
   yq's key is a null node and this one a string, so in a filter that holds anything else the key stays `null`: `{(~): 1} | keys` is `["null"]` (yq `[null]`), and `.y = .a + 1 | .x = {(~): 1}` writes a `null` key.
+  A computed bracket key (`.m[$k]`, `.m[.k]`, `.m[~]`, and inside `del` also `.m["k"]`) is one such thing: `.x = {~: 1} | del(.x["~"])` leaves `x: {null: 1}` (yq `x: {}`).
   yq's `+`, `pick` and `contains` take any two null keys for the same key, however spelled, so `.m + {(~): 5}` over `m: {null: c}` is `{null: 5}` in both.
   Written over a mapping that has the string key `"~"`, the key can keep that key's quotes in YAML output: `.m = {(~): 1}` over `m: {"~": c}` can print `m: {"~": 1}` (yq `m: {~: 1}`); JSON output agrees.
   A null that does not stand in the key as written keys `null` still, where yq keeps its spelling: `~ as $y | {($y): 1}`, `{((.m, ~)): 1}` and `[{"key": ~, "value": 1}] | from_entries`.

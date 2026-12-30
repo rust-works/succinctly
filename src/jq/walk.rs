@@ -1803,7 +1803,8 @@ fn reads_or_builds(node: &Expr) -> bool {
 /// An allow-list, so it answers `false` for the rest. yq's `+`, `pick` and `contains` take any two
 /// null keys for the same key, so there `~` is the document's key `null` (`.m + {(~): 5}` over
 /// `m: {null: c}` is `{null: 5}`), which the text `~` is not; `has(~)` would not find that text;
-/// and `keys` and `to_entries` give yq's null, which `"~"` is no nearer to than `"null"`.
+/// and `keys` and `to_entries` give yq's null, which `"~"` is no nearer to than `"null"`. A computed
+/// bracket key (`Expr::IndexExpr`, which `del(.m["k"])` holds too) is not allowed either.
 pub fn yq_keys_are_found_by_text(expr: &Expr) -> bool {
     !any_subexpr(expr, &mut |node| {
         !(reads_or_builds(node)

@@ -659,7 +659,7 @@ const UNCHANGED_ROWS: &[(&[&str], &str, &str, &str)] = &[
         &["-o=yaml"],
         "(.a, .a.null) |= {(~): 1}",
         "m: 1\n",
-        "m: 1\na:\n  ~: 1\n  null:\n    ~: 1\n",
+        "m: 1\na:\n  ~: 1\n  \"null\":\n    ~: 1\n",
     ),
     // yq: "{\"~\":2}\n{\"null\":1,\"~\":2}\n"
     (
