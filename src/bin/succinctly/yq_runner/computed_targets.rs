@@ -177,8 +177,13 @@ fn answers_its_node(branch: &Expr) -> bool {
         | Expr::Update { .. }
         | Expr::CompoundAssign { .. }
         | Expr::AlternativeAssign { .. }
-        | Expr::MetaAssign { .. } => true,
+        | Expr::MetaAssign { .. }
+        // #9959: yq's `sort_keys` and `map_values` change the node in place, whatever they are given.
+        | Expr::Builtin(Builtin::SortKeys(_) | Builtin::MapValues(_)) => true,
         Expr::Builtin(Builtin::Del(target)) => deletes_below_its_node(target),
+        // A path that yields nothing ends a pipe, where yq raises.
+        Expr::Builtin(Builtin::SetPath(path, _)) => is_closed_literal(path),
+        Expr::Builtin(Builtin::DelPaths(paths)) => names_paths_below_its_node(paths),
         Expr::Pipe(stages) => stages.iter().all(answers_its_node),
         _ => false,
     }
@@ -197,6 +202,18 @@ fn deletes_below_its_node(target: &Expr) -> bool {
         && stages
             .iter()
             .all(|stage| steps(stage) || matches!(stage, Expr::Builtin(Builtin::Select(_))))
+}
+
+/// Whether `delpaths(paths)` can only delete what is inside the node it is given: `paths` is a list
+/// written out, with no `[]` in it, which names the node itself (#9959).
+fn names_paths_below_its_node(paths: &Expr) -> bool {
+    let Expr::Array(paths) = strip_parens(paths) else {
+        return false;
+    };
+    array_literal_items(paths).into_iter().all(|path| {
+        let mut steps = Vec::new();
+        literal_path_steps(path, &mut steps) && !steps.is_empty()
+    })
 }
 
 /// The stages that run in turn for `W1, W2`, where each side [answers its node](answers_its_node)
