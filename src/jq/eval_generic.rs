@@ -42255,34 +42255,13 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                             &mut *snk,
                         )
                     }
-                    FirstLeave::Identity(c) => match owned_identity_materialize::<V, S>(item) {
-                        Ok(o) => {
-                            let id_stages = alias_rest
-                                .as_ref()
-                                .map_or_else(|| rest.stages(), core::slice::from_ref);
-                            let want = S::TAG == EvalTag::Yq && reads_any_node_metadata(id_stages);
-                            match owned_identity_leaving_cursor::<S, V>(
-                                first, c, &o, optional, want,
-                            ) {
-                                Ok(id) => eval_owned_identity_pipe::<S, V>(
-                                    id_stages,
-                                    Cow::Owned(o),
-                                    {
-                                        let id = id.unwrap_or_else(OwnedIdentity::detached);
-                                        if S::TAG == EvalTag::Jq {
-                                            id.with_jq_ext()
-                                        } else {
-                                            id
-                                        }
-                                    },
-                                    optional,
-                                    &mut *snk,
-                                ),
-                                Err(e) => Flow::Escaped(Control::Error(e)),
-                            }
-                        }
-                        Err(control) => Flow::Escaped(control),
-                    },
+                    FirstLeave::Identity(c) => eval_pipe_leaving_cursor::<S, V>(
+                        item,
+                        (first, c),
+                        (rest.stages(), alias_rest.as_ref()),
+                        optional,
+                        &mut *snk,
+                    ),
                     FirstLeave::None | FirstLeave::JqAbsentNav(_) => {
                         let _vc = (rest_vc != node_origin::var_copy())
                             .then(|| node_origin::enter_var_copy::<S>(rest_vc));
@@ -42472,6 +42451,9 @@ struct YqContextCursor<'a, C: DocumentCursor> {
     /// computed union branches and binary stages keep per-output [`OwnedIdentity`] (#6973, #8959).
     track_pos: bool,
     reads_pos: bool,
+    /// Whether a list that a stage makes hands on the nodes of its elements
+    /// ([`yq_reads_list_nodes`]).
+    list_nodes: bool,
     /// Identity of the current entry while [`eval_yq_context_pipe`] delivers it through a `Sink`,
     /// so [`cross_together`] and [`collect_yq_context_with_positions`] preserve left-operand
     /// position/path across chained binary and union stages (#6973).
@@ -42488,6 +42470,7 @@ impl<'a, C: DocumentCursor> YqContextCursor<'a, C> {
             anchors,
             track_pos,
             reads_pos: false,
+            list_nodes: false,
             item_id: core::cell::RefCell::new(None),
             out_var_copy: core::cell::Cell::new(0),
             skip_stamp: core::cell::Cell::new(false),
@@ -44341,20 +44324,28 @@ fn collect_yq_context_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
                                 Err(control) => stop_with_escape(&mut stray, control),
                             };
                         }
-                        let owned = match owned_identity_materialize::<V, S>(gen_item) {
-                            Ok(o) => o,
+                        let (owned, nodes) = match owned_identity_materialize_list::<V, S>(
+                            gen_item,
+                            leaving,
+                            &c,
+                            || cur.list_nodes,
+                        ) {
+                            Ok(made) => made,
                             Err(control) => return stop_with_escape(&mut stray, control),
                         };
-                        let id = match owned_identity_leaving_cursor::<S, V>(
+                        let mut id = match owned_identity_leaving_cursor::<S, V>(
                             leaving,
                             c,
                             &owned,
                             optional,
-                            cur.reads_pos,
+                            cur.reads_pos && nodes.is_none(),
                         ) {
                             Ok(id) => id.unwrap_or_else(OwnedIdentity::detached),
                             Err(e) => return stop_with_escape(&mut stray, Control::Error(e)),
                         };
+                        if nodes.is_some() {
+                            id.slice_members = nodes;
+                        }
                         let flow = eval_owned_identity_stages::<S, V>(
                             after,
                             Cow::Owned(owned),
@@ -47861,6 +47852,7 @@ fn bind_items_together<S: EvalSemantics, V: DocumentValue>(
                 step_anchors = anchors;
                 step_cur_owned = YqContextCursor::new(cur.get(), &step_anchors, cur.track_pos);
                 step_cur_owned.reads_pos = cur.reads_pos;
+                step_cur_owned.list_nodes = cur.list_nodes;
                 &step_cur_owned
             }
             _ => cur,
@@ -50379,6 +50371,7 @@ fn with_yq_root_context<S: EvalSemantics, V: DocumentValue, T>(
     let track_pos = yq_reads_node_position(flat);
     let mut cur = YqContextCursor::new(root_tag, anchors, track_pos);
     cur.reads_pos = track_pos && reads_node_metadata(flat) != 0;
+    cur.list_nodes = cur.reads_pos && yq_reads_list_nodes(flat);
     run(&root, &cur)
 }
 
@@ -94264,6 +94257,174 @@ fn owned_identity_materialize<V: DocumentValue, S: EvalSemantics>(
             unreachable!("a single pipe item never materializes to a stream")
         }
     }
+}
+
+/// Whether `stages` read a node's metadata, and nothing that a list whose elements' nodes are known
+/// ([`owned_identity_materialize_list`]) would answer otherwise than the plain list does. A write takes its positions
+/// from the position tree (#9854), and `parent` and the number of the file or the document are the
+/// list's own.
+fn yq_reads_list_nodes(stages: &[Expr]) -> bool {
+    reads_any_node_metadata(stages)
+        && !stages.iter().any(|stage| {
+            yq_writes(stage)
+                || expr_has_recursive_descent(stage)
+                || any_subexpr(stage, &mut |e| {
+                    matches!(
+                        e,
+                        Expr::Builtin(
+                            Builtin::Parent
+                                | Builtin::ParentN(_)
+                                | Builtin::DocumentIndex
+                                | Builtin::FileIndex
+                                | Builtin::Filename
+                        )
+                    )
+                })
+        })
+}
+
+/// [`owned_identity_materialize`], with the document nodes that the elements of `item` are where
+/// `item` is the list that `stage` made of the node at `cursor` and later stages read them
+/// (`wanted`, #4712): `.a | sort_by(.k) | .[0] | line`.
+///
+/// No nodes for a list with an element that is none of the document's (`map(. + 1)`), `null` aside,
+/// and in a document with an alias, whose nodes can stand in more than one place.
+fn owned_identity_materialize_list<V: DocumentValue, S: EvalSemantics>(
+    item: GenericItem<V>,
+    stage: &Expr,
+    cursor: &V::Cursor,
+    wanted: impl Fn() -> bool,
+) -> YqBuiltSeq<V> {
+    match item {
+        GenericItem::LazySeq(seq)
+            if S::TAG == EvalTag::Yq
+                && !V::Cursor::HAS_DELIMITER_CHECKS
+                && yq_stage_picks_nodes(stage)
+                && update_pos::is_sourced_cursor(cursor)
+                && !cursor.document_has_aliases()
+                && !super::eval::alias_identity::has_written()
+                && wanted() =>
+        {
+            yq_materialize_picked_nodes::<V, S>(*seq)
+        }
+        item => Ok((owned_identity_materialize::<V, S>(item)?, None)),
+    }
+}
+
+/// Whether the list `stage` makes can hold nodes of its input as they are.
+fn yq_stage_picks_nodes(stage: &Expr) -> bool {
+    matches!(
+        strip_parens(stage),
+        Expr::Builtin(
+            Builtin::Map(_)
+                | Builtin::Sort
+                | Builtin::SortBy(_)
+                | Builtin::Reverse
+                | Builtin::Unique
+                | Builtin::UniqueBy(_)
+        )
+    )
+}
+
+/// `item`, which `first` made of the node at `cursor`, continued as an owned value with the identity
+/// it leaves the cursor domain with ([`FirstLeave::Identity`]). `rewritten` stands for `rest` where
+/// a write before it moved an alias.
+///
+/// Out of line, so the closure every pipe runs in does not hold an [`OwnedIdentity`] (ADR-0025).
+#[inline(never)]
+fn eval_pipe_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
+    item: GenericItem<V>,
+    (first, cursor): (&Expr, V::Cursor),
+    (rest, rewritten): (&[Expr], Option<&Expr>),
+    optional: bool,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let made =
+        owned_identity_materialize_list::<V, S>(item, first, &cursor, || yq_reads_list_nodes(rest));
+    let (value, nodes) = match made {
+        Ok(made) => made,
+        Err(control) => return Flow::Escaped(control),
+    };
+    let stages = rewritten.map_or(rest, core::slice::from_ref);
+    let want = S::TAG == EvalTag::Yq && nodes.is_none() && reads_any_node_metadata(stages);
+    let id = owned_identity_leaving_cursor::<S, V>(first, cursor, &value, optional, want);
+    let mut id = match id {
+        Ok(id) => id.unwrap_or_else(OwnedIdentity::detached),
+        Err(e) => return Flow::Escaped(Control::Error(e)),
+    };
+    if nodes.is_some() {
+        id.slice_members = nodes;
+        return yq_picked_nodes_pipe::<S, V>((stages, cursor), value, id, optional, sink);
+    }
+    if S::TAG == EvalTag::Jq {
+        id = id.with_jq_ext();
+    }
+    eval_owned_identity_pipe::<S, V>(stages, Cow::Owned(value), id, optional, sink)
+}
+
+/// [`eval_owned_identity_pipe`] over `value`, a list made of nodes of the list at `list`.
+///
+/// A node of that list goes out as the value it is and not as its cursor, so that a reader outside
+/// this pipe does not take the place it has in the document for its place in `value`:
+/// `(.a | sort_by(.k) | .[0] | select(line > 1)) as $x | $x | key` is `0`.
+#[cold]
+#[inline(never)]
+fn yq_picked_nodes_pipe<S: EvalSemantics, V: DocumentValue>(
+    (stages, list): (&[Expr], V::Cursor),
+    value: OwnedValue,
+    id: OwnedIdentity<V>,
+    optional: bool,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let in_list = |node: &V::Cursor| {
+        core::iter::successors(Some(*node), DocumentCursor::document_parent)
+            .any(|at| at.same_node(&list))
+    };
+    eval_owned_identity_stages::<S, V>(
+        stages,
+        Cow::Owned(value),
+        id,
+        optional,
+        OwnedIdentityTail::Pairs(&mut |value, id| {
+            let node = if id.key_node == KeyNode::None {
+                id.meta_cursor.filter(|_| id.exact_meta_cursor)
+            } else if id.ancestors.is_empty() {
+                owned_identity_live_key_node(&id)
+            } else {
+                None
+            };
+            let item = match node.filter(|node| !in_list(node)) {
+                Some(node) => GenericItem::OneCursor(node),
+                None => GenericItem::Owned(value.into_owned()),
+            };
+            with_owned_identity_origin::<S, V, _>(&id, || push_one_generic(item, &mut *sink))
+        }),
+    )
+}
+
+/// The value of `seq` and the nodes of its elements. Its deferred `map` stages run once.
+#[cold]
+#[inline(never)]
+fn yq_materialize_picked_nodes<V: DocumentValue, S: EvalSemantics>(
+    seq: LazySeq<V>,
+) -> YqBuiltSeq<V> {
+    let seq = seq.settle_atomic()?;
+    let slots: Option<Vec<SliceSlot<V>>> = seq
+        .clone()
+        .drain_atomic()?
+        .into_iter()
+        .map(|elem| match elem {
+            LazyElem::Cursor(node) => Some(SliceSlot::Cursor(node)),
+            LazyElem::Owned(owned_null!()) => Some(SliceSlot::None),
+            LazyElem::Owned(_) => None,
+        })
+        .collect();
+    let value = seq.materialize_atomic::<S>()?;
+    let nodes = slots.filter(|slots| slots.iter().any(|s| matches!(s, SliceSlot::Cursor(_))));
+    Ok((
+        value,
+        nodes.map(|slots| Rc::new(SliceMembers::Items(slots))),
+    ))
 }
 
 /// The identity of `output`, produced by `stage` from the document node at
