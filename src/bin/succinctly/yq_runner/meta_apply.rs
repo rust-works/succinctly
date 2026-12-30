@@ -757,11 +757,14 @@ pub(super) fn comment_tree_at_path_or_create_mut<'t>(
 ///
 /// A path that doesn't exist in this result (a later `del` in the pipe, or
 /// a candidate the reconciled tree has no node for) is skipped.
+///
+/// `printed` says the result is printed as it stands, not read by a later stage of the pipe.
 pub(super) fn apply_meta_assign_writes(
     writes: &[ResolvedMetaWrite],
     value: &mut OwnedValue,
     tree: &mut CommentTree,
     expand_default_merges: bool,
+    printed: bool,
 ) -> Result<(), EvalError> {
     // Paths a container head was written to earlier in this pipe: that head lives on the
     // container's first entry, which a clear of the container's own slot does not reach.
@@ -1029,7 +1032,7 @@ pub(super) fn apply_meta_assign_writes(
     if followers_dirty {
         following.follow(value, tree);
     }
-    container_feet_placed(writes, value, tree)
+    container_feet_placed(writes, value, tree, printed)
 }
 
 /// The error of a `... style = "x"` whose keys this cannot write as yq does (#7069).
@@ -1365,11 +1368,13 @@ pub(super) fn apply_tag(tag: &str, value: &mut OwnedValue, node: &mut CommentTre
 ///
 /// go-yaml prints the foot of a flow or empty collection below its line, and holds that of a block
 /// one: it goes below the next entry's line (`b: 1` / `# x`), above the entries of a block value
-/// there (`b:` / `# x` / `  c: 1`), and after a blank line where the document ends.
+/// there (`b:` / `# x` / `  c: 1`), and after a blank line where the document ends. The next entry of
+/// a collection that ends the one around it is the one after that.
 fn container_feet_placed(
     writes: &[ResolvedMetaWrite],
     value: &OwnedValue,
     tree: &CommentTree,
+    printed: bool,
 ) -> Result<(), EvalError> {
     let feet: BTreeSet<&[MetaPathStep]> = writes
         .iter()
@@ -1389,7 +1394,7 @@ fn container_feet_placed(
     }
     let pretty = PRETTY_PRINT.load(std::sync::atomic::Ordering::Relaxed);
     feet.iter()
-        .find_map(|path| foot_refusal(path, &feet, value, tree, pretty))
+        .find_map(|path| foot_refusal(path, &feet, value, tree, pretty, printed))
         .map_or(Ok(()), |why| Err(set_entry_unsupported(why)))
 }
 
@@ -1400,33 +1405,21 @@ fn foot_refusal(
     value: &OwnedValue,
     tree: &CommentTree,
     pretty: bool,
+    printed: bool,
 ) -> Option<&'static str> {
     let collection = |v: &OwnedValue| matches!(v, OwnedValue::Object(_) | OwnedValue::Array(_));
     let target = owned_value_at(value, path).filter(|v| collection(v))?;
     let (last, parent_path) = path.split_last()?;
-    let parent = comment_tree_at_path(tree, &tree_steps_of(parent_path))?;
-    let (key, fields, members) = match (last, parent, owned_value_at(value, parent_path)?) {
-        (
-            MetaPathStep::Key(key),
-            CommentTree::Object(_, fields, _),
-            OwnedValue::Object(members),
-        ) => (key, fields, members),
-        (MetaPathStep::Index(i), ..) => {
-            return is_written_as_block(target, parent.at_index(*i), pretty).then_some(
-                "a foot or line comment on a sequence item that is a block mapping or sequence",
-            );
-        }
-        _ => return None,
-    };
-    let entry = |at: usize| {
-        let (key, node) = fields.get_index(at)?;
-        Some((key, members.get(key)?, node))
-    };
-    let index = fields.get_index_of(key.as_str())?;
-    let node = &fields[index];
+    let node = comment_tree_at_path(tree, &tree_steps_of(path))?;
     let block = is_written_as_block(target, node, pretty);
+    let in_sequence = matches!(last, MetaPathStep::Index(_));
+    if in_sequence && !block {
+        return None;
+    }
     // A foot go-yaml already holds when it reaches the target competes for the same slot.
-    let before = index.checked_sub(1).and_then(entry);
+    let siblings = owned_value_at(value, parent_path)?;
+    let parent = comment_tree_at_path(tree, &tree_steps_of(parent_path))?;
+    let before = entry_beside(siblings, parent, last, Side::Before);
     if before.is_some_and(|(_, value, node)| ends_in_held_foot(value, node, pretty))
         || (block && ends_in_held_foot(target, node, pretty))
     {
@@ -1435,15 +1428,51 @@ fn foot_refusal(
     if !block {
         return None;
     }
-    if parent.meta().merge_record().is_some() || node.meta().merge_record().is_some() {
+    if node.meta().merge_record().is_some() {
         return Some("a foot on a block mapping or sequence beside a merge key");
     }
-    let Some((next_key, next_value, next)) = entry(index + 1) else {
-        return (!parent_path.is_empty() || !tree.meta().foot_comment().is_empty())
-            .then_some("a foot on a block mapping or sequence that ends the one around it");
+    // The entry whose line go-yaml writes next, which takes the foot: the one after the target, or
+    // after the innermost collection around it that the target does not end.
+    let mut below = path;
+    // A later stage would read the document as text, where such a foot is another node's.
+    let later_stage = Some("a later stage of the pipe reads the document");
+    let mut key_foot = false;
+    let (around, holder, (step, next_value, next)) = loop {
+        let Some((step, around)) = below.split_last() else {
+            // The document ends there, and the foot goes below its last line.
+            if !printed && (in_sequence || path.len() > 1) {
+                return later_stage;
+            }
+            let held = key_foot || !tree.meta().foot_comment().is_empty();
+            return held.then_some("the document ends there and has comment lines at its end");
+        };
+        let siblings = owned_value_at(value, around)?;
+        let parent = comment_tree_at_path(tree, &tree_steps_of(around))?;
+        if parent.meta().merge_record().is_some() {
+            return Some("a foot on a block mapping or sequence beside a merge key");
+        }
+        if let Some(next) = entry_beside(siblings, parent, step, Side::After) {
+            break (around, siblings, next);
+        }
+        if let Some(outer) = around.last() {
+            // The foot of an entry is its key's, written at once; that of an item is held.
+            let has_foot = !parent.meta().foot_comment().is_empty();
+            if !parent.meta().value_foot().is_empty()
+                || (has_foot && matches!(outer, MetaPathStep::Index(_)))
+            {
+                return Some("the mapping or sequence it ends has foot comment lines");
+            }
+            key_foot |= has_foot;
+        }
+        below = around;
     };
-    if matches!(members.key_note(next_key), Some(KeyNote::Collection(_))) {
-        return Some("the next entry's key is a mapping or sequence");
+    if !printed && (in_sequence || around.len() + 1 < path.len()) {
+        return later_stage;
+    }
+    if let (OwnedValue::Object(members), MetaPathStep::Key(key)) = (holder, &step) {
+        if matches!(members.key_note(key), Some(KeyNote::Collection(_))) {
+            return Some("the next entry's key is a mapping or sequence");
+        }
     }
     if is_written_as_block(next_value, next, pretty) {
         return None;
@@ -1452,12 +1481,51 @@ fn foot_refusal(
         // yq writes `b:` / `# x` / `[1]`, which it cannot read back.
         return Some("the entry after a block mapping or sequence is a flow or empty one");
     }
-    let mut next_path = parent_path.to_vec();
-    next_path.push(MetaPathStep::Key(next_key.clone()));
-    (feet.contains(next_path.as_slice())
+    // An item's own foot replaces the held one, and go-yaml can take the lines that end a document
+    // for its last item's.
+    let item_foot = matches!(step, MetaPathStep::Index(_))
+        && !(next.meta().foot_comment().is_empty()
+            && (!around.is_empty() || tree.meta().foot_comment().is_empty()));
+    let mut next_path = around.to_vec();
+    next_path.push(step);
+    (item_foot
+        || feet.contains(next_path.as_slice())
         || !next.meta().value_head().is_empty()
         || !next.meta().value_foot().is_empty())
     .then_some("the entry after a block mapping or sequence takes a comment of its own")
+}
+
+/// Which neighbour [`entry_beside`] looks up.
+#[derive(Clone, Copy)]
+enum Side {
+    Before,
+    After,
+}
+
+/// The entry of the collection `value` (with `tree` for its presentation) that is written just
+/// before or after the one `step` names.
+fn entry_beside<'a>(
+    value: &'a OwnedValue,
+    tree: &'a CommentTree,
+    step: &MetaPathStep,
+    side: Side,
+) -> Option<(MetaPathStep, &'a OwnedValue, &'a CommentTree)> {
+    let beside = |at: usize| match side {
+        Side::Before => at.checked_sub(1),
+        Side::After => Some(at + 1),
+    };
+    match (value, step) {
+        (OwnedValue::Object(members), MetaPathStep::Key(key)) => {
+            let at = beside(members.get_index_of(key.as_str())?)?;
+            let (key, value) = members.get_index(at)?;
+            Some((MetaPathStep::Key(key.to_owned()), value, tree.field(key)))
+        }
+        (OwnedValue::Array(items), MetaPathStep::Index(at)) => {
+            let at = beside(*at)?;
+            Some((MetaPathStep::Index(at), items.get(at)?, tree.at_index(at)))
+        }
+        _ => None,
+    }
 }
 
 /// Whether the last entry of the block collection `value`, or the last of that one and so on, is a

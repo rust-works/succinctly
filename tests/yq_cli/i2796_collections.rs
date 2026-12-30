@@ -70,16 +70,14 @@ fn a_foot_on_a_flow_collection_under_pretty_print_2796() -> Result<()> {
     ])
 }
 
-/// Refused: a foot yq moves out of the collection around the target or writes where it cannot read
-/// it back, texts that meet lines go-yaml holds already, and entries of a flow collection.
+/// Refused: a foot yq writes where it cannot read it back, texts that meet lines go-yaml holds
+/// already, and entries of a flow collection.
 #[test]
 #[rustfmt::skip]
 fn a_text_on_a_collection_it_cannot_place_is_refused_2796() -> Result<()> {
     for (doc, filter, why) in [
-        ("p:\n  a:\n    k: 1\nq: 2\n", ".p.a foot_comment = \"x\"", "ends the one around it"),
         ("a:\n  k: 1\nb: [2]\nc: 3\n", ".a foot_comment = \"x\"", "is a flow or empty one"),
         ("a:\n  k: 1\nb: 3\nc: 4\n", ".[] foot_comment = \"x\"", "takes a comment of its own"),
-        ("- k: 1\n- 2\n", ".[0] foot_comment = \"x\"", "sequence item that is a block"),
         ("a: {k: 1}\nb: 3\n", ".a.k foot_comment = \"x\"", "flow style"),
         ("a:\n  t:\n    - 1\n    # m\n  # n\nb: 3\nc: 4\n", ".a foot_comment = \"x\"", "has foot comment lines"),
         ("a:\n  k: 1\nb: 3\nc: 4\n", "(.a, .a.k) foot_comment = \"x\"", "an entry inside it"),

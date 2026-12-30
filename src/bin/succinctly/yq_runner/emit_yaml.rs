@@ -224,16 +224,13 @@ fn append_mapping_entry_comments(
     flags: MappingEntryCommentFlags,
     indent: &str,
 ) -> (String, bool) {
-    let append_block = |base: String, had: bool, lines: &[String], extra_blank: bool| {
+    let append_block = |base: String, had: bool, lines: &[String], at_end: bool| {
         if lines.is_empty() {
             (base, had)
         } else {
-            let base = if had || extra_blank {
-                base + "\n"
-            } else {
-                base
-            };
-            append_foot_comment_lines(base, lines, indent)
+            let base = if had || at_end { base + "\n" } else { base };
+            // A foot held until the document ends is written at column 0 (#2796).
+            append_foot_comment_lines(base, lines, if at_end { "" } else { indent })
         }
     };
     let (rendered, had_foot) = if flags.defers_block {
