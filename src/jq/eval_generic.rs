@@ -91938,9 +91938,10 @@ pub fn set_yq_line_updates(program: &Expr, reads_yaml: bool) {
 ///
 /// - The target is fields, `[]`, `[]?` and indexes, a `..` or none, then `select`s and then fields,
 ///   or several of these without a `..` in a `,` with or without `select`s after it. A condition is
-///   made of `line`, `column`, `key`, `.`, literals, comparisons, `and`, `or` and `not`.
+///   made of `line`, `column`, `key`, `has` and what [`yq_computes_from_node`] takes.
 /// - The right side of a `|=` is a literal or a sequence or mapping of them, a value computed from
-///   the node alone ([`yq_computes_from_node`]), or `=`, `+=`, `-=` and `*=` of a literal to fields.
+///   the node alone ([`yq_computes_from_node`]), or `=`, `+=`, `-=` and `*=` of a literal to fields
+///   and `del` of fields.
 ///   That of a compound assignment only reads values ([`yq_assigns_value`]).
 #[doc(hidden)]
 #[cold]
@@ -91956,15 +91957,15 @@ pub fn yq_update_selects_by_position(update: &Expr) -> bool {
 fn yq_update_may_select_by_position(update: &Expr) -> bool {
     fn condition(cond: &Expr) -> bool {
         match strip_parens(cond) {
-            Expr::Literal(_)
-            | Expr::Identity
-            | Expr::Not
-            | Expr::Builtin(Builtin::Line | Builtin::Column | Builtin::Key) => true,
-            Expr::Compare { left, right, .. } | Expr::And(left, right) | Expr::Or(left, right) => {
-                condition(left) && condition(right)
-            }
+            Expr::Builtin(Builtin::Line | Builtin::Column | Builtin::Key)
+            | Expr::Index { key: None, .. } => true,
+            Expr::Builtin(Builtin::Has(key)) => yq_builds_literal(key),
+            Expr::Compare { left, right, .. }
+            | Expr::Arithmetic { left, right, .. }
+            | Expr::And(left, right)
+            | Expr::Or(left, right) => condition(left) && condition(right),
             Expr::Pipe(stages) => stages.iter().all(condition),
-            _ => false,
+            value => yq_computes_from_node(value),
         }
     }
     fn selection(stage: &&Expr) -> bool {
@@ -92005,9 +92006,27 @@ fn yq_update_may_select_by_position(update: &Expr) -> bool {
         };
         count.is_some_and(|count| count + after > 0)
     }
+    // Whether each path that a `del` names is fields. Not an item of a sequence (`.0`), whose
+    // comments would have to move with those after it.
+    fn deletes_fields(path: &Expr) -> bool {
+        match strip_parens(path) {
+            Expr::Comma(paths) => paths.iter().all(deletes_fields),
+            path => {
+                let mut steps = Vec::new();
+                yq_flat_stages(path, &mut steps);
+                steps.iter().all(|step| match step {
+                    Expr::Field(name) => {
+                        !name.contains(['*', '?']) && name.as_str().parse::<i64>().is_err()
+                    }
+                    _ => false,
+                })
+            }
+        }
+    }
     fn writes(filter: &Expr) -> bool {
         match strip_parens(filter) {
             Expr::Pipe(stages) => stages.iter().all(writes),
+            Expr::Builtin(Builtin::Del(path)) => deletes_fields(path),
             write @ (Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. }) => {
                 let mut steps = Vec::new();
                 yq_flat_stages(path, &mut steps);
@@ -92506,7 +92525,12 @@ fn resolve_yq_selected_target<V: DocumentValue>(
             Expr::CompoundAssign { .. } | Expr::Update { .. } => {
                 (scalars
                     || any_subexpr(write, &mut |e| {
-                        matches!(e, Expr::CompoundAssign { .. } | Expr::Arithmetic { .. })
+                        matches!(
+                            e,
+                            Expr::CompoundAssign { .. }
+                                | Expr::Arithmetic { .. }
+                                | Expr::Builtin(Builtin::Del(_))
+                        )
                     }))
                     && update_pos::ends_at_shared(tree, base, &selected)
             }
