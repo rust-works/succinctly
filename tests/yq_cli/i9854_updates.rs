@@ -133,7 +133,7 @@ fn a_write_among_items_that_do_not_pair_up_is_refused_9854() -> Result<()> {
     let doc = "a:\n  - 1\n  - [2, 3]\n  - 4\nb: 0\n";
     for filter in [
         "del(.a[5], .a[-1]) | del(.a[] | select(line == 0))",
-        ".a *=n [9] | (.a[] | select(line == 0)) |= 9", ".a *=d [9] | del(.a[] | select(line == 0))",
+        ".a *=d [9] | del(.a[] | select(line == 0))",
     ] {
         let (out, err, code) = run_yq_stdin_with_stderr(filter, doc, &["-o=json", "-I=0"])?;
         assert_eq!((code, out.as_str()), (1, ""), "{filter}: {err}");

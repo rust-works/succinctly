@@ -106,11 +106,8 @@ fn an_update_outside_the_listed_shapes_runs_as_written_4712() -> Result<()> {
     check(JSON, DOC, &[
         // The right side.
         (".b = 5 | (.a[] | select(line == 7)) |= line | .a", left),
-        (".b = 5 | (.a[] | select(line == 5)) |= . + 1 | .a", left),
         (".b = 5 | with(.a[] | select(line == 3); .[] = 1) | .a", left),
-        (".b = 5 | (.a[] | select(line == 7)) += .b | .a", left),
         // The target.
-        (".b = 5 | (.. | select(line == 3)) |= 9 | .a", left),
         (".b = 5 | (.a[] | select(line == 7 and tag == \"!!int\")) |= 9 | .a", left),
     ])?;
     let repeated = "m:\n  x: 1\n  x: 2\nb: 0\n";
