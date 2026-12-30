@@ -12563,6 +12563,19 @@ pub mod alias_identity {
         })?
     }
 
+    /// The [`position_key`] of every position of a node that has more than one (#9455).
+    pub(crate) fn shared_positions() -> Option<HashSet<Vec<u8>>> {
+        with_table(|table| {
+            table
+                .groups
+                .iter()
+                .flat_map(|(anchor, aliases)| core::iter::once(anchor).chain(aliases))
+                .chain(table.external_groups.iter().flatten())
+                .map(|position| position_key(position))
+                .collect()
+        })?
+    }
+
     /// Whether an anchor with aliases lies below the container at `steps` (#9455), or an alias there
     /// has its anchor in a part of the document that is not at hand.
     pub(crate) fn holds_anchor(steps: &[OwnedValue]) -> bool {
@@ -69645,7 +69658,8 @@ const MAX_GUARDED_COPIES: usize = 16;
 ///
 /// - `map` runs a stage over every member before the next, so `C` is asked of all of them before any
 ///   write. `with_entries` runs the whole body on an entry before the next, so a `C` that reads
-///   `.value` is only asked here where no entry's write can reach another entry.
+///   `.value` is only asked here where no entry's write can reach what another entry reads
+///   ([`reads_own_node`]).
 /// - The members that pass are written from the first to the last, as yq does: the filter of an update
 ///   built here is not grouped, which is what turns the order of a `|=` round.
 /// - The members that fail are deleted after the writes, so that the others stay the nodes they were.
@@ -69671,7 +69685,7 @@ fn guarded_member_updates<S: EvalSemantics>(
     let is_nav = |stage: &&Expr| alias_identity::is_static_nav_stage(stage);
     let at = guard.iter().take_while(|stage| is_nav(stage)).count();
     let mut selects = guard.split_off(at);
-    let mut reads = Vec::new();
+    let mut reads = GuardReads::default();
     let at = selects
         .iter()
         .take_while(|stage| {
@@ -69718,17 +69732,28 @@ fn guarded_member_updates<S: EvalSemantics>(
         }
         _ => return None,
     };
+    let mut shared = None;
     if entries {
-        reads = reads
-            .iter()
-            .filter_map(|read| {
-                let mut steps = Vec::new();
-                push_path_components(&mut steps, read);
-                (steps.remove(0) == Expr::Field("value".into())).then(|| flatten_components(steps))
-            })
-            .collect();
+        for reads in [&mut reads.values, &mut reads.holders] {
+            *reads = reads
+                .iter()
+                .filter_map(|read| {
+                    let mut steps = Vec::new();
+                    push_path_components(&mut steps, read);
+                    let (first, below) = steps.split_first()?;
+                    (*first == Expr::Field("value".into()))
+                        .then(|| flatten_components(below.to_vec()))
+                })
+                .collect();
+        }
         if !reads.is_empty() && sharing.as_ref().is_none_or(|members| members.len() > 1) {
-            return None;
+            if sharing.is_none()
+                || alias_identity::holds_anchor(&position)
+                || passes_an_alias(&position, doc)
+            {
+                return None;
+            }
+            shared = Some(alias_identity::shared_positions()?);
         }
     }
     let each = if entries {
@@ -69757,12 +69782,13 @@ fn guarded_member_updates<S: EvalSemantics>(
         let shares = sharing
             .as_ref()
             .is_none_or(|members| members.contains(&key));
-        let reads_an_alias = shares
-            && reads.iter().any(|read| {
-                let mut steps = Vec::new();
-                push_path_components(&mut steps, &path_below(&path_below(&at, &asked_at), read));
-                alias_identity::is_alias_at(doc, &steps)
-            });
+        let reads_an_alias = shares && reads.iter().any(|(read, holder)| {
+            let read = path_below(&path_below(&at, &asked_at), read);
+            let mut steps = Vec::new();
+            push_path_components(&mut steps, &read);
+            alias_identity::is_alias_at(doc, &steps)
+                || matches!(&shared, Some(shared) if !reads_own_node(&read, holder, shared, doc))
+        });
         if reads_an_alias {
             return None;
         }
@@ -69820,12 +69846,63 @@ fn guarded_member_updates<S: EvalSemantics>(
     Some(updates)
 }
 
-/// [`push_condition_reads`] for a `select` ahead of the writes of a member (#9455), which may also ask
-/// a node at fixed keys for a text: `.name | test("^a")`, `.name | contains("a") | not`.
+/// What the `select`s ahead of the writes of a member read (#9455).
+#[cfg(feature = "std")]
+#[derive(Default)]
+struct GuardReads {
+    /// Nodes asked for their value.
+    values: Vec<Expr>,
+    /// Nodes asked only whether they have a key.
+    holders: Vec<Expr>,
+}
+
+#[cfg(feature = "std")]
+impl GuardReads {
+    fn is_empty(&self) -> bool {
+        self.values.is_empty() && self.holders.is_empty()
+    }
+
+    /// Each path read, and whether only for a key it has.
+    fn iter(&self) -> impl Iterator<Item = (&Expr, bool)> {
+        let values = self.values.iter().map(|read| (read, false));
+        values.chain(self.holders.iter().map(|read| (read, true)))
+    }
+}
+
+/// Whether the node at `path` can only be written through `path` itself (#9455): neither it nor a
+/// node on the way to it is one of the `shared` positions. A list or mapping may hold an alias
+/// further down, so it counts only where it is asked for a key (`holder`).
 #[cfg(feature = "std")]
 #[cold]
 #[inline(never)]
-fn push_guard_reads(cond: &Expr, out: &mut Vec<Expr>) -> bool {
+fn reads_own_node(
+    path: &Expr,
+    holder: bool,
+    shared: &std::collections::HashSet<Vec<u8>>,
+    doc: &OwnedValue,
+) -> bool {
+    alias_identity::concrete_steps(path, doc).is_some_and(|steps| {
+        (1..=steps.len()).all(|to| {
+            alias_identity::position_key(&steps[..to]).is_some_and(|key| !shared.contains(&key))
+        }) && (holder
+            || !matches!(
+                get_value_at_path(doc, &steps),
+                Some(OwnedValue::Array(_) | OwnedValue::Object(_))
+            ))
+    })
+}
+
+/// [`push_condition_reads`] for a `select` ahead of the writes of a member (#9455), which may also ask
+/// a node at fixed keys for a text (`.name | test("^a")`, `.name | contains("a") | not`), and it or
+/// the member for a key (`has("env")`).
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn push_guard_reads(cond: &Expr, out: &mut GuardReads) -> bool {
+    let asks_for_key = |stage: &Expr| {
+        matches!(unwrap_paren(stage), Expr::Builtin(Builtin::Has(key))
+            if matches!(unwrap_paren(key), Expr::Literal(Literal::String(_))))
+    };
     let asks_for_text = |stage: &Expr| {
         matches!(unwrap_paren(stage), Expr::Builtin(Builtin::Test(text) | Builtin::Contains(text))
             if matches!(unwrap_paren(text), Expr::Literal(Literal::String(_))))
@@ -69835,15 +69912,25 @@ fn push_guard_reads(cond: &Expr, out: &mut Vec<Expr>) -> bool {
         Expr::And(left, right) | Expr::Or(left, right) => {
             push_guard_reads(left, out) && push_guard_reads(right, out)
         }
+        stage if asks_for_key(stage) => {
+            out.holders.push(Expr::Identity);
+            true
+        }
         Expr::Pipe(stages) => match &stages[..] {
+            [key, Expr::Not] if asks_for_key(key) => push_guard_reads(key, out),
+            [read @ .., key, Expr::Not] | [read @ .., key]
+                if !read.is_empty() && asks_for_key(key) =>
+            {
+                push_condition_reads(&Expr::Pipe(read.to_vec().into()), &mut out.holders)
+            }
             [read @ .., text, Expr::Not] | [read @ .., text]
                 if !read.is_empty() && asks_for_text(text) =>
             {
-                push_condition_reads(&Expr::Pipe(read.to_vec().into()), out)
+                push_condition_reads(&Expr::Pipe(read.to_vec().into()), &mut out.values)
             }
-            _ => push_condition_reads(cond, out),
+            _ => push_condition_reads(cond, &mut out.values),
         },
-        _ => push_condition_reads(cond, out),
+        _ => push_condition_reads(cond, &mut out.values),
     }
 }
 
@@ -69852,10 +69939,10 @@ fn push_guard_reads(cond: &Expr, out: &mut Vec<Expr>) -> bool {
 #[cfg(feature = "std")]
 #[cold]
 #[inline(never)]
-fn guarded_writes(body: &Expr) -> Option<(Vec<Expr>, Vec<&Expr>)> {
+fn guarded_writes(body: &Expr) -> Option<(GuardReads, Vec<&Expr>)> {
     let mut selects = Vec::new();
     flatten_stages(body, &mut selects);
-    let mut reads = Vec::new();
+    let mut reads = GuardReads::default();
     let at = selects
         .iter()
         .take_while(|stage| {
@@ -69888,7 +69975,7 @@ fn guarded_values_share<S: EvalSemantics>(members: &Expr, inner: &Expr, doc: &Ow
     paths.is_some_and(|paths| {
         paths.len() <= MAX_GUARDED_COPIES
             && !paths.iter().any(|member| {
-                reads.iter().any(|read| {
+                reads.iter().any(|(read, _)| {
                     let mut steps = Vec::new();
                     push_path_components(&mut steps, &path_below(member, read));
                     alias_identity::is_alias_at(doc, &steps)
@@ -70218,6 +70305,7 @@ fn writes_touch_shared_node(at: &Expr, writes: &[&Expr], doc: &OwnedValue) -> bo
 ///   `.[] |= B`, and the writes `with_entries` makes below `.value` are writes to the members.
 /// - A `select` ahead of the writes in `map`, `map_values` and `with_entries` says which members are
 ///   written, and writes of `with_entries` that read `.key` are made one member at a time (#9455).
+/// - `with_entries` that also writes the key does so after the other writes ([`entry_key_writes`]).
 /// - A read of a missing key ahead of a `select` adds the key ([`missing_key_updates`]).
 #[cfg(feature = "std")]
 fn update_as_document_updates<S: EvalSemantics>(
@@ -70357,6 +70445,20 @@ fn update_as_document_updates<S: EvalSemantics>(
             Some(updates)
         }
         Expr::Builtin(Builtin::WithEntries(inner)) => {
+            if let Some((others, keys)) = entry_key_writes(inner) {
+                let position = alias_identity::concrete_steps(target, doc)?;
+                if alias_identity::merges_mappings()
+                    || alias_identity::holds_anchor(&position)
+                    || passes_an_alias(&position, doc)
+                    || !matches!(node()?, OwnedValue::Object(map) if !map.has_shadows())
+                {
+                    return None;
+                }
+                let entries = |body| Expr::Builtin(Builtin::WithEntries(Box::new(body)));
+                let mut updates = update_as_document_updates::<S>(target, &entries(others), doc)?;
+                updates.push(update_at(target.clone(), entries(keys)));
+                return Some(updates);
+            }
             let Some(parts) = body_parts(inner) else {
                 return guarded_member_updates::<S>(target, inner, true, doc);
             };
@@ -70463,6 +70565,81 @@ fn entry_writes(writes: &[&Expr], key: Option<&str>) -> Option<Vec<Expr>> {
         push_writes_below_value(write, key, &mut below)?;
     }
     Some(below)
+}
+
+/// The body of a `with_entries` that writes its entry's `.key` beside the value, as the body without
+/// those writes and the writes of `.key` alone (#9455). Running one `with_entries` after the other is
+/// the same where a key is made of the key only and nothing after its first write reads the entry.
+/// `None` for any other body.
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn entry_key_writes(body: &Expr) -> Option<(Expr, Expr)> {
+    /// Whether `value` reads the key and nothing else: as `.` where `at_key`, else as `.key`.
+    fn of_key(value: &Expr, at_key: bool) -> bool {
+        let literal = |arg: &Expr| matches!(unwrap_paren(arg), Expr::Literal(_));
+        match unwrap_paren(value) {
+            Expr::Literal(_) => true,
+            Expr::Identity | Expr::Index { key: None, .. } => at_key,
+            Expr::Field(name) => !at_key && name == "key",
+            Expr::Arithmetic {
+                op: ArithOp::Add,
+                left,
+                right,
+                ..
+            } => of_key(left, at_key) && of_key(right, at_key),
+            Expr::StringInterpolation(parts) => parts.iter().all(|part| match part {
+                StringPart::Literal(_) => true,
+                StringPart::Expr(slot) => of_key(slot, at_key),
+            }),
+            Expr::Pipe(stages) => stages
+                .iter()
+                .enumerate()
+                .all(|(nth, stage)| of_key(stage, at_key || nth > 0)),
+            Expr::Builtin(
+                Builtin::Upcase | Builtin::Downcase | Builtin::Trim | Builtin::ToString,
+            ) => at_key,
+            Expr::Builtin(Builtin::Split(text)) => at_key && literal(text),
+            Expr::Builtin(Builtin::Sub(text, by)) => at_key && literal(text) && literal(by),
+            _ => false,
+        }
+    }
+    let mut stages = Vec::new();
+    flatten_stages(body, &mut stages);
+    let (mut others, mut keys) = (Vec::new(), Vec::new());
+    for stage in stages {
+        let mut steps = Vec::new();
+        match (stage, written_path(stage)) {
+            (Expr::Builtin(Builtin::Select(_)), _) if keys.is_empty() => {}
+            (_, Some(path)) => push_path_components(&mut steps, path),
+            _ => return None,
+        }
+        match (&steps[..], stage) {
+            ([Expr::Field(name)], _) if name == "key" => {
+                let known = match stage {
+                    Expr::Assign { value, .. } | Expr::CompoundAssign { value, .. } => {
+                        of_key(value, false)
+                    }
+                    Expr::Update { filter, .. } => of_key(filter, true),
+                    _ => false,
+                };
+                if !known {
+                    return None;
+                }
+                keys.push(stage.clone());
+                continue;
+            }
+            ([Expr::Field(name), ..], _) if name == "value" => {}
+            ([], Expr::Builtin(Builtin::Select(_))) => {}
+            _ => return None,
+        }
+        if !keys.is_empty() {
+            entry_writes(&[stage], None)?;
+        }
+        others.push(stage.clone());
+    }
+    (!others.is_empty() && !keys.is_empty())
+        .then(|| (flatten_components(others), flatten_components(keys)))
 }
 
 /// `value`, the right side of a write in a `with_entries` body, as the member at `key` reads it
