@@ -31238,7 +31238,10 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
     );
     if reads_position
         && (owned_identity_pipe_applies(exprs)
-            || (S::TAG == EvalTag::Yq && !needs_path && yq_steps_to_a_writing_if(exprs, cursor)))
+            || (S::TAG == EvalTag::Yq
+                && !needs_path
+                && (yq_steps_to_a_writing_if(exprs, cursor)
+                    || yq_steps_to_object_node::<S, V>(exprs, cursor))))
     {
         return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
     }
@@ -94880,9 +94883,151 @@ fn yq_reads_regrouped_nodes<V: DocumentValue, S: EvalSemantics>(
     rest: &[Expr],
     cursor: &V::Cursor,
 ) -> bool {
-    yq_stage_regroups_nodes(stage)
-        && yq_reads_list_nodes(rest)
+    ((yq_stage_regroups_nodes(stage) && yq_reads_list_nodes(rest))
+        || (yq_reads_object_node(stage, rest) && !cursor.may_have_merge_keys()))
         && yq_regrouped_nodes_can_be_told::<V, S>(cursor)
+}
+
+/// The key and the value of the first field of the mapping that `stage` constructs, where the value
+/// is a navigation to one node and no later field can have the same key (#4712).
+///
+/// yq folds the fields into the map of the first one, whose value is the document's node as it is.
+/// The later values are copies, without a line.
+fn yq_object_first_field(stage: &Expr) -> Option<(&str, &Expr)> {
+    let Expr::Object(entries) = strip_parens(stage) else {
+        return None;
+    };
+    let (first, later) = entries.split_first()?;
+    let ObjectKey::Literal(name) = &first.key else {
+        return None;
+    };
+    let alone = later
+        .iter()
+        .all(|entry| matches!(&entry.key, ObjectKey::Literal(key) if key != name));
+    (alone && yq_only_steps(&first.value, false)).then_some((name.as_str(), &first.value))
+}
+
+/// Whether `expr` only navigates by literal keys and indexes, and by `.[]` where `iterates`.
+fn yq_only_steps(expr: &Expr, iterates: bool) -> bool {
+    match strip_parens(expr) {
+        Expr::Identity | Expr::Field(_) | Expr::Index { key: None, .. } => true,
+        Expr::Iterate => iterates,
+        Expr::Pipe(stages) => stages.iter().all(|stage| yq_only_steps(stage, iterates)),
+        _ => false,
+    }
+}
+
+/// Whether the pipe `rest` reads the metadata of the node in the first field of the mapping that
+/// `stage` constructs ([`yq_object_first_field`]), and none of a value it makes itself.
+fn yq_reads_object_node(stage: &Expr, rest: &[Expr]) -> bool {
+    yq_object_first_field(stage).is_some()
+        && yq_reads_list_nodes(rest)
+        && yq_reads_where_it_steps(rest)
+}
+
+/// Whether the first stage of `exprs` that leaves the cursor domain constructs such a mapping, so
+/// that the streaming driver is to run the pipe ([`yq_reads_regrouped_nodes`]).
+fn yq_steps_to_object_node<S: EvalSemantics, V: DocumentValue>(
+    exprs: &[Expr],
+    cursor: Option<V::Cursor>,
+) -> bool {
+    let told = |at: V::Cursor| yq_nodes_can_be_told::<V, S>(&at) && !at.may_have_merge_keys();
+    let leaving = exprs
+        .iter()
+        .position(|stage| {
+            !path_context_is_navigational(stage) && !path_context_stage_preserves_node(stage)
+        })
+        .and_then(|at| exprs[at..].split_first());
+    leaving.is_some_and(|(stage, rest)| {
+        yq_reads_object_node(stage, rest)
+            && owned_identity_pipe_supported(rest)
+            && cursor.is_some_and(told)
+    })
+}
+
+/// Whether `stages` read node metadata only of what they are given and of the nodes that a
+/// navigation or a `select` takes them to. A value made from a node (`.a + {"k": 9} | .k | line`)
+/// has rules of its own for its lines.
+fn yq_reads_where_it_steps(stages: &[Expr]) -> bool {
+    let steps = stages
+        .iter()
+        .take_while(|stage| match strip_parens(stage) {
+            Expr::Builtin(Builtin::Select(_)) => yq_reads_in_place(stage),
+            stage => yq_only_steps(stage, true),
+        })
+        .count();
+    let mut after = stages[steps..].iter();
+    after.next().is_none_or(yq_reads_in_place) && !after.any(expr_reads_any_node_metadata)
+}
+
+/// [`yq_reads_where_it_steps`] for the operands and the body of one stage.
+fn yq_reads_in_place(stage: &Expr) -> bool {
+    let body = |e: &Expr| yq_reads_where_it_steps(owned_identity_body_stages(e));
+    if !expr_reads_any_node_metadata(stage) {
+        return true;
+    }
+    match strip_parens(stage) {
+        Expr::Pipe(stages) => yq_reads_where_it_steps(stages),
+        Expr::Array(inner) => body(inner),
+        Expr::Comma(branches) => branches.iter().all(body),
+        Expr::Object(entries) => entries.iter().all(|entry| {
+            body(&entry.value) && !matches!(&entry.key, ObjectKey::Expr(key) if !body(key))
+        }),
+        Expr::Compare { left, right, .. }
+        | Expr::Arithmetic { left, right, .. }
+        | Expr::And(left, right)
+        | Expr::Or(left, right) => body(left) && body(right),
+        Expr::StringInterpolation(parts) => parts
+            .iter()
+            .all(|part| !matches!(part, StringPart::Expr(e) if !body(e))),
+        Expr::Builtin(Builtin::Select(f) | Builtin::Map(f) | Builtin::MapValues(f)) => body(f),
+        Expr::Builtin(builtin) => node_getter_meta_bit(builtin) != 0,
+        _ => false,
+    }
+}
+
+/// The node of the first field of `out`, which `stage` constructed at `cursor`, where `rest` reads
+/// it ([`yq_reads_object_node`]).
+#[cold]
+#[inline(never)]
+fn yq_object_nodes<V: DocumentValue, S: EvalSemantics>(
+    stage: &Expr,
+    rest: &[Expr],
+    cursor: &V::Cursor,
+    out: &OwnedValue,
+) -> Option<Rc<SliceMembers<V>>> {
+    let (name, value) = yq_object_first_field(stage)?;
+    if !yq_reads_regrouped_nodes::<V, S>(stage, rest, cursor) {
+        return None;
+    }
+    // A later field without a value drops the ones before it.
+    let OwnedValue::Object(fields) = out else {
+        return None; // patchcov: coverage tolerate-line reason="unreachable: a construction answers mappings only (#4712)"
+    };
+    let (first, _) = fields.iter_stored().next()?;
+    if first.as_str() != name {
+        return None;
+    }
+    let node = yq_step_to_node::<V>(value, *cursor)?;
+    let nodes = vec![(first.clone(), SliceSlot::Cursor(node))];
+    Some(Rc::new(SliceMembers::Object(nodes)))
+}
+
+/// The node that `expr` ([`yq_only_steps`]) names from the one at `from`.
+fn yq_step_to_node<V: DocumentValue>(expr: &Expr, from: V::Cursor) -> Option<V::Cursor> {
+    match strip_parens(expr) {
+        Expr::Identity => Some(from),
+        Expr::Field(name) => {
+            step_cursor_by_component::<V>(from, &OwnedValue::String(name.clone().into()))
+        }
+        Expr::Index { idx, key: None } => {
+            step_cursor_by_component::<V>(from, &OwnedValue::Int(*idx))
+        }
+        Expr::Pipe(stages) => stages
+            .iter()
+            .try_fold(from, |at, stage| yq_step_to_node::<V>(stage, at)),
+        _ => None, // patchcov: coverage tolerate-line reason="unreachable: yq_object_first_field admits steps only (#4712)"
+    }
 }
 
 /// [`yq_nodes_can_be_told`] for the node at `cursor`, or one below it, that such a stage is given:
@@ -95087,6 +95232,10 @@ fn eval_pipe_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
     let (value, nodes) = match made {
         Ok(made) => made,
         Err(control) => return Flow::Escaped(control),
+    };
+    let nodes = match nodes {
+        None if S::TAG == EvalTag::Yq => yq_object_nodes::<V, S>(first, rest, &cursor, &value),
+        nodes => nodes,
     };
     let stages = rewritten.map_or(rest, core::slice::from_ref);
     let want = S::TAG == EvalTag::Yq && nodes.is_none() && reads_any_node_metadata(stages);
