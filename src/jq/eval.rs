@@ -614,6 +614,7 @@ mod alias_operand;
 #[cfg(feature = "std")]
 pub(crate) use alias_operand::raises_in_doubt as alias_raises_in_doubt;
 pub use alias_operand::stage_may_read_after_write as alias_stage_may_read_after_write;
+
 #[cfg(feature = "std")]
 pub use alias_operand::stage_may_refuse_after_write as alias_stage_may_refuse_after_write;
 pub(crate) use alias_operand::{
@@ -622,6 +623,10 @@ pub(crate) use alias_operand::{
     rewrite_as_after_write as alias_rewrite_as_after_write,
     rewrite_expr_after_write as alias_rewrite_expr_after_write,
 };
+
+// #9946: the targets of a `|=` written since its alias table was last settled.
+mod written_targets;
+use written_targets::WrittenTargets;
 
 /// Which binary operator an operand that produced *zero outputs* is being
 /// combined under, for [`yq_empty_operand_output`].
@@ -71075,7 +71080,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     .then(DeleteRemovals::default);
     let mut untouched = true;
     let mut last_rebased_idx = 0usize;
-    let mut wrote_paths: Vec<Expr> = Vec::new();
+    let mut written = WrittenTargets::default();
     if S::TAG == EvalTag::Yq
         && paths.len() > 1
         && update_replaces_nodes(filter_expr)
@@ -71195,7 +71200,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 Ok(false) => {}
                 Ok(true) => {
                     untouched = false;
-                    wrote_paths.clear();
+                    written.clear();
                     last_rebased_idx = idx + 1;
                     continue;
                 }
@@ -71294,7 +71299,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 &mut deletes,
                 self_del_log.as_mut(),
                 &mut pre,
-                &mut wrote_paths,
+                &mut written,
                 idx,
                 &mut last_rebased_idx,
                 &mut slice_handled,
@@ -71314,12 +71319,12 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 }
                 if step.wrote() {
                     untouched = false;
-                    wrote_paths.push(paths[idx].clone());
+                    written.note(&mut paths[idx], pre.is_some(), body_on_document);
                 }
                 if slice_handled {
                     if let Some(prev) = pre.as_mut() {
                         *prev = result.clone();
-                        wrote_paths.clear();
+                        written.clear();
                         last_rebased_idx = idx + 1;
                     }
                 }
@@ -71334,7 +71339,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                         }
                         if let Some(prev) = pre.as_mut() {
                             let flushed = if last_rebased_idx <= idx {
-                                wrote_paths.as_slice()
+                                written.paths()
                             } else {
                                 &[]
                             };
@@ -71350,16 +71355,16 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                                 )),
                             );
                             *prev = result.clone();
-                            wrote_paths.clear();
+                            written.clear();
                             last_rebased_idx = idx + 1;
                         }
                     }
                 }
                 if let Some(plan) = ext_plan.as_deref() {
                     if let Some(prev) = pre.as_mut() {
-                        if last_rebased_idx <= idx && !wrote_paths.is_empty() {
+                        if last_rebased_idx <= idx && !written.is_empty() {
                             let rb = (alias_identity::Rebind::Update(step_filter), first_write);
-                            let fl = wrote_paths.as_slice();
+                            let fl = written.paths();
                             flush_alias_update_range(
                                 prev,
                                 &mut result,
@@ -71374,7 +71379,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     result = apply_external_yq_var_dels(result, &plan.batches, rem);
                     if let Some(prev) = pre.as_mut() {
                         *prev = result.clone();
-                        wrote_paths.clear();
+                        written.clear();
                         last_rebased_idx = idx + 1;
                     }
                 }
@@ -71391,7 +71396,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 }
                 result = OwnedValue::Null;
                 untouched = false;
-                wrote_paths.push(paths[idx].clone());
+                written.note(&mut paths[idx], pre.is_some(), body_on_document);
             }
             Err(EvalEscape::Error(_)) if optional => return QueryResult::None,
             // #8209: yq runs the filter at the targets from the last to the first, so the error it
@@ -71424,7 +71429,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             pre,
             &mut result,
             filter_expr,
-            &wrote_paths,
+            written.paths(),
             &[],
             (S::TAG == EvalTag::Yq)
                 .then_some((alias_identity::Rebind::Update(filter_expr), first_write)),
@@ -71867,7 +71872,7 @@ fn eval_update_default_step<S: EvalSemantics>(
     deletes: &mut DeferredUpdateDeletes,
     self_del_log: Option<&mut DeleteRemovals>,
     pre: &mut Option<OwnedValue>,
-    wrote_paths: &mut Vec<Expr>,
+    written: &mut WrittenTargets,
     idx: usize,
     last_rebased_idx: &mut usize,
     slice_handled: &mut bool,
@@ -71883,16 +71888,16 @@ fn eval_update_default_step<S: EvalSemantics>(
         && alias_identity::slice_members_may_leave_copy(path, result)
     {
         if let Some(prev) = pre.as_mut() {
-            if idx > *last_rebased_idx && !wrote_paths.is_empty() {
+            if idx > *last_rebased_idx && !written.is_empty() {
                 flush_alias_update_range(
                     prev,
                     result,
                     filter_expr,
-                    wrote_paths,
+                    written.paths(),
                     &[],
                     Some((alias_identity::Rebind::Update(filter_expr), first_write)),
                 );
-                wrote_paths.clear();
+                written.clear();
                 *prev = result.clone();
                 *last_rebased_idx = idx;
             }
@@ -71904,7 +71909,7 @@ fn eval_update_default_step<S: EvalSemantics>(
     }
     if let Some(prev) = pre.as_mut().filter(|_| {
         S::TAG == EvalTag::Yq
-            && !wrote_paths.is_empty()
+            && !written.is_empty()
             && (alias_operand::may_read_alias(filter_expr)
                 || (checks_alias && !writes_only_below_target(filter_expr)))
     }) {
@@ -71912,11 +71917,11 @@ fn eval_update_default_step<S: EvalSemantics>(
             prev,
             result,
             filter_expr,
-            wrote_paths,
+            written.paths(),
             &[],
             Some((alias_identity::Rebind::Update(filter_expr), first_write)),
         );
-        wrote_paths.clear();
+        written.clear();
         *prev = result.clone();
         *last_rebased_idx = idx;
     }
@@ -71926,7 +71931,7 @@ fn eval_update_default_step<S: EvalSemantics>(
         alias.unwrap_or(path),
         filter_expr,
         first_write.0,
-        wrote_paths.is_empty(),
+        written.is_empty(),
         merge_relaid,
     )?;
     // #6839: the body's own writes are relative to this target, not to the root. Only an update
