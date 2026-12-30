@@ -1913,17 +1913,21 @@ fn safe_del_paths(path: &Expr) -> Option<Vec<Vec<PathStep>>> {
     if paths.is_empty() || paths.iter().any(Vec::is_empty) {
         return None;
     }
-    let conflict = paths.iter().enumerate().any(|(i, a)| {
-        paths.iter().enumerate().any(|(j, b)| {
-            i != j
-                && (path_prefix_may_overlap(b, a)
-                    || matches!(
-                        a.split_last(),
-                        Some((PathStep::Index(_), arr))
-                            if b.len() > a.len() && path_prefix_may_overlap(b, arr)
-                    ))
-        })
-    });
+    // Only a longer path can conflict with another. A `del` that the document was asked for
+    // (`del(.arr[] | select(..))`) can have a path for each item, all of one length.
+    let one_length = paths.windows(2).all(|pair| pair[0].len() == pair[1].len());
+    let conflict = !one_length
+        && paths.iter().enumerate().any(|(i, a)| {
+            paths.iter().enumerate().any(|(j, b)| {
+                i != j
+                    && (path_prefix_may_overlap(b, a)
+                        || matches!(
+                            a.split_last(),
+                            Some((PathStep::Index(_), arr))
+                                if b.len() > a.len() && path_prefix_may_overlap(b, arr)
+                        ))
+            })
+        });
     (!conflict).then_some(paths)
 }
 
@@ -2357,6 +2361,53 @@ pub(super) fn array_rewrite_pipe<'e>(
     ((rewritten || moved()) && all_add_cleanly(&stages, pristine)).then_some(stages)
 }
 
+/// The mappings of a document that hold a `<<`, each by its path (`None` for a step into a sequence)
+/// with the keys of its own that no source of the merge has. It has none where a source holds a `<<`
+/// itself.
+type OwnKeysBesideMerges<'m> = BTreeMap<Vec<Option<&'m str>>, BTreeSet<&'m str>>;
+
+fn own_keys_beside_merges(merged_mappings: &[jq::MergedMapping]) -> OwnKeysBesideMerges<'_> {
+    let mut found = OwnKeysBesideMerges::new();
+    for merged in merged_mappings {
+        let path: Vec<Option<&str>> = merged
+            .mapping
+            .iter()
+            .map(|step| match step {
+                OwnedValue::String(name) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut own = BTreeSet::new();
+        let mut shared = BTreeSet::new();
+        for slot in &merged.slots {
+            match slot {
+                jq::MergedSlot::Own(name) => {
+                    if !own.insert(name.as_str()) {
+                        shared.insert(name.as_str());
+                    }
+                }
+                jq::MergedSlot::Merge(sources) => {
+                    let keys = sources.iter().flat_map(|source| &source.keys);
+                    shared.extend(keys.map(String::as_str));
+                }
+            }
+        }
+        own.retain(|key| !shared.contains(key));
+        if merged.list_alias.is_some() || shared.contains("<<") || found.contains_key(&path) {
+            own.clear();
+        }
+        found.insert(path, own);
+    }
+    found
+}
+
+/// Whether some stage of `expr` copies or adds a node of the document (#5431).
+pub(super) fn brings_nodes(expr: &Expr) -> bool {
+    let mut stages = Vec::new();
+    flatten_pipe_stages(expr, &mut stages);
+    stages.iter().any(|s| copies_node(s) || adds_nodes(s))
+}
+
 /// Whether each stage of `expr` is a write that [`keeps_items`] names, reads no node but the one it
 /// writes, and writes or deletes only where no anchor, alias or `<<` of the document `tree` is of
 /// reaches (#5431).
@@ -2366,6 +2417,8 @@ pub(super) fn array_rewrite_pipe<'e>(
 /// item, whose place an earlier stage may have given to another: nothing below may hold a mark. In a
 /// mapping with a `<<`, a key of its own that no source has is a node like any other
 /// (`web: {<<: *base, ports: [..]}`), but for a `del` of the key, which the merge layout records.
+///
+/// It walks everything below each path, once for all the paths of a stage that lead to one array.
 #[cold]
 #[inline(never)]
 pub(super) fn writes_clear_of_aliases(
@@ -2373,52 +2426,37 @@ pub(super) fn writes_clear_of_aliases(
     tree: &CommentTree,
     merged_mappings: &[jq::MergedMapping],
 ) -> bool {
-    let is_own_key = |merged: &jq::MergedMapping, key: &str| {
-        let mut own = 0;
-        merged.list_alias.is_none()
-            && merged.slots.iter().all(|slot| match slot {
-                jq::MergedSlot::Own(name) => {
-                    own += usize::from(name == key);
-                    true
-                }
-                jq::MergedSlot::Merge(sources) => sources
-                    .iter()
-                    .all(|source| source.keys.iter().all(|held| held != key && held != "<<")),
+    let merges = own_keys_beside_merges(merged_mappings);
+    let clear_of_merges = |keys: &[&str], drops_key: bool| {
+        let path: Vec<Option<&str>> = keys.iter().copied().map(Some).collect();
+        // The paths that start with `path` sort from it on, one after the other.
+        let holds_merge = merges
+            .range(path.clone()..)
+            .next()
+            .is_some_and(|(mapping, _)| mapping.starts_with(&path));
+        !holds_merge
+            && keys.iter().enumerate().all(|(depth, key)| {
+                merges
+                    .get(&path[..depth])
+                    .is_none_or(|own| own.contains(key) && !(drops_key && depth + 1 == keys.len()))
             })
-            && own == 1
     };
-    let is_clear = |steps: &[PathStep], deletes: bool| {
-        let keys: Vec<&str> = steps
-            .iter()
-            .map_while(|step| match step {
-                PathStep::Key(key) if jq::yq_parse_int64(key).is_none() => Some(key.as_str()),
-                _ => None,
-            })
-            .collect();
-        let merges = merged_mappings.iter().any(|merged| {
-            let depth = merged.mapping.len();
-            let reaches = merged.mapping.iter().zip(&keys).all(
-                |(step, key)| !matches!(step, OwnedValue::String(name) if name.as_str() != *key),
-            );
-            let drops_key = deletes && steps.len() == depth + 1;
-            let own = || keys.get(depth).is_some_and(|key| is_own_key(merged, key));
-            reaches && (drops_key || !own())
-        });
+    let clear_of_marks = |keys: &[&str]| {
         let mut node = tree;
-        for key in &keys {
+        for key in keys {
             if node.anchor_mark().is_some() || node.key_alias(key).is_some() {
                 return false;
             }
             // A node that is not there yet, or that says nothing.
             let CommentTree::Object(_, fields, _) = node else {
-                return !merges;
+                return true;
             };
             let Some(field) = fields.get(*key) else {
-                return !merges;
+                return true;
             };
             node = field;
         }
-        !merges && !tree_has_anchor_or_alias(node) && !holds_alias_mark(node)
+        !tree_has_anchor_or_alias(node) && !holds_alias_mark(node)
     };
     let written = |stage: &Expr| -> Option<Vec<Vec<PathStep>>> {
         let path = match strip_parens(stage) {
@@ -2434,17 +2472,40 @@ pub(super) fn writes_clear_of_aliases(
         }
         fan_out_write_steps(stage).map(|steps| vec![steps])
     };
+    let is_clear = |stage: &Expr| {
+        let Some(paths) = written(stage) else {
+            return false;
+        };
+        let deletes = matches!(strip_parens(stage), Expr::Builtin(_));
+        // The keys down to the first step that may name an item, and whether the last is deleted.
+        let regions: BTreeSet<(Vec<&str>, bool)> = paths
+            .iter()
+            .map(|steps| {
+                let keys: Vec<&str> = steps
+                    .iter()
+                    .map_while(|step| match step {
+                        PathStep::Key(key) if jq::yq_parse_int64(key).is_none() => {
+                            Some(key.as_str())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let drops_key = deletes && keys.len() == steps.len();
+                (keys, drops_key)
+            })
+            .collect();
+        regions
+            .iter()
+            .all(|(keys, drops_key)| clear_of_merges(keys, *drops_key) && clear_of_marks(keys))
+    };
+    if brings_nodes(expr) {
+        return false;
+    }
     let mut stages = Vec::new();
     flatten_pipe_stages(expr, &mut stages);
-    stages.iter().all(|stage| {
-        keeps_items(stage)
-            && !copies_node(stage)
-            && !adds_nodes(stage)
-            && written(stage).is_some_and(|paths| {
-                let deletes = matches!(strip_parens(stage), Expr::Builtin(_));
-                paths.iter().all(|steps| is_clear(steps, deletes))
-            })
-    })
+    stages
+        .iter()
+        .all(|stage| keeps_items(stage) && is_clear(stage))
 }
 
 /// Build presentation trees for the `offset` elements prepended by `left` in `P = left + P` or
