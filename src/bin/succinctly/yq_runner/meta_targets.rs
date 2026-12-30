@@ -66,8 +66,8 @@ pub(super) enum MetaEffect {
         foot: Option<Vec<String>>,
         line: Option<String>,
     },
-    /// `.a.b head_comment = "x"` and friends on a scalar mapping value or sequence item in a
-    /// block collection (#2796). yq prints what is set on such a node where go-yaml's emitter
+    /// `.a.b head_comment = "x"` and friends on a mapping value or sequence item in a block
+    /// collection (#2796). yq prints what is set on such a node where go-yaml's emitter
     /// flushes it, not above or below the node: see [`apply_set_entry`].
     SetEntry {
         head: Option<Vec<String>>,

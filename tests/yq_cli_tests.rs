@@ -21086,17 +21086,16 @@ mod meta_assign_798 {
                 "[{filter}] stderr: {err}"
             );
         }
-        // A container's foot and line are not placed: where yq prints its foot depends on what
-        // follows (its head, above the first entry, is: #2796).
+        // Nor is the foot of a container that ends the one around it (#2796).
         for (filter, slot) in [
-            (".a foot_comment = \"bye\"", "foot_comment"),
-            (".a comments = \"x\"", "comments"),
+            (".a.b foot_comment = \"bye\"", "foot_comment"),
+            (".a.b comments = \"x\"", "comments"),
         ] {
             let (_out, err, code) =
-                run_yq_stdin_with_stderr(filter, "a:\n  b: 1\nc: 2\n", &[]).unwrap();
+                run_yq_stdin_with_stderr(filter, "a:\n  b:\n    d: 1\nc: 2\n", &[]).unwrap();
             assert_eq!(code, 1, "[{filter}] stderr: {err}");
             assert!(
-                err.contains(&format!("{slot} = ... is not yet supported")),
+                err.contains(slot) && err.contains("is not yet supported here"),
                 "[{filter}] stderr: {err}"
             );
         }

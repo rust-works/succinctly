@@ -57,7 +57,7 @@ struct HeldComments {
 }
 
 /// Whether `value` is a collection with members, the only kind a line comment is held after.
-fn is_non_empty_collection(value: &OwnedValue) -> bool {
+pub(super) fn is_non_empty_collection(value: &OwnedValue) -> bool {
     match value {
         OwnedValue::Object(members) => !members.is_empty(),
         OwnedValue::Array(items) => !items.is_empty(),
@@ -68,7 +68,7 @@ fn is_non_empty_collection(value: &OwnedValue) -> bool {
 /// Whether `value`, with `tree` for its presentation, is written as a block collection: lines of
 /// its own below the line it opens on. An alias is one line, and an empty collection is written
 /// `{}` / `[]`.
-fn is_written_as_block(value: &OwnedValue, tree: &CommentTree, pretty: bool) -> bool {
+pub(super) fn is_written_as_block(value: &OwnedValue, tree: &CommentTree, pretty: bool) -> bool {
     tree.alias_name().is_none()
         && is_non_empty_collection(value)
         && (pretty || tree.style() != "flow")
