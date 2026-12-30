@@ -11133,7 +11133,20 @@ pub mod alias_identity {
                 // writes as `=` does (`.c |= $x`); any other read is relative to the target.
                 Rebind::Update(filter) => (
                     matches!(unwrap_paren(filter), Expr::TrackedVar(_)).then_some(filter),
-                    match (unwrap_paren(filter), source_of(filter)) {
+                    // `|=` keeps the first of several outputs, where [`is_anchor_copy`] reads
+                    // the last, so it is asked only where the first is such a copy too.
+                    match (
+                        unwrap_paren(filter),
+                        match unwrap_paren(filter) {
+                            Expr::Comma(parts)
+                                if is_anchor_copy(filter)
+                                    && !parts.first().is_some_and(is_anchor_copy) =>
+                            {
+                                ValueSource::Read(None)
+                            }
+                            _ => source_of(filter),
+                        },
+                    ) {
                         (_, ValueSource::Built) => Some(ValueSource::Built),
                         (Expr::TrackedVar(_), src) => Some(src),
                         _ => None,
