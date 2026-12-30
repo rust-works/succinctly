@@ -12550,6 +12550,22 @@ pub mod alias_identity {
         with_table(|table| table.has_merges || !table.merged.is_empty()).unwrap_or(false)
     }
 
+    /// Whether a `<<` merge brings in a mapping or a list (#9969), whose items have more positions
+    /// than a `del` of them through a merging mapping accounts for.
+    pub(crate) fn merges_a_container(doc: &OwnedValue) -> bool {
+        with_table(|table| {
+            table.merged.iter().any(|member| {
+                [&member.member, &member.render_home].into_iter().any(|at| {
+                    matches!(
+                        get_value_at_path(doc, at),
+                        Some(OwnedValue::Array(_) | OwnedValue::Object(_))
+                    )
+                })
+            })
+        })
+        .unwrap_or(false)
+    }
+
     /// The positions at or above each list with a tracked position in it (#9969): an anchor, an
     /// alias, a mapping with a `<<` or a source of one.
     ///
@@ -16298,6 +16314,10 @@ pub mod alias_identity {
         _targets: &[(Expr, Option<Expr>)],
         _writes: &[(Expr, bool)],
     ) -> bool {
+        false
+    }
+
+    pub(crate) fn merges_a_container(_doc: &OwnedValue) -> bool {
         false
     }
 
@@ -71649,6 +71669,10 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         collapse_slices: true,
     };
     let mut targeted = alias_identity::redirect_paths_marked(paths, &result, update_redirect);
+    let mut shifts = lists_a_body_shifts(filter_expr, body_on_document, &result);
+    if let Some(items) = items_above_tracked_lists(&targeted, filter_expr, &shifts, &result) {
+        targeted = items;
+    }
     let descends_at_alias = body_on_document
         && !merge_chain_on_doc
         && keep_descents_at_aliases(&mut targeted, filter_expr, &result);
@@ -71698,10 +71722,9 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // #9969: and one that takes items out of a list in which the alias table tracks a position.
     // Each run at one target copies and rebases the table, so many targets only take it all at once.
     let few_targets = targeted.len() <= MAX_MERGED_BODY_COPIES;
-    let shifts = lists_a_body_shifts(
-        filter_expr,
-        body_on_document && (few_targets || !needs_document),
-    );
+    if needs_document && !few_targets {
+        shifts.clear();
+    }
     let one_del = !needs_document
         && !rewrites_members
         && targeted.iter().any(|(target, alias)| {
@@ -73870,16 +73893,80 @@ fn body_takes_unnamed_items(body: &Expr) -> bool {
 /// The positions at or above each list that holds a tracked position, for an update body whose
 /// removals the alias table would not hear of ([`body_takes_unnamed_items`]). Empty for any other.
 #[inline(never)]
-fn lists_a_body_shifts(body: &Expr, on_document: bool) -> BTreeSet<Vec<u8>> {
+fn lists_a_body_shifts(body: &Expr, on_document: bool, doc: &OwnedValue) -> BTreeSet<Vec<u8>> {
     if on_document
         && alias_identity::active()
         && body_runs_on_document(body)
         && body_takes_unnamed_items(body)
+        && !alias_identity::merges_a_container(doc)
     {
         alias_identity::above_tracked_items()
     } else {
         BTreeSet::new()
     }
+}
+
+/// The items that a lone target `.jobs[]` iterates over, each as a target of its own, where one of
+/// them is above a list in `shifts` ([`lists_a_body_shifts`]). The redirect only takes a `.[]` apart
+/// over a container that holds an alias, and an anchor's aliases may all lie outside it (#9969).
+/// `None` for any other path, for one that meets an absent node or a scalar, and for more items
+/// than may each write the document, unless the body is a `del` alone.
+#[inline(never)]
+fn items_above_tracked_lists(
+    targeted: &[(Expr, Option<Expr>)],
+    body: &Expr,
+    shifts: &BTreeSet<Vec<u8>>,
+    doc: &OwnedValue,
+) -> Option<Vec<(Expr, Option<Expr>)>> {
+    let [(target, None)] = targeted else {
+        return None;
+    };
+    if shifts.is_empty() || alias_identity::merges_mappings() {
+        return None;
+    }
+    let mut steps = Vec::new();
+    push_path_components(&mut steps, target);
+    if !steps.iter().any(|step| matches!(step, Expr::Iterate)) {
+        return None;
+    }
+    let mut nodes = vec![(Vec::new(), doc.clone())];
+    for step in &steps {
+        let mut below = Vec::new();
+        for (path, node) in nodes {
+            let found: Vec<(Expr, &OwnedValue)> = match (step, &node) {
+                (Expr::Iterate, OwnedValue::Array(items)) => {
+                    (0..).map(Expr::index).zip(items.iter()).collect()
+                }
+                (Expr::Iterate, OwnedValue::Object(map)) if !map.has_shadows() => {
+                    let named = |(name, member): (&str, _)| (Expr::Field(name.to_owned()), member);
+                    map.iter().map(named).collect()
+                }
+                (Expr::Field(name), OwnedValue::Object(map)) => {
+                    vec![(step.clone(), map.get(name.as_str())?)]
+                }
+                (Expr::Index { idx, key: None }, OwnedValue::Array(items)) => {
+                    vec![(step.clone(), items.get(usize::try_from(*idx).ok()?)?)]
+                }
+                _ => return None,
+            };
+            let longer =
+                |(step, node): (Expr, &OwnedValue)| ([&path[..], &[step]].concat(), node.clone());
+            below.extend(found.into_iter().map(longer));
+        }
+        nodes = below;
+    }
+    let lone_del = matches!(unwrap_paren(body), Expr::Builtin(Builtin::Del(_)));
+    if nodes.len() > MAX_MERGED_BODY_COPIES && !lone_del {
+        return None;
+    }
+    let items: Vec<_> = nodes
+        .into_iter()
+        .map(|(path, _)| (flatten_components(path), None))
+        .collect();
+    items
+        .iter()
+        .any(|(item, _)| shifts_a_tracked_item(item, shifts, false, doc))
+        .then_some(items)
 }
 
 /// Whether the update body behind `shifts` ([`lists_a_body_shifts`]) has to run on the document at
