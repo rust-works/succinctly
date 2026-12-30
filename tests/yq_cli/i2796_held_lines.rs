@@ -186,6 +186,21 @@ fn a_text_beside_lines_it_cannot_be_placed_by_is_refused_2796() -> Result<()> {
             "null",
         ),
         (
+            "r:\n  # c\n  -\n  # d\n  - 2\n",
+            ".r[0] head_comment = \"x\"",
+            "null",
+        ),
+        (
+            "r:\n  # c\n  - ~\n  # d\n  - 2\n",
+            ".r[1] head_comment = \"x\"",
+            "null",
+        ),
+        (
+            "a: 1\n# f\n\nb: 2\n# g\nc: 3\n",
+            ".b foot_comment = \"x\"",
+            "the document's first entry",
+        ),
+        (
             "r:\n  # h\n  - 1\n  - 2\n",
             ".r[0] foot_comment = \"x\"",
             "sequence item",

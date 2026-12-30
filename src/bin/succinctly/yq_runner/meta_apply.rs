@@ -900,7 +900,7 @@ pub(super) fn apply_meta_assign_writes(
                             .iter()
                             .skip(i.saturating_sub(1))
                             .take(1 + usize::from(*i > 0))
-                            .any(|item| matches!(item, OwnedValue::Null)))
+                            .any(OwnedValue::is_null))
                 }
                 _ => false,
             };
@@ -1722,11 +1722,13 @@ pub(super) fn apply_set_entry(
     } else {
         held_before(index + 1)
     };
-    let first = if parent_steps.is_empty() && index <= 1 {
-        held_before(0)
-    } else {
-        None
-    };
+    // Not `held_before(0)`, which reads any entry but the target as the one after it.
+    let first = match before {
+        CommentTree::Object(_, fields, _) => fields.get_index(0).map(|(_, node)| node),
+        CommentTree::Array(_, items) => items.first(),
+        CommentTree::Leaf(_) | CommentTree::Silent(_) => None,
+    }
+    .filter(|_| parent_steps.is_empty() && index <= 1);
     beside_held_lines(&HeldLines {
         target,
         next,
