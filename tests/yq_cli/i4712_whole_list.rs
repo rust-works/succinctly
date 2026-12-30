@@ -69,6 +69,10 @@ fn a_sorted_list_keeps_its_nodes() -> Result<()> {
             &[r#""a""#, r#""b""#],
         ),
         (
+            r#".items | sort_by(.id) | .[] | .n | select(line > 0) | key + "z""#,
+            &[r#""nz""#, r#""nz""#, r#""nz""#],
+        ),
+        (
             ".items | sort_by(.id) | map(line)",
             &["[7,10,4]"],
         ),
@@ -156,6 +160,26 @@ fn what_was_right_is_unchanged() -> Result<()> {
         (
             ".items | map(.zz) | .[] | [., line]",
             &["[null,0]", "[null,0]", "[null,0]"],
+        ),
+        (
+            ".items | sort_by(.id) | select(line > 0) | key",
+            &[r#""items""#],
+        ),
+        (
+            r#".items | sort_by(.id) | select(line > 0) | key + "z""#,
+            &[r#""itemsz""#],
+        ),
+        (
+            ".items | sort_by(.id) | select(line > 0) | key | upcase",
+            &[r#""ITEMS""#],
+        ),
+        (
+            ".items | sort_by(.id) | select(line > 0) | key | length",
+            &["5"],
+        ),
+        (
+            r#".items | reverse | select(line_comment == "") | key + "z""#,
+            &[r#""itemsz""#],
         ),
         (".items | map(tag) | .[] | line", &["0", "0", "0"]),
         (".items | sort_by(.id) | .[5] | line", &["0"]),

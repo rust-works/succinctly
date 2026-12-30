@@ -94388,7 +94388,8 @@ fn yq_picked_nodes_pipe<S: EvalSemantics, V: DocumentValue>(
         OwnedIdentityTail::Pairs(&mut |value, id| {
             let node = if id.key_node == KeyNode::None {
                 id.meta_cursor.filter(|_| id.exact_meta_cursor)
-            } else if id.ancestors.is_empty() {
+            } else if id.exact && id.ancestors.is_empty() {
+                // The key itself, and not a value made of it at its place (`key + "z"`).
                 owned_identity_live_key_node(&id)
             } else {
                 None
