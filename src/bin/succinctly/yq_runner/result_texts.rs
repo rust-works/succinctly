@@ -260,10 +260,16 @@ impl<'a> ResultTexts<'a> {
 /// Whether `expr` is a fan-out whose results [`ResultTexts`] can write one by one: static steps
 /// ([`is_static_step`]), `[]` (at least one) and pure `select(PRED)` filters (after an iteration),
 /// optionally ending in a field read, a non-empty `{...}` of literal non-merge keys or a non-empty
-/// `[...]` over static paths, their `length`, literals, `.` and other such constructions. Each
-/// result is built from one node and does not depend on the other nodes of the list yq evaluates a
-/// stage over.
+/// `[...]` over static paths, their `length`, literals, `.`, other such constructions and, in an
+/// array, a fan-out of its own (`[.tags[]]`). Each result is built from one node and does not depend
+/// on the other nodes of the list yq evaluates a stage over.
 pub(super) fn streams_json_results(expr: &Expr) -> bool {
+    is_fan_out(expr, false)
+}
+
+/// Whether `expr` is a fan-out as [`streams_json_results`] describes it. `in_array` is one that
+/// lists the elements of an array: it can also end in `.[n]` or in `length`.
+fn is_fan_out(expr: &Expr, in_array: bool) -> bool {
     let mut stages = Vec::new();
     flatten_plain_pipe(expr, &mut stages);
     stages.split_last().is_some_and(|(last, prefix)| {
@@ -280,6 +286,7 @@ pub(super) fn streams_json_results(expr: &Expr) -> bool {
             Expr::Iterate => true,
             Expr::Field(_) => saw_iterate,
             Expr::Builtin(Builtin::Select(cond)) => saw_iterate && is_pure_predicate(cond),
+            step if in_array && (is_static_step(step) || is_length(step)) => saw_iterate,
             built => saw_iterate && is_value_of_reads(built),
         }
     })
@@ -299,8 +306,8 @@ fn is_static_path(steps: &[Expr]) -> bool {
     !steps.is_empty() && steps.iter().all(is_static_step)
 }
 
-/// Whether `expr` is a non-empty `{...}` of literal non-merge keys or a non-empty `[...]` over
-/// pure read values.
+/// Whether `expr` is a non-empty `{...}` of literal non-merge keys over pure read values, or a
+/// non-empty `[...]` over those and fan-outs.
 fn is_value_of_reads(expr: &Expr) -> bool {
     match strip_parens(expr) {
         Expr::Object(entries) => {
@@ -316,11 +323,12 @@ fn is_value_of_reads(expr: &Expr) -> bool {
     }
 }
 
-/// Whether every `,`-separated element of an array body is a pure read value.
+/// Whether every `,`-separated part of an array body is a pure read value or a fan-out from the
+/// node the array is built from, whose results are elements of that one array.
 fn is_read_list(expr: &Expr) -> bool {
     match strip_parens(expr) {
         Expr::Comma(items) => !items.is_empty() && items.iter().all(is_read_list),
-        item => is_read_value(item),
+        item => is_read_value(item) || is_fan_out(item, true),
     }
 }
 
@@ -454,6 +462,13 @@ mod tests {
             ".users[] | select(.a == (.b | length)) | .name",
             ".users[] | select(has(\"a\") and (.b | has(0) | not)) | [.name]",
             ".users[] | select((.b.c | has(\"a\")) == false) | [.name]",
+            ".users[] | [.tags[]]",
+            ".users[] | [.[]]",
+            ".users[] | {\"n\": .name, \"t\": [.a.b[0].tags[]]}",
+            ".users[] | [.name, .a[].b[].c, .a[].t[0]]",
+            ".users[] | {\"t\": [(.a[] | .b.c)], \"l\": [.a[] | length]}",
+            ".users[] | [.a[] | select(.b == 1 and (.c | length) > 0) | .d]",
+            ".users[] | {\"a\": [.a[] | {\"n\": .b, \"t\": [.c[]]}]}",
         ] {
             assert!(streams_json_results(&yq(program)), "{program}");
         }
@@ -470,8 +485,15 @@ mod tests {
             ".users[] | {\"n\": .tags[.i]}",
             ".users[] | .tags[0]",
             ".users[0] | {\"n\": .name}",
-            ".users[] | [.tags[]]",
             ".users[] | {\"n\": (.tags[] | length)}",
+            ".users[] | [.tags[] + 1]",
+            ".users[] | [.tags[] | . + 1]",
+            ".users[] | [.tags[] | key]",
+            ".users[] | [.tags[1:][]]",
+            ".users[] | [.tags[] | select(.a[])]",
+            ".users[] | [.tags[] | {(.k): .v}]",
+            ".users[] | [.tags[] | length | length]",
+            ".users[] | [.tags[]] | length",
             ".users[] | {\"n\": (.tags | length | length)}",
             ".users[] | {\"n\": ((.tags | length) + 1)}",
             ".users[] | {\"n\": (.tags | keys)}",
@@ -579,6 +601,12 @@ mod tests {
             ".u[] | {\"n\": .n, \"1\": (.t | length)}",
             "n: \"a\"\n\"1\": 2\nn: b\n\"1\": 0\n",
         );
+        y(
+            false,
+            "u: [{n: \"a\", t: [0x1f, \"b\", {k: [1]}]}, {t: []}]\n",
+            ".u[] | {\"n\": .n, \"1\": [.t[]]}",
+            "n: \"a\"\n\"1\":\n  - 0x1f\n  - \"b\"\n  - {k: [1]}\nn: null\n\"1\": []\n",
+        );
         y(false, "u: [{n: &x !!str \"a\"}]\n", ".u[] | .n", "a\n");
         y(true, "u: [{a: 1, b: 2} # fc\n]\n", ".u[]", "a: 1\nb: 2\n");
         y(
@@ -596,6 +624,12 @@ mod tests {
         );
         j("{\"u\":[false,null]}", ".u[]", "false\nnull\n", false);
         j("{\"u\":[[1,2]]}", ".u[] | [., .]", "- - 1\n  - 2\n", true);
+        j(
+            "{\"u\":[[1.0,\"1\",{\"1\":\"a\"}],[]]}",
+            ".u[] | [.[]]",
+            "- 1\n- \"1\"\n- \"1\": a\n[]\n",
+            true,
+        );
         let prev = NO_WRAPPED_EMPTY_LINE.with(Cell::get);
         let idx = build_yq_source_with_controls(b"u: [a]\n", false, false).unwrap();
         assert!(written_from_index("u: [a]\n", &idx, &yq(".u[]"), &yaml, true, false).is_some());
@@ -654,6 +688,31 @@ mod tests {
                 "{cond}"
             );
         }
+        let lists = "u: [{t: [{n: 1, m: [a, b]}, {n: 2}]}, {t: []}, {}]\n";
+        for (list, want) in [
+            ("[.t[].n]", "[1,2]\n[]\n[]\n"),
+            ("[.t[].m[]]", "[\"a\",\"b\"]\n[]\n[]\n"),
+            ("[.t[] | length]", "[2,1]\n[]\n[]\n"),
+            (
+                "[.t[] | select(.n > 1) | {\"x\": .n}]",
+                "[{\"x\":2}]\n[]\n[]\n",
+            ),
+        ] {
+            assert_eq!(
+                written(lists, &format!(".u[] | {list}")),
+                Some((want.to_string(), true)),
+                "{list}"
+            );
+        }
+        // yq collects the elements of no node into one empty array.
+        assert_eq!(
+            written("u: []\n", ".u[] | {\"x\": [.t[]]}"),
+            Some(("{\"x\":[]}\n".to_string(), true))
+        );
+        assert_eq!(
+            written(lists, ".u[] | select(.n == 9) | [.t[]]"),
+            Some(("[]\n".to_string(), true))
+        );
         let raw_join = OutputConfig {
             output_format: OutputFormat::Json,
             compact: true,
@@ -678,6 +737,9 @@ mod tests {
             ("u: [{n: [1, 2]}, {n: [1]}]\n", ".u[] | [.n[-2]]"),
             ("u: [{n: [1, 2]}, {n: [1]}]\n", ".u[] | [(.n[-2] | length)]"),
             ("u: [{n: 1}, [1]]\n", ".u[] | [(.n | length)]"),
+            ("u: [{t: [{n: 1}]}, {t: [[1]]}]\n", ".u[] | [.t[].n]"),
+            ("u: [{t: [1, .nan]}]\n", ".u[] | [.t[]]"),
+            ("u: [{t: &x [1]}, {t: *x}]\n", ".u[] | [.t[]]"),
         ] {
             assert_eq!(written(input, prog), None, "{input} | {prog}");
         }
