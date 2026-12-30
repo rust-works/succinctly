@@ -71,7 +71,7 @@ const STILL_DROPPED: &[Case] = &[
         (r#"(.. | select(. == 4)) line_comment = (.n = .s[1] | "c") | .n"#, "5"),
         ("(.. | select(. == 4)) line_comment = (.n = 9 | .n) | .n", "5"),
         (r#".s[] line_comment = (del(.n) | .n = 9 | "c") | .n"#, "5"),
-        (r#"(.. | select(. == 4)) line_comment = (.i[1].k = "z" | .i[1].k) | .i[1].k"#, "b"),
+        (r#"(.. | select(. == 4)) line_comment = (.i[1].k = "z" | .i[1].k) | .i[1].k"#, r#""b""#),
         (r#"(.n, .zz) line_comment = (del(.s[0]) | del(.s[0]) | "c") | .s"#, "[4,6]"),
         (r#".s[] line_comment = (.s[3] = (.n + 1) | "c") | .s"#, "[4,6]"),
         (r#"(.. | select(. == 4)) line_comment = (.n += 1 | "c") | .n"#, "5"),
