@@ -74410,8 +74410,7 @@ fn eval_update_body_for_all<S: EvalSemantics>(
         return Ok(Some(doc.clone()));
     }
     let one_del = one_del && matches!(stages[..], [Expr::Builtin(Builtin::Del(_))]);
-    if !body_writes_commute(doc, targets, &stages) && !(one_del && targets_lie_apart(doc, targets))
-    {
+    if !(body_writes_commute(doc, targets, &stages) || one_del && targets_lie_apart(doc, targets)) {
         return Ok(None);
     }
     let table = alias_identity::checkpoint();
