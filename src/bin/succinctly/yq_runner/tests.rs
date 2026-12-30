@@ -4550,14 +4550,17 @@ fn scalar_entry_text_lands_where_the_emitter_flushes_it_2796() {
 }
 
 /// #2796: what the comment tree cannot place exactly is refused, never merged or dropped:
-/// a node or its successor that already owns head or foot lines, a flow collection, a
+/// a head where the next key has its own or a foot where the node has one, a flow collection, a
 /// container target, and a newline-only text.
 #[test]
 fn scalar_entry_text_refuses_what_it_cannot_place_2796() {
     for (yaml, filter) in [
         ("a: 1\n# own\nb: 2\nc: 3\n", ".a head_comment = \"x\""),
-        ("a: 1\n# own\nb: 2\nc: 3\n", ".b foot_comment = \"x\""),
-        ("a: 1\n# own\nb: 2\n", ".b head_comment = \"x\""),
+        ("a: 1\nb: 2\n# own\n\nc: 3\n", ".b foot_comment = \"x\""),
+        (
+            "r:\n  a: 1\n  b: 2\n  # own\nz: 1\n",
+            ".r.b head_comment = \"x\"",
+        ),
         ("a: {b: 1, c: 2}\n", ".a.b head_comment = \"x\""),
         ("a: [1, 2]\n", ".a[0] foot_comment = \"x\""),
         ("a: {b: 1}\nc: 2\n", ".a head_comment = \"x\""),
