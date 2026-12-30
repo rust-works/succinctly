@@ -131,6 +131,29 @@ impl Place {
         walk(doc, &self.steps, allow_pad)
     }
 
+    /// Whether this is one node of `doc` that is a scalar, or with `or_pads` the place of a new list
+    /// item.
+    pub(super) fn is_scalar(&self, doc: &OwnedValue, or_pads: bool) -> bool {
+        let mut node = doc;
+        for (depth, step) in self.steps.iter().enumerate() {
+            let next = match (step, node) {
+                (Step::Key(name), OwnedValue::Object(map)) => map.get(name.as_str()),
+                (Step::At(at), OwnedValue::Array(items)) => {
+                    if *at >= items.len() {
+                        return or_pads && depth + 1 == self.steps.len();
+                    }
+                    items.get(*at)
+                }
+                _ => None,
+            };
+            let Some(next) = next else {
+                return false;
+            };
+            node = next;
+        }
+        !matches!(node, OwnedValue::Array(_) | OwnedValue::Object(_))
+    }
+
     /// Whether a write here pads a list first.
     pub(super) fn pads(&self, doc: &OwnedValue) -> bool {
         let mut node = Some(doc);
