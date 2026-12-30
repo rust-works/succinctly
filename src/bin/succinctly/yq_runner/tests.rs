@@ -1992,7 +1992,7 @@ fn reconcile_presentation_sparse_omits_silent_fields_and_collapses_6955() {
 
 /// #6955: `uses_sparse_presentation` admits plain-path literal writes, `del`, `+=`/`-=` of a
 /// literal, `|=` of `. OP literal` for `+ - / %` or of a string transform, writes of `strenv(..)`,
-/// and pipes of scalar writes apart, and rejects copies, `*` merges, writes with a comma, other
+/// and pipes of scalar writes and key `del`s apart, and rejects copies, `*` merges, writes with a comma, other
 /// chains, and arithmetic literals.
 #[test]
 fn uses_sparse_presentation_names_the_sparse_writes_6955() {
@@ -2027,6 +2027,13 @@ fn uses_sparse_presentation_names_the_sparse_writes_6955() {
         "(.[] | select(.id == 0)).a = (strenv(X))",
         ".a |= strenv(X)",
         ".a = strenv(X) | .b.c = 1 | .b.d = strenv(Y)",
+        ".a = [1, 2]",
+        ".a = {\"b\": [1, [\"x\", \"y\"]]}",
+        ".a += [\"x\", \"y\"]",
+        ".a |= . + [1, 2]",
+        ".a = 1 | del(.b)",
+        "del(.[0].a, .[0].b) | .[0].c = 1 | del(.[1].b)",
+        "del(.a) | del(.b)",
     ] {
         assert!(sparse(filter), "{filter}");
     }
@@ -2034,7 +2041,10 @@ fn uses_sparse_presentation_names_the_sparse_writes_6955() {
         ".a *= 2",
         ".a |= . * 2",
         ".a = 1 + 2",
-        ".a = [1, 2]",
+        ".a = (1, 2)",
+        ".a = {\"b\": (1, 2)}",
+        ".a = {\"b\": [1, 2], \"c\": (1, 2)}",
+        ".a = [1, 2 + 3]",
         ".a = .b",
         ".a |= map(upcase)",
         ".a = 1 | .a = 2",
@@ -2046,7 +2056,13 @@ fn uses_sparse_presentation_names_the_sparse_writes_6955() {
         ".a = 1 | .b = [2]",
         ".a = 1 | .b = .c",
         ".a = 1 | .b += 2",
-        ".a = 1 | del(.b)",
+        ".a = 1 | del(.a)",
+        ".a.b = 1 | del(.a)",
+        ".a = 1 | del(.b[0])",
+        ".a = 1 | del(.b[\"0\"])",
+        ".a = 1 | del(.[].b)",
+        ".a = 1 | del(.b | select(. == 2))",
+        ".a = 1 | .b = [1, 2]",
         ".a = 1 | .b",
         "(.a, .b) = 1",
         "(.a, .b) = strenv(X)",
@@ -2055,7 +2071,7 @@ fn uses_sparse_presentation_names_the_sparse_writes_6955() {
         ".a = \"v\" + strenv(X)",
         ".a = strenv(X) | .a = 2",
         ".a = strenv(X) | .b = .a",
-        "del(.a, .b) | .c = 1",
+        "del(.a, .b) | .a = 1",
         "(.a, .b) |= . + 1",
         ".a |= . + .b",
         ".",
@@ -2064,7 +2080,7 @@ fn uses_sparse_presentation_names_the_sparse_writes_6955() {
     }
 }
 
-/// #6955: no pipe of writes, and no `del` of several paths, that takes the sparse snapshot is
+/// #6955: no pipe of writes and `del`s, no `del` of several paths and no write of a list that takes the sparse snapshot is
 /// replayed a stage at a time, which edits a copy of the snapshot in place and would read an absent
 /// entry as a new node.
 #[test]
@@ -2084,6 +2100,10 @@ fn a_sparse_pipe_of_writes_is_not_replayed_by_stage_6955() {
         "del(.[0].a, .[1].b)",
         "del(.[0].c[0], .[0].c[1])",
         "del(.[0], .[1].b)",
+        ".[0].d = 1 | del(.[1].b)",
+        "del(.[0].a, .[1].b) | .[0].b = 2",
+        ".[0].c = [3, 4]",
+        ".[0].c += [3, 4]",
     ] {
         assert_eq!(stages(filter), (true, false), "{filter}");
     }
@@ -2091,6 +2111,7 @@ fn a_sparse_pipe_of_writes_is_not_replayed_by_stage_6955() {
         ".[0].a = 1 | .[0].a = 2",
         ".[].a = 1 | .[1].a = 2",
         ".[0].c = 1 | .[0].c.d = 2",
+        "del(.[0].a) | .[0].a = 2",
     ] {
         assert_eq!(stages(filter), (false, true), "{filter}");
     }

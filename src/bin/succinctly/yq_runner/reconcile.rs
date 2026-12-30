@@ -3833,16 +3833,15 @@ pub(super) fn assign_reads_tree_by_shape(expr: &Expr) -> bool {
 /// iterating/filtering paths), `del` of one path or of several (`del(.a, .b)`), `+=`/`-=` of a
 /// literal, `|=` of `. OP literal` for `OP` in `+ - / %`, `|=` of a string transform (`upcase`,
 /// `sub(..)`), and the pipes [`writes_scalars_apart`] names. Others do: copies, `*=`/`*` merges,
-/// other multi-stage chains and writes with a `,` in them.
+/// other multi-stage chains and writes with a `,` in them, but for one between an array's items.
 pub(super) fn uses_sparse_presentation(expr: &Expr) -> bool {
     let plain_path = |p: &Expr| {
         !holds_write(p) && !jq::walk::any_subexpr(p, &mut |e| matches!(e, Expr::Comma(_)))
     };
     let plain_literal = |v: &Expr| {
         is_closed_literal(v)
-            && !jq::walk::any_subexpr(v, &mut |e| {
-                matches!(e, Expr::Comma(_) | Expr::Arithmetic { .. })
-            })
+            && !jq::walk::any_subexpr(v, &mut |e| matches!(e, Expr::Arithmetic { .. }))
+            && !holds_comma_outside_an_array(v)
     };
     match strip_parens(expr) {
         Expr::Assign { path, value }
@@ -3874,6 +3873,19 @@ pub(super) fn uses_sparse_presentation(expr: &Expr) -> bool {
     }
 }
 
+/// Whether the closed literal `value` holds a `,` that may make it several values (`(1, 2)`,
+/// `{"a": (1, 2)}`), as one between an array's items (`["x", "y"]`) does not (#6955).
+fn holds_comma_outside_an_array(value: &Expr) -> bool {
+    match strip_parens(value) {
+        Expr::Array(_) => false,
+        Expr::Object(entries) => entries.iter().any(|entry| {
+            matches!(&entry.key, ObjectKey::Expr(key) if holds_comma_outside_an_array(key))
+                || holds_comma_outside_an_array(&entry.value)
+        }),
+        other => jq::walk::any_subexpr(other, &mut |e| matches!(e, Expr::Comma(_))),
+    }
+}
+
 /// Whether `expr` is `strenv(NAME)`, a string that is no node of the document (#6955).
 ///
 /// The passes over a write follow a right side to the nodes it reads, and this one reads none.
@@ -3882,38 +3894,49 @@ fn is_strenv(expr: &Expr) -> bool {
     matches!(strip_parens(expr), Expr::Builtin(Builtin::StrEnv(_)))
 }
 
-/// Whether `expr` is a pipe of `=` and `|=` of scalar literals or `strenv(NAME)` to static
-/// paths, no two of which may share a node (`.a = 1 | .b.c = "x"`, `.[].a = 1 | .[].b = 2`) (#6955).
+/// Whether `expr` is a pipe of `=` and `|=` of scalar literals or `strenv(NAME)` to static paths and
+/// of `del`s of a mapping's keys, no two paths of which may share a node (`.a = 1 | .b.c = "x"`,
+/// `.[].a = 1 | .[].b = 2`, `.a = 1 | del(.b, .c)`) (#6955).
 ///
 /// [`chained_write_stages`] replays none of these, so they are reconciled once, as a lone write is.
 /// A replay edits a copy of the document's tree in place, and tells an absent entry from an empty
-/// one. A path counted from the end or by a spelled key needs the document, and is declined.
+/// one. A path counted from the end or by a spelled key needs the document, and is declined. So is a
+/// `del` that [`may_move_items`], which [`tagged_text_pipe`] replays.
 fn writes_scalars_apart(expr: &Expr) -> bool {
+    let needs_the_document = |steps: &[PathStep]| {
+        steps.iter().any(|step| match step {
+            PathStep::Index(i) => *i < 0,
+            PathStep::Spelled(..) => true,
+            PathStep::Key(_) | PathStep::Each => false,
+        })
+    };
     let mut stages = Vec::new();
     flatten_plain_pipe(expr, &mut stages);
     let mut written: Vec<Vec<PathStep>> = Vec::with_capacity(stages.len());
     for stage in stages {
-        let (Expr::Assign { path, value }
-        | Expr::Update {
-            path,
-            filter: value,
-        }) = strip_parens(stage)
-        else {
+        let paths = match strip_parens(stage) {
+            Expr::Assign { path, value }
+            | Expr::Update {
+                path,
+                filter: value,
+            } if matches!(strip_parens(value), Expr::Literal(_)) || is_strenv(value) => {
+                let mut steps = Vec::new();
+                static_path_steps_each(path, true, &mut steps).then(|| vec![steps])
+            }
+            Expr::Builtin(Builtin::Del(path)) if !may_move_items(stage) => static_del_paths(path),
+            _ => None,
+        };
+        let Some(paths) = paths else {
             return false;
         };
-        let mut steps = Vec::new();
-        if !(matches!(strip_parens(value), Expr::Literal(_)) || is_strenv(value))
-            || !static_path_steps_each(path, true, &mut steps)
-            || steps.iter().any(|step| match step {
-                PathStep::Index(i) => *i < 0,
-                PathStep::Spelled(..) => true,
-                PathStep::Key(_) | PathStep::Each => false,
-            })
-            || written.iter().any(|held| may_share_a_node(held, &steps))
-        {
-            return false;
+        for steps in paths {
+            if needs_the_document(&steps)
+                || written.iter().any(|held| may_share_a_node(held, &steps))
+            {
+                return false;
+            }
+            written.push(steps);
         }
-        written.push(steps);
     }
     true
 }
