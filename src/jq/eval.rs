@@ -14003,7 +14003,7 @@ pub mod alias_identity {
     ///   holds `null` in `doc` for the merge, which writes the same there.
     ///
     /// Anything else at an alias (a scalar, `null` or a sequence without `d` written over it, and
-    /// the `n` merge, which yq makes through the alias into its anchor) merges as before, and
+    /// the `n` merge, which [`new_anchor_merges`] makes in the anchor) merges as before, and
     /// nothing below an alias is looked at. A target that is itself an alias or a merged member is
     /// left alone (yq raises there).
     pub(crate) fn merge_over_nodes(
@@ -14071,6 +14071,201 @@ pub mod alias_identity {
         }
         own_members(&owned);
         NodeMerge { view, relaid }
+    }
+
+    /// The most anchors one `*=n` merges into ([`new_anchor_merges`]): each is a write of its own
+    /// over the document, so an unbounded count would be quadratic.
+    const MAX_ANCHOR_MERGES: usize = 64;
+
+    /// The anchors a `*=n` merge of `rhs` at `targets` reaches through live aliases, each with the
+    /// part of `rhs` merged there (#8193).
+    ///
+    /// yq's `n` merge walks through an alias into the anchor's own node (v4.53.3): over
+    /// `x: &x {p: 1}` and `m: {a: *x}`, `.m *=n {"a": {"z": 3}}` writes `z` into `x`. `n` never
+    /// changes what is there, so merging into the anchors first, and making the write itself over
+    /// aliases that already hold the result, writes the same.
+    ///
+    /// The parts come in the order yq reaches them, which decides between two values for one key.
+    /// None are given, and the aliases take copies as before, where that order or the node is not
+    /// certain: an anchor inside a target (yq merges over a copy of the target, so it writes to an
+    /// anchor it then drops), a target inside an anchor, one anchor inside another, a right side
+    /// that may hold an alias, several targets whose right side reads the document, or a table
+    /// that is not the whole document's.
+    pub(crate) fn new_anchor_merges(
+        doc: &OwnedValue,
+        targets: &[Expr],
+        value_expr: &Expr,
+        rhs: &OwnedValue,
+        flags: MergeFlags,
+    ) -> Vec<(Expr, OwnedValue)> {
+        let whole = with_table(|table| {
+            !table.groups.is_empty()
+                && table.external_groups.is_empty()
+                && !table.exploded.get()
+                && !table.root_is_alias
+                && table.root_depth == 0
+                && !rhs_may_hold_alias(table, doc, value_expr, true)
+        });
+        if whole != Some(true) || !super::edits_no_node(value_expr) {
+            return Vec::new();
+        }
+        let mut paths = targets.to_vec();
+        redirect_paths(&mut paths, doc, Redirect::THROUGH);
+        with_table(|table| {
+            let mut at: Vec<Vec<OwnedValue>> = Vec::new();
+            for path in &paths {
+                match concrete_steps(path, doc) {
+                    Some(steps) => at.push(steps),
+                    None => at.extend(expand_iterated_steps(path, doc)?),
+                }
+            }
+            if at.len() > 1 && !super::input_free_operand(value_expr) {
+                return None;
+            }
+            let mut walk = AnchorWalk {
+                table,
+                flags,
+                merges: Vec::new(),
+            };
+            for target in &at {
+                let key = position_key(target)?;
+                if table.alias_group.contains_key(&key) || table.merged_by_member.contains_key(&key)
+                {
+                    return None;
+                }
+                if table.alias_prefixes.contains(&key) {
+                    let left = get_value_at_path(doc, target)?;
+                    walk.below(doc, &mut target.clone(), &left, rhs, 0)?;
+                }
+            }
+            let mut defs: Vec<&[OwnedValue]> = Vec::new();
+            for &(group, _) in &walk.merges {
+                defs.push(&table.groups[group].0);
+            }
+            let apart = defs.iter().all(|def| {
+                at.iter()
+                    .all(|t| !path_starts_with(def, t) && !path_starts_with(t, def))
+                    && defs
+                        .iter()
+                        .all(|d| d.len() >= def.len() || !path_starts_with(def, d))
+            });
+            if !apart {
+                return None;
+            }
+            walk.merges
+                .iter()
+                .map(|&(group, part)| {
+                    let steps = table.groups[group].0.iter().map(step_to_expr);
+                    Some((rebuild(steps.collect::<Option<_>>()?), part.clone()))
+                })
+                .collect()
+        })
+        .flatten()
+        .unwrap_or_default()
+    }
+
+    /// What one [`new_anchor_merges`] walk reads and collects.
+    struct AnchorWalk<'w> {
+        table: &'w AliasTable,
+        flags: MergeFlags,
+        /// The group of each anchor merged into, and the part of the right side merged there.
+        merges: Vec<(usize, &'w OwnedValue)>,
+    }
+
+    impl<'w> AnchorWalk<'w> {
+        /// Walks `rhs` over `left`, which `doc` holds at `pos`. `None` past
+        /// [`MAX_ANCHOR_MERGES`].
+        fn below(
+            &mut self,
+            doc: &OwnedValue,
+            pos: &mut Vec<OwnedValue>,
+            left: &OwnedValue,
+            rhs: &'w OwnedValue,
+            depth: usize,
+        ) -> Option<()> {
+            assert_value_tree_depth(depth);
+            match (left, rhs) {
+                (OwnedValue::Object(held), OwnedValue::Object(incoming)) => {
+                    for (key, value) in incoming {
+                        if let Some(below) = held.get(key) {
+                            pos.push(OwnedValue::String(key.into()));
+                            self.at(doc, pos, below, value, depth + 1)?;
+                            pos.pop();
+                        }
+                    }
+                }
+                (OwnedValue::Array(held), OwnedValue::Array(incoming)) if self.by_index() => {
+                    for (idx, (below, value)) in held.iter().zip(incoming.iter()).enumerate() {
+                        pos.push(OwnedValue::Int(idx as i64));
+                        self.at(doc, pos, below, value, depth + 1)?;
+                        pos.pop();
+                    }
+                }
+                _ => {}
+            }
+            Some(())
+        }
+
+        /// Whether a sequence merges into a sequence by index.
+        fn by_index(&self) -> bool {
+            self.flags.deep_merge_arrays && !self.flags.append_arrays
+        }
+
+        fn at(
+            &mut self,
+            doc: &OwnedValue,
+            pos: &mut Vec<OwnedValue>,
+            held: &OwnedValue,
+            part: &'w OwnedValue,
+            depth: usize,
+        ) -> Option<()> {
+            let table = self.table;
+            let key = position_key(pos)?;
+            // A merged member is no key of the mapping: the write itself gives it one.
+            if table.merged_by_member.contains_key(&key)
+                || table.external_merged.iter().any(|p| path_eq(p, pos))
+                || table.is_inline_merged(pos)
+            {
+                return Some(());
+            }
+            let group = table.alias_group.get(&key).copied();
+            let Some(group) = group.filter(|_| is_live_alias(table, doc, None, pos, &key)) else {
+                return self.below(doc, pos, held, part, depth);
+            };
+            // `?` leaves an empty shell at a null anchor, which the write itself does not reach.
+            let null = held.is_null() && !self.flags.only_existing;
+            let reaches = match (held, part) {
+                (OwnedValue::Object(_), OwnedValue::Object(_)) => true,
+                (OwnedValue::Array(_), OwnedValue::Array(_)) => self.by_index(),
+                (_, OwnedValue::Object(new)) => null && !new.is_empty(),
+                (_, OwnedValue::Array(new)) => null && self.by_index() && !new.is_empty(),
+                _ => false,
+            };
+            if !reaches
+                || self
+                    .merges
+                    .iter()
+                    .any(|&(seen, by)| seen == group && core::ptr::eq(by, part))
+            {
+                return Some(());
+            }
+            let def = &table.groups[group].0;
+            // The aliases inside the anchor first: its own merge then finds their keys there.
+            self.below(doc, &mut def.clone(), held, part, depth)?;
+            // A merge that adds nothing is no write, but one over a `<<` may add an inherited key.
+            // One that raises is left to the write itself, which names the alias's path.
+            let merging = table.merging_by_position.contains_key(&position_key(def)?);
+            let op = super::ArithOp::Mul(self.flags);
+            let adds = super::arith_combine::<YqSemantics>(op, held.clone(), part.clone())
+                .is_ok_and(|merged| merging || !merged.identical(held));
+            if adds {
+                if self.merges.len() == MAX_ANCHOR_MERGES {
+                    return None;
+                }
+                self.merges.push((group, part));
+            }
+            Some(())
+        }
     }
 
     /// Prepared read-form `*` merge context over a snapshotted [`AliasTable`] (#8193, #9394).
@@ -16075,6 +16270,16 @@ pub mod alias_identity {
         _flags: super::MergeFlags,
     ) -> NodeMerge {
         NodeMerge::default()
+    }
+
+    pub(crate) fn new_anchor_merges(
+        _doc: &OwnedValue,
+        _targets: &[Expr],
+        _value_expr: &Expr,
+        _rhs: &OwnedValue,
+        _flags: super::MergeFlags,
+    ) -> Vec<(Expr, OwnedValue)> {
+        Vec::new()
     }
 
     pub(crate) fn relay_merged_mappings(_doc: &mut OwnedValue, _mappings: &[Vec<OwnedValue>]) {}
@@ -79321,6 +79526,65 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     )
 }
 
+/// The update a compound assignment writes at each target: `. op <value>`.
+fn compound_filter(op: ArithOp) -> impl FnMut(OwnedValue) -> Expr {
+    move |rhs_value| Expr::Arithmetic {
+        op,
+        left: Box::new(Expr::Identity),
+        right: Box::new(owned_to_expr(&rhs_value)),
+        settle: ArithSettleMemo::default(),
+    }
+}
+
+/// Merges what a `*=n` writes through live aliases into their anchors, in `targets`' working copy,
+/// ahead of the write itself (#8193, [`alias_identity::new_anchor_merges`]). Each is the `*=n`
+/// write of the anchor, so it reaches every alias as that write does. `Err` holds what such a
+/// write raised.
+#[cold]
+#[inline(never)]
+fn merge_new_into_anchors<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    flags: MergeFlags,
+    value_expr: &Expr,
+    rhs: &OwnedValue,
+    targets: &mut YqAssignTargets,
+    optional: bool,
+) -> Result<(), QueryResult<'a, W>> {
+    let merges =
+        alias_identity::new_anchor_merges(&targets.doc, &targets.paths, value_expr, rhs, flags);
+    let op = ArithOp::Mul(flags);
+    for (anchor, part) in merges {
+        let value = owned_to_expr(&part);
+        let at_anchor = YqAssignTargets {
+            doc: core::mem::replace(&mut targets.doc, OwnedValue::Null),
+            paths: vec![anchor],
+            created: false,
+            original: None,
+            pre_vivify: None,
+        };
+        match eval_update_multi::<W, S>(
+            optional,
+            compound_scalar_noop(AssignOp::Mul(flags)),
+            vec![part],
+            None,
+            Some(at_anchor),
+            &value,
+            // The value is a literal: there is nothing to read again.
+            true,
+            &|_: &OwnedValue| Ok(None),
+            AliasReread(false),
+            Some(flags),
+            Some(op),
+            true,
+            DetachOnEqual::Always,
+            compound_filter(op),
+        ) {
+            QueryResult::Owned(doc) => targets.doc = doc,
+            raised => return Err(raised), // patchcov: coverage tolerate-line reason="defensive: new_anchor_merges keeps only parts whose merge succeeds (#8193)"
+        }
+    }
+    Ok(())
+}
+
 /// Evaluate compound assignment: `.path += value`, `.path -= value`, etc.
 fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     op: AssignOp,
@@ -79371,7 +79635,7 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // side, and hands its resolved paths on instead of re-deriving them
     // (#1414).
     let noop = yq_pathless_noop::enter(false);
-    let yq_targets = match yq_resolve_assign_targets::<W, S>(
+    let mut yq_targets = match yq_resolve_assign_targets::<W, S>(
         path_expr,
         value_expr,
         &input,
@@ -79429,6 +79693,20 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         }
     }
 
+    // #8193: `n` merges through an alias into its anchor.
+    if let (Some(flags), Some(targets), [rhs], None) = (
+        node_merge.filter(|flags| flags.only_new && !of_the_list),
+        yq_targets.as_mut().filter(|t| t.original.is_none()),
+        rhs_values.as_slice(),
+        &terminal,
+    ) {
+        if let Err(raised) =
+            merge_new_into_anchors::<W, S>(flags, value_expr, rhs, targets, optional)
+        {
+            return raised; // patchcov: coverage tolerate-line reason="defensive: new_anchor_merges keeps only parts whose merge succeeds (#8193)"
+        }
+    }
+
     // #1101's whole no-op (slice, field and index step on a scalar) applies to `Add` only; every
     // other operator gets the slice half on an absent (`null`) target (#1390), where real yq's
     // `-=` no-ops for any right side and `*=` for a container one (a scalar `*=` raises the
@@ -79449,12 +79727,7 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Some(arith_op),
         edits_no_node(value_expr),
         DetachOnEqual::Always,
-        move |rhs_value| Expr::Arithmetic {
-            op: arith_op,
-            left: Box::new(Expr::Identity),
-            right: Box::new(owned_to_expr(&rhs_value)),
-            settle: ArithSettleMemo::default(),
-        },
+        compound_filter(arith_op),
     )
 }
 
