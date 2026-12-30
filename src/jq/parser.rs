@@ -43,7 +43,7 @@ use super::eval::{
     yq_parse_int64, yq_settle_parent_steps, EvalError, EvalSemantics, JqSemantics, YqSemantics,
 };
 use super::eval_generic::{
-    ireduce_node_read_tuple, yq_has_flat_built_once_stage, yq_once_wrapper_body,
+    ireduce_node_read_tuple, yq_body_style, yq_has_flat_built_once_stage, yq_once_wrapper_body,
 };
 use super::expr::{
     ArithOp, ArithSettleMemo, AssignOp, Builtin, CompareOp, Expr, FormatType, FuncDefBound, Import,
@@ -2818,7 +2818,7 @@ pub(crate) fn with_meta_stages(
         let from_path = all.len();
         all.append(&mut stages);
         return with_filtered_meta_stages(Expr::Identity, &all, from_path, in_with, false)
-            .map(Expr::pipe);
+            .map(|stages| Expr::pipe(stages.into_iter().map(yq_body_style).collect()));
     }
     let last_metadata = stages
         .iter()
@@ -2980,7 +2980,9 @@ pub(crate) fn with_meta_stages(
             _ => return None,
         }
     }
-    Some(Expr::pipe(rewritten))
+    Some(Expr::pipe(
+        rewritten.into_iter().map(yq_body_style).collect(),
+    ))
 }
 
 /// The steps of a path, for telling two paths apart: a field by its name, any other step as `None`.

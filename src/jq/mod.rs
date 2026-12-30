@@ -260,7 +260,7 @@ pub use eval_generic::computed_int_tag;
 #[doc(hidden)]
 pub use eval_generic::{
     yq_empty_rhs_harmless, yq_is_small_scalar, yq_keeps_empty_after_empty, yq_keeps_empty_list,
-    yq_navigates_only, yq_raising_env_read,
+    yq_navigates_only, yq_raising_env_read, yq_refused_style,
 };
 // #4712, #9645: the CLI's comment passes and position tracker resolve targets as the evaluator does.
 #[doc(hidden)]

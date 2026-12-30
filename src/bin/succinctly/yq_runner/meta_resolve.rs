@@ -791,7 +791,8 @@ fn resolve_pipeline_writes(
 /// metadata, its variables or its side effects, so a right side that reads them could answer
 /// differently here than in the real evaluation (`($x // error("x"))`). `true` when it reported.
 /// An `env(NAME)` of an unset variable ([`jq::yq_raising_env_read`]) is raised as the bare
-/// `error(M)` is.
+/// `error(M)` is, and so is a `style` that is a constant yq knows no style by
+/// ([`jq::yq_refused_style`]).
 ///
 /// #8180 widens what is asked, only when `faithful`: the stages up to the empty one read only
 /// values ([`jq::yq_keeps_empty_list`]), outside a binding's body, in a document without an alias,
@@ -831,7 +832,8 @@ fn raise_meta_writes_over_empty_list(
                 };
                 let raise = whatever_the_list
                     .map(EmptyRhsRaise::Error)
-                    .or_else(|| faithful.then_some(&**value).and_then(empty_list_rhs_raise));
+                    .or_else(|| faithful.then_some(&**value).and_then(empty_list_rhs_raise))
+                    .or_else(|| refused_style(*slot, value).map(EmptyRhsRaise::Style));
                 if let Some(raise) = raise {
                     found = Some(raise);
                     break;
@@ -860,6 +862,10 @@ fn raise_meta_writes_over_empty_list(
             wrapped = Expr::Error(Some(Box::new(lit.clone())));
             &wrapped
         }
+        EmptyRhsRaise::Style(style) => {
+            let null = OwnedValue::Null;
+            return raise_meta_assign_without_target(WritableSlot::Style, style, &null, sink);
+        }
     };
     let Ok(doc) = OwnedValue::Null
         .reindexed_without_provenance::<jq::JqSemantics>()
@@ -881,6 +887,15 @@ enum EmptyRhsRaise<'a> {
     Error(&'a Expr),
     Aborted,
     Scalar(&'a Expr),
+    /// A constant that names no style.
+    Style(&'a Expr),
+}
+
+/// The constant a `style =` is refused for ([`jq::yq_refused_style`]), `None` for another slot.
+fn refused_style(slot: MetaSlot, value: &Expr) -> Option<&Expr> {
+    (slot == MetaSlot::Style)
+        .then_some(value)
+        .and_then(jq::yq_refused_style)
 }
 
 /// Whether `expr` has a top-level non-update metadata write after stage 0 that raises over empty.
@@ -898,7 +913,9 @@ pub(super) fn has_raising_empty_meta_write(expr: &Expr) -> bool {
                 value,
                 is_update: false,
                 ..
-            } if *slot != MetaSlot::KeyName && empty_list_rhs_raise(value).is_some()
+            } if *slot != MetaSlot::KeyName
+                && (empty_list_rhs_raise(value).is_some()
+                    || refused_style(*slot, value).is_some())
         )
     })
 }
