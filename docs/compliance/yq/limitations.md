@@ -640,7 +640,7 @@ It also holds for an update whose body sorts `.` beside field writes, field dele
 Where two keys sort as one name (`{b: &b x, *b : 2}`, or two aliases of one anchor) yq v4.53.3 writes one entry over the other (`{*b: 2, *b: 2}`), and succinctly keeps both (rule 4(b)).
 An alias key that the sorted output would leave before its anchor, or without it, prints its text in the same position (rule 4(a)).
 An alias that the filter rebinds to its anchor's value with only the key order changed may print `*m`, where yq expands it.
-Anything other than the covered forms is still ordered by the key's text, for example an update body that both self-deletes and adds keys (`with(.g[]; sort_keys(.) | del(select(.t == 1)) | .z = 1)`), a dynamic target between both pre-sort and post-sort writes, a comma of filters (`sort_keys(.a), sort_keys(.b)`), a sort behind a fanning navigation (`.[] | sort_keys(.)`), a sort on a copied or constructed mapping (`.x = .e | .x |= sort_keys(.)`, `{"k": .e} | sort_keys(..)`), or a mapping with a repeated key.
+Anything other than the covered forms is still ordered by the key's text, for example an update body that both self-deletes and adds keys (`with(.g[]; sort_keys(.) | del(select(.t == 1)) | .z = 1)`), a dynamic target between both pre-sort and post-sort writes, a comma of three or more filters (`sort_keys(.a), sort_keys(.b), sort_keys(.c)`), a sort behind a fanning navigation (`.[] | sort_keys(.)`), a sort on a copied or constructed mapping (`.x = .e | .x |= sort_keys(.)`, `{"k": .e} | sort_keys(..)`), or a mapping with a repeated key.
 
 **A mapping key's anchor rides the same machinery
 ([#2598](https://github.com/rust-works/succinctly/issues/2598)).** A key's `&k` is recorded
@@ -8836,7 +8836,7 @@ A lone `(.missing | line) |= 5` creates `missing: null`, as in yq; the forms tha
 It stays the empty node when it is built into something, as in yq: `[1 = 5]` is a bare `-` and `{"a": (1 = 5)}` is `a:` ([#9106](https://github.com/rust-works/succinctly/issues/9106)).
 `.a == (1 = 5)` is `true` here and `false` in yq, which tells its empty node from the `null` of an absent key.
 A comma of two writes to the document is one document with both, as in yq, which writes in place and holds a node once in a union: `.a = 5, .b = 6` over `a: 1` is `a: 5` / `b: 6`, and `[1 = 5, 2 = 6]` holds one item ([#5828](https://github.com/rust-works/succinctly/issues/5828)).
-That holds for assignments, metadata writes, `del()` of something below the root and `.`, where the comma is the whole program, its first stage or all of an array that is the whole program.
+That holds for assignments, metadata writes, `sort_keys(...)`, `map_values(...)`, `setpath(...)` with its path written out, `del()` and `delpaths(...)` of something below the root and `.` ([#9959](https://github.com/rust-works/succinctly/issues/9959)), where the comma is the whole program, its first stage or all of an array that is the whole program.
 Under `--eval-all` the array form holds one item per document, as in yq, but each item has both writes, where yq leaves the second write out of an item it would have created a key in: `[.a = 5, .b = 6]` over `a: 1` is `- a: 5` in yq and has `b: 6` too here.
 Such a comma runs as the pipe `W1 | W2`, so it differs from yq where that pipe does.
 `(.a, .t | key) = "q", .u = 7` therefore writes `.a` and `.u` and leaves the key `t`, which yq renames; beside `.` the assignment is the whole program and renames it.
