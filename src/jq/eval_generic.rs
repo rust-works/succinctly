@@ -41790,8 +41790,9 @@ fn eval_yq_empty_context_pipe<S: EvalSemantics, V: DocumentValue>(
             if at == 1 {
                 eval_each_generic::<S, V>(&exprs[0], value.clone(), optional, cursor, &mut seen)
             } else {
+                let without = yq_stages_without_object_node(exprs, at);
                 eval_each_pipe_generic_stages::<S, V>(
-                    RestTail::unowned(&exprs[..at]),
+                    RestTail::unowned(without.as_deref().unwrap_or(&exprs[..at])),
                     None,
                     value.clone(),
                     optional,
@@ -94922,7 +94923,7 @@ fn yq_only_steps(expr: &Expr, iterates: bool) -> bool {
 fn yq_reads_object_node(stage: &Expr, rest: &[Expr]) -> bool {
     yq_object_first_field(stage).is_some()
         && yq_reads_list_nodes(rest)
-        && yq_reads_where_it_steps(rest)
+        && yq_reads_where_it_steps(rest, true)
 }
 
 /// Whether the first stage of `exprs` that leaves the cursor domain constructs such a mapping, so
@@ -94945,45 +94946,68 @@ fn yq_steps_to_object_node<S: EvalSemantics, V: DocumentValue>(
     })
 }
 
-/// Whether `stages` read node metadata only of what they are given and of the nodes that a
-/// navigation or a `select` takes them to. A value made from a node (`.a + {"k": 9} | .k | line`)
-/// has rules of its own for its lines.
-fn yq_reads_where_it_steps(stages: &[Expr]) -> bool {
-    let steps = stages
-        .iter()
-        .take_while(|stage| match strip_parens(stage) {
-            Expr::Builtin(Builtin::Select(_)) => yq_reads_in_place(stage),
-            stage => yq_only_steps(stage, true),
-        })
-        .count();
-    let mut after = stages[steps..].iter();
-    after.next().is_none_or(yq_reads_in_place) && !after.any(expr_reads_any_node_metadata)
+/// Whether `stages` step to nodes, or pass them on through a `select`, and then end, where `node` says
+/// that a node may be the answer, or in one stage that makes a value of its own
+/// ([`yq_makes_plain_value`]).
+///
+/// An allow-list, for two reasons. A value made from a node (`.a + {"k": 9} | .k | line`) has rules
+/// of its own for its lines. And one that holds nodes of the input (`map(.)`, `[.a]`, `{"k": .a}`)
+/// keeps their tags, quotes and comments in YAML output on the route such a pipe has otherwise.
+fn yq_reads_where_it_steps(stages: &[Expr], node: bool) -> bool {
+    let after = stages.iter().position(|stage| match strip_parens(stage) {
+        Expr::Builtin(Builtin::Select(cond)) => {
+            !yq_reads_where_it_steps(owned_identity_body_stages(cond), true)
+        }
+        stage => !yq_only_steps(stage, true),
+    });
+    match after.map(|at| &stages[at..]) {
+        None => node,
+        Some([last]) => yq_makes_plain_value(last),
+        Some(_) => false,
+    }
 }
 
-/// [`yq_reads_where_it_steps`] for the operands and the body of one stage.
-fn yq_reads_in_place(stage: &Expr) -> bool {
-    let body = |e: &Expr| yq_reads_where_it_steps(owned_identity_body_stages(e));
-    if !expr_reads_any_node_metadata(stage) {
-        return true;
-    }
+/// Whether `stage` makes a value of what it reads of nodes, with no node in it.
+fn yq_makes_plain_value(stage: &Expr) -> bool {
+    let plain = |e: &Expr| yq_reads_where_it_steps(owned_identity_body_stages(e), false);
+    let read = |e: &Expr| yq_reads_where_it_steps(owned_identity_body_stages(e), true);
     match strip_parens(stage) {
-        Expr::Pipe(stages) => yq_reads_where_it_steps(stages),
-        Expr::Array(inner) => body(inner),
-        Expr::Comma(branches) => branches.iter().all(body),
+        Expr::Literal(_) => true,
+        Expr::Pipe(stages) => yq_reads_where_it_steps(stages, false),
+        Expr::Comma(branches) => branches.iter().all(plain),
         Expr::Object(entries) => entries.iter().all(|entry| {
-            body(&entry.value) && !matches!(&entry.key, ObjectKey::Expr(key) if !body(key))
+            plain(&entry.value) && !matches!(&entry.key, ObjectKey::Expr(key) if !plain(key))
         }),
-        Expr::Compare { left, right, .. }
-        | Expr::Arithmetic { left, right, .. }
-        | Expr::And(left, right)
-        | Expr::Or(left, right) => body(left) && body(right),
+        Expr::Compare { left, right, .. } | Expr::And(left, right) | Expr::Or(left, right) => {
+            read(left) && read(right)
+        }
+        Expr::Arithmetic { left, right, .. } => plain(left) && plain(right),
         Expr::StringInterpolation(parts) => parts
             .iter()
-            .all(|part| !matches!(part, StringPart::Expr(e) if !body(e))),
-        Expr::Builtin(Builtin::Select(f) | Builtin::Map(f) | Builtin::MapValues(f)) => body(f),
+            .all(|part| !matches!(part, StringPart::Expr(e) if !plain(e))),
+        Expr::Array(f) | Expr::Builtin(Builtin::Map(f) | Builtin::MapValues(f)) => plain(f),
+        Expr::Builtin(
+            Builtin::Key | Builtin::PathNoArg | Builtin::Tag | Builtin::Kind | Builtin::Length,
+        ) => true,
         Expr::Builtin(builtin) => node_getter_meta_bit(builtin) != 0,
         _ => false,
     }
+}
+
+/// The first `at` stages of `exprs`, with a `not` after them, where they would read the node of a
+/// constructed mapping ([`yq_reads_object_node`]) and the whole pipe does not: run alone, they
+/// would answer for another context than the pipe's own (#6943).
+#[cold]
+#[inline(never)]
+fn yq_stages_without_object_node(exprs: &[Expr], at: usize) -> Option<Vec<Expr>> {
+    let differs = (0..at).any(|i| {
+        let reads = |rest: &[Expr]| {
+            yq_reads_object_node(&exprs[i], rest) && owned_identity_pipe_supported(rest)
+        };
+        reads(&exprs[i + 1..at]) && !reads(&exprs[i + 1..])
+    });
+    // `not` answers each node once, and is none of the stages that read the node.
+    differs.then(|| exprs[..at].iter().cloned().chain([Expr::Not]).collect())
 }
 
 /// The node of the first field of `out`, which `stage` constructed at `cursor`, where `rest` reads

@@ -112,15 +112,10 @@ fn a_later_field_has_no_line() -> Result<()> {
 #[test]
 fn a_read_inside_a_stage_answers_too() -> Result<()> {
     check(&[
-        (
-            r#"{"a": .m.b, "z": .name} | [.z, (.a | line)]"#,
-            &[r#"["app",4]"#],
-        ),
         (r#"{"a": .m.b} | {"l": (.a | line)}"#, &[r#"{"l":4}"#]),
         (r#"{"a": .m.b} | (.a | line) + 1"#, &["5"]),
         (r#"{"a": .m.b} | "line \(.a | line)""#, &[r#""line 4""#]),
         (r#"{"a": .m.b} | select(.a | line == 4)"#, &[r#"{"a":1}"#]),
-        (r#"{"a": .m.b} | .a | [., line] | length"#, &["2"]),
         (r#"{"a": .m.b} | .a | select(line > 99) | [line]"#, &["[]"]),
     ])
 }
@@ -148,8 +143,8 @@ fn what_was_right_is_unchanged() -> Result<()> {
         (r#"{"a": .items[0]} | .a + {"id": 9} | .id | line"#, &["0"]),
         (r#"{"a": .items[0]} | . + {"a": 9} | .a | line"#, &["0"]),
         (
-            r#"{"a": .items[0], "z": 4} | {"z": 9} * . | .a | line"#,
-            &["0"],
+            r#".items[] | {"i": .id} | select(.i | line > 9) | {"k": 1} | .k | . + 1"#,
+            &["2"],
         ),
         (
             r#"{"a": .items[0]} | {"z": 1, "b": .a} | .b.id | line"#,
@@ -167,7 +162,98 @@ fn other_constructions_have_no_node() -> Result<()> {
     check(&[
         (r#"{"a": .m.b, "a": .name} | .a | line"#, &["0"]),
         (r#"{"a": .m.b + 1} | .a | line"#, &["0"]),
-        (r#"{(.name): .m.b} | .app | line"#, &["0"]),
+        (r"{(.name): .m.b} | .app | line", &["0"]),
         (r#"{"a": .items[0]} | .a * {"id": 9} | .id | line"#, &["0"]),
+        (
+            r#"{"a": .m.b, "z": .name} | [.z, (.a | line)]"#,
+            &[r#"["app",0]"#],
+        ),
     ])
+}
+
+/// A stage that puts the node in a value of its own (`map(.)`, `[.w]`, `{"k": .w}`) keeps its tag,
+/// quotes and comments in YAML output, and so does a node that the pipe steps to after a read.
+#[test]
+fn yaml_output_keeps_tags_quotes_and_comments() -> Result<()> {
+    const DOC: &str = r#"items:
+  - id: 1
+    u:
+      # hu
+      - !foo a # ua
+      - "b"
+    w: !foo "s" # ws
+  - id: 2
+    u: ['c', !bar d]
+    w: 'q' # wq
+"#;
+    const PIPE: &str = r#".items[] | {"i": .id, "t": .u, "w": .w}"#;
+    let mut wrong = Vec::new();
+    for (rest, expected) in [
+        (
+            r#"select(.i | line_comment == "") | .t | map(.)"#,
+            r#"# hu
+- !foo a # ua
+- "b"
+['c', !bar d]
+"#,
+        ),
+        (
+            r#"select(.i | line_comment == "") | [.w]"#,
+            r#"- !foo "s" # ws
+- 'q' # wq
+"#,
+        ),
+        (
+            r#"select(.i | line_comment == "") | {"k": .w}"#,
+            r#"k: !foo "s" # ws
+k: 'q' # wq
+"#,
+        ),
+        (
+            r"select(.i | line > 7) | .t",
+            r"['c', !bar d]
+",
+        ),
+        (
+            r"select(.i | line > 1)",
+            r#"i: 1
+t:
+  # hu
+  - !foo a # ua
+  - "b"
+w: !foo "s" # ws
+i: 2
+t: ['c', !bar d]
+w: 'q' # wq
+"#,
+        ),
+        (
+            r"select(.i | line < 7) | .t",
+            r#"# hu
+- !foo a # ua
+- "b"
+"#,
+        ),
+        (
+            r#"select(.i | line > 7) | {"k": 1}"#,
+            r"k: 1
+",
+        ),
+        (
+            r"select(.i | line > 7) | .t | [line, length]",
+            r"- 0
+- 2
+",
+        ),
+    ] {
+        let filter = format!("{PIPE} | {rest}");
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(&filter, DOC, &[])?;
+        if code != 0 || stdout != expected {
+            wrong.push(format!(
+                "{filter}: {stdout:?}, expected {expected:?} {stderr}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
 }
