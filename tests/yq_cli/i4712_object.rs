@@ -115,6 +115,7 @@ fn a_read_inside_a_stage_answers_too() -> Result<()> {
         (r#"{"a": .m.b} | {"l": (.a | line)}"#, &[r#"{"l":4}"#]),
         (r#"{"a": .m.b} | (.a | line) + 1"#, &["5"]),
         (r#"{"a": .m.b} | "line \(.a | line)""#, &[r#""line 4""#]),
+        (r#"{"a": .m.b} | .a | line | tostring"#, &[r#""4""#]),
         (r#"{"a": .m.b} | select(.a | line == 4)"#, &[r#"{"a":1}"#]),
         (r#"{"a": .m.b} | .a | select(line > 99) | [line]"#, &["[]"]),
     ])

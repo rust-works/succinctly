@@ -94948,7 +94948,7 @@ fn yq_steps_to_object_node<S: EvalSemantics, V: DocumentValue>(
 
 /// Whether `stages` step to nodes, or pass them on through a `select`, and then end, where `node` says
 /// that a node may be the answer, or in one stage that makes a value of its own
-/// ([`yq_makes_plain_value`]).
+/// ([`yq_makes_plain_value`]), and its text: the parser spells a slot `\(E)` as `E | to_string`.
 ///
 /// An allow-list, for two reasons. A value made from a node (`.a + {"k": 9} | .k | line`) has rules
 /// of its own for its lines. And one that holds nodes of the input (`map(.)`, `[.a]`, `{"k": .a}`)
@@ -94962,7 +94962,7 @@ fn yq_reads_where_it_steps(stages: &[Expr], node: bool) -> bool {
     });
     match after.map(|at| &stages[at..]) {
         None => node,
-        Some([last]) => yq_makes_plain_value(last),
+        Some([made] | [made, Expr::Builtin(Builtin::ToString)]) => yq_makes_plain_value(made),
         Some(_) => false,
     }
 }
