@@ -9436,6 +9436,71 @@ pub mod alias_identity {
             .unwrap_or_default()
     }
 
+    /// What yq's `has(name)` answers at `components` where a `<<` makes it differ from the expanded
+    /// value (#4223): `false` for a key that only the merge brought in, `true` for the `<<`.
+    ///
+    /// `None` where the value answers, and where it is not certain that the mapping there is still
+    /// the one that was read with its merge.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn has_beside_merge(
+        doc: &OwnedValue,
+        components: &[Expr],
+        name: &str,
+    ) -> Option<bool> {
+        with_table(|table| {
+            if table.merged_mappings.is_empty() || table.exploded.get() {
+                return None;
+            }
+            let mut steps = Vec::new();
+            for component in components {
+                let container = get_value_at_path(doc, &steps);
+                let step = resolve_step_for_container(component, container.as_ref(), true)?;
+                steps.push(step);
+            }
+            let at = node_position(table, doc, &steps);
+            let Some(OwnedValue::Object(fields)) = get_value_at_path(doc, &at) else {
+                return None;
+            };
+            let asks_merge = name == "<<";
+            // A `<<` that names a list through an alias stays in the value as a key (#9361).
+            if fields.contains_key(name) == asks_merge {
+                return None;
+            }
+            let mm = table.merged_mappings.iter().find(|mm| mm.mapping == at)?;
+            let (mut own, mut merges, mut brought) = (false, false, false);
+            // Whether the value holds all that was read there, for a mapping whose sources are
+            // outside the part of the document this table is of.
+            let mut whole = !table.wrote.get();
+            for slot in &mm.slots {
+                match slot {
+                    MergedSlot::Own(key) => {
+                        own |= key == name;
+                        whole &= fields.contains_key(key.as_str());
+                    }
+                    MergedSlot::Merge(sources) => {
+                        merges = true;
+                        for source in sources {
+                            let held = source.path.as_deref();
+                            let held = held.and_then(|path| get_value_at_path(doc, path));
+                            brought |= source.keys.iter().any(|key| key == name)
+                                || matches!(&held, Some(OwnedValue::Object(map))
+                                    if map.contains_key(name));
+                            whole &= source.path.is_none()
+                                && source
+                                    .keys
+                                    .iter()
+                                    .all(|key| fields.contains_key(key.as_str()));
+                        }
+                    }
+                }
+            }
+            let differs = if asks_merge { merges } else { brought && !own };
+            (differs && (whole || table.merge_stands(doc, mm, &fields))).then_some(asks_merge)
+        })
+        .flatten()
+    }
+
     /// `position`'s steps as one key: a tag byte and the step, so a `String` and an `Int` never
     /// collide. `None` for a step `collect_alias_groups` never produces.
     pub(super) fn position_key(position: &[OwnedValue]) -> Option<Vec<u8>> {
@@ -15631,6 +15696,15 @@ pub mod alias_identity {
 
     pub(crate) fn merged_keys_at(_doc: &OwnedValue, _components: &[Expr]) -> Vec<String> {
         Vec::new()
+    }
+
+    /// No merge is known without a table.
+    pub(crate) fn has_beside_merge(
+        _doc: &OwnedValue,
+        _components: &[Expr],
+        _name: &str,
+    ) -> Option<bool> {
+        None
     }
 
     pub(crate) fn is_static_nav_stage(_stage: &Expr) -> bool {
@@ -90580,6 +90654,8 @@ fn bind_select_is_key(cond: &Expr, frame: &Frame) -> Option<Expr> {
 /// - `tag` / `type` -> `""`
 /// - `kind` -> `"alias"`
 /// - `has(arg)` -> `false` (preserving evaluation of non-literal `arg` so errors/empty propagate)
+///   (also, on a mapping that is no alias, for a key only its `<<` brings in, and `true` for the
+///   `<<` itself, #4223)
 /// - `length` -> `0`
 /// - `not` -> `false` (an alias node is always truthy in yq, even when its anchor is `false`/`null`)
 /// - `==` / `!=` where either operand is a static path to an active alias -> `false` / `true`
@@ -90731,6 +90807,21 @@ fn rewrite_select_for_alias(
             *changed = true;
             let new_arg = rewrite_select_for_alias(arg, at, at_alias, doc, false, changed);
             fold_to_bool_preserving(new_arg, false)
+        }
+        Expr::Builtin(Builtin::Has(arg)) => {
+            let answer = match unwrap_paren(arg) {
+                Expr::Literal(Literal::String(name)) => {
+                    alias_identity::has_beside_merge(doc, at, name.as_str())
+                }
+                _ => None,
+            };
+            answer.map_or_else(
+                || expr.clone(),
+                |answer| {
+                    *changed = true;
+                    Expr::Literal(Literal::Bool(answer))
+                },
+            )
         }
         Expr::Builtin(Builtin::Length) if at_alias => {
             *changed = true;
