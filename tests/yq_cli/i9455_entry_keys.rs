@@ -133,3 +133,30 @@ fn an_entry_that_takes_the_key_of_another_keeps_its_own_node_9455() -> Result<()
     }
     Ok(())
 }
+
+/// Several targets: the values are written at all of them before a key is, as a renamed entry would no
+/// longer follow the anchor. The last two rows are as before #9455 (yq: `{"p":9}`, and `"x-q":9` in
+/// `.s`): an entry takes the key of another, and a target has a second position.
+#[test]
+fn several_targets_are_renamed_after_their_writes_9455() -> Result<()> {
+    #[rustfmt::skip]
+    let rows: &[(&str, &str, &str)] = &[
+        ("x: &x {p: 1}\nw: {s: {a: {e: *x}, b: {e: *x}}, t: {k: {e: *x}}, u: {k: {e: {p: 5}}}}\n", r#".w[] |= with_entries(.key |= "x-" + . | .value.e.p += 1)"#, r#"{"x":{"p":4},"w":{"s":{"x-a":{"e":{"p":4}},"x-b":{"e":{"p":4}}},"t":{"x-k":{"e":{"p":4}}},"u":{"x-k":{"e":{"p":6}}}}}"#),
+        ("x: &x {p: 1}\nw: {s: {a: {e: *x}, b: {e: *x}}, t: {k: {e: *x}}, u: {k: {e: {p: 5}}}}\n", "(.w.t, .w.s) |= with_entries(.value.e.N = .key | .key |= upcase)", r#"{"x":{"p":1,"N":"k"},"w":{"s":{"A":{"e":{"p":1,"N":"k"}},"B":{"e":{"p":1,"N":"k"}}},"t":{"K":{"e":{"p":1,"N":"k"}}},"u":{"k":{"e":{"p":5}}}}}"#),
+        ("x: &x {p: 1}\nw: {s: {a: {e: *x}, b: {e: *x}}, t: {k: {e: *x}}, u: {k: {e: {p: 5}}}}\n", r#"(.w.s, .w.u) |= with_entries(select(.key != "b") | .key += "s" | .value.e.p = 9)"#, r#"{"x":{"p":9},"w":{"s":{"as":{"e":{"p":9}}},"t":{"k":{"e":{"p":9}}},"u":{"ks":{"e":{"p":9}}}}}"#),
+        ("x: &x {p: 1}\nw: {s: {a: {e: *x}, b: {e: *x}}, t: {k: {e: *x}}, u: {k: {e: {p: 5}}}}\n", r#".w |= map_values(with_entries(.key |= "x-" + . | .value.e.p += 1))"#, r#"{"x":{"p":4},"w":{"s":{"x-a":{"e":{"p":4}},"x-b":{"e":{"p":4}}},"t":{"x-k":{"e":{"p":4}}},"u":{"x-k":{"e":{"p":6}}}}}"#),
+        ("x: &x {p: 1}\nw: {s: {a: {e: *x}, b: {e: *x}}, t: {k: {e: *x}}, u: {k: {e: {p: 5}}}}\n", r#".w[] |= with_entries(.key |= sub("a"; "b") | .value.e.p = 9) | .x"#, r#"{"p":1}"#),
+        ("x: &x {p: 1}\ns: &s {a: {e: *x}}\nt: {k: *s, l: {e: *x}}\n", r#"(.s, .t) |= with_entries(.key |= "x-" + . | .value.q = 9) | .s"#, r#"{"x-a":{"e":{"p":1},"q":9}}"#),
+    ];
+    let mut wrong = Vec::new();
+    for (doc, filter, out) in rows {
+        let (stdout, code) = run_yq_stdin(filter, doc, &["-o=json", "-I=0"])?;
+        if (stdout.trim_end(), code) != (*out, 0) {
+            wrong.push(format!(
+                "{filter}\n   got {code} {stdout:?}\n  want 0 {out:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}

@@ -70333,6 +70333,11 @@ fn update_as_document_updates<S: EvalSemantics>(
         if paths.len() > MAX_GUARDED_COPIES && copies() {
             return None;
         }
+        if let Expr::Builtin(Builtin::WithEntries(inner)) = body {
+            if let Some((others, keys)) = entry_key_writes(inner) {
+                return renamed_targets_updates::<S>(&paths, &others, &keys, doc);
+            }
+        }
         let split = targets_stand_apart(&paths, doc)
             && paths
                 .iter()
@@ -70446,17 +70451,12 @@ fn update_as_document_updates<S: EvalSemantics>(
         }
         Expr::Builtin(Builtin::WithEntries(inner)) => {
             if let Some((others, keys)) = entry_key_writes(inner) {
-                let position = alias_identity::concrete_steps(target, doc)?;
-                if alias_identity::merges_mappings()
-                    || alias_identity::holds_anchor(&position)
-                    || passes_an_alias(&position, doc)
-                    || takes_a_key::<S>(&node()?, &keys)?
-                {
+                if !keys_can_wait::<S>(target, &keys, doc)? {
                     return None;
                 }
-                let entries = |body| Expr::Builtin(Builtin::WithEntries(Box::new(body)));
-                let mut updates = update_as_document_updates::<S>(target, &entries(others), doc)?;
-                updates.push(update_at(target.clone(), entries(keys)));
+                let mut updates =
+                    update_as_document_updates::<S>(target, &with_entries_of(&others), doc)?;
+                updates.push(update_at(target.clone(), with_entries_of(&keys)));
                 return Some(updates);
             }
             let Some(parts) = body_parts(inner) else {
@@ -70565,6 +70565,64 @@ fn entry_writes(writes: &[&Expr], key: Option<&str>) -> Option<Vec<Expr>> {
         push_writes_below_value(write, key, &mut below)?;
     }
     Some(below)
+}
+
+#[cfg(feature = "std")]
+fn with_entries_of(body: &Expr) -> Expr {
+    Expr::Builtin(Builtin::WithEntries(Box::new(body.clone())))
+}
+
+/// Whether the writes `keys` of a `with_entries` at `target` may run after its other writes, as
+/// [`entry_key_writes`] parts them (#9455). `None`, or `false`, in a document that merges mappings,
+/// for a target on the far side of an alias or with an anchor in it, which yq copies away from its
+/// aliases, and where an entry takes the key of another ([`takes_a_key`]).
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn keys_can_wait<S: EvalSemantics>(target: &Expr, keys: &Expr, doc: &OwnedValue) -> Option<bool> {
+    let position = alias_identity::concrete_steps(target, doc)?;
+    Some(
+        !alias_identity::merges_mappings()
+            && !alias_identity::holds_anchor(&position)
+            && !passes_an_alias(&position, doc)
+            && !takes_a_key::<S>(&get_value_at_path(doc, &position)?, keys)?,
+    )
+}
+
+/// `with_entries(others | keys)` at each of `targets`, where `keys` writes the keys (#9455): the
+/// other writes at every target, from the last to the first, and then the keys. A renamed entry is
+/// no longer known as an alias, so with the keys of one target ahead of the writes of the next, the
+/// next would not reach it. `None` where a target may gain or lose entries by a write at another
+/// one, as it has more than one position itself, and where no write reaches a shared node.
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn renamed_targets_updates<S: EvalSemantics>(
+    targets: &[Expr],
+    others: &Expr,
+    keys: &Expr,
+    doc: &OwnedValue,
+) -> Option<Vec<Expr>> {
+    let can_wait = |target: &Expr| {
+        alias_identity::concrete_steps(target, doc)
+            .is_some_and(|position| alias_identity::sharing_members(&position).is_some())
+            && keys_can_wait::<S>(target, keys, doc) == Some(true)
+    };
+    let (others, keys) = (with_entries_of(others), with_entries_of(keys));
+    let split = targets_stand_apart(targets, doc)
+        && targets.iter().all(can_wait)
+        && targets
+            .iter()
+            .any(|target| update_as_document_updates::<S>(target, &others, doc).is_some());
+    split.then(|| {
+        [others, keys]
+            .iter()
+            .flat_map(|body| {
+                let targets = targets.iter().rev();
+                targets.map(move |target| update_at(target.clone(), body.clone()))
+            })
+            .collect()
+    })
 }
 
 /// Whether the writes `keys` of a `with_entries` over `container` give an entry the key that another
