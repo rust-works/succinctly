@@ -16,6 +16,7 @@ use super::{
     Expr, ObjectKey, OwnedValue, StringPart, YqSemantics,
 };
 use crate::jq::deferred_bind::reads_yq_position_or_metadata;
+use crate::jq::eval_generic::yq_body_style;
 use crate::jq::expr::{ArithOp, CompareOp, FormatType, Literal, MetaSlot};
 use crate::jq::parser::with_meta_stages;
 
@@ -68,7 +69,8 @@ fn run<S: EvalSemantics>(
                     break;
                 };
                 lifted = true;
-                found
+                let (writes, rest) = found;
+                (writes.into_iter().map(yq_body_style).collect(), rest)
             }
         };
         // The rest is looked at again only where it may have more.

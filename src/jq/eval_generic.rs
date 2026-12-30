@@ -44576,7 +44576,8 @@ enum YqListStage<'a> {
 
 /// Whether `stage` is a metadata write's `=` ([`YqListStage::MetaEmpty`]; not a key rename, not
 /// `|=`) whose right side holds an `error(...)` (#8164) or surely reads an environment variable yq
-/// refuses ([`yq_raising_env_read`], #8180), the errors raised over an empty list.
+/// refuses ([`yq_raising_env_read`], #8180), the errors raised over an empty list, or a `style`
+/// that is a constant yq knows no style by ([`yq_refused_style`], #8180).
 /// A walk of the right side only for a metadata write.
 fn yq_meta_write_may_raise(stage: &Expr) -> bool {
     match unwrap_paren(stage) {
@@ -44588,6 +44589,7 @@ fn yq_meta_write_may_raise(stage: &Expr) -> bool {
         } if !matches!(slot, MetaSlot::KeyName) => {
             crate::jq::walk::any_subexpr(value, &mut |e| matches!(e, Expr::Error(Some(_))))
                 || yq_raising_env_read(value).is_some()
+                || (*slot == MetaSlot::Style && yq_refused_style(value).is_some())
         }
         _ => false,
     }
@@ -44790,11 +44792,10 @@ pub fn yq_keeps_empty_after_empty(stage: &Expr) -> bool {
             value,
             is_update: false,
         } => {
-            const VALID: &[&str] = &[
-                "", "tagged", "double", "single", "literal", "folded", "flow",
-            ];
+            // A body's style runs per target, so over an empty list not at all.
             yq_navigates_only(target)
-                && matches!(unwrap_paren(value), Expr::Literal(Literal::String(s)) if VALID.contains(&s.as_str()))
+                && (yq_is_body_style(value)
+                    || matches!(unwrap_paren(value), Expr::Literal(Literal::String(s)) if yq_is_style_name(s)))
         }
         Expr::MetaAssign {
             target,
@@ -44883,6 +44884,79 @@ pub fn yq_raising_env_read(rhs: &Expr) -> Option<&Expr> {
                 .and_then(yq_raising_env_read)
         }),
         _ => None,
+    }
+}
+
+/// Whether yq's `style =` takes `name`.
+fn yq_is_style_name(name: &str) -> bool {
+    matches!(
+        name,
+        "" | "tagged" | "double" | "single" | "literal" | "folded" | "flow"
+    )
+}
+
+/// Whether `rhs` is the right side of a `style =` as [`yq_body_style`] marks it (#8180).
+fn yq_is_body_style(rhs: &Expr) -> bool {
+    matches!(rhs, Expr::Paren(inner) if matches!(**inner, Expr::Paren(_)))
+}
+
+/// The constant in the right side `rhs` of a `style =` that yq evaluates whatever the context list
+/// holds and that names no style (#8180): a scalar literal or `{}`, `+` or `-` of two small ones,
+/// the first member of a comma, and what `//` answers of these. yq raises `unknown style` over an
+/// empty list too (`select(.z) | .b style = "bogus"`). The answer of `+` and `-` is not looked at,
+/// so it may be a style's name (`("dou" + "ble")`): the caller evaluates the constant.
+///
+/// `None` for a constant in two parentheses, which is how `yq_body_style` marks one that yq runs
+/// per target.
+///
+/// Not a supported entry point.
+#[doc(hidden)]
+#[must_use]
+pub fn yq_refused_style(rhs: &Expr) -> Option<&Expr> {
+    match rhs {
+        _ if yq_is_body_style(rhs) => None,
+        Expr::Paren(inner) => yq_refused_style(inner),
+        Expr::Literal(Literal::String(name)) => (!yq_is_style_name(name)).then_some(rhs),
+        Expr::Literal(_) => Some(rhs),
+        Expr::Object(entries) => entries.is_empty().then_some(rhs),
+        Expr::Arithmetic {
+            op: ArithOp::Add | ArithOp::Sub,
+            left,
+            right,
+            ..
+        } => (yq_is_small_scalar(left) && yq_is_small_scalar(right)).then_some(rhs),
+        // A later member that raises does so before the style is looked at.
+        Expr::Comma(items) => items
+            .split_first()
+            .filter(|(_, later)| later.iter().all(yq_empty_rhs_harmless))
+            .and_then(|(first, _)| yq_refused_style(first)),
+        Expr::Alternative(left, right) => match unwrap_paren(left) {
+            Expr::Literal(Literal::Bool(false) | Literal::Null) => yq_refused_style(right),
+            _ => yq_refused_style(left),
+        },
+        _ => None,
+    }
+}
+
+/// `stage`, a write taken out of the body of a `|=` or a `with` or out of an operand, as a stage of
+/// the filter, with a `style` that yq refuses put in two parentheses (#8180). yq runs such a body
+/// per target, and so not at all over an empty list (`select(.z) | .d |= (.b style = "bogus")`
+/// answers nothing), where it raises for a stage the filter itself holds ([`yq_refused_style`]).
+/// The parentheses change nothing else.
+pub(crate) fn yq_body_style(stage: Expr) -> Expr {
+    match stage {
+        Expr::MetaAssign {
+            target,
+            slot: MetaSlot::Style,
+            value,
+            is_update: false,
+        } if yq_refused_style(&value).is_some() => Expr::MetaAssign {
+            target,
+            slot: MetaSlot::Style,
+            value: Box::new(Expr::Paren(Box::new(Expr::Paren(value)))),
+            is_update: false,
+        },
+        other => other,
     }
 }
 
@@ -45659,10 +45733,12 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                     break;
                 };
                 let first = next == at;
-                let style_check = documents && is_yq_style_assign(stage);
+                let style_check = is_yq_style_assign(stage)
+                    && !yq_is_body_style(rhs)
+                    && (documents || yq_refused_style(rhs).is_some());
                 // A write with no `error` in its right side (or a `|=`, or a rename) writes
                 // nothing over the empty list when it is harmless; stop at one that may raise
-                // on its own (`style = "bogus"`, `1 - "a"`).
+                // on its own (`1 - "a"`).
                 if !(yq_meta_write_may_raise(stage) || style_check || (first && together_write)) {
                     if yq_keeps_empty_after_empty(stage) {
                         next += 1;

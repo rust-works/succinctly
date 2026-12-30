@@ -226,7 +226,6 @@ fn the_shapes_8180_leaves_answer_as_before_8180() -> Result<()> {
         r#"select(.z) | .b line_comment = ((1 - "a"), error("x"))"#,
         r#"select(.z) | .b line_comment = (1 - "a") | .c line_comment = error("x")"#,
         r#"select(.z) | .b line_comment = (("a" | select(error("boom"))), error("x"))"#,
-        r#"select(.z) | .b style = "bogus" | .c line_comment = error("x")"#,
         r#"select(.z) | .b line_comment = (true // error("x"))"#,
         r#"select(.z) | .b line_comment = (.v // error("x"))"#,
     ] {
