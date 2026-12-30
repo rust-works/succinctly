@@ -4826,6 +4826,7 @@ A read there behind a comma, a boolean, `false //` or a pipe stage that answers 
 Not raised there: a set variable whose text is no YAML, and `envsubst(nu)` and `envsubst(ne)`.
 A `style =` of `strenv(NAME)` whose set value names no style, or of `env(NAME)` whose value is a lower-case word that names none, raises `unknown style` over no node too: `select(.z) | .b style = strenv(S)` and `.r.x style = env(S)` with `S=bogus`.
 Another unknown value of `env(NAME)` (`5`, `True`), and `strenv` or `env` in a string (`"a\(strenv(S))"`) or in two pairs of parentheses, are not raised there.
+Under `--eval-all`, a `|=` or a `with` body behind a stage that answers nothing raises `unknown style` for such a `strenv` or `env` (`select(.z) | .d |= (.b style = strenv(S))`), where yq runs the body over no target and writes nothing.
 A `style =` of a constant that names no style raises `unknown style` over an empty list too, with and without `--eval-all`: `select(.z) | .b style = "bogus"` (a string, a number, a boolean, `null` or `{}`, `+` or `-` of two small ones, the first member of a comma, or what `//` answers of these) raises over `b: 2`, where it exited 0 here and `-i` emptied the file.
 It is raised behind the same stages, tails, collects and union branches as `error("x")`, and `style` is the one metadata slot whose value yq checks there: `tag`, `anchor`, `alias` and the comments take any value over an empty list in both.
 yq runs the body of a `|=`, a `with` or a `map` per target, so `select(.z) | .d |= (.b style = "bogus")` answers nothing in both.
