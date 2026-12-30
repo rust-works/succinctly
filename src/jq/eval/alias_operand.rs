@@ -53,11 +53,35 @@ pub(crate) fn alias_division_error(
     Some(EvalError::new(format!("{left} () {verb} {right} ()")))
 }
 
+/// yq's error for `left * right` where one side is an alias node (`None`) of any name, or `None`
+/// where the name may decide whether yq answers (#9511).
+///
+/// yq multiplies a mapping, a sequence, a boolean or a `null` by no scalar at all, whatever the
+/// alias is named. It keeps an alias times `null`.
+#[cold]
+#[inline(never)]
+fn unnamed_alias_product_error(
+    left: Option<&OwnedValue>,
+    right: Option<&OwnedValue>,
+) -> Option<EvalError> {
+    let never = |value: &OwnedValue| {
+        let tag = yq_operand_tag(value);
+        matches!(tag, "!!map" | "!!seq" | "!!bool" | "!!null").then_some(tag)
+    };
+    Some(EvalError::new(match (left, right) {
+        (Some(left), None) => format!("cannot multiply {} with ", never(left)?),
+        (None, Some(right)) if !right.is_null() => {
+            format!("cannot multiply  with {}", never(right)?)
+        }
+        _ => return None,
+    }))
+}
+
 /// yq's error for `left * right`, where a side with a name is the alias node of that name, or `None`
 /// where yq answers (#9511).
 ///
-/// yq multiplies by the text of an alias node, which is its name. Only a name that reads as a string
-/// is refused, since yq computes with a numeric one (`*2`).
+/// yq multiplies by the text of an alias node, which is its name. Beside a number or a string, only a
+/// name that reads as a string is refused, since yq computes with a numeric one (`*2`).
 #[cold]
 #[inline(never)]
 pub(crate) fn alias_product_error(
@@ -66,6 +90,13 @@ pub(crate) fn alias_product_error(
     right: &OwnedValue,
     right_name: Option<&str>,
 ) -> Option<EvalError> {
+    let unnamed = unnamed_alias_product_error(
+        left_name.is_none().then_some(left),
+        right_name.is_none().then_some(right),
+    );
+    if unnamed.is_some() {
+        return unnamed;
+    }
     let is_text = |name: &str| go_yaml_resolved_tag(name) == "!!str";
     let message = match (left_name, right_name) {
         (Some(name), _) if is_text(name) => {
@@ -161,7 +192,7 @@ mod write {
         EvalError, Expr, Literal, ObjectKey, ObjectMap, OwnedValue, YqAssignTargets, YqBindSlot,
         YqBindStep, YqSemantics,
     };
-    use super::{alias_division_error, alias_operand_error};
+    use super::{alias_division_error, alias_operand_error, unnamed_alias_product_error};
     use crate::jq::eval_generic::{yq_alias_operands, yq_alias_raises_in_doubt, AliasOperands};
     use crate::jq::expr::BoundAlias;
     use crate::jq::walk::{any_subexpr, map_subexprs};
@@ -749,7 +780,7 @@ mod write {
     }
 
     /// yq's refusal of an alias node in a yq write: the right side itself, for the `op` of an `op=`,
-    /// or an operand of a `+`, `-`, `/` or `%` in it.
+    /// or an operand of an arithmetic operator in it.
     #[cold]
     #[inline(never)]
     pub(in super::super) fn refused(
@@ -759,7 +790,9 @@ mod write {
         value: &Expr,
     ) -> Option<EvalError> {
         if !table_tells(first_write)
-            || (!matches!(op, Some(ArithOp::Add | ArithOp::Sub)) && !may_refuse_arith(value))
+            || (!matches!(op, Some(ArithOp::Add | ArithOp::Sub | ArithOp::Mul(_)))
+                && !may_refuse_arith(value)
+                && !may_refuse_product(value))
         {
             return None;
         }
@@ -777,13 +810,17 @@ mod write {
             }
             Err(None) => return None,
         };
-        let op = op.filter(|op| matches!(op, ArithOp::Add | ArithOp::Sub))?;
+        let op = op.filter(|op| matches!(op, ArithOp::Add | ArithOp::Sub | ArithOp::Mul(_)))?;
         if !rhs.iter().any(|(_, a)| *a) {
             return None;
         }
         targets.paths.iter().find_map(|path| {
             find_at(path, doc, &mut |at, node| {
-                alias_operand_error(op, node).filter(|_| !is_live_alias_at(doc, at))
+                let error = match op {
+                    ArithOp::Mul(_) => unnamed_alias_product_error(Some(node), None),
+                    _ => alias_operand_error(op, node),
+                };
+                error.filter(|_| !is_live_alias_at(doc, at))
             })
         })
     }
@@ -833,6 +870,23 @@ mod write {
                         if !matches!(unwrap_paren(left), Expr::Literal(_))
                 )
             })
+    }
+
+    /// Whether `expr` holds a `*` that may refuse an alias whatever its name is.
+    ///
+    /// Only a write's right side is asked. The body of an update may merge into an alias target
+    /// (`. * {..}`), which writes the resolved mapping, a recorded divergence. A read after a write
+    /// may run on the written document printed again, where a slot that a merge gave the anchor's
+    /// own value is an alias again (`. *= {"b": {..}} | .m * .b`), which yq answers.
+    fn may_refuse_product(expr: &Expr) -> bool {
+        let is_literal = |side: &Expr| matches!(unwrap_paren(side), Expr::Literal(_));
+        any_subexpr(expr, &mut |e| {
+            matches!(
+                e,
+                Expr::Arithmetic { op: ArithOp::Mul(_), left, right, .. }
+                    if !is_literal(left) && !is_literal(right)
+            )
+        })
     }
 
     fn is_write_stage(mut first: &Expr) -> bool {
@@ -1151,7 +1205,10 @@ mod write {
             _ if l_alias || r_alias => {
                 let left = (!l_alias).then_some(lv);
                 let right = (!r_alias).then_some(&rv);
-                return Err(alias_division_error(op, left, right));
+                return Err(match op {
+                    ArithOp::Mul(_) => unnamed_alias_product_error(left, right),
+                    _ => alias_division_error(op, left, right),
+                });
             }
             _ => {}
         }
