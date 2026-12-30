@@ -239,16 +239,17 @@ pub(super) struct Rewrites<'e> {
 }
 
 impl<'e> Rewrites<'e> {
-    /// Resolve the rewrites of `expr`. Must run before the alias table is entered.
+    /// Resolve the rewrites of `expr`. Must run before the evaluation's alias table is entered.
     pub(super) fn resolve<W: AsRef<[u64]> + Clone>(
         expr: &'e Expr,
         cursor: YamlCursor<'_, W>,
         presentation_sync_ctx: Option<&ResultWithComments>,
-        alias_groups: &[alias_identity::AliasGroup],
+        alias_sync_ctx: Option<&AliasContext>,
         int_keys_slice: &[Vec<OwnedValue>],
         need_comments: bool,
         has_aliases: bool,
     ) -> Self {
+        let alias_groups = alias_sync_ctx.map_or(&[][..], |ctx| ctx.groups.as_slice());
         // #9166: a fold that copies document nodes is read by the passes as the one write that
         // copies them all, and (#9219) a reshape through `parent` as the reshape of that sequence. Not beside a `<<`, through which a path reaches another mapping's node.
         let fold_write = presentation_sync_ctx
@@ -275,7 +276,7 @@ impl<'e> Rewrites<'e> {
                 && !succinctly::yaml::may_hold_merge_keys(cursor)
         }) {
             if let Some(lifted) = lift_scoped_dels(expr, pristine_value) {
-                let resolved = resolve_data_dels(&lifted, cursor, pristine_value, false);
+                let resolved = resolve_data_dels(&lifted, cursor, pristine_value, false, None);
                 let read = resolved.as_ref().unwrap_or(&lifted);
                 if follows_lifted_dels(read)
                     && collect_write_targets_with_aliases_and_int_keys(
@@ -300,7 +301,13 @@ impl<'e> Rewrites<'e> {
             presentation_sync_ctx
                 .filter(|_| need_comments)
                 .and_then(|(pristine_value, _)| {
-                    resolve_data_dels(rewrites.written(), cursor, pristine_value, has_aliases)
+                    resolve_data_dels(
+                        rewrites.written(),
+                        cursor,
+                        pristine_value,
+                        has_aliases,
+                        alias_sync_ctx,
+                    )
                 });
         rewrites.resolved_chain = if need_comments {
             presentation_sync_ctx.and_then(|(pristine_value, pristine)| {

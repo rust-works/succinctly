@@ -226,13 +226,63 @@ fn has_in_a_target_reads_the_own_keys_of_a_merging_mapping_4223() -> Result<()> 
     Ok(())
 }
 
-/// The services that only inherit the key keep their `<<` as well as their place.
+/// The services that only inherit the key keep their `<<` and their comments as well as their place.
 #[test]
 fn a_delete_by_has_keeps_the_merge_of_what_it_keeps_4223() -> Result<()> {
-    let filter = r#"del(.services[] | select(has("image")))"#;
-    let (stdout, code) = run_yq_stdin(filter, COMPOSE, &[])?;
-    let expected =
-        "x-base: &b\n  image: a\n  tag: 1\nservices:\n  web:\n    !!merge <<: *b\n    port: 80\n";
-    assert_eq!((stdout.as_str(), code), (expected, 0));
+    let doc = COMPOSE
+        .replace("  web:", "  # w\n  web:")
+        .replace("port: 80", "port: 80 # p");
+    let rows = [
+        (
+            r#"del(.services[] | select(has("image")))"#,
+            "\
+x-base: &b
+  image: a
+  tag: 1
+services:
+  # w
+  web:
+    !!merge <<: *b
+    port: 80 # p
+",
+        ),
+        (
+            r#"del(.services[] | select(has("tag")))"#,
+            "\
+x-base: &b
+  image: a
+  tag: 1
+services:
+  # w
+  web:
+    !!merge <<: *b
+    port: 80 # p
+  db:
+    !!merge <<: *b
+    image: pg
+",
+        ),
+        (
+            r#".k = 1 | del(.services[] | select(has("tag")))"#,
+            "\
+x-base: &b
+  image: a
+  tag: 1
+services:
+  # w
+  web:
+    !!merge <<: *b
+    port: 80 # p
+  db:
+    !!merge <<: *b
+    image: pg
+k: 1
+",
+        ),
+    ];
+    for (filter, expected) in rows {
+        let (stdout, code) = run_yq_stdin(filter, &doc, &[])?;
+        assert_eq!((stdout.as_str(), code), (expected, 0), "{filter}");
+    }
     Ok(())
 }

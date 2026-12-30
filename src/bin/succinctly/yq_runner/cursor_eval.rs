@@ -1891,7 +1891,7 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         expr,
         cursor,
         presentation_sync_ctx.as_ref(),
-        alias_groups,
+        alias_sync_ctx,
         int_keys_slice,
         need_comments,
         has_aliases,
