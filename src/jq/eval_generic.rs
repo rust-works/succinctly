@@ -94629,7 +94629,9 @@ fn yq_nodes_can_be_told<V: DocumentValue, S: EvalSemantics>(cursor: &V::Cursor) 
 fn yq_stage_regroups_nodes(stage: &Expr) -> bool {
     match strip_parens(stage) {
         Expr::Builtin(Builtin::GroupBy(_) | Builtin::Flatten | Builtin::FlattenDepth(_)) => true,
-        Expr::Builtin(Builtin::WithEntries(f)) => yq_entries_body_renames(f).is_some(),
+        Expr::Builtin(Builtin::WithEntries(f)) => owned_identity_body_stages(f)
+            .iter()
+            .all(|stage| yq_entries_stage_renames(stage).is_some()),
         _ => false,
     }
 }
@@ -94673,28 +94675,24 @@ fn yq_past_entries(stages: &[Expr]) -> &[Expr] {
     }
 }
 
-/// What the body of a `with_entries` does where each value it hands on is the node it was given:
-/// `Some(true)` where it writes the key of every entry (`.key |= f`), `Some(false)` where it only
-/// drops entries (`select(f)`, `.`), and `None` for any other body, or one that does both.
-fn yq_entries_body_renames(body: &Expr) -> Option<bool> {
-    let (mut renames, mut selects) = (false, false);
-    for stage in owned_identity_body_stages(body) {
-        match strip_parens(stage) {
-            Expr::Identity => {}
-            Expr::Builtin(Builtin::Select(cond)) if !yq_writes(cond) => selects = true,
-            Expr::Assign { path, value: rhs }
-            | Expr::Update { path, filter: rhs }
-            | Expr::CompoundAssign {
-                path, value: rhs, ..
-            } if matches!(strip_parens(path), Expr::Field(name) if name == "key")
-                && !yq_writes(rhs) =>
-            {
-                renames = true;
-            }
-            _ => return None,
+/// What a stage of the body of a `with_entries` does where it leaves the values alone: `Some(true)`
+/// where it writes the key (`.key |= f`), `Some(false)` where it only drops entries (`select(f)`,
+/// `.`), and `None` for any other stage.
+fn yq_entries_stage_renames(stage: &Expr) -> Option<bool> {
+    match strip_parens(stage) {
+        Expr::Identity => Some(false),
+        Expr::Builtin(Builtin::Select(cond)) if !yq_writes(cond) => Some(false),
+        Expr::Assign { path, value: rhs }
+        | Expr::Update { path, filter: rhs }
+        | Expr::CompoundAssign {
+            path, value: rhs, ..
+        } if matches!(strip_parens(path), Expr::Field(name) if name == "key")
+            && !yq_writes(rhs) =>
+        {
+            Some(true)
         }
+        _ => None,
     }
-    (!(renames && selects)).then_some(renames)
 }
 
 /// The nodes of the document in `value`, which `stage` ([`yq_stage_regroups_nodes`]) made of the
@@ -94708,7 +94706,7 @@ fn yq_regrouped_nodes<V: DocumentValue>(
 ) -> Option<Rc<SliceMembers<V>>> {
     let builtin = match strip_parens(stage) {
         Expr::Builtin(Builtin::WithEntries(f)) => {
-            return yq_entry_nodes::<V>(yq_entries_body_renames(f)?, cursor, value);
+            return yq_with_entries_nodes::<V>(f, cursor, value);
         }
         Expr::Builtin(builtin) => builtin,
         _ => return None, // patchcov: coverage tolerate-line reason="unreachable: yq_stage_regroups_nodes admits builtins only (#4712)"
@@ -94723,43 +94721,117 @@ fn yq_regrouped_nodes<V: DocumentValue>(
     nodes.filter(|_| alike)
 }
 
-/// The value nodes of the mapping at `cursor` that are the fields of `out`, which a `with_entries`
-/// made of it ([`yq_entries_body_renames`]). `None` where a key of either is written twice, or a
-/// `<<` may stand among them.
-fn yq_entry_nodes<V: DocumentValue>(
-    renames: bool,
+/// The fields of a mapping that a `with_entries` made, each with the node of its value.
+type YqEntryNodes<V> = Vec<(SharableString, SliceSlot<V>)>;
+
+/// The value nodes of the mapping or sequence at `cursor` that are the fields of `out`, which
+/// `with_entries(body)` made of it.
+///
+/// A body that both drops entries and writes keys (`select(f) | .key |= g`) is followed one kind of
+/// stage at a time: what it makes up to each change of kind says which entries are left there.
+#[cold]
+#[inline(never)]
+fn yq_with_entries_nodes<V: DocumentValue>(
+    body: &Expr,
     cursor: &V::Cursor,
     out: &OwnedValue,
 ) -> Option<Rc<SliceMembers<V>>> {
+    let stages = owned_identity_body_stages(body);
+    // Where each run of stages of one kind ends, and whether it writes the keys.
+    let mut runs: Vec<(usize, bool)> = Vec::new();
+    for (at, stage) in stages.iter().enumerate() {
+        if matches!(strip_parens(stage), Expr::Identity) {
+            continue;
+        }
+        let renames = yq_entries_stage_renames(stage)?;
+        match runs.last_mut() {
+            Some((end, same)) if *same == renames => *end = at + 1,
+            _ => runs.push((at + 1, renames)),
+        }
+    }
+    let (_, last_renames) = runs.pop().unwrap_or_default();
+    let mut nodes = None;
+    for (end, renames) in runs {
+        let so_far = Expr::Pipe(stages[..end].to_vec().into());
+        let made = eval_builtin::<YqSemantics, V>(
+            &Builtin::WithEntries(Box::new(so_far)),
+            cursor.value(),
+            false,
+            Some(*cursor),
+        );
+        let GenericResult::Owned(made) = made else {
+            return None; // patchcov: coverage tolerate-line reason="unreachable: the whole body answered with a mapping, so its first stages do too (#4712)"
+        };
+        nodes = Some(yq_entry_nodes::<V>(nodes, renames, cursor, &made)?);
+    }
+    let nodes = yq_entry_nodes::<V>(nodes, last_renames, cursor, out)?;
+    Some(Rc::new(SliceMembers::Object(nodes)))
+}
+
+/// The nodes of the fields of `out`, which stages that all write keys (`renames`) or all drop
+/// entries made of the entries `before`, or of those of the node at `cursor` where they are the
+/// first. `None` where a key of either is written twice, or a `<<` may stand among them.
+fn yq_entry_nodes<V: DocumentValue>(
+    before: Option<YqEntryNodes<V>>,
+    renames: bool,
+    cursor: &V::Cursor,
+    out: &OwnedValue,
+) -> Option<YqEntryNodes<V>> {
     let OwnedValue::Object(out) = out else {
         return None;
     };
     if out.has_shadows() || out.json_merge_view().is_some() || cursor.may_have_merge_keys() {
         return None;
     }
-    let mut source = cursor.value().as_object_listed()?;
+    if let Some(mut nodes) = before {
+        if renames {
+            for ((name, _), (field, _)) in nodes.iter_mut().zip(out.iter_stored()) {
+                *name = field.clone();
+            }
+        } else {
+            nodes.retain(|(name, _)| out.contains_key(name.as_str()));
+        }
+        // Fewer fields than entries: two were given one key.
+        return (nodes.len() == out.len() && !nodes.is_empty()).then_some(nodes);
+    }
     let mut fields = out.iter_stored();
     let mut next = fields.next();
     let mut nodes = vec_with_capacity(out.len());
-    while let Some((key, node, rest)) = source.uncons_cursors() {
-        source = rest;
-        // The entries keep their order, so one that is not the next field was dropped.
-        let kept = renames || {
-            let key = key.value();
-            let text = key_display_string(&key)?;
-            let text: &str = &text;
-            let kept = next.is_some_and(|(name, _)| name.as_str() == text);
-            if !kept && out.contains_key(text) {
-                return None;
+    // `name` is the key of an entry that keeps it. The entries keep their order, so one that is not
+    // the next field was dropped.
+    let mut place = |name: Option<&str>, node: V::Cursor| -> Option<()> {
+        if let Some(name) = name {
+            if next.is_none_or(|(field, _)| field.as_str() != name) {
+                return (!out.contains_key(name)).then_some(());
             }
-            kept
-        };
-        if kept {
-            nodes.push((next?.0.clone(), SliceSlot::Cursor(node)));
-            next = fields.next();
+        }
+        nodes.push((next?.0.clone(), SliceSlot::Cursor(node)));
+        next = fields.next();
+        Some(())
+    };
+    let value = cursor.value();
+    if let Some(mut items) = value.as_array() {
+        let mut at = 0_usize;
+        while let Some((node, rest)) = items.uncons_cursor() {
+            items = rest;
+            let name = (!renames).then(|| at.to_string());
+            place(name.as_deref(), node)?;
+            at += 1;
+        }
+    } else {
+        let mut source = value.as_object_listed()?;
+        while let Some((key, node, rest)) = source.uncons_cursors() {
+            source = rest;
+            if renames {
+                place(None, node)?;
+            } else {
+                let key = key.value();
+                let name = key_display_string(&key)?;
+                place(Some(name.as_ref()), node)?;
+            }
         }
     }
-    (next.is_none() && !nodes.is_empty()).then(|| Rc::new(SliceMembers::Object(nodes)))
+    (next.is_none() && !nodes.is_empty()).then_some(nodes)
 }
 
 /// `item`, which `first` made of the node at `cursor`, continued as an owned value with the identity
