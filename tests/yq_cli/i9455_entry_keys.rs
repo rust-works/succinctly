@@ -112,3 +112,24 @@ fn many_entries_are_renamed_and_written_9455() -> Result<()> {
     assert_eq!((stdout.trim_end(), code), ("[9,9,3000]", 0));
     Ok(())
 }
+
+/// An entry that takes a key another entry had would be written through that entry's alias later, so
+/// such a body still changes only the copies: the last row is `{"p":9}` in yq. A key that stays with
+/// its own entry is no such key.
+#[test]
+fn an_entry_that_takes_the_key_of_another_keeps_its_own_node_9455() -> Result<()> {
+    let doc = "x: &x {p: 1}\ns: {a: {e: *x}, b: {e: {p: 1}}, d: {e: *x}}\n";
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        (r#".s |= with_entries(.key |= sub("a"; "c") | .key |= sub("b"; "a") | .value.e.p = 9) | .s.a.e.p = 5 | .s"#, r#"{"c":{"e":{"p":9}},"a":{"e":{"p":5}},"d":{"e":{"p":9}}}"#),
+        (r#".s |= with_entries(select(.key != "a") | .key |= sub("b"; "a") | .value.e.p = 9) | .s.a.e.p = 5 | .s"#, r#"{"a":{"e":{"p":5}},"d":{"e":{"p":9}}}"#),
+        (r#".s |= with_entries(.key |= sub("d"; "z") | .value.e.p = 9) | [.x, .s]"#, r#"[{"p":9},{"a":{"e":{"p":9}},"b":{"e":{"p":9}},"z":{"e":{"p":9}}}]"#),
+        (r#".s |= with_entries(.key |= sub("d"; "z") | .value.e.p = 9) | .s.a.e.p = 5 | .x"#, r#"{"p":5}"#),
+        (r#".s |= with_entries(.key |= sub("a"; "b") | .value.e.p = 9) | .x"#, r#"{"p":1}"#),
+    ];
+    for (filter, out) in rows {
+        let (stdout, code) = run_yq_stdin(filter, doc, &["-o=json", "-I=0"])?;
+        assert_eq!((stdout.trim_end(), code), (*out, 0), "{filter}");
+    }
+    Ok(())
+}

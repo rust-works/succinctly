@@ -70450,7 +70450,7 @@ fn update_as_document_updates<S: EvalSemantics>(
                 if alias_identity::merges_mappings()
                     || alias_identity::holds_anchor(&position)
                     || passes_an_alias(&position, doc)
-                    || !matches!(node()?, OwnedValue::Object(map) if !map.has_shadows())
+                    || takes_a_key::<S>(&node()?, &keys)?
                 {
                     return None;
                 }
@@ -70565,6 +70565,40 @@ fn entry_writes(writes: &[&Expr], key: Option<&str>) -> Option<Vec<Expr>> {
         push_writes_below_value(write, key, &mut below)?;
     }
     Some(below)
+}
+
+/// Whether the writes `keys` of a `with_entries` over `container` give an entry the key that another
+/// entry has now (#9455). What is known of the aliases goes by position, so a later write through
+/// that key would reach the other entry's anchor. `None` where the new keys are not known.
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn takes_a_key<S: EvalSemantics>(container: &OwnedValue, keys: &Expr) -> Option<bool> {
+    let OwnedValue::Object(map) = container else {
+        return None;
+    };
+    let renamed = Expr::Pipe(
+        vec![
+            Expr::Builtin(Builtin::ToEntries),
+            Expr::Iterate,
+            keys.clone(),
+            Expr::Field("key".into()),
+        ]
+        .into(),
+    );
+    let _iso = alias_identity::isolate_subexpr::<S>();
+    let renamed = eval_owned_multi::<S>(&renamed, container).ok()?;
+    if map.has_shadows() || renamed.len() != map.len() {
+        return None;
+    }
+    let mut takes = false;
+    for (old, new) in map.keys().zip(&renamed) {
+        let OwnedValue::String(new) = new else {
+            return None;
+        };
+        takes = takes || (new.as_str() != old && map.contains_key(new.as_str()));
+    }
+    Some(takes)
 }
 
 /// The body of a `with_entries` that writes its entry's `.key` beside the value, as the body without
