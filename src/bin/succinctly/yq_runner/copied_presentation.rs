@@ -2507,12 +2507,17 @@ fn appended_read<'e>(
         },
         _ => return None,
     };
-    if resolve_static_steps(path, doc, true).is_some()
-        || resolve_static_steps(read, doc, true).is_some()
-    {
-        return None;
-    }
-    let (target, read) = (static_nav_steps(path)?, static_nav_steps(read)?);
+    // A key or an index only the document can name (`.a[-1]`, `.m[1]` on a mapping) is declined. A
+    // plain index into a sequence resolves to itself.
+    let as_written = |expr: &'e Expr| {
+        let steps = static_nav_steps(expr)?;
+        let written = meta_path_of(&steps);
+        let same = resolve_static_steps(expr, doc, true).is_none_or(|named| {
+            static_nav_steps(&named).map(|steps| meta_path_of(&steps)) == Some(written)
+        });
+        same.then_some(steps)
+    };
+    let (target, read) = (as_written(path)?, as_written(read)?);
     let grows = matches!(
         owned_value_at(doc, &meta_path_of(&target)),
         Some(OwnedValue::Array(_))
