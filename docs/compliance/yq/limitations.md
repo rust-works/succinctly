@@ -4388,7 +4388,12 @@ Every other `*=` without `n` replaces an alias member too, as yq does, instead o
 The read form without `?` or `+` (`.m * {"a": {"b": 5}}`, `.m = (.m * {...})`, `. * load("f.yaml")`) still keeps the anchor's other keys (`a: {b: 5, c: 1}`), where yq gives `a: {b: 5}`.
 Where the right side equals the anchor's value, the YAML output still writes `*x` where yq writes the mapping out.
 A target that is itself an alias (`.m.a *=? {...}` or `.m.a *? {...}`, where yq raises `cannot multiply  with !!map`, recorded under rule 4(b)) still merges into the resolved mapping as before.
-Under `n`, yq keeps the alias and merges what lies below it into the anchor's node, which every alias of it shows (`.m *=?n {"a": {"b": 1}}` over `x: &x {b: null}` writes `x: &x {b: 1}`); `succinctly yq` merges into the alias position's copy as before (`a: {b: 1}`).
+Under `n`, yq keeps the alias and merges what lies below it into the anchor's node, which every alias of it shows; `*=n` (and `*=?n`, `*=n+`, `*=nd`) does the same for a plain anchor: `.m *=n {"a": {"z": 3}}` over `x: &x {p: 1}` and `m: {a: *x}` writes `x: &x {p: 1, z: 3}`.
+Every other shape still merges into the alias position's copy (`m: {a: {p: 1, z: 3}}`, with `x` left as it was), where yq writes the anchor.
+Those are an anchor that holds another anchor, an alias or a `<<` (`x: &x {c: &c {q: 1}}`, `x: &x {<<: *y}`), and a target that holds an anchor some alias or `<<` uses, or that lies at or inside the anchor.
+They are also a right side that holds an alias or a variable or that reads the document through most builtins (`{"z": (.x | length)}`), several targets whose right side reads the document, a merge that reaches more than 8 anchors, a `|=` / `with` body, and `.m = (.m *n {...})`.
+Where the anchor merged into is itself inside the target (`. *=n {"m": {"a": {"z": 3}}}`), yq writes to an anchor it then drops, so the copy written out holds the value yq reads there.
+Over an alias of a null anchor, `*=n` with a scalar, an empty mapping or a sequence (`.m *=n {"a": 5}`) writes the value at the alias, where yq leaves the alias as it was.
 Two shapes keep the mapping's own path because the walk cannot climb to them: a member of an inline `<<: {q: 1}` (`["item","<<","q"]` in yq, `["item","q"]` here), and the entries behind a merge of a mapping that itself merges (`n2: {<<: *n}` with `n: &n {<<: *b, m: 1}`): `[.n2[] | path]` lists a literal `<<` entry where yq lists `b`'s entries (`[["n2","<<"],["n","m"]]` here, `[["b","x"],["b","w"],["n","m"]]` in yq), though a member named directly (`.n2.x | path`) is placed.
 `to_entries`, `with_entries`, `paths` and `tostream` keep the rendering's order.
 
