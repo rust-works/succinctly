@@ -5933,10 +5933,30 @@ impl Expr {
                         if matches!(
                             items.first(),
                             Some(Self::Pipe(stages))
-                                if matches!(stages.as_slice(), [Self::Identity])
+                                if matches!(
+                                    stages.as_slice(),
+                                    [Self::Identity
+                                        | Self::Literal(Literal::Null)
+                                        | Self::Builtin(Builtin::IsKey)]
+                                )
                         )
                 )
         )
+    }
+
+    /// The wrapper tuple with `stand_in` where its leading `.` stands, for a fold that reads
+    /// nothing of the loop variable but the tuple's `READ`s (#5505). The stand-in is a `null` or an
+    /// `is_key`, which [`Self::is_yq_ireduce_node_read_tuple`] knows the wrapper by too. `None` for
+    /// any other expression.
+    pub(crate) fn yq_ireduce_node_read_tuple_without_node(&self, stand_in: Self) -> Option<Self> {
+        let mut tuple = self.is_yq_ireduce_node_read_tuple().then(|| self.clone())?;
+        if let Self::Array(inner) = &mut tuple {
+            if let Self::Comma(items) = &mut **inner {
+                items[0] = Self::Pipe(vec![stand_in].into());
+            }
+        }
+        debug_assert!(tuple.is_yq_ireduce_node_read_tuple());
+        Some(tuple)
     }
 
     /// Chain multiple expressions together.

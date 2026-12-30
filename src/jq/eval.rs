@@ -140326,7 +140326,8 @@ pub(crate) const MAX_PROJECTED_FIELDS: usize = 8;
 ///
 /// Yq mode projects no fields (a YAML mapping's members are not what a projection would list:
 /// merge keys, aliases, tags) and answers only `Some` of no field, for a loop variable the fold
-/// never reads ([`fold_leaves_loop_var_unread`], #5505).
+/// never reads ([`fold_leaves_loop_var_unread`], #5505). That includes a variable read only through
+/// the parser's node reads (`$n | tag`), whose tuple then needs no element.
 pub(crate) fn fold_loop_var_projection<S: EvalSemantics>(
     patterns: &[Pattern],
     update: &Expr,
@@ -140364,13 +140365,21 @@ pub(crate) fn fold_loop_var_projection<S: EvalSemantics>(
 
 /// Whether a yq-mode fold binds one plain `as $name` and neither UPDATE nor EXTRACT can read it
 /// (#5505): both are inert ([`fold_operand_is_inert`]), so no step splices the element's value in.
+///
+/// Likewise where the parser took every read of `$name` at its node ([`node_read_tuple`], #6088):
+/// UPDATE then names the variables of those reads and not `$name`.
 fn fold_leaves_loop_var_unread(
     patterns: &[Pattern],
     update: &Expr,
     extract: Option<&Expr>,
 ) -> bool {
-    let [Pattern::Var(name)] = patterns else {
-        return false;
+    let name = match patterns {
+        [Pattern::Var(name)] => name,
+        [Pattern::Array(vars)] if node_read_tuple(vars) => match vars.first() {
+            Some(Pattern::Var(name)) => name,
+            _ => return false, // patchcov: coverage tolerate-line reason="unreachable: node_read_tuple admits only a tuple whose first pattern is a variable (#5505)"
+        },
+        _ => return false,
     };
     let names = core::slice::from_ref(name);
     core::iter::once(update)

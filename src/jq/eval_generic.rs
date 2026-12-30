@@ -35354,6 +35354,57 @@ fn drive_foreach_expr_generic<S: EvalSemantics, V: DocumentValue>(
     resume_from_escape(escape, flow)
 }
 
+/// The source of a yq fold whose UPDATE reads its loop variable only through the parser's node reads
+/// (`$n | tag`, `$n | select(tag == "!!int")`, `$n | path`; [`ireduce_node_read_tuple`]), with the
+/// node itself left out of each tuple: `SRC | [null, [READ], ...]` (#5505). `None` for every other
+/// fold, whose source runs as written.
+///
+/// Where a READ asks where the node stands (`path`, `key`, `parent`), `is_key` stands in for the
+/// node and not `null`: the position walk answers it, and a tuple with a literal in it is left to
+/// the bridge (`path` 2x slower than with the node, over 240 levels). It is not used for the other
+/// reads, as a program that asks `is_key` reads the source `keys[]` by a route that knows no
+/// `line`.
+///
+/// The tuple is built as a value, so its `.` copied each node with its whole subtree, which is
+/// quadratic in the depth for `..` and exponential over nested aliases, for a variable no step
+/// reads. `project` says so: in yq mode it is `Some` of no field only then
+/// ([`crate::jq::eval::fold_loop_var_projection`]). A JSON-sourced document keeps the copy: its
+/// strings are not checked before something reads them, and the copy is what refuses a bad one.
+fn fold_source_without_node<S: EvalSemantics, V: DocumentValue>(
+    source: &Expr,
+    patterns: &[Pattern],
+    project: Option<&[String]>,
+    cursor: Option<V::Cursor>,
+) -> Option<Expr> {
+    let unread = S::TAG == EvalTag::Yq && project.is_some_and(<[String]>::is_empty);
+    if !unread || V::Cursor::HAS_DELIMITER_CHECKS || cursor?.canonicalize_numbers() {
+        return None;
+    }
+    let (written, tuple) = ireduce_node_read_tuple(source, patterns)?;
+    let asks_position = super::walk::any_subexpr(tuple, &mut |e| {
+        matches!(
+            e,
+            Expr::Builtin(
+                Builtin::PathNoArg
+                    | Builtin::Key
+                    | Builtin::IsKey
+                    | Builtin::Parent
+                    | Builtin::ParentN(_)
+            )
+        )
+    });
+    let stand_in = if asks_position {
+        Expr::Builtin(Builtin::IsKey)
+    } else {
+        Expr::Literal(Literal::Null)
+    };
+    let tuple = tuple.yq_ireduce_node_read_tuple_without_node(stand_in)?;
+    Some(Expr::pipe(vec![
+        Expr::Paren(Box::new(written.clone())),
+        tuple,
+    ]))
+}
+
 /// A fold's SOURCE drive on the generic evaluator (#3895): the first INIT fork
 /// reads the fold's own input through [`drive_foreach_expr_generic`], every
 /// later `reduce` fork reads `null`, as jq does (a `foreach` fork always reads
@@ -35372,6 +35423,8 @@ fn drive_fold_source_generic<S: EvalSemantics, V: DocumentValue>(
     project: Option<&[String]>,
     per_item: &mut dyn FnMut(OwnedValue) -> Demand,
 ) -> Flow {
+    let slim = fold_source_without_node::<S, V>(source, patterns, project, cursor);
+    let source = slim.as_ref().unwrap_or(source);
     match source_input {
         // #9353: a yq fold source runs under the empty-stage rule, as a plain pipe does.
         crate::jq::eval::SourceInput::Real => crate::jq::eval::drive_yq_reemitting_source::<S>(

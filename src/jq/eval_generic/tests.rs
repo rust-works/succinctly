@@ -245,6 +245,82 @@ fn a_yq_fold_element_nothing_reads_is_not_converted_5505() {
     assert_eq!(whole, [Some(r#"{"a":1}"#.to_string()), None]);
 }
 
+/// #5505: a yq fold that reads its loop variable only through the parser's node reads takes a
+/// stand-in for the node in each tuple. One that reads the variable itself as well, one the parser
+/// wrapped nothing around, and one over JSON text run as written.
+#[test]
+fn a_yq_fold_that_reads_only_its_node_leaves_the_node_out_5505() {
+    fn first_member(program: &str, index: &crate::yaml::YamlIndex, text: &[u8]) -> Option<Expr> {
+        fn slim<V: DocumentValue>(_: V, cursor: V::Cursor, program: &str) -> Option<Expr> {
+            let parsed =
+                crate::jq::parse_with_mode(program, crate::jq::ParserMode::Yq).expect("a program");
+            let Expr::Reduce {
+                input,
+                patterns,
+                init,
+                update,
+            } = &parsed
+            else {
+                panic!("{program}: not a fold: {parsed:?}") // patchcov: coverage tolerate-line reason="unreachable in a passing suite: the failure message for a program that is no fold (#5505)"
+            };
+            let retry = crate::jq::eval::FoldDirectRetry::of::<YqSemantics>(
+                init, input, patterns, update, None,
+            );
+            let project = crate::jq::eval::fold_loop_var_projection::<YqSemantics>(
+                patterns, update, None, retry,
+            );
+            fold_source_without_node::<YqSemantics, V>(
+                input,
+                patterns,
+                project.as_deref(),
+                Some(cursor),
+            )
+        }
+        let top = index.root(text).first_child().expect("a document");
+        let source = slim(top.value(), top, program)?;
+        let Expr::Pipe(stages) = &source else {
+            panic!("{source:?}") // patchcov: coverage tolerate-line reason="unreachable in a passing suite: the source is always a pipe (#5505)"
+        };
+        assert!(stages[1].is_yq_ireduce_node_read_tuple(), "{source:?}");
+        let Expr::Array(items) = &stages[1] else {
+            panic!("{source:?}") // patchcov: coverage tolerate-line reason="unreachable in a passing suite: the assertion above holds (#5505)"
+        };
+        let Expr::Comma(items) = &**items else {
+            panic!("{source:?}") // patchcov: coverage tolerate-line reason="unreachable in a passing suite: the assertion above holds (#5505)"
+        };
+        let Expr::Pipe(first) = &items[0] else {
+            panic!("{source:?}") // patchcov: coverage tolerate-line reason="unreachable in a passing suite: the assertion above holds (#5505)"
+        };
+        first.first().cloned()
+    }
+    let text = br#"{"a": [1, 2]}"#;
+    let yaml = crate::yaml::YamlIndex::build_yq(text).unwrap();
+    let json = crate::yaml::YamlIndex::build_json_sourced(text).unwrap();
+    let tag = ".. as $n ireduce (0; . + ($n | tag | length))";
+    assert_eq!(
+        first_member(tag, &yaml, text),
+        Some(Expr::Literal(Literal::Null))
+    );
+    for program in [
+        ".. as $n ireduce (0; . + ($n | path | length))",
+        ".. as $n ireduce ([]; . + [($n | tag), ($n | parent | key)])",
+    ] {
+        assert_eq!(
+            first_member(program, &yaml, text),
+            Some(Expr::Builtin(Builtin::IsKey)),
+            "{program}"
+        );
+    }
+    for program in [
+        ".. as $n ireduce ([]; . + [($n | tag), $n])",
+        ".. as $n ireduce (0; . + 1)",
+        ".. as $n ireduce (0; . + ($n | length))",
+    ] {
+        assert_eq!(first_member(program, &yaml, text), None, "{program}");
+    }
+    assert_eq!(first_member(tag, &json, text), None);
+}
+
 /// #2783: the generic evaluator collects a `{...}` holding a bare entry the way
 /// yq's `COLLECT_OBJECT` does -- the twin of `eval`'s
 /// `yq_bare_object_entries_collect_like_collect_object_2783`.
