@@ -2815,6 +2815,12 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                                                     .foot_comment_raw()
                                                     .next()
                                                     .is_some()
+                                                || (!field.value_cursor().is_container()
+                                                    && field
+                                                        .value_cursor()
+                                                        .head_comment_raw()
+                                                        .next()
+                                                        .is_some())
                                         }))
                             })
                     {
@@ -15770,6 +15776,17 @@ fn flow_item_of<W: AsRef<[u64]>>(
             None,
         ),
         foot: marked.foot_comment_raw().map(String::from).collect(),
+        // A mapping entry's scalar value (#9970).
+        value_head: if container || commented.bp_pos == marked.bp_pos {
+            Vec::new()
+        } else {
+            head_comment_lines_with_blanks(
+                commented.text,
+                commented.index.get_head_comments(commented.bp_pos),
+                false,
+                None,
+            )
+        },
         container,
         mapping: !shape.is_alias()
             && match shape.value() {

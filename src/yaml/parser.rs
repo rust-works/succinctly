@@ -2272,6 +2272,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// only holds when a blank line -- not true end of input -- is why the
     /// block detached forward, so this only distinguishes those two cases,
     /// not "was there a next node" in general.
+    ///
+    /// None of it holds for a comment below the first line, under a value that spans several
+    /// (`m: [1,` / `  2]` / `# f`, a multi-line scalar, `m: | # c`): that is the node's foot
+    /// (#9970, [`Self::pending_block_is_below_first_line`]).
     fn first_node_takes_no_foot_quirk(
         &self,
         prev: usize,
@@ -2289,6 +2293,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         if prev_indent != 0 && next_is_some {
             return false;
         }
+        if prev != FIRST_DOCUMENT_BP && self.pending_block_is_below_first_line() {
+            return false;
+        }
         if self.first_node_has_line_comment {
             return true;
         }
@@ -2304,6 +2311,31 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let same_line = value_pos >= self.first_node_pos
             && !(self.first_node_pos..value_pos).any(|p| self.is_break_at(p));
         same_line && matches!(self.input[value_pos], b'"' | b'\'' | b'[' | b'{')
+    }
+
+    /// Whether the line above the pending block is content that starts on a line below the stream's
+    /// first node, which is then not go-yaml's first line (#9970). `false` below another comment, and
+    /// for a block that holds a blank line, whose parts go to different nodes in yq.
+    fn pending_block_is_below_first_line(&self) -> bool {
+        let lines = &self.pending_head_lines;
+        let (Some(first), Some(last)) = (lines.first(), lines.last()) else {
+            return false;
+        };
+        let line_start = |mut at: usize| {
+            while !self.is_line_start_at(at) {
+                at -= 1;
+            }
+            at
+        };
+        let block = line_start(first.0 as usize);
+        let above = line_start(block - self.prev_break_len_at(block));
+        let is_content = self.input[above..block]
+            .iter()
+            .find(|&&b| !matches!(b, b' ' | b'\t'))
+            .is_some_and(|&b| !matches!(b, b'#' | b'\n' | b'\r'));
+        above > self.first_node_pos
+            && is_content
+            && (lines.len() == 1 || !self.blank_line_between(first.1 as usize, last.0 as usize))
     }
 
     /// `PREV` for the pending block, unless a blank line detached the block
@@ -10270,10 +10302,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                         self.err_unexpected_char(key_start, "expected ',' or '}' after a key")
                     );
                 }
+                let own_before_colon = self.flow_own_comments.len();
                 self.advance(); // Skip `:`
-                                // Comments on lines of their own between the colon and the value are held like any
-                                // other: yq gives them to the next entry (or the value's first element). One on
-                                // the colon's line goes to the value when it is a scalar (#6334).
+                                // Comments on lines of their own between the colon and the value go to a scalar
+                                // value, a collection's first element, or past an empty value to the next entry.
+                                // One on the colon's line goes to the value when it is a scalar (#6334).
                 self.skip_flow_whitespace_noting_line_comment(FlowOwner::NextValue, CommaLine::Own);
                 self.reject_explicit_key_after_implicit_key()?;
 
@@ -10283,11 +10316,23 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 let has_value = !matches!(self.peek(), Some(b',' | b'}'));
                 let value_bp = self.bp_pos;
                 if has_value {
+                    // Those above a scalar are its own head, which `render_flow` prints below it
+                    // (#9970).
+                    if !self.flow_own_comments.is_empty()
+                        && !matches!(self.peek(), Some(b'[' | b'{'))
+                    {
+                        self.take_flow_head(value_bp);
+                    }
                     self.parse_flow_value_node()?;
                     self.take_flow_nested_foot(value_bp, key_bp);
                     self.take_flow_deferred(value_bp);
                     prev_value = FlowOwner::Node(value_bp);
                 } else {
+                    // yq drops the comments between an explicit key and the `:` of an empty value
+                    // that ends the mapping (#9970).
+                    if own_before_colon > 0 && self.peek() == Some(b'}') {
+                        self.flow_own_comments.drain(..own_before_colon);
+                    }
                     self.parse_flow_value_node()?;
                     prev_value = FlowOwner::NextValue;
                 }

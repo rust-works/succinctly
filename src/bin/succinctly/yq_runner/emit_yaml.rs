@@ -904,12 +904,17 @@ pub(super) fn emit_yaml_value_at_depth(
                     } else {
                         kc.key_comment(k)
                     };
-                    flow_item(
+                    let mut item = flow_item(
                         format!("{key}:{anchor} {val}"),
                         v,
                         field_comments,
                         key_comment,
-                    )
+                    );
+                    // #9970: a collection prints its own inside its brackets, above.
+                    if !item.container {
+                        item.value_head = field_comments.meta().value_head().to_vec();
+                    }
+                    item
                 };
                 let mut entries: Vec<_> = match validated_merge {
                     Some(record) => collect_folded_emit_items(obj, record, config.sort_keys)
@@ -1403,6 +1408,7 @@ fn render_flow_merge_entry(entry: &MergeEntryRecord) -> FlowItem {
         mapping: false,
         head: entry.head_comment.clone(),
         foot: entry.foot_comment.clone(),
+        value_head: Vec::new(),
     }
 }
 
@@ -1565,6 +1571,7 @@ fn flow_item(
         // #6334: a mapping entry's are its key's, which the tree keeps on the value's node.
         head: comments.meta().head_comment().to_vec(),
         foot: comments.meta().foot_comment().to_vec(),
+        value_head: Vec::new(),
     }
 }
 

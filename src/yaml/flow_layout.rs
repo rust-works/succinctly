@@ -23,6 +23,33 @@ pub struct FlowItem {
     /// Comments written on lines of their own below the element (#6334); a mapping entry's are its
     /// key's.
     pub foot: Vec<String>,
+    /// The head comment of a mapping entry's scalar value (`{a:` / `# c` / `1}`), `#` and all, which
+    /// go-yaml writes after the value (#9970).
+    pub value_head: Vec<String>,
+}
+
+/// Put each value's head comment where go-yaml writes it: above the next entry, or nowhere when that
+/// has a head comment of its own, and below the foot of the last entry after an empty line (#9970).
+#[cold]
+#[inline(never)]
+fn place_value_heads(items: &mut [FlowItem]) {
+    for i in 0..items.len() {
+        let mut held = core::mem::take(&mut items[i].value_head);
+        if held.is_empty() {
+            continue;
+        }
+        if let Some(next) = items.get_mut(i + 1) {
+            if next.head.is_empty() {
+                next.head = held;
+            }
+        } else {
+            let foot = &mut items[i].foot;
+            if foot.last().is_some_and(|line| !line.is_empty()) {
+                foot.push(String::new());
+            }
+            foot.append(&mut held);
+        }
+    }
 }
 
 /// The indent a flow collection's elements continue at after a line break (#2708).
@@ -55,7 +82,8 @@ pub fn flow_continuation(indent: &str, step: &str) -> String {
 /// it ends the line above. One below an element (its foot) follows the element's comma the same way,
 /// and then the closing bracket gets a line of its own, or an empty line comes before the next
 /// element. A foot on a sequence's element that is a collection comes before the comma instead,
-/// which opens the line after it, or is not written when the element is the last.
+/// which opens the line after it, or is not written when the element is the last. The head comment of
+/// a mapping entry's scalar value goes after the value ([`FlowItem::value_head`]).
 ///
 /// Out of line to keep the recursive emitter's frame small (see
 /// `emit_yaml_value_panics_past_nesting_depth_limit_1017`).
@@ -64,10 +92,13 @@ pub fn flow_continuation(indent: &str, step: &str) -> String {
 pub fn render_flow(
     open: char,
     close: char,
-    items: Vec<FlowItem>,
+    mut items: Vec<FlowItem>,
     continuation: &str,
     owner: &str,
 ) -> String {
+    if items.iter().any(|item| !item.value_head.is_empty()) {
+        place_value_heads(&mut items);
+    }
     if items
         .iter()
         .all(|item| item.comment.is_none() && item.head.is_empty() && item.foot.is_empty())
