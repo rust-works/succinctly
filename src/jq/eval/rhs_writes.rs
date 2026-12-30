@@ -182,6 +182,14 @@ impl Place {
         touches_shared_node(&self.path, doc) && touches_shared_node(&other.path, doc)
     }
 
+    /// Whether this is, or is below, a mapping key that the write `stage` at `other` removes.
+    pub(super) fn is_under_removed_key(&self, stage: &Expr, other: &Self) -> bool {
+        matches!(stage, Expr::Builtin(Builtin::Del(_)))
+            && matches!(other.steps.last(), Some(Step::Key(_)))
+            && self.steps.len() >= other.steps.len()
+            && self.overlaps(other)
+    }
+
     /// Whether one of the two places may be the other, or hold it.
     pub(super) fn overlaps(&self, other: &Self) -> bool {
         meet(&self.steps, &other.steps)

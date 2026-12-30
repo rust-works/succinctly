@@ -681,6 +681,12 @@ impl Scope<'_> {
         } else {
             None
         };
+        let literal_text = matches!(unwrap_paren(text), Expr::Literal(_));
+        // Writes that change what a later one finds run in their own order, so they may be made
+        // after the comment where every one of them leaves a plain path's nodes in place.
+        let mut may_interact =
+            literal_text && is_path(target) && place(target).is_some_and(|at| at.lands(doc));
+        let mut interact = false;
         let mut places: Vec<(&Expr, Place)> = vec_with_capacity(writes.len());
         for &write in &writes {
             let at = place(&write_target_path(write)?)?;
@@ -691,12 +697,25 @@ impl Scope<'_> {
             };
             if !at.lands(doc)
                 || shifts_a_shared_node(write, &at, doc)
-                || places.iter().any(|(first, other)| {
-                    !keeps(first, other, &at, doc) || !keeps(write, &at, other, doc)
-                })
+                // yq does not create a key again that an earlier write removed.
+                || (value.is_some()
+                    && places
+                        .iter()
+                        .any(|(first, other)| at.is_under_removed_key(first, other)))
             {
                 return None;
             }
+            interact |= places.iter().any(|(first, other)| {
+                !keeps(first, other, &at, doc) || !keeps(write, &at, other, doc)
+            });
+            let leaves = |node: &Place| {
+                keeps(write, &at, node, doc)
+                    && !(value.is_some() && at.exists(doc) && at.overlaps(node))
+            };
+            let leaves_targets = targets
+                .as_ref()
+                .is_some_and(|targets| targets.iter().all(leaves));
+            may_interact &= leaves_targets && value.is_none_or(reads_no_input);
             // A scalar written over a scalar leaves every node, and its comments, in place.
             let in_place = matches!(value, Some(Expr::Literal(_)))
                 && at.is_scalar(doc, true)
@@ -712,24 +731,19 @@ impl Scope<'_> {
                                     && !targets.iter().any(|node| node.overlaps(&read))
                             }))
                 });
-                if !assignable
-                    || !targets.iter().all(|node| {
-                        keeps(write, &at, node, doc)
-                            && !(value.is_some() && at.exists(doc) && at.overlaps(node))
-                    })
-                {
+                if !assignable || !leaves_targets {
                     return None;
                 }
             }
             places.push((write, at));
         }
-        let same_text = matches!(unwrap_paren(text), Expr::Literal(_))
+        let same_text = literal_text
             || scalar(text).is_some_and(|read| {
                 places
                     .iter()
                     .all(|(write, at)| !at.overlaps(&read) && keeps(write, at, &read, doc))
             });
-        if !same_text {
+        if !same_text || (interact && !may_interact) {
             return None;
         }
         let comment = Expr::MetaAssign {

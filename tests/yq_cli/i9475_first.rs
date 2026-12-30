@@ -38,6 +38,18 @@ const KEPT: &[Case] = &[
         (r#".n.zz line_comment = (.s[0] = 9 | "c") | .s"#, "[9,6]"),
         (r#"(.s[] | select(parent | .[0] == 4)) line_comment = (.s[0] = 9 | "c") | .s"#, "[9,6]"),
     ]),
+    // Writes that change what a later one finds, under a plain path.
+    ("n: 5\ns: [4, 6, 8]\nm: {p: 1, q: 3}\n", &["-o=json", "-I=0"], &[
+        (r#".n line_comment = (del(.s[0]) | del(.s[0]) | "c")"#, "{\"n\":5,\"s\":[8],\"m\":{\"p\":1,\"q\":3}}"),
+        (r#".n line_comment = (del(.s[2]) | del(.s[0]) | "c")"#, "{\"n\":5,\"s\":[6],\"m\":{\"p\":1,\"q\":3}}"),
+        (r#".n line_comment = (del(.s[0]) | .s[0] = 9 | "c")"#, "{\"n\":5,\"s\":[9,8],\"m\":{\"p\":1,\"q\":3}}"),
+        (r#".n line_comment = (.s[3] = 1 | del(.s[0]) | "c")"#, "{\"n\":5,\"s\":[6,8,1],\"m\":{\"p\":1,\"q\":3}}"),
+        (r#".n line_comment = (.s = [1, 2] | .s[0] = 9 | "c")"#, "{\"n\":5,\"s\":[9,2],\"m\":{\"p\":1,\"q\":3}}"),
+        (r#".n line_comment = (.m = {"p": 1} | .m.p = 2 | "c")"#, "{\"n\":5,\"s\":[4,6,8],\"m\":{\"p\":2}}"),
+        (r#".n line_comment = (del(.m.p) | .m = {"z": 1} | "c")"#, "{\"n\":5,\"s\":[4,6,8],\"m\":{\"z\":1}}"),
+        (r#".s[] line_comment = (del(.m) | del(.m) | "c")"#, "{\"n\":5,\"s\":[4,6,8]}"),
+        (r#".s[] line_comment = (.m.p = {"z": 1} | .m = {"p": 1} | "c")"#, "{\"n\":5,\"s\":[4,6,8],\"m\":{\"p\":1}}"),
+    ]),
     (COMMENTED, &[], &[
         (r#"(.s[] | select(line_comment == "c4")) line_comment = (.s[0] = 9 | "c")"#, "n: 5 # n\ns: # s\n  - 9 # c\n  - 6 # c6"),
         (r#"(.. | select(. == 6)) line_comment = (.n = 9 | "c")"#, "n: 9 # n\ns: # s\n  - 4 # c4\n  - 6 # c"),
@@ -58,6 +70,7 @@ const STILL_DROPPED: &[Case] = &[
         (r#"(.. | select(. == 4)) line_comment = (.n = .s[1] | "c") | .n"#, "5"),
         ("(.. | select(. == 4)) line_comment = (.n = 9 | .n) | .n", "5"),
         (r#".s[] line_comment = (del(.n) | .n = 9 | "c") | .n"#, "5"),
+        (r#"(.n, .zz) line_comment = (del(.s[0]) | del(.s[0]) | "c") | .s"#, "[4,6]"),
         (r#".s[] line_comment = (.s[3] = (.n + 1) | "c") | .s"#, "[4,6]"),
         (r#"(.. | select(. == 4)) line_comment = (.n += 1 | "c") | .n"#, "5"),
     ]),
