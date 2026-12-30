@@ -1758,16 +1758,20 @@ The kept documents emitted as document nodes now preserve their comments, anchor
 Still different: any other root-matching target keeps the per-document answer and deletes every document, so `yq ea 'del(select(true))'`, `del(., .a)`, `del(.c.x, .)` and `del(.. | .a, .)` keep documents that `succinctly yq` deletes.
 The rows are pinned against yq v4.53.3 in `tests/yq_cli/i8105.rs`.
 
-### `!=` reads its operands read-only under `--eval-all` ([#7179](https://github.com/rust-works/succinctly/issues/7179))
+### `!=` reads its operands read-only ([#7179](https://github.com/rust-works/succinctly/issues/7179), [#9996](https://github.com/rust-works/succinctly/issues/9996))
 
 yq's `notEqualsOperator` evaluates both operands through `ReadOnlyClone`, where a key that finds nothing yields no node.
 `==`, `<`, `>`, `<=` and `>=` evaluate them through an ordinary context, where it yields `null`.
-Both cross the whole document list, so an operand over an absent key is empty for `!=` and a list of `null`s for `==`: `yq ea '.zz != 1' a1 a2 a3` is four `true` (an empty left runs once per right result), `.zz != .zz` is one `false`, and `.a != .c` is the single pairing of the document that has `a` with the one that has `c`, where `.zz == 1` pairs sixteen.
+Under `--eval-all` both cross the whole document list, so an operand over an absent key is empty for `!=` and a list of `null`s for `==`: `yq ea '.zz != 1' a1 a2 a3` is four `true` (an empty left runs once per right result), `.zz != .zz` is one `false`, and `.a != .c` is the single pairing of the document that has `a` with the one that has `c`, where `.zz == 1` pairs sixteen.
 `succinctly yq` read the operands of `!=` the way `==` does.
-Without `--eval-all` nothing differs.
-The rows are pinned against yq v4.53.3 in `tests/yq_cli/i7179.rs`.
+Without `--eval-all` the same holds within each document: over `a: 1`, `([.yy] | length) != 1`, `(.yy | tag) != "!!null"` and `"null" != .yy` are `true`, and `[(.a, .yy) != 1]` is `[false]`.
+Since [#9996](https://github.com/rust-works/succinctly/issues/9996) `succinctly yq` answers so; it read the absent key as `null` there, so the first three were `false` and the last `[false,true]`.
+The rows are pinned against yq v4.53.3 in `tests/yq_cli/i7179.rs` and `tests/yq_cli/i9996.rs`.
 
 Still different:
+- Without `--eval-all`, a `!=` with a write in an operand (`(.a = 5 | .yy | tag) != "!!null"`) still reads both operands as `==` does: yq adds no key for a write in a read-only operand (`(.yy = 5 | .yy) != 5` is `true`), and succinctly does, there and in an operand of `+` or `and`.
+- Without `--eval-all`, the boolean of a `!=` whose left operand is an absent key stands where that key would be, not where the right operand is: `.zz != .a | path` is `["a"]` in yq and `["zz"]` here, and `.zz != 1 | path` is `[]` and `["zz"]`.
+- An operand of `+` that reads the place of an absent key inside `map` or an update still reads it: `[.m] | map((.q | key) + "z")` over `m: {p: 1}` is `["z"]` in yq and `["qz"]` here.
 - `and` and `or` under `--eval-all` cross the list too, with a short circuit on the left (`(.k and .k)` is nine `true` over three documents that have `k`, `(.k or .k)` is three), and are evaluated per document here.
 
 ### An arithmetic result keeps its left operand's origin under `--eval-all` ([#6969](https://github.com/rust-works/succinctly/issues/6969))
@@ -4613,7 +4617,7 @@ source and re-verified live against v4.53.3. `traverse`/`traverseMap`
 (`pkg/yqlib/operator_traverse_path.go`) fabricate a missing child as a real `!!null` node
 with its `Key` set — which is what lets `key`/`path` answer for a position that does not
 exist — only while the flag is off; with it on the miss contributes no candidate at all,
-before `operator_keys.go` is ever reached. Three constructs force it on, and three
+before `operator_keys.go` is ever reached. Four constructs force it on, and three
 pointedly do not:
 
 | construct                  | probe                       | real yq   | read-only? |
@@ -4621,7 +4625,8 @@ pointedly do not:
 | `=`-family right side      | `.x = (.zzz \| key)`         | `x: null` | yes        |
 | arithmetic operand         | `(.zzz \| key) + 1`          | `1`       | yes        |
 | `and`/`or` operand         | `(.zzz \| key) and true`     | `false`   | yes        |
-| comparison operand         | `(.zzz \| key) == "zzz"`     | `true`    | no         |
+| `!=` operand (#9996)       | `(.zzz \| key) != "zzz"`     | `true`    | yes        |
+| other comparison operand   | `(.zzz \| key) == "zzz"`     | `true`    | no         |
 | `//`                       | `(.zzz \| key) // 5`         | `"zzz"`   | no         |
 | `\|=`'s right side         | `.x \|= (.zzz \| key)`       | `x: "zzz"`| no         |
 
@@ -5013,7 +5018,7 @@ emptiness:
 - the arithmetic and comparison fanout, both evaluators
   (`binary_fanout_each_with` and `binary_fanout_each_generic_with`), for an operand of an
   arithmetic expression or any operand under an enclosing read-only scope
-  (`.x = ((.a.zz | 1) == 1)`). A bare top-level comparison is not read-only in yq
+  (`.x = ((.a.zz | 1) == 1)`). A bare top-level comparison but `!=` is not read-only in yq
   (`compareOperator` does not clone its context read-only), so it is left alone.
 
 Gated on yq mode and a read-only scope, so jq mode (where `.a.zz` is a `null`, not zero
@@ -5288,7 +5293,7 @@ orderable only against another `null` -- never against any other value -- unlike
 total order, which sorts `null` below everything (`null < 1` is jq's `true`). succinctly
 reproduced jq's total order in yq mode too before this fix. Captured live (`-o=json -I0`
 on `a: 1`, plus `.zzz` for a genuine `null` *node* rather than a `null` literal --
-comparison operands are not read-only, unlike an arithmetic/`and`/`or` operand under
+ordering operands are not read-only, unlike an arithmetic/`!=`/`and`/`or` operand under
 `yq_absent_key_read_is_empty`, the previous section's own rule):
 
 | filter                                          | real yq |

@@ -67,43 +67,44 @@ use super::eval::{
     boolean_fanout_bools, boolean_fanout_each, bound_shape, by_key_scope,
     cannot_reserve_cross_product, classify_limit_n, classify_nth_n, classify_parent_n,
     classify_skip_n, clear_nonretryable_stop, collapse_vec, collect_pattern_var_names,
-    compare_key_arrays, compare_values, debug_assert_materialization_error, def_spine_len,
-    demote_for_reentry, descriptor_slice_bounds, each_path_on_owned, each_pattern_binding_set,
-    each_range_batches, each_recurse_walk, enter_def_call, enter_def_call_in, entries_to_map,
-    eval_each_owned, eval_each_owned_answered, eval_full_unrouted as full_eval, finish_fork_flow,
-    finish_fork_from_flow, finish_short_circuit, fold_escaped_generator_prefix, foreach_forks,
-    format_owned, has_live_yq_bind_slot, has_type_mismatch_is_permissive, index_component_value,
-    index_in_array_bounds, index_one_owned_read_of as index_owned_by_key, is_assignment_expr,
-    is_eager_arg, is_identity_passthrough, is_retryable_control, is_retryable_stop, key_arrays_eq,
-    limit_raising, literal_to_owned, mark_nonretryable_escape, native_stack_exhausted,
-    needs_path_context, numeric_key_to_array_index, numeric_key_to_index, numeric_length_owned,
-    owned_bound_to_i64_for, owned_index_key_to_expr, owned_to_string,
-    pattern_alternatives_var_names, pipe_holds_bind, pipe_needs_path_context,
-    prefer_pending_control, probe_def_call, range_from_literal_override, range_max_exceeded_error,
-    range_num, reads_parent, rebase_yq_bind_slots, rebase_yq_bind_slots_unplaced,
-    rebase_yq_stages_for_prefix, rebase_yq_stages_unplaced, recurse_walk_flow, reduce_forks,
-    replay_settled, reroot_for_reentry, reroot_markers, resolve_computed_slice_bounds,
-    resolve_computed_slice_bounds_for, resume_from_escape, reverse_length_is_empty, select_emits,
-    settle_then_replay, settle_then_replay_yq, settle_within, settles_before_consumer,
-    settles_both, shared_arg_depth_refusal, slice_component_value, slice_object_as_yq_children,
-    slice_owned_value_read_computed, sort_by_owned_key_jq, stop_with_downstream, stop_with_error,
-    stop_with_escape, streams_escaped_generator_prefix, streams_unbounded,
-    substitute_bound_var_from, substitute_bound_var_from_with_yq_slot,
-    substitute_bound_var_from_with_yq_slot_and_doc, substitute_deferred_var,
-    substitute_var_expr_with_doc, substitute_var_expr_yq, substitute_vars, substitute_vars_for,
-    suppresses, tonumber_from_str, tostring_owned, tostring_owned_styled, tostring_text,
-    try_compare_op, try_handler_root, vec_with_capacity, yq_absent_key_read_is_empty,
-    yq_assign_rhs_document, yq_construction_key, yq_dedup_key, yq_empty_context_reemit,
-    yq_empty_left_skips_right, yq_empty_operand_output, yq_empty_reemit,
+    compare_fanout_rules, compare_key_arrays, compare_values, debug_assert_materialization_error,
+    def_spine_len, demote_for_reentry, descriptor_slice_bounds, each_path_on_owned,
+    each_pattern_binding_set, each_range_batches, each_recurse_walk, enter_def_call,
+    enter_def_call_in, entries_to_map, eval_each_owned, eval_each_owned_answered,
+    eval_full_unrouted as full_eval, finish_fork_flow, finish_fork_from_flow, finish_short_circuit,
+    fold_escaped_generator_prefix, foreach_forks, format_owned, has_live_yq_bind_slot,
+    has_type_mismatch_is_permissive, index_component_value, index_in_array_bounds,
+    index_one_owned_read_of as index_owned_by_key, is_assignment_expr, is_eager_arg,
+    is_identity_passthrough, is_retryable_control, is_retryable_stop, key_arrays_eq, limit_raising,
+    literal_to_owned, mark_nonretryable_escape, native_stack_exhausted, needs_path_context,
+    numeric_key_to_array_index, numeric_key_to_index, numeric_length_owned, owned_bound_to_i64_for,
+    owned_index_key_to_expr, owned_to_string, pattern_alternatives_var_names, pipe_holds_bind,
+    pipe_needs_path_context, prefer_pending_control, probe_def_call, range_from_literal_override,
+    range_max_exceeded_error, range_num, reads_parent, rebase_yq_bind_slots,
+    rebase_yq_bind_slots_unplaced, rebase_yq_stages_for_prefix, rebase_yq_stages_unplaced,
+    recurse_walk_flow, reduce_forks, replay_settled, reroot_for_reentry, reroot_markers,
+    resolve_computed_slice_bounds, resolve_computed_slice_bounds_for, resume_from_escape,
+    reverse_length_is_empty, select_emits, settle_then_replay, settle_then_replay_yq,
+    settle_within, settles_before_consumer, settles_both, shared_arg_depth_refusal,
+    slice_component_value, slice_object_as_yq_children, slice_owned_value_read_computed,
+    sort_by_owned_key_jq, stop_with_downstream, stop_with_error, stop_with_escape,
+    streams_escaped_generator_prefix, streams_unbounded, substitute_bound_var_from,
+    substitute_bound_var_from_with_yq_slot, substitute_bound_var_from_with_yq_slot_and_doc,
+    substitute_deferred_var, substitute_var_expr_with_doc, substitute_var_expr_yq, substitute_vars,
+    substitute_vars_for, suppresses, tonumber_from_str, tostring_owned, tostring_owned_styled,
+    tostring_text, try_compare_op, try_handler_root, vec_with_capacity,
+    yq_absent_key_read_is_empty, yq_assign_rhs_document, yq_construction_key, yq_dedup_key,
+    yq_empty_context_reemit, yq_empty_left_skips_right, yq_empty_operand_output, yq_empty_reemit,
     yq_field_index_on_scalar_is_empty, yq_first_of_each_key, yq_index_key_is_numeric,
-    yq_literal_index_text, yq_mapping_index_text, yq_negative_index_check, yq_negative_index_error,
-    yq_non_numeric_mapping_key_text, yq_numeric_index_on_object_is_null, yq_pipe_may_reemit,
-    yq_read_only_context, yq_scalar_text, yq_sort_by, yq_stage_can_reemit, yq_stage_can_reemit_in,
-    yq_stage_keeps_doc_for_bind_slot, yq_together_rhs, yq_update_self_delete_is_armed,
-    BinaryFanoutRules, ComputedSliceBound, Control, Demand, EmptyOperandOp, EvalError,
-    EvalSemantics, EvalTag, Flow, JqSemantics, LimitN, LitKey, PathTrail, QueryResult, RangeEnd,
-    RangeNum, Reentry, RestPipe, RestTail, RootWitness, SliceTargetKind, StashedEscape,
-    StashedVerdict, YqSemantics, DEFERRED_BIND_UNRESOLVED, MAX_RANGE_TOTAL,
+    yq_literal_index_text, yq_mapping_index_text, yq_ne_reads_read_only, yq_negative_index_check,
+    yq_negative_index_error, yq_non_numeric_mapping_key_text, yq_numeric_index_on_object_is_null,
+    yq_pipe_may_reemit, yq_read_only_context, yq_scalar_text, yq_sort_by, yq_stage_can_reemit,
+    yq_stage_can_reemit_in, yq_stage_keeps_doc_for_bind_slot, yq_together_rhs,
+    yq_update_self_delete_is_armed, BinaryFanoutRules, ComputedSliceBound, Control, Demand,
+    EmptyOperandOp, EvalError, EvalSemantics, EvalTag, Flow, JqSemantics, LimitN, LitKey,
+    PathTrail, QueryResult, RangeEnd, RangeNum, Reentry, RestPipe, RestTail, RootWitness,
+    SliceTargetKind, StashedEscape, StashedVerdict, YqSemantics, DEFERRED_BIND_UNRESOLVED,
+    MAX_RANGE_TOTAL,
 };
 use super::eval::{
     collect_tostream_events, share_path_component, yq_yaml_unwrapped_text, LoopAbort,
@@ -35950,7 +35951,7 @@ fn eval_compare_each_generic<S: EvalSemantics, V: DocumentValue>(
         left,
         right,
         optional,
-        binary_fanout_rules::<S>(EmptyOperandOp::Compare(op)),
+        compare_fanout_rules::<S>(op, left, right),
         |outer_val, inner_val, outer_is_left| {
             #[cfg(feature = "std")]
             if S::TAG == EvalTag::Yq {
@@ -53055,7 +53056,7 @@ fn eval_compare_generic<S: EvalSemantics, V: DocumentValue>(
         left,
         right,
         optional,
-        binary_fanout_rules::<S>(EmptyOperandOp::Compare(op)),
+        compare_fanout_rules::<S>(op, left, right),
         |outer_val, inner_val, outer_is_left| {
             let (left_val, right_val) = if outer_is_left {
                 (outer_val, &inner_val)
@@ -74237,11 +74238,17 @@ fn path_context_resolve_constants<S: EvalSemantics>(
             then_branch: guarded(then_branch)?,
             else_branch: guarded(else_branch)?,
         },
-        Expr::Compare { op, left, right } => Expr::Compare {
-            op: *op,
-            left: boxed(left)?,
-            right: boxed(right)?,
-        },
+        // #9996: an operand of yq's `!=` is read read-only, as a `select`'s condition is above, so a
+        // place read taken ahead of it is taken there too.
+        Expr::Compare { op, left, right } => {
+            let _read_only =
+                yq_ne_reads_read_only::<S>(*op, left, right).then(yq_read_only_context::enter);
+            Expr::Compare {
+                op: *op,
+                left: boxed(left)?,
+                right: boxed(right)?,
+            }
+        }
         // #2471 sub-item 5: the owned identity pipe resolves a read inside
         // an arithmetic operand (`key + 1`). The *absent* route's own gate
         // ([`path_context_absent_resolvable`]) still refuses arithmetic, so
