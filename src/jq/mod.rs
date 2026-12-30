@@ -118,6 +118,10 @@ macro_rules! json_null {
     };
 }
 
+/// #9968: internal and unstable, `pub` only for the `succinctly` binary crate.
+#[doc(hidden)]
+pub use del_place::yq_end_dels_at_root;
+
 mod array_index;
 mod c_builtin_identity;
 mod collect_object;

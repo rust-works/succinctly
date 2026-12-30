@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use super::eval::{
     is_yq_slot_reader, unwrap_paren, yq_del_names_input, yq_del_targets_beside_input,
 };
-use super::expr::{Builtin, Expr, Literal, Pattern, TextCodec};
+use super::expr::{Builtin, CompareOp, Expr, Literal, Pattern, TextCodec};
 use super::walk::{search_subexpr, Visit};
 
 /// Where the node a stage answers belongs, which is what a `del(.)` after it deletes.
@@ -406,4 +406,192 @@ fn holds_del_of_input(expr: &Expr) -> bool {
         Expr::Builtin(Builtin::Del(target)) if yq_del_names_input(target) => Visit::Found,
         _ => Visit::Descend,
     })
+}
+
+/// Whether `stage` answers the node it is given, written or not, so a stage after it still runs on
+/// that node.
+fn keeps_root(stage: &Expr) -> bool {
+    matches!(
+        unwrap_paren(stage),
+        Expr::Identity
+            | Expr::Assign { .. }
+            | Expr::Update { .. }
+            | Expr::CompoundAssign { .. }
+            | Expr::AlternativeAssign { .. }
+            | Expr::Builtin(Builtin::Select(_) | Builtin::Del(_) | Builtin::SortKeys(_))
+    )
+}
+
+/// The stages of `expr` without parentheses and without `.`.
+fn flat_stages<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match unwrap_paren(expr) {
+        Expr::Pipe(stages) => {
+            for stage in stages.iter() {
+                flat_stages(stage, out);
+            }
+        }
+        Expr::Identity => {}
+        other => out.push(other),
+    }
+}
+
+/// `program` with the targets that end a `del` of the document written as `null` (#9968).
+///
+/// yq deletes a group's targets from the last one back and ends at one with no parent: a slice of the
+/// root, or a variable bound to it (`. as $v`), which is a copy. Where a target is chosen by its
+/// `key`, evaluation resolves the group by path, which takes such a variable for the root itself
+/// (`. as $v | del((.a | select(key == "a")), $v)` deleted the document) and such a slice for one that
+/// ends nothing. A `null` has no parent either, and ends the group on every route.
+///
+/// Only in stages that run on the root of a document: a `|=` body's `.` has a parent, and
+/// `$v | del($v)` names its own input. `None` if nothing changed.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn yq_end_dels_at_root(program: &Expr) -> Option<Expr> {
+    end_dels(program, &mut Vec::new())
+}
+
+/// [`yq_end_dels_at_root`] of `expr`, with the variables in scope and whether each is a copy of the
+/// root as it is now.
+fn end_dels<'e>(expr: &'e Expr, vars: &mut Vec<(&'e str, bool)>) -> Option<Expr> {
+    match expr {
+        Expr::Paren(inner) => end_dels(inner, vars).map(|inner| Expr::Paren(Box::new(inner))),
+        Expr::As {
+            expr: source,
+            var,
+            body,
+        } => {
+            vars.push((var.as_str(), matches!(unwrap_paren(source), Expr::Identity)));
+            let body = end_dels(body, vars);
+            vars.pop();
+            body.map(|body| Expr::As {
+                expr: source.clone(),
+                var: var.clone(),
+                body: Box::new(body),
+            })
+        }
+        Expr::Pipe(stages) => {
+            let mut changed: Option<Vec<Expr>> = None;
+            for (i, stage) in stages.iter().enumerate() {
+                if let Some(stage) = end_dels(stage, vars) {
+                    changed.get_or_insert_with(|| stages.to_vec())[i] = stage;
+                }
+                if !keeps_root(stage) {
+                    break;
+                }
+                // A variable bound before a write is refused in such a group after it.
+                if !matches!(
+                    unwrap_paren(stage),
+                    Expr::Identity | Expr::Builtin(Builtin::Select(_))
+                ) {
+                    for (_, is_root) in vars.iter_mut() {
+                        *is_root = false;
+                    }
+                }
+            }
+            changed.map(Expr::pipe)
+        }
+        Expr::Builtin(Builtin::Del(target)) => {
+            end_group(target, vars).map(|target| Expr::Builtin(Builtin::Del(Box::new(target))))
+        }
+        _ => None,
+    }
+}
+
+/// The group `target` with its parentless targets as `null`, where one of the others is chosen by its
+/// `key` and the last parentless one is a variable, or a slice after such a target: a slice before
+/// them all already ends the group.
+fn end_group(target: &Expr, vars: &[(&str, bool)]) -> Option<Expr> {
+    let Expr::Comma(items) = unwrap_paren(target) else {
+        return None;
+    };
+    let (mut keyed, mut sliced, mut slices_fit) = (false, false, true);
+    // Whether the last parentless target is a variable, and whether a `key` was read before it.
+    let mut last = None;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let mut stages = Vec::new();
+        flat_stages(item, &mut stages);
+        let is_copy = matches!(stages.as_slice(), [Expr::Var(name)]
+            if vars.iter().rev().find(|(var, _)| var == name).is_some_and(|&(_, is_root)| is_root));
+        let is_slice = is_slice_run(&stages);
+        if is_copy || is_slice {
+            sliced |= is_slice;
+            last = Some((is_copy, keyed));
+            out.push(Expr::Literal(Literal::Null));
+            continue;
+        }
+        let (by_key, beside_slice) = group_target(&stages)?;
+        keyed |= by_key;
+        slices_fit &= beside_slice;
+        out.push(item.clone());
+    }
+    let (is_copy, keyed_before) = last?;
+    let ends = if is_copy { keyed } else { keyed_before };
+    (ends && (slices_fit || !sliced)).then_some(Expr::Comma(out))
+}
+
+/// Whether `stages` slice the root and do nothing else (`.[2:3]`, `.[2:3][0:1]`).
+fn is_slice_run(stages: &[&Expr]) -> bool {
+    !stages.is_empty()
+        && stages.iter().all(|stage| {
+            matches!(
+                stage,
+                Expr::Slice {
+                    start_key: None,
+                    end_key: None,
+                    ..
+                }
+            )
+        })
+}
+
+/// Whether a target of a group is chosen by its `key`, and whether it may stand beside a slice: not
+/// where it steps by an index, which can pad an array, or iterates below the root (`.x[]`, refused on
+/// a scalar), as only the group as written does both right.
+///
+/// `None` unless the target goes down by keys, then at most one index or `.[]`, and then only chooses
+/// with [`compares_key`] conditions.
+fn group_target(stages: &[&Expr]) -> Option<(bool, bool)> {
+    let (mut by_key, mut beside_slice) = (false, true);
+    // Whether a step down may follow, and whether there was one.
+    let (mut open, mut stepped) = (true, false);
+    for stage in stages {
+        match stage {
+            // `.0` indexes an array, and a wildcard names several keys.
+            Expr::Field(name)
+                if open && name.parse::<i64>().is_err() && !name.contains(['*', '?']) => {}
+            Expr::Iterate if open => (open, beside_slice) = (false, !stepped),
+            Expr::Index { key: None, .. } if open => (open, beside_slice) = (false, false),
+            Expr::Builtin(Builtin::Select(cond)) if stepped => {
+                by_key |= compares_key(cond)?;
+                open = false;
+            }
+            _ => return None,
+        }
+        stepped = true;
+    }
+    stepped.then_some((by_key, beside_slice))
+}
+
+/// Whether a condition made of `==` and `!=` between `key`, `.` and literals reads the `key`. `None`
+/// for any other condition, which may raise or create.
+fn compares_key(cond: &Expr) -> Option<bool> {
+    let operand = |side: &Expr| match unwrap_paren(side) {
+        Expr::Builtin(Builtin::Key) => Some(true),
+        Expr::Identity | Expr::Literal(_) => Some(false),
+        _ => None,
+    };
+    match unwrap_paren(cond) {
+        Expr::And(left, right) | Expr::Or(left, right) => {
+            Some(compares_key(left)? | compares_key(right)?)
+        }
+        Expr::Compare {
+            op: CompareOp::Eq | CompareOp::Ne,
+            left,
+            right,
+        } => Some(operand(left)? | operand(right)?),
+        _ => None,
+    }
 }
