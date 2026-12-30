@@ -7695,7 +7695,7 @@ Three narrower residuals of the same fix, each captured live from v4.53.3:
   A later `=` or `del` whose target steps down and selects on a node's own line or column (`del(.a[0]) | del(.a[] | select(line < 2))`) now selects by the positions the earlier write left.
   So does a later `|=`, `with`, `+=`, `-=` or `*=` (`.new = 5 | (.a[] | select(line == 3)) |= 9`), but only where all of these hold; otherwise each `line` and `column` in its target is still `0`, and yq selects by the real ones.
   There is no `load` or `eval` anywhere in the program.
-  Its target is a path of fields, `[]`, `[]?` and indexes, then one or more `select`s and then any fields, and no mapping on the way to a selected node has a repeated key.
+  Its target is a path of fields, `[]`, `[]?`, indexes and brackets with several literal keys (`.a[0, 2]`), then one or more `select`s and then any fields, and no mapping on the way to a selected node has a repeated key.
   Or it is several such paths in a comma, with a `select` in at least one of them or after the comma.
   Each condition is made of `line`, `column`, `key`, `.`, literals, comparisons, `and`, `or` and `not`.
   Its right side is a literal that is not `null`; or, for `|=` over scalars only, `.` plus, minus or times such a literal; or, for `with` and `|=`, `=`, `+=`, `-=` and `*=` of such literals to fields.
@@ -7704,8 +7704,8 @@ Three narrower residuals of the same fix, each captured live from v4.53.3:
   For each of these writes, `=` and `del` among them, the paths of a comma (`del(.a, (.[] | select(line < 6)))`) are resolved together, and each `line` is the node's own (Part of [#4712](https://github.com/rust-works/succinctly/issues/4712)).
   Not so where one path of the comma selects a node below one that another selects (`(.a, .a[]) | select(line < 5)`), or where a key before the last step of a path, or before a `select`, is missing: each `line` there is still `0`.
   Each is also still `0`, for `=` and `del` too, where a path ends in a missing key and a later one has a `[]` over the same mapping (`(.a.q, (.a[] | select(line == 3))) += 1`): in yq that `[]` also finds the key that the write adds.
-  Every other target still reads `0` in a `select` after an earlier write: one with a slice, several indexes in one bracket (`.a[0, 2]`), a variable or `getpath` in its pipe, or a step after `..`; and one whose steps after the `select` cannot start at the node (`(.a[] | select(line == 3) | .x) = 9` over a scalar).
-  So does one with an index or a `[]?` in a path of a comma, or with a quoted number that indexes a sequence (`.a["0"]`), in the target or in the condition.
+  Every other target still reads `0` in a `select` after an earlier write: one with a slice, a second bracket with several keys, one with such a key that is negative, missing, there twice or computed (`.a[0, -1]`), a variable or `getpath` in its pipe, or a step after `..`; and one whose steps after the `select` cannot start at the node (`(.a[] | select(line == 3) | .x) = 9` over a scalar).
+  So does one with a `[]?`, a negative index or an index past the end in a path of a comma, or with a quoted number that indexes a sequence (`.a["0"]`), in the target or in the condition.
   Where the steps after the `select` go through a `[]` over a node that is `null` or missing (`(.s[] | select(line > 5) | .v[]) = 9`), the write is refused with `Cannot iterate over null`, and with `[]?` nothing is created; yq makes the node `[]`.
   For `=` and `del`, a condition may also ask for the line of a node below (`select((.x | line) == 3)`), and may read `path` or `parent` beside `line`; for the updates each `line` is then still `0`.
   So is each `line` that is read behind a `parent` (`select(parent | line == 3)`), for `=` and `del` too, and each in a target that reads `key`, `path` or `parent` where the right side of the write reads one of them as well (`(.m[] | select(key == "k" and line == 0)) |= key`).
@@ -7729,7 +7729,11 @@ Three narrower residuals of the same fix, each captured live from v4.53.3:
   A plain read of `line` over items in that state answers `0`, where yq gives their lines.
   An anchor that no alias names does not matter.
   Each write that reads such a `0` loses data with exit code 0 ([#9854](https://github.com/rust-works/succinctly/issues/9854)): a condition that `0` meets takes every node, and any other condition drops the write.
-  `.zz = 5 | (.s[0, 1] | select(line == 0)) = 9` writes both items, which yq leaves.
+  `.zz = 5 | (.s[0, 5] | select(line == 0)) = 9` over two items writes each, where yq leaves the two and pads the sequence.
+  In the body of a `with_entries` that runs after an earlier write or in a `|=` (`.a |= with_entries(select(.value | line == 3))`), `.value` and `.key` stand on the lines they have in the input, and an added one on `0`, as in yq.
+  Each `line` there is still `0` where the body reads `parent`, where the mapping has a repeated key or a `<<`, or is reached through an alias, for the entries whose key an earlier `with_entries` changed, and for a mapping or sequence past the first 65,536 nodes of the document.
+  In the target of a write inside such a body each `line` is `0` in a `|=`, and outside one where the target starts with the `select` (`.b = 1 | .a | with_entries(select(.value | line == 3).value = 9)`); one that steps to the value first (`(.value | select(line == 3)) = 9`) selects by the value's own line there.
+  Where an earlier stage of a `|=` moved the members, such a body in a `|=` is refused with the error below.
   A write that selects by `line` or `column` on a node whose position an earlier stage moved, copied or rebuilt is refused with an error, where yq selects by the line the node had in the input ([#9645](https://github.com/rust-works/succinctly/issues/9645)).
   The evaluator tracks lost positions directly in its position tree, failing closed on any `del`, `=`, `|=`, `with`, `+=`, `-=` or `*=` whose target reads a lost position, including through commas, dynamic indexes, slices and `..` (ADR-0018).
   Untouched subtrees (such as `.m *= .m.q | del(.m.q.r | select(line < 9))`) and fresh literal nodes (whose line really is `0` in yq) continue to run, while lost nodes fail closed even for conditions that do not match `0` such as `select(line == 9)`.
