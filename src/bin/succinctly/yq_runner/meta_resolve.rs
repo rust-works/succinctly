@@ -1310,6 +1310,16 @@ pub(super) fn raise_meta_assign_without_target(
     let value = match jq::yq_raising_env_read(value) {
         Some(read) => read,
         None if jq::reads_no_input_and_has_no_effect(value) => value,
+        // #8180: and an environment read whose value names no style.
+        None if matches!(slot, WritableSlot::Style)
+            && matches!(
+                strip_parens(value),
+                Expr::Builtin(Builtin::StrEnv(_) | Builtin::EnvObject(_))
+            )
+            && jq::yq_refused_style(value).is_some() =>
+        {
+            value
+        }
         None => return false,
     };
     let Some(s) = meta_rhs_text(current, value, AliasRead::default(), sink) else {
