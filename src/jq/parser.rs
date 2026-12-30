@@ -2621,13 +2621,215 @@ fn yq_metadata_with_parens(expr: Expr) -> Expr {
 /// `parse_with_expr`, which sits in the grammar's recursion, as it was.
 #[inline(never)]
 fn finish_with(path: Expr, update: &Expr, by_select: bool) -> Expr {
-    if let Some(stages) = with_meta_stages(&path, update, true, by_select) {
+    if let Some(stages) = with_meta_stages(&path, update, true, by_select)
+        .or_else(|| with_key_rename_stages(&path, update, true))
+    {
         return stages;
     }
     let filter = with_update_effect(update);
     Expr::Update {
         path: Box::new(path),
         filter: Box::new(filter),
+    }
+}
+
+/// The steps of a path that [`with_key_rename_stages`] puts in front of another, or `None` where it
+/// has any other step. `selects` admits a `select` that reads values alone, behind a step that names
+/// only nodes that are there, and a `..` in front of one.
+fn rename_steps(path: &Expr, selects: bool) -> Option<Vec<&Expr>> {
+    fn flatten<'e>(path: &'e Expr, out: &mut Vec<&'e Expr>) -> bool {
+        match path {
+            Expr::Identity => true,
+            Expr::Paren(inner) => flatten(inner, out),
+            // A pipe of one stage marks a dotless bracket.
+            Expr::Pipe(stages) => stages.len() > 1 && stages.iter().all(|step| flatten(step, out)),
+            step => {
+                out.push(step);
+                true
+            }
+        }
+    }
+    let is_select = |step: &Expr| matches!(step, Expr::Builtin(Builtin::Select(_)));
+    let mut steps = Vec::new();
+    let fits = flatten(path, &mut steps)
+        && steps.iter().enumerate().all(|(nth, step)| match step {
+            Expr::Field(name) => !name.contains(['*', '?']),
+            Expr::Index { key: None, .. } => true,
+            // yq creates the `[]` a `.[]` steps to behind a `select`, which a rename here cannot.
+            Expr::Iterate => !steps[..nth].iter().any(|&step| is_select(step)),
+            Expr::RecursiveDescent => selects && steps.get(nth + 1).is_some_and(|&s| is_select(s)),
+            Expr::Builtin(Builtin::Select(cond)) => {
+                let reads_values = cond.tests_values_alone()
+                    || matches!(super::eval::unwrap_paren(cond), Expr::Builtin(Builtin::Has(key))
+                        if matches!(super::eval::unwrap_paren(key), Expr::Literal(_)));
+                selects
+                    && reads_values
+                    && nth > 0
+                    && (matches!(steps[nth - 1], Expr::Iterate | Expr::RecursiveDescent)
+                        || is_select(steps[nth - 1]))
+            }
+            _ => false,
+        });
+    fits.then_some(steps)
+}
+
+/// yq's `with(PATH; BODY)` and `PATH |= (BODY)` whose body renames a key, as the stages of the filter
+/// that keep the document's comments and quoting (#8132): `with(.m; (.old | key) = "new")` is
+/// `(.m.old | key) = "new"`. With a `PATH` that names one node by fixed steps the body may hold
+/// several stages, each a rename, a write of a literal or a `del`; else it is the one rename. A new
+/// name is a literal, for `|=` anything read from the key alone, and for `=` below such a `PATH` a
+/// path from the node.
+///
+/// `None` for any other body, which stays an update of the nodes: the key is renamed there too, but
+/// the nodes `PATH` names lose their comments and styles.
+#[inline(never)]
+fn with_key_rename_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Expr> {
+    fn stages_of<'e>(body: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match body {
+            Expr::Identity => {}
+            Expr::Paren(inner) => stages_of(inner, out),
+            Expr::Pipe(stages) => stages.iter().for_each(|stage| stages_of(stage, out)),
+            stage => out.push(stage),
+        }
+    }
+    let mut stages = Vec::new();
+    stages_of(body, &mut stages);
+    if !stages.iter().any(|stage| renamed_key(stage).is_some()) {
+        return None;
+    }
+    // `with` discards what a stage answers, so its first steps and `select`s go on from `PATH`.
+    let reads = |stage: &Expr| {
+        is_navigation_expr(stage) || matches!(stage, Expr::Builtin(Builtin::Select(_)))
+    };
+    let lead = stages.iter().take_while(|stage| reads(stage)).count();
+    if lead > 0 && !in_with {
+        return None;
+    }
+    let writes = stages.split_off(lead);
+    let mut path = vec![path.clone()];
+    path.extend(stages.into_iter().cloned());
+    let path = Expr::pipe(path);
+    let at = rename_steps(&path, true)?;
+    let one_node = at
+        .iter()
+        .all(|step| matches!(step, Expr::Field(_) | Expr::Index { .. }));
+    if writes.len() > 1 && !one_node {
+        return None;
+    }
+    let filtered = at
+        .iter()
+        .any(|step| matches!(step, Expr::Builtin(Builtin::Select(_))));
+    // The steps from the document to what `target` names below the body's node.
+    let below = |target: &Expr| -> Option<Vec<Expr>> {
+        let steps = rename_steps(target, false)?;
+        // As in `rename_steps`, for a `select` of the path.
+        if filtered && steps.iter().any(|step| matches!(step, Expr::Iterate)) {
+            return None;
+        }
+        Some(at.iter().chain(&steps).map(|&step| step.clone()).collect())
+    };
+    let written = |target: &Expr| -> Option<Box<Expr>> {
+        let steps = below(target)?;
+        (steps.len() > at.len()).then(|| Box::new(Expr::pipe(steps)))
+    };
+    let mut rewritten = Vec::with_capacity(writes.len());
+    for (nth, &stage) in writes.iter().enumerate() {
+        if let Some((prefix, value, is_update)) = renamed_key(stage) {
+            let mut target = below(&prefix)?;
+            // Renaming the body's own node leaves nothing at `PATH` for a stage after it.
+            if target.is_empty() || (target.len() == at.len() && nth + 1 < writes.len()) {
+                return None;
+            }
+            target.push(Expr::Builtin(Builtin::Key));
+            let value = if matches!(super::eval::unwrap_paren(value), Expr::Literal(_))
+                || (is_update && !reads_where_it_is(value))
+            {
+                value.clone()
+            } else if !is_update
+                && one_node
+                && is_single_static_path(value)
+                // A `.[]` over a missing node makes it a `[]`, which the path cannot be read from.
+                && !target.contains(&Expr::Iterate)
+            {
+                *written(value)?
+            } else {
+                return None;
+            };
+            rewritten.push(Expr::MetaAssign {
+                target: Box::new(Expr::pipe(target)),
+                slot: MetaSlot::KeyName,
+                value: Box::new(value),
+                is_update,
+            });
+            continue;
+        }
+        rewritten.push(match stage {
+            Expr::Assign {
+                path: target,
+                value,
+            } if is_plain_literal(value) => Expr::Assign {
+                path: written(target)?,
+                value: value.clone(),
+            },
+            Expr::Update {
+                path: target,
+                filter,
+            } if is_plain_literal(filter) => Expr::Update {
+                path: written(target)?,
+                filter: filter.clone(),
+            },
+            Expr::Builtin(Builtin::Del(target)) => Expr::Builtin(Builtin::Del(written(target)?)),
+            _ => return None,
+        });
+    }
+    Some(Expr::pipe(rewritten))
+}
+
+/// The path of the member whose key `stage` renames, the new name, and whether that is a `|=`. The
+/// key of the node itself may be written bare in the body of a `with` (`with(.m.old; key = "new")`).
+fn renamed_key(stage: &Expr) -> Option<(Expr, &Expr, bool)> {
+    let of_node = |target: &Expr| {
+        matches!(
+            super::eval::unwrap_paren(target),
+            Expr::Builtin(Builtin::Key)
+        )
+    };
+    match stage {
+        Expr::MetaAssign {
+            target,
+            slot: MetaSlot::KeyName,
+            value,
+            is_update,
+        } => Some((target.key_node_prefix()?, value, *is_update)),
+        Expr::Assign { path, value } if of_node(path) => Some((Expr::Identity, value, false)),
+        Expr::Update { path, filter } if of_node(path) => Some((Expr::Identity, filter, true)),
+        _ => None,
+    }
+}
+
+/// Whether `expr` reads the position of the node it runs on, or how that node is written.
+fn reads_where_it_is(expr: &Expr) -> bool {
+    needs_path_context(expr)
+        || any_subexpr(expr, &mut |e| {
+            matches!(e, Expr::Builtin(b)
+                if super::walk::is_cursor_metadata_builtin(b) || matches!(b, Builtin::Tag))
+        })
+}
+
+/// Whether `expr`, a stage that answers its node ([`answers_the_node`]), renames a key (#8132). The
+/// comments that a body writes are placed by path once the filter has run, so they cannot stand
+/// beside every rename.
+fn renames_a_key(expr: &Expr) -> bool {
+    match expr {
+        Expr::MetaAssign {
+            slot: MetaSlot::KeyName,
+            ..
+        } => true,
+        Expr::Paren(inner) => renames_a_key(inner),
+        Expr::Pipe(stages) => stages.iter().any(renames_a_key),
+        Expr::Comma(items) => items.iter().any(renames_a_key),
+        Expr::As { body, .. } => renames_a_key(body),
+        _ => false,
     }
 }
 
@@ -2921,6 +3123,7 @@ pub(crate) fn with_meta_stages(
             write
                 if !filtered
                     && answers_the_node(write, false)
+                    && !renames_a_key(write)
                     && !order_shows
                     && (in_with
                         || nth < last_metadata
@@ -3298,7 +3501,8 @@ fn update_meta_tail_keeps_paths(before: &[&Expr], rest: &[&Expr]) -> bool {
     let retypes = before
         .iter()
         .any(|s| matches!(metadata_slot(s), Some(MetaSlot::Tag | MetaSlot::Explode)));
-    rest.iter().all(|s| answers_the_node(s, true))
+    rest.iter()
+        .all(|s| answers_the_node(s, true) && !renames_a_key(s))
         && !rest.iter().copied().any(replaces_or_deletes_target)
         && (!retypes || only_select)
 }
@@ -3397,8 +3601,9 @@ fn meta_value_at(at: &Expr, target: &Expr, value: &Expr) -> Option<(Expr, bool)>
 /// where the select passes. The result is an expression that takes the node and answers it
 /// changed:
 ///
-/// - an assignment is itself, and so is a `del(...)`, `delpaths(...)` (#6840), `setpath(...)`
-///   (#9105), `sort_keys(...)` or `map_values(...)` (#9221), which changes the node in place;
+/// - an assignment is itself, a key rename included (#8132), and so is a `del(...)`, `delpaths(...)`
+///   (#6840), `setpath(...)` (#9105), `sort_keys(...)` or `map_values(...)` (#9221), which changes the
+///   node in place;
 /// - a comma applies each part in turn;
 /// - `select(f) | rest` is `if f then <rest> else . end`, so a failing select leaves the node;
 /// - a navigation then `rest` (`.b | .c = 1`, `.[] | select(..) | ..`) is `nav |= <rest>`, which
@@ -3418,7 +3623,11 @@ fn with_update_effect_in(update: &Expr, setpath_writes: bool) -> Expr {
         Expr::Assign { .. }
         | Expr::Update { .. }
         | Expr::CompoundAssign { .. }
-        | Expr::AlternativeAssign { .. } => update.clone(),
+        | Expr::AlternativeAssign { .. }
+        | Expr::MetaAssign {
+            slot: MetaSlot::KeyName,
+            ..
+        } => update.clone(),
         // #6840: a delete changes the node in place, as an assignment does (`with(.a; del(.x))`
         // removes `x`), so it is kept and not evaluated for its discarded value.
         Expr::Builtin(builtin) if writes_its_input(builtin) => update.clone(),
@@ -3611,6 +3820,10 @@ fn answers_the_node(expr: &Expr, allow_empty: bool) -> bool {
         | Expr::Update { .. }
         | Expr::CompoundAssign { .. }
         | Expr::AlternativeAssign { .. }
+        | Expr::MetaAssign {
+            slot: MetaSlot::KeyName,
+            ..
+        }
         | Expr::Builtin(Builtin::SetPath(..)) => true,
         Expr::Builtin(builtin) if writes_its_input(builtin) => true,
         Expr::Paren(inner) => answers_the_node(inner, allow_empty),
@@ -4180,7 +4393,11 @@ fn is_with_write_expr_in(expr: &Expr, setpath_writes: bool) -> bool {
         Expr::Assign { .. }
         | Expr::Update { .. }
         | Expr::CompoundAssign { .. }
-        | Expr::AlternativeAssign { .. } => true,
+        | Expr::AlternativeAssign { .. }
+        | Expr::MetaAssign {
+            slot: MetaSlot::KeyName,
+            ..
+        } => true,
         // These write in place like an assignment (see `with_update_effect`).
         Expr::Builtin(Builtin::SetPath(..)) => setpath_writes,
         Expr::Builtin(builtin) => writes_its_input(builtin),
@@ -18389,7 +18606,9 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     fn finish_update(&self, left: Expr, filter: Expr) -> Expr {
         let filter = if self.mode == ParserMode::Yq {
-            if let Some(stages) = with_meta_stages(&left, &filter, false, self.metadata_by_select) {
+            if let Some(stages) = with_meta_stages(&left, &filter, false, self.metadata_by_select)
+                .or_else(|| with_key_rename_stages(&left, &filter, false))
+            {
                 return stages;
             }
             let filter = settle_dels(&filter).body.unwrap_or(filter);

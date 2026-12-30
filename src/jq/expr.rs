@@ -5301,7 +5301,7 @@ impl Expr {
     }
 
     /// Whether this condition is made of literals, fields and comparisons of them (#7069).
-    fn tests_values_alone(&self) -> bool {
+    pub(crate) fn tests_values_alone(&self) -> bool {
         match self {
             Self::Identity | Self::Literal(_) | Self::Not => true,
             Self::Field(name) => !name.contains(['*', '?']),
