@@ -505,7 +505,7 @@ impl Scope<'_> {
     /// read before the write in yq and after it here, so nothing may be written where it reads.
     fn hold_parts(&mut self, target: &Expr, doc: &OwnedValue) -> Option<bool> {
         let mut parts = Vec::new();
-        if !push_target_parts(target, &mut parts) {
+        if !push_target_parts(target, &mut parts) || !parts.iter().all(|part| part.by_value) {
             return None;
         }
         let mut creates = false;
@@ -653,16 +653,14 @@ impl Scope<'_> {
             .then_some(writes)
     }
 
-    /// `target line_comment = (writes | "c")` with the comment set first, for writes that change
-    /// which nodes `target` names: yq finds the target of a comment before it evaluates the right side.
+    /// `target line_comment = (writes | "c")` with the comment set first, as yq finds the target of a
+    /// comment before it evaluates the right side. It sets the comment after, so the writes have to
+    /// leave the nodes that `target` names in their places.
     fn comment_first(&self, target: &Expr, slot: MetaSlot, value: &Expr) -> Option<Lifted> {
         let doc = self.doc?;
         let (nav, writes, rest) = leading_writes(value, is_step)?;
-        let [text] = rest.as_slice() else {
-            return None;
-        };
         if !nav.is_empty()
-            || !matches!(unwrap_paren(text), Expr::Literal(_))
+            || rest.is_empty()
             || matches!(
                 slot,
                 MetaSlot::Tag | MetaSlot::Style | MetaSlot::Anchor | MetaSlot::Alias
@@ -670,29 +668,88 @@ impl Scope<'_> {
         {
             return None;
         }
-        let place = Place::new(path_below(&self.at, target), doc)?;
-        let movable = |write: &Expr| {
-            let assigns = match write {
-                Expr::Assign { value, .. } if reads_no_input(value) => true,
-                Expr::Builtin(Builtin::Del(_)) => false,
-                _ => return false,
-            };
-            write_target_path(write)
-                .and_then(|path| Place::new(path_below(&self.at, &path), doc))
-                .is_some_and(|at| {
-                    at.lands(doc)
-                        && keeps(write, &at, &place, doc)
-                        && !(assigns && at.exists(doc) && at.overlaps(&place))
-                        && !shifts_a_shared_node(write, &at, doc)
-                })
+        // `.s[1]` is two stages.
+        let text = flatten_components(cloned(&rest));
+        let place = |path: &Expr| Place::new(path_below(&self.at, path), doc);
+        // One scalar that is there.
+        let scalar =
+            |expr: &Expr| place(expr).filter(|at| is_fixed_path(expr) && at.is_scalar(doc, false));
+        let mut parts = Vec::new();
+        // `None` where the target does not say which nodes it may name.
+        let targets: Option<Vec<Place>> = if push_target_parts(target, &mut parts) {
+            parts.iter().map(|part| place(&part.path)).collect()
+        } else {
+            None
         };
-        if !place.lands(doc) || !writes.iter().all(|write| movable(write)) {
+        let literal_text = matches!(text, Expr::Literal(_));
+        // Writes that change what a later one finds run in their own order, so they may be made
+        // after the comment where every one of them leaves a plain path's nodes in place.
+        let mut may_interact =
+            literal_text && is_path(target) && place(target).is_some_and(|at| at.lands(doc));
+        let mut interact = false;
+        let mut places: Vec<(&Expr, Place)> = vec_with_capacity(writes.len());
+        for &write in &writes {
+            let at = place(&write_target_path(write)?)?;
+            let value = match write {
+                Expr::Assign { value, .. } => Some(unwrap_paren(value)),
+                Expr::Builtin(Builtin::Del(_)) => None,
+                _ => return None,
+            };
+            if !at.lands(doc)
+                || shifts_a_shared_node(write, &at, doc)
+                // yq does not create a key again that an earlier write removed.
+                || (value.is_some()
+                    && places
+                        .iter()
+                        .any(|(first, other)| at.is_under_removed_key(first, other)))
+            {
+                return None;
+            }
+            interact |= places.iter().any(|(first, other)| {
+                !keeps(first, other, &at, doc) || !keeps(write, &at, other, doc)
+            });
+            let leaves = |node: &Place| {
+                keeps(write, &at, node, doc)
+                    && !(value.is_some() && at.exists(doc) && at.overlaps(node))
+            };
+            let leaves_targets = targets
+                .as_ref()
+                .is_some_and(|targets| targets.iter().all(leaves));
+            may_interact &= leaves_targets && value.is_none_or(reads_no_input);
+            // A scalar written over a scalar leaves every node, and its comments, in place.
+            let in_place = matches!(value, Some(Expr::Literal(_)))
+                && at.is_scalar(doc, true)
+                && !at.shares_node_with(&at, doc);
+            if !in_place {
+                let targets = targets.as_ref()?;
+                // What is assigned may not be a node that gets the comment.
+                let assignable = value.is_none_or(|value| {
+                    reads_no_input(value)
+                        || (writes.len() == 1
+                            && scalar(value).is_some_and(|read| {
+                                !read.shares_node_with(&read, doc)
+                                    && !targets.iter().any(|node| node.overlaps(&read))
+                            }))
+                });
+                if !assignable || !leaves_targets {
+                    return None;
+                }
+            }
+            places.push((write, at));
+        }
+        let same_text = literal_text
+            || scalar(&text).is_some_and(|read| {
+                places
+                    .iter()
+                    .all(|(write, at)| !at.overlaps(&read) && keeps(write, at, &read, doc))
+            });
+        if !same_text || (interact && !may_interact) {
             return None;
         }
         let comment = Expr::MetaAssign {
             target: Box::new(target.clone()),
             slot,
-            value: Box::new((*text).clone()),
+            value: Box::new(text),
             is_update: false,
         };
         let writes = writes.into_iter().map(without_missing_keys).collect();
@@ -772,6 +829,8 @@ struct TargetPart {
     /// The path without its `select`s.
     path: Expr,
     narrowed: bool,
+    /// Whether its `select`s read only the value of the node each is given.
+    by_value: bool,
 }
 
 /// The paths of `target`, a comma of keys, indexes, `[]` and `select`s. Answers `false` for any
@@ -784,10 +843,9 @@ fn push_target_parts(target: &Expr, out: &mut Vec<TargetPart>) -> bool {
     flatten_stages(target, &mut stages);
     let walked = stages.iter().take_while(|stage| is_step(stage)).count();
     let (read, later) = stages.split_at(walked);
-    if !later
-        .iter()
-        .all(|stage| is_step(stage) || selects_by_value(stage))
-    {
+    if !later.iter().all(|stage| {
+        is_step(stage) || matches!(unwrap_paren(stage), Expr::Builtin(Builtin::Select(_)))
+    }) {
         return false;
     }
     out.push(TargetPart {
@@ -801,23 +859,23 @@ fn push_target_parts(target: &Expr, out: &mut Vec<TargetPart>) -> bool {
                 .collect(),
         ),
         narrowed: !later.is_empty(),
+        by_value: later.iter().all(|stage| match unwrap_paren(stage) {
+            Expr::Builtin(Builtin::Select(cond)) => !reads_yq_position_or_metadata(cond),
+            _ => true,
+        }),
     });
     true
 }
 
-/// Whether `stage` is a `select` that reads only the value of the node it is given.
-fn selects_by_value(stage: &Expr) -> bool {
-    let Expr::Builtin(Builtin::Select(cond)) = unwrap_paren(stage) else {
-        return false;
-    };
-    !reads_yq_position_or_metadata(cond)
-        && !any_subexpr(cond, &mut |e| {
-            write_target_path(e).is_some()
-                || matches!(
-                    e,
-                    Expr::MetaAssign { .. } | Expr::Builtin(Builtin::EvalExpr(..))
-                )
-        })
+/// Whether `target` writes itself, or may.
+fn writes_in_target(target: &Expr) -> bool {
+    any_subexpr(target, &mut |e| {
+        write_target_path(e).is_some()
+            || matches!(
+                e,
+                Expr::MetaAssign { .. } | Expr::Builtin(Builtin::EvalExpr(..))
+            )
+    })
 }
 
 /// Whether a metadata write of `slot`, as a stage of the filter, may have a `target` that is not a
@@ -827,7 +885,7 @@ fn takes_target(slot: MetaSlot, target: &Expr) -> bool {
     match slot {
         MetaSlot::Tag | MetaSlot::Style | MetaSlot::Anchor => true,
         MetaSlot::Alias => false,
-        _ => push_target_parts(target, &mut Vec::new()),
+        _ => !writes_in_target(target),
     }
 }
 

@@ -131,6 +131,29 @@ impl Place {
         walk(doc, &self.steps, allow_pad)
     }
 
+    /// Whether this is one node of `doc` that is a scalar, or with `or_pads` the place of a new list
+    /// item.
+    pub(super) fn is_scalar(&self, doc: &OwnedValue, or_pads: bool) -> bool {
+        let mut node = doc;
+        for (depth, step) in self.steps.iter().enumerate() {
+            let next = match (step, node) {
+                (Step::Key(name), OwnedValue::Object(map)) => map.get(name.as_str()),
+                (Step::At(at), OwnedValue::Array(items)) => {
+                    if *at >= items.len() {
+                        return or_pads && depth + 1 == self.steps.len();
+                    }
+                    items.get(*at)
+                }
+                _ => None,
+            };
+            let Some(next) = next else {
+                return false;
+            };
+            node = next;
+        }
+        !matches!(node, OwnedValue::Array(_) | OwnedValue::Object(_))
+    }
+
     /// Whether a write here pads a list first.
     pub(super) fn pads(&self, doc: &OwnedValue) -> bool {
         let mut node = Some(doc);
@@ -157,6 +180,14 @@ impl Place {
     /// Whether `self` and `other` both touch a shared node (anchor, alias, or merge).
     pub(super) fn shares_node_with(&self, other: &Self, doc: &OwnedValue) -> bool {
         touches_shared_node(&self.path, doc) && touches_shared_node(&other.path, doc)
+    }
+
+    /// Whether this is, or is below, a mapping key that the write `stage` at `other` removes.
+    pub(super) fn is_under_removed_key(&self, stage: &Expr, other: &Self) -> bool {
+        matches!(stage, Expr::Builtin(Builtin::Del(_)))
+            && matches!(other.steps.last(), Some(Step::Key(_)))
+            && self.steps.len() >= other.steps.len()
+            && self.overlaps(other)
     }
 
     /// Whether one of the two places may be the other, or hold it.

@@ -62,14 +62,7 @@ const KEPT: &[Case] = &[
 #[rustfmt::skip]
 const STILL_DROPPED: &[Case] = &[
     (BLOCK, &["-o=json", "-I=0"], &[
-        (r#"(.i[] | select(.k == "a") | .v) line_comment = (.i[0].v = 9 | "c") | .i[0].v"#, "1"),
         (r#"(.i[] | select(.k == "a") | .zz) line_comment = (.n = 9 | (.i[0] | keys | length)) | .n"#, "5"),
-        (r#"(.i[] | select(tag == "!!map") | .v) line_comment = (.n = 9 | "c") | .n"#, "5"),
-        (r#"(.s[] | select(parent | .[0] == 4)) line_comment = (.n = 9 | "c") | .n"#, "5"),
-        (r#"(.s[-1] | select(. == 6)) line_comment = (.s[3] = 1 | "c") | .s"#, "[4,6]"),
-        (r#"(.n, .s[]) line_comment = (.s[3] = 1 | "c") | .s"#, "[4,6]"),
-        (r#"(.n, .zz) line_comment = (.s[0] = 9 | "c") | .s"#, "[4,6]"),
-        (r#"(.. | select(. == 4)) line_comment = (.n = 9 | "c") | .n"#, "5"),
         (r#"select((.s[] | select(. == 4)) line_comment = (.n = 9 | "c")) | .n"#, "5"),
     ]),
     (ALIASED, &["-o=json", "-I=0"], &[

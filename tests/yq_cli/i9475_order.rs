@@ -76,7 +76,6 @@ const STILL_DROPPED: Rows = &[
     (r#"[(1, 2) as $x | .n line_comment = (.s[0] = 9 | "c") | .s] | .[0]"#, "[4,6]"),
     (r#"[.n as $x | .n line_comment = (.s[0] = 9 | "c") | [$x, .s]] | .[0]"#, "[5,[4,6]]"),
     (r#".s[-1] line_comment = (del(.s[0]) | "c") | .s"#, "[4,6]"),
-    (r#".s[] line_comment = (.s[3] = .n | "c") | .s"#, "[4,6]"),
 ];
 
 fn check(doc: &str, args: &[&str], rows: Rows) -> anyhow::Result<()> {
