@@ -329,6 +329,9 @@ fn bound_pipe(stages: &[BoundStage<'_, Expr>], tail: Option<Expr>) -> Expr {
 /// document `has_aliases` and a condition asks about the node (`kind == "scalar"`): `path` answers
 /// for the node an alias names, and the `del` for the alias.
 ///
+/// `shared` is the document's alias context. A `has` in a document with a `<<` is asked under its
+/// table, as the evaluation asks it: a merged-in key is not the mapping's own (#4223).
+///
 /// A path may read the variables of the `as` bindings around the stages (`.n as $i | del(.d[$i])`),
 /// each bound to one value. A binding that only such paths read is left out of the answer.
 pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
@@ -336,6 +339,7 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
     doc: &OwnedValue,
     has_aliases: bool,
+    shared: Option<&AliasContext>,
 ) -> Option<Expr> {
     // yq's `[]` gives nothing for a scalar, or a `null` such as an item without the key. `path`
     // raises an error there, unless it is asked with `[]?`.
@@ -558,6 +562,10 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
         let resolves = !matches!(kind, DataStage::Update(..))
             || (jq::yq_update_selects_by_position(stage)
                 && !succinctly::yaml::may_hold_merge_keys(cursor));
+        let shared = shared.filter(|ctx| {
+            !ctx.merged_mappings.is_empty()
+                && jq::walk::contains_builtin(path, |builtin| matches!(builtin, Builtin::Has(_)))
+        });
         // The stages before it as already resolved, which delete the same nodes.
         let ask = |path: Expr| {
             let path = if !reads_position {
@@ -569,6 +577,8 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
             };
             let path = Expr::Builtin(Builtin::Path(Box::new(path)));
             let asked = bound_pipe(&out[..at], Some(path));
+            // A new table for each question, which the stages before it change.
+            let _shared_nodes = shared.map(|ctx| alias_identity::enter(ctx.table()));
             match jq::with_stderr_muted(|| eval_with_cursor_using::<YqSemantics, _>(&asked, cursor))
             {
                 GenericResult::Owned(path) => Some(vec![path]),
