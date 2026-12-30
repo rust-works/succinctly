@@ -22,9 +22,11 @@ use super::value::OwnedValue;
 /// Whether the evaluator's two reads of a document that materialized as `value` build `value`
 /// again: the read of the document's cursor, and the read of the bridge text written from it.
 ///
-/// Only what is plainly the same on every side is let through. A spelled scalar (`~`, `0x1f`,
-/// `.inf`), a repeated key, a copied `<<` and a key that could be read as another type than a
-/// string all have rules of their own on the bridge, and leave the document to the evaluator.
+/// Only what is plainly the same on every side is let through. A null or boolean spelled `~` or
+/// `True`, an integer spelled `0x1f` and an `.inf` cross under a token that the reader decodes to
+/// the same text ([`spelling_crosses`]). A spelled float (`.5`, `08`), a repeated key, a copied `<<`
+/// and a key that could be read as another type than a string all have rules of their own on the
+/// bridge, and leave the document to the evaluator.
 #[cfg(feature = "std")]
 fn crosses_unchanged(value: &OwnedValue) -> bool {
     use super::value::NumberRepr;
@@ -34,6 +36,16 @@ fn crosses_unchanged(value: &OwnedValue) -> bool {
         | OwnedValue::Int(_)
         | OwnedValue::Float(_)
         | OwnedValue::String(_) => true,
+        // A tag-forced text with no token crosses as its canonical value.
+        OwnedValue::SpelledScalar(kind, text) => {
+            crate::json::validate::scalar_spelling_token(*kind, text).is_some()
+        }
+        OwnedValue::NumberLiteral(repr, text) if spelling_crosses(repr, text) => {
+            super::presentation_bridge::same_tree(
+                value,
+                &OwnedValue::from_number_literal::<super::YqSemantics>(text),
+            )
+        }
         OwnedValue::NumberLiteral(NumberRepr::Float(f), text) => {
             f.is_finite()
                 && crate::json::validate::is_valid_number(text.as_bytes())
@@ -42,7 +54,7 @@ fn crosses_unchanged(value: &OwnedValue) -> bool {
                     &OwnedValue::from_number_bytes::<super::YqSemantics>(text.as_bytes()),
                 )
         }
-        OwnedValue::NumberLiteral(..) | OwnedValue::SpelledScalar(..) => false,
+        OwnedValue::NumberLiteral(..) => false,
         OwnedValue::Array(items) => items.source().is_none() && items.iter().all(crosses_unchanged),
         OwnedValue::Object(map) => {
             map.source().is_none()
@@ -53,6 +65,18 @@ fn crosses_unchanged(value: &OwnedValue) -> bool {
                     !super::key_text_may_mislead(key) && crosses_unchanged(member)
                 })
         }
+    }
+}
+
+/// Whether the bridge writes a number spelled `text` as a token for that text, which its reader
+/// hands to `OwnedValue::from_number_literal`: a spelled integer (`0x1f`, `0644`) or a document
+/// `.inf`/`.nan`. An integer the text alone reads as a float (`!!int 08`) has a token of its own,
+/// and the caller's comparison turns it down.
+#[cfg(feature = "std")]
+fn spelling_crosses(repr: &super::value::NumberRepr, text: &str) -> bool {
+    match repr {
+        super::value::NumberRepr::Int(_) => crate::yaml::is_spelled_int(text),
+        super::value::NumberRepr::Float(_) => crate::yaml::nonfinite_literal_index(text).is_some(),
     }
 }
 
@@ -253,12 +277,26 @@ mod tests {
                          ok: true\n    none: null\n    big: 9007199254740993\n    e: 1.5e3\n    \
                          l: [[], {}]\nmeta: {a: 1}\n";
 
+    /// Every spelling that crosses under a token of its own text.
+    const SPELLED: &str =
+        "users:\n  - {name: ann, a: ~, b: Null, c: NULL}\n  - d:\n    e: True\n    \
+                           f: TRUE\n    g: [False, FALSE]\n    h: [0x1F, 0o17, 0644, +5, .inf, \
+                           -.INF, .NaN]\nmeta: {a: 1}\n";
+
     /// A document the snapshot stands for is what each of the evaluator's two reads builds.
     #[test]
     fn an_accepted_document_is_what_both_reads_build_6879() {
         // A merge is expanded on every side alike (the runner declines it for its own reasons).
         let merged = "a: &a {k: 1}\nb:\n  <<: *a\n";
-        for yaml in [PLAIN, "- 1\n- -2.25\n- a b\n- ''\n", "{}\n", "[]\n", merged] {
+        for yaml in [
+            PLAIN,
+            SPELLED,
+            "~\n",
+            "- 1\n- -2.25\n- a b\n- ''\n",
+            "{}\n",
+            "[]\n",
+            merged,
+        ] {
             let snapshot = snapshot_of(yaml);
             assert!(crosses_unchanged(&snapshot), "{yaml:?}");
             let index = YamlIndex::build(yaml.as_bytes()).expect("valid YAML");
@@ -273,13 +311,11 @@ mod tests {
 
     /// Whatever the bridge has a rule for is left to the evaluator, however deep it sits.
     #[test]
-    fn a_document_with_a_spelling_or_a_typed_key_is_turned_down_6879() {
+    fn a_document_with_a_spelled_float_or_a_typed_key_is_turned_down_6879() {
         for member in [
-            "x: ~",
-            "x: True",
-            "x: 0x1f",
-            "x: .inf",
-            "x: .nan",
+            "x: 08",
+            "x: !!int 08",
+            "x: +2.0",
             "1: x",
             "\"1\": x",
             "true: x",
@@ -296,17 +332,20 @@ mod tests {
     /// Each write answers as without the snapshot, and shares with it what it did not touch.
     #[test]
     fn a_write_shares_what_it_leaves_with_the_snapshot_6879() {
-        for (filter, untouched) in [
+        for (yaml, filter, untouched) in [
             (".zzz = 1", "users"),
             (".meta.a += 1", "users"),
             (".meta.a |= . + 1", "users"),
             ("del(.meta)", "users"),
             (".users[0].name = \"x\"", "meta"),
             (".users[].k = 1", "meta"),
-        ] {
-            let (plain, apart) = written(PLAIN, filter, false);
-            let (named, snapshot) = written(PLAIN, filter, true);
-            assert_eq!(plain.to_json(), named.to_json(), "{filter}");
+        ]
+        .into_iter()
+        .flat_map(|(filter, untouched)| [(PLAIN, filter, untouched), (SPELLED, filter, untouched)])
+        {
+            let (plain, apart) = written(yaml, filter, false);
+            let (named, snapshot) = written(yaml, filter, true);
+            assert!(same_tree(&named, &plain), "{filter}");
             let member = |value: &OwnedValue| {
                 value
                     .as_object()
@@ -323,7 +362,7 @@ mod tests {
                 "{filter} without a snapshot reads its own copy"
             );
             assert!(
-                same_tree(&snapshot, &snapshot_of(PLAIN)),
+                same_tree(&snapshot, &snapshot_of(yaml)),
                 "{filter} leaves the snapshot as it was"
             );
         }
@@ -342,8 +381,8 @@ mod tests {
         assert!(of_node(&root).is_some_and(|v| v.shares_storage_with(&snapshot)));
         assert!(of_node(&root.first_child().expect("a key")).is_none());
         {
-            let spelled = snapshot_of("a: ~\n");
-            let _inner = enter(&root, &spelled);
+            let declined = snapshot_of("a: 08\n");
+            let _inner = enter(&root, &declined);
             assert!(of_node(&root).is_none(), "turned down");
         }
         assert!(of_node(&root).is_some());

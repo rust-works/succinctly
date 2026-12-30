@@ -206,8 +206,8 @@ both.
 - **The evaluator reads the snapshot's `OwnedValue` as #6879.** It built the document twice more itself, one after
   the other, each alive beside the runner's: once to write out the bridge text and once to read back out of it
   for the write to change. `src/jq/write_snapshot.rs` names the runner's value for both, where a walk
-  shows that the bridge is the identity on it (no spelled scalar, typed key, repeated key or merge, no alias
-  in the document, and no JSON-sourced input). Where it does, the write copies only the containers on the way
+  shows that the bridge is the identity on it (no float spelled otherwise than in JSON, typed key, repeated
+  key or merge, no alias in the document, and no JSON-sourced input). Where it does, the write copies only the containers on the way
   to what it changes; a write that changes every record still copies every record, and a document the walk
   declines is built as many times as before.
 - **What #6879 measured.** AMD Ryzen 9 7950X (Linux), release builds with `--features cli`, `-o yaml` to a
@@ -240,6 +240,8 @@ both.
     at 20 MiB) to 42% less at 20 MiB, and 14-44% less at 100 MiB.
   - **One spelled scalar cancels it.** With `n: ~` appended to the `users` file, five writes (those four
     `users` rows and `.users[0].name = "x"`) peak where they did before, within 2 MiB, at both sizes.
+    A follow-up lets a null, boolean, integer or infinity in any spelling through, since each crosses the
+    bridge as a token for its own text. That follow-up is not measured.
   - **The `..` write that matches nothing does not benefit on `users`**: 269 to 282 MiB at 20 MiB and 1261
     to 1301 MiB at 100 MiB. One 20 MiB run each on the other patterns read 557 to 400 MiB (`navigation`) and
     217 to 238 MiB (`nested`).
