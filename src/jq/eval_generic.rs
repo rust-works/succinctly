@@ -95061,15 +95061,43 @@ fn yq_only_steps(expr: &Expr, iterates: bool) -> bool {
     }
 }
 
-/// Whether the pipe `rest` reads the metadata of the node in the first field of the mapping that
-/// `stage` constructs ([`yq_object_first_field`]), and none of a value it makes itself.
+/// Whether `expr`, the value of a field, has one answer at most, so that a `map` which constructs a
+/// mapping with it makes one of each element.
+fn yq_answers_once(expr: &Expr) -> bool {
+    match strip_parens(expr) {
+        Expr::Literal(_) | Expr::Builtin(Builtin::Length | Builtin::ToString) => true,
+        Expr::Pipe(stages) => stages.iter().all(yq_answers_once),
+        Expr::Arithmetic { left, right, .. } | Expr::Alternative(left, right) => {
+            yq_answers_once(left) && yq_answers_once(right)
+        }
+        expr => yq_only_steps(expr, false),
+    }
+}
+
+/// Whether `stage` constructs a mapping whose first field holds a node ([`yq_object_first_field`]),
+/// or is a `map` that constructs one of each element, which `rest` steps to: what it reads of the
+/// list itself is left to the route it had.
+fn yq_constructs_node(stage: &Expr, rest: &[Expr]) -> bool {
+    let Expr::Builtin(Builtin::Map(f)) = strip_parens(stage) else {
+        return yq_object_first_field(stage).is_some();
+    };
+    let steps = |to: &Expr| yq_only_steps(to, true) && !matches!(strip_parens(to), Expr::Identity);
+    let one_each = |entries: &[ObjectEntry]| entries.iter().all(|e| yq_answers_once(&e.value));
+    yq_object_first_field(f).is_some()
+        && matches!(strip_parens(f), Expr::Object(entries) if one_each(entries))
+        && rest.first().is_some_and(steps)
+}
+
+/// Whether the pipe `rest` reads the metadata of the node in the first field of the mapping, or of
+/// each of the mappings, that `stage` constructs ([`yq_constructs_node`]), and none of a value it
+/// makes itself.
 fn yq_reads_object_node(stage: &Expr, rest: &[Expr]) -> bool {
-    yq_object_first_field(stage).is_some()
+    yq_constructs_node(stage, rest)
         && yq_reads_list_nodes(rest)
         && yq_reads_where_it_steps(rest, true)
 }
 
-/// Whether the first stage of `exprs` that leaves the cursor domain constructs such a mapping, so
+/// Whether the first stage of `exprs` that leaves the cursor domain constructs such mappings, so
 /// that the streaming driver is to run the pipe ([`yq_reads_regrouped_nodes`]).
 fn yq_steps_to_object_node<S: EvalSemantics, V: DocumentValue>(
     exprs: &[Expr],
@@ -95153,8 +95181,8 @@ fn yq_stages_without_object_node(exprs: &[Expr], at: usize) -> Option<Vec<Expr>>
     differs.then(|| exprs[..at].iter().cloned().chain([Expr::Not]).collect())
 }
 
-/// The node of the first field of `out`, which `stage` constructed at `cursor`, where `rest` reads
-/// it ([`yq_reads_object_node`]).
+/// The node of the first field of `out`, or of each mapping in `out`, which `stage` constructed at
+/// `cursor`, where `rest` reads it ([`yq_reads_object_node`]).
 #[cold]
 #[inline(never)]
 fn yq_object_nodes<V: DocumentValue, S: EvalSemantics>(
@@ -95163,10 +95191,30 @@ fn yq_object_nodes<V: DocumentValue, S: EvalSemantics>(
     cursor: &V::Cursor,
     out: &OwnedValue,
 ) -> Option<Rc<SliceMembers<V>>> {
-    let (name, value) = yq_object_first_field(stage)?;
-    if !yq_reads_regrouped_nodes::<V, S>(stage, rest, cursor) {
+    if !yq_constructs_node(stage, rest) || !yq_reads_regrouped_nodes::<V, S>(stage, rest, cursor) {
         return None;
     }
+    let Expr::Builtin(Builtin::Map(f)) = strip_parens(stage) else {
+        return yq_object_field_node::<V>(stage, *cursor, out);
+    };
+    // Each element makes one mapping or none, so as many mappings as elements are one of each.
+    let (made, mut elements) = (out.as_array()?, cursor.value().as_array()?);
+    let mut slots = vec_with_capacity(made.len());
+    while let Some((element, later)) = elements.uncons_cursor() {
+        elements = later;
+        let node = yq_object_field_node::<V>(f, element, made.get(slots.len())?);
+        slots.push(node.map_or(SliceSlot::None, SliceSlot::Nested));
+    }
+    (slots.len() == made.len()).then(|| Rc::new(SliceMembers::Items(slots)))
+}
+
+/// The node of the first field of `out`, the mapping that `stage` constructed at `from`.
+fn yq_object_field_node<V: DocumentValue>(
+    stage: &Expr,
+    from: V::Cursor,
+    out: &OwnedValue,
+) -> Option<Rc<SliceMembers<V>>> {
+    let (name, value) = yq_object_first_field(stage)?;
     // A later field without a value drops the ones before it.
     let OwnedValue::Object(fields) = out else {
         return None; // patchcov: coverage tolerate-line reason="unreachable: a construction answers mappings only (#4712)"
@@ -95175,7 +95223,7 @@ fn yq_object_nodes<V: DocumentValue, S: EvalSemantics>(
     if first.as_str() != name {
         return None;
     }
-    let node = yq_step_to_node::<V>(value, *cursor)?;
+    let node = yq_step_to_node::<V>(value, from)?;
     let nodes = vec![(first.clone(), SliceSlot::Cursor(node))];
     Some(Rc::new(SliceMembers::Object(nodes)))
 }
