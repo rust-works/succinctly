@@ -843,9 +843,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     if writes_a_comment {
         TOML_OUTPUT.store(false, std::sync::atomic::Ordering::SeqCst);
     }
-    // #8125: yq's `~` and container keys are nodes a string key only prints like, so they are
-    // read as keys only in a filter that reads and builds, where nothing but the printer sees
-    // them. `--split-exp` reads each result.
+    // #8125: yq's container keys are nodes a string key only prints like, so they are read as
+    // keys only in a filter that reads and builds, where nothing but the printer sees them.
+    // `--split-exp` reads each result.
     let keys_print_as_yq = args.split_exp.is_none()
         && jq::walk::yq_only_reads_and_builds(&program.expr)
         && jq::walk::yq_computed_keys_reach_output(&program.expr);
@@ -866,14 +866,18 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
             && reads_yaml_or_json
             && jq::walk::yq_container_keys_print_empty(&program.expr),
     );
+    // #8182: a `~` key is a null in yq, which reads, writes, deletions and `*` find by its text.
     // Parsed once already, so this second reading of the same text cannot fail. A key spelled
-    // `Null` or `NULL` (#8182) is read the same way as one spelled `~`.
+    // `Null` or `NULL` is read the same way as one spelled `~`.
     let spells_a_null = filter_str.contains('~')
         || filter_str
             .as_bytes()
             .windows(4)
             .any(|word| word != b"null" && word.eq_ignore_ascii_case(b"null"));
-    if keys_print_as_yq && spells_a_null {
+    if spells_a_null
+        && args.split_exp.is_none()
+        && jq::walk::yq_keys_are_found_by_text(&program.expr)
+    {
         if let Ok(spelled) =
             jq::parse_program_spelling_yq_tilde_keys(&filter_str, args.jq_extensions)
         {

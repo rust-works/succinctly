@@ -3,8 +3,8 @@
 //! it so, in JSON (`{"a":1} as $y | {($y): 1}` raised `Cannot use object as object key`).
 //!
 //! yq's key is still a null or a container node, which a string key only prints like, so both are
-//! narrow: the filter has to only read its input and build from it, and hand the object to the
-//! output as built; a `~` key is spelled only beside literal keys; and a container key only under
+//! narrow: a container key needs a filter that only reads its input and builds from it, and hands
+//! the object to the output as built (a `~` key, one that finds keys by their text, #8182), and
 //! `-o json`, from YAML or JSON input, not under `ea` or `-i`, in an object whose computed key is
 //! its one entry. Every yq answer here was captured from yq v4.53.3.
 
@@ -616,20 +616,6 @@ const UNCHANGED_ROWS: &[(&[&str], &str, &str, &str)] = &[
         "m: {a: 1}\ne: {}\ns: [1, 2]\n",
         "[\"null\"]\n",
     ),
-    // yq: "null\n"
-    (
-        &["-o=json", "-I0"],
-        "{(~): 1} | .null",
-        "m: {a: 1}\ne: {}\ns: [1, 2]\n",
-        "1\n",
-    ),
-    // yq: "1\n"
-    (
-        &["-o=json", "-I0"],
-        "{(~): 1} | .[\"~\"]",
-        "m: {a: 1}\ne: {}\ns: [1, 2]\n",
-        "null\n",
-    ),
     // yq: "{\"~\":1}\n"
     (
         &["-o=json", "-I0"],
@@ -661,47 +647,19 @@ const UNCHANGED_ROWS: &[(&[&str], &str, &str, &str)] = &[
     // As yq since #2802 kept a null's spelling.
     (&[], "{(.a): 1}", "a: ~\n", "~: 1\n"),
     (&["-o=json", "-I0"], "{(.a): 1}", "a: ~\n", "{\"~\":1}\n"),
-    // yq: "{\"m\":{\"a\":1},\"e\":{},\"s\":[1,2],\"x\":{\"~\":1}}\n"
-    (
-        &["-o=json", "-I0"],
-        ".x = {(~): 1}",
-        "m: {a: 1}\ne: {}\ns: [1, 2]\n",
-        "{\"m\":{\"a\":1},\"e\":{},\"s\":[1,2],\"x\":{\"null\":1}}\n",
-    ),
-    // yq: "{\"m\":{\"a\":1},\"e\":{},\"s\":[1,2],\"x\":{\"~\":1}}\n"
-    (
-        &["-o=json", "-I0"],
-        ".x |= {(~): 1}",
-        "m: {a: 1}\ne: {}\ns: [1, 2]\n",
-        "{\"m\":{\"a\":1},\"e\":{},\"s\":[1,2],\"x\":{\"null\":1}}\n",
-    ),
-    // yq: "{\"m\":{\"~\":1},\"e\":{},\"s\":[1,2]}\n"
-    (
-        &["-o=json", "-I0"],
-        ".m = {~: 1}",
-        "m: {a: 1}\ne: {}\ns: [1, 2]\n",
-        "{\"m\":{\"null\":1},\"e\":{},\"s\":[1,2]}\n",
-    ),
     // yq: "{\"m\":1,\"a\":{\"~\":1}}\n"
     (
         &["-o=json", "-I0"],
         "(.a, .a.null) |= {(~): 1}",
         "m: 1\n",
-        "{\"m\":1,\"a\":{\"null\":{\"null\":1}}}\n",
+        "{\"m\":1,\"a\":{\"~\":1,\"null\":{\"~\":1}}}\n",
     ),
     // yq: "m: 1\na:\n  ~: 1\n"
     (
         &["-o=yaml"],
         "(.a, .a.null) |= {(~): 1}",
         "m: 1\n",
-        "m: 1\na:\n  null:\n    null: 1\n",
-    ),
-    // yq: "{\"~\":1}\n"
-    (
-        &["-o=json", "-I0"],
-        "del(.m) | {(~): 1}",
-        "m: {a: 1}\ne: {}\ns: [1, 2]\n",
-        "{\"null\":1}\n",
+        "m: 1\na:\n  ~: 1\n  \"null\":\n    ~: 1\n",
     ),
     // yq: "{\"~\":2}\n{\"null\":1,\"~\":2}\n"
     (
@@ -737,34 +695,6 @@ const UNCHANGED_ROWS: &[(&[&str], &str, &str, &str)] = &[
         "{(~, null): .a, ~: .b}",
         "a: 1\nb: 2\n",
         "null: 2\nnull: 2\n",
-    ),
-    // yq: "{\"~\":2}\n"
-    (
-        &["-o=json", "-I0"],
-        "{(~): 1, (.a): 2}",
-        "a: ~\n",
-        "{\"null\":1,\"~\":2}\n",
-    ),
-    // yq: "{\"~\":1,\"null\":2}\n"
-    (
-        &["-o=json", "-I0"],
-        "{(~): 1, (.nope): 2}",
-        "a: ~\n",
-        "{\"null\":2}\n",
-    ),
-    // yq: "{\"~\":2}\n"
-    (
-        &["-o=json", "-I0"],
-        "{(.a): 1, (~): 2}",
-        "a: ~\n",
-        "{\"~\":1,\"null\":2}\n",
-    ),
-    // yq: "{\"a\":null,\"q\":{\"~\":2}}\n"
-    (
-        &["-o=json", "-I0"],
-        ".q = {(~): 1, (.a): 2}",
-        "a: ~\n",
-        "{\"a\":null,\"q\":{\"null\":1,\"~\":2}}\n",
     ),
 ];
 
@@ -821,13 +751,12 @@ fn recorded_differences_8125() -> Result<()> {
     assert_prints(RECORDED_ROWS)
 }
 
-/// `-i` writes a `~` key a read-only filter builds, as yq does; under a write the key is `null`,
-/// as on main.
+/// `-i` writes a `~` key as yq does, a filter that writes included (#8182).
 #[test]
 fn an_in_place_run_spells_the_tilde_key_8125() -> Result<()> {
     for (filter, expected) in [
         ("{~: 1}", "~: 1\n"),
-        (".m = {~: 1}", "m: {null: 1}\n"),
+        (".m = {~: 1}", "m: {~: 1}\n"),
         // yq answers `~: 2`, then `null: 1` and `~: 2`: a `null` beside a `~` keeps them all `null`.
         ("{(~, null): 1, ~: 2}", "null: 2\nnull: 2\n"),
     ] {

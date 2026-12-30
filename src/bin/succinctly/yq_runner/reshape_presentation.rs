@@ -1028,6 +1028,14 @@ fn non_string_keys(expr: &Expr) -> IndexSet<String> {
                 let ObjectKey::Expr(key) = &entry.key else {
                     continue;
                 };
+                // A key written `~` or `Null` is held as its text (#8182), unmarked where a string
+                // the filter spells is marked as one (#4136).
+                if let Expr::Literal(Literal::String(text)) = key.as_ref() {
+                    if text.time_mark() != succinctly::jq::TimeMark::Text {
+                        texts.insert(text.to_string());
+                    }
+                    continue;
+                }
                 if let Some(value) = evaluated(key, &OwnedValue::Null)
                     .filter(|value| !matches!(value, OwnedValue::String(_)))
                 {

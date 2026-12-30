@@ -1,8 +1,7 @@
 //! #8182: yq's lexer reads the null literal in any case, so `Null`, `NULL` and `nULL` are `null`
 //! (`succinctly yq` raised `Null/0 is not defined`). As an object key each keeps its text where a
-//! `~` key does (#8125): a filter that only reads and builds, with literal computed keys. A bracket
-//! key is named by its text, as `.m[~]` is (#8107). Every yq answer here was captured from yq
-//! v4.53.3.
+//! `~` key does (#8125): a filter that finds keys by their text (`i8182_writes.rs`). A bracket key
+//! is named by its text, as `.m[~]` is (#8107). Every yq answer here was captured from yq v4.53.3.
 
 use anyhow::Result;
 
