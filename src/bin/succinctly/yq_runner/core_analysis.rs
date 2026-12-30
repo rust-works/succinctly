@@ -425,43 +425,55 @@ impl<'e> WriteAnalysis<'e> {
                 })
             })
             .unwrap_or_default();
+        // #5431: a pipe that stays clear of every alias is matched as in a document without any.
+        // Asked only once there are stages to match: it walks the nodes the pipe writes.
+        let clear = std::cell::OnceCell::new();
+        let in_stages = || {
+            !has_aliases
+                || *clear.get_or_init(|| {
+                    presentation_sync_ctx.is_some_and(|(_, tree)| {
+                        writes_clear_of_aliases(rewrites.pass_expr(), tree, merged_mappings)
+                    })
+                })
+        };
         // #7231: a chain that writes one node twice is reconciled a stage at a time, the
         // presentation a copy brings included (the core's `staged` then keeps the whole-query copy
         // pass from running). For a document with aliases, whose writes the evaluator redirects
         // through them, only a chain that copies a node and writes below the copy, clear of every
-        // alias (#9135).
+        // alias (#9135), or one that copies none and is clear of them (#5431).
         let chained_stages = presentation_sync_ctx
-            .filter(|_| !(has_aliases && alias_groups.is_empty() && merged_mappings.is_empty()))
             .and_then(|_| {
                 let mut exprs = rewrites.chain_exprs().into_iter().flatten();
                 exprs.find_map(|expr| chained_write_stages(expr, &write_targets))
             })
             .filter(|stages| {
-                !has_aliases
-                    || copies_clear_of_aliases(stages, alias_groups, merged_mappings).is_some()
+                in_stages()
+                    || (!(alias_groups.is_empty() && merged_mappings.is_empty())
+                        && copies_clear_of_aliases(stages, alias_groups, merged_mappings).is_some())
             });
         // #5431: stage-by-stage reconcile when a pipe writes an array, or modifies or deletes inside
         // it, and then rewrites that array whole (prepend, append, reverse, sort, ...), or writes
         // inside an array whose items it has moved.
-        let array_rewrite_stages =
-            presentation_sync_ctx
-                .filter(|_| !has_aliases)
-                .and_then(|(pristine, tree)| {
-                    let (expr, keep_flow) = match rewrites.moved_writes.as_ref() {
-                        Some(moved) => (&moved.expr, moved.keep_flow.as_slice()),
-                        None => (rewrites.pass_expr(), &[][..]),
-                    };
-                    array_rewrite_pipe(expr, pristine, tree, int_keys_slice)
-                        .map(|stages| (stages, keep_flow))
-                        .or_else(|| {
-                            // #9215: a chain replayed above keeps the text of mis-tagged scalars.
-                            if chained_stages.is_some() {
-                                return None;
-                            }
-                            tagged_text_pipe(rewrites.pass_expr(), tree)
-                                .map(|stages| (stages, &[][..]))
-                        })
-                });
+        let array_rewrite_stages = presentation_sync_ctx
+            // The pipe is evaluated to look at the nodes it adds, which must not happen under
+            // the alias table.
+            .filter(|_| !has_aliases || !brings_nodes(rewrites.pass_expr()))
+            .and_then(|(pristine, tree)| {
+                let (expr, keep_flow) = match rewrites.moved_writes.as_ref() {
+                    Some(moved) => (&moved.expr, moved.keep_flow.as_slice()),
+                    None => (rewrites.pass_expr(), &[][..]),
+                };
+                array_rewrite_pipe(expr, pristine, tree, int_keys_slice)
+                    .map(|stages| (stages, keep_flow))
+                    .or_else(|| {
+                        // #9215: a chain replayed above keeps the text of mis-tagged scalars.
+                        if chained_stages.is_some() {
+                            return None;
+                        }
+                        tagged_text_pipe(rewrites.pass_expr(), tree).map(|stages| (stages, &[][..]))
+                    })
+            })
+            .filter(|_| in_stages());
         Self {
             write_targets,
             chained_stages,
