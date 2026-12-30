@@ -94801,7 +94801,7 @@ fn yq_entry_nodes<V: DocumentValue>(
     // the next field was dropped.
     let mut place = |name: Option<&str>, node: V::Cursor| -> Option<()> {
         if let Some(name) = name {
-            if !next.is_some_and(|(field, _)| field.as_str() == name) {
+            if next.is_none_or(|(field, _)| field.as_str() != name) {
                 return (!out.contains_key(name)).then_some(());
             }
         }
