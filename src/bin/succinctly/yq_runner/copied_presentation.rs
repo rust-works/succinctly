@@ -1800,7 +1800,8 @@ fn merge_operands(expr: &Expr) -> Option<(&Expr, &Expr)> {
 /// [`propagate_merged_entries`].
 ///
 /// A block node merged with a flow one turns flow ([`turns_flow`], #9967): a mapping with members,
-/// and a sequence with items that the merge replaces.
+/// and a sequence with items that the merge replaces. A mapping that would lose a comment that way
+/// ([`flow_drops_a_comment`]) stays block with everything below it.
 #[cold]
 #[inline(never)]
 fn overlay_merged_nodes(
@@ -1825,12 +1826,18 @@ fn overlay_merged_nodes(
     {
         return;
     }
+    let mut added_tree = added_tree;
     if held.is_some_and(|held| !held.is_empty()) && turns_flow(merged, added_tree) {
-        let mut meta = target.meta().with_style("flow");
-        if merged.own().is_some() {
-            meta.comment.clone_from(&merged.meta().comment);
+        if flow_drops_a_comment(merged) {
+            // No style for the nodes below to take.
+            added_tree = CommentTree::shared_empty();
+        } else {
+            let mut meta = target.meta().with_style("flow");
+            if merged.own().is_some() {
+                meta.comment.clone_from(&merged.meta().comment);
+            }
+            target.set_meta(meta);
         }
-        target.set_meta(meta);
     }
     let in_flow = target.style() == "flow";
     if matches!(target, CommentTree::Leaf(_) | CommentTree::Silent(_)) {
@@ -1881,6 +1888,7 @@ fn overlay_merged_nodes(
         // Compared last: `*+` keeps the block sequence it adds the items to.
         if matches!(old, Some(OwnedValue::Array(items)) if !items.is_empty())
             && turns_flow(node, added_tree.field(key))
+            && !flow_drops_a_comment(node)
             && entry == new
         {
             let flow = copy.meta().with_style("flow");
@@ -1906,6 +1914,25 @@ fn turns_flow(merged: &CommentTree, added: &CommentTree) -> bool {
         && added.meta().merge_record().is_none()
         && merged.style().is_empty()
         && merged.meta().tag().is_none()
+}
+
+/// Whether `tree`, written in flow style, would lose a comment (#9967): one on a key's own line
+/// (`resources: # limits` above a block mapping), a foot comment below an entry, or lines between a
+/// key and its value. yq keeps the first as `{r:, # limits`, which it mostly cannot read back.
+fn flow_drops_a_comment(tree: &CommentTree) -> bool {
+    let below =
+        |node: &CommentTree| !node.meta().foot_comment().is_empty() || flow_drops_a_comment(node);
+    !tree.meta().value_head().is_empty()
+        || !tree.meta().value_foot().is_empty()
+        || match tree {
+            CommentTree::Leaf(_) | CommentTree::Silent(_) => false,
+            CommentTree::Array(_, items) => items.iter().any(below),
+            CommentTree::Object(_, fields, keys) => {
+                keys.iter()
+                    .any(|(key, meta)| meta.shadow_count() > 0 || tree.key_comment(key).is_some())
+                    || fields.values().any(below)
+            }
+        }
 }
 
 /// Whether `tree` holds an anchor or alias, on a node or a key, a `<<` merge or a repeated key,

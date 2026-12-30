@@ -141,3 +141,47 @@ fn a_node_turned_flow_keeps_its_anchors_9967() -> Result<()> {
         "d: {cpu: 1}\ng: &g {a: 1, cpu: 1}\nh: *g\n",
     )
 }
+
+/// yq turns these nodes flow. Where the comment is on a key's line it writes `{r:, # K` with the
+/// value on the next line, which it mostly cannot read back, so the block node stays.
+#[test]
+fn a_node_that_would_lose_a_comment_stays_block_9967() -> Result<()> {
+    check(
+        ".g *= .d",
+        "d: {cpu: 1}\ng:\n  r: # K\n    m: 1\n  l: # L\n    - 1\n",
+        "d: {cpu: 1}\ng:\n  r: # K\n    m: 1\n  l: # L\n    - 1\n  cpu: 1\n",
+    )?;
+    // Each target on its own: the second item has no comment to lose.
+    check(
+        ".s[] *= .d",
+        "d: {cpu: 1}\ns:\n  - r: # K\n      m: 1\n  - r:\n      m: 1\n",
+        "d: {cpu: 1}\ns:\n  - r: # K\n      m: 1\n    cpu: 1\n  - {r: {m: 1}, cpu: 1}\n",
+    )?;
+    check(
+        ".g *= .d",
+        "d: {cpu: 1}\ng:\n  l:\n    - r: # K\n        m: 1\n",
+        "d: {cpu: 1}\ng:\n  l:\n    - r: # K\n        m: 1\n  cpu: 1\n",
+    )?;
+    // Nothing below the mapping that stays block turns flow either.
+    check(
+        ".g *= .d",
+        "d: {r: {q: 1}, l: [2]}\ng:\n  r: # K\n    m: 1\n  l:\n    - 1\n",
+        "d: {r: {q: 1}, l: [2]}\ng:\n  r: # K\n    m: 1\n    q: 1\n  l:\n    - 2\n",
+    )?;
+    check(
+        ".g *= .d",
+        "d: {cpu: 1}\ng:\n  r: # K\n  q: 1\n",
+        "d: {cpu: 1}\ng:\n  r: # K\n  q: 1\n  cpu: 1\n",
+    )?;
+    // A foot comment, and lines between a key and its value.
+    check(
+        ".g *= .d",
+        "d: {cpu: 1}\ng:\n  l:\n    - 1\n    # F\n\n    - 2\n",
+        "d: {cpu: 1}\ng:\n  l:\n    - 1\n    # F\n\n    - 2\n  cpu: 1\n",
+    )?;
+    check(
+        ".g *= .d",
+        "d: {cpu: 1}\ng:\n  r:\n    # V\n    1\n",
+        "d: {cpu: 1}\ng:\n  r: 1\n  # V\n  cpu: 1\n",
+    )
+}
