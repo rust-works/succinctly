@@ -9,24 +9,39 @@
 //! reads take a handle on it. A container is one refcounted pointer, so the write copies the
 //! containers on the way to what it changes and shares the rest.
 //!
-//! The bridge is not the identity on every value, so the value is handed out only where
-//! `crosses_unchanged` shows that both reads would build it again. The one difference it lets
-//! through is the bridge's own: a bare `Int(n)` reads back as the literal `n`, which yq's number
-//! model does not tell apart (`value::bridge_keeps_int_computed`).
+//! The first read is a walk of the document's cursor, as the runner's was, and the two build one
+//! value, so it takes the handle whatever the document holds (JSON-sourced input aside, whose
+//! numbers it reads another way: the runner names no such document).
+//!
+//! The second is a read of the bridge's text, and the bridge is not the identity on every value, so
+//! it takes the handle only where `crosses_unchanged` shows that it would build the value again.
+//! The one difference that lets through is the bridge's own: a bare `Int(n)` reads back as the
+//! literal `n`, which yq's number model does not tell apart (`value::bridge_keeps_int_computed`).
+//! The alias table does: it asks with `OwnedValue::identical` whether an alias still holds its
+//! anchor's node, and the `1` a filter wrote would then pass for the `1` that was read. A document
+//! with aliases or merge keys therefore shares its first read alone ([`SecondRead::Own`]).
 //!
 //! `#[cfg(feature = "std")]` only: without `std` the evaluator builds its own copies.
 
 use super::document::DocumentCursor;
 use super::value::OwnedValue;
 
-/// Whether the evaluator's two reads of a document that materialized as `value` build `value`
-/// again: the read of the document's cursor, and the read of the bridge text written from it.
+/// Whether the read of the bridge text written from `value` may be taken to build `value` again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SecondRead {
+    /// Where `crosses_unchanged` says so.
+    Shared,
+    /// Never: the document has aliases or merge keys.
+    Own,
+}
+
+/// Whether the read of the bridge text written from `value` builds `value` again.
 ///
 /// Only what is plainly the same on every side is let through. A null or boolean spelled `~` or
 /// `True`, an integer spelled `0x1f` and an `.inf` cross under a token that the reader decodes to
 /// the same text ([`spelling_crosses`]). A key that reads as a number, boolean or null crosses with
 /// its note ([`key_crosses`]). A spelled float (`.5`, `08`), a repeated key and a copied `<<` all
-/// have rules of their own on the bridge, and leave the document to the evaluator.
+/// have rules of their own on the bridge, and leave that read to the evaluator.
 #[cfg(feature = "std")]
 fn crosses_unchanged(value: &OwnedValue) -> bool {
     use super::value::NumberRepr;
@@ -109,7 +124,7 @@ fn spelling_crosses(repr: &super::value::NumberRepr, text: &str) -> bool {
 
 #[cfg(feature = "std")]
 mod imp {
-    use super::{crosses_unchanged, same_root_keys, DocumentCursor, OwnedValue};
+    use super::{crosses_unchanged, same_root_keys, DocumentCursor, OwnedValue, SecondRead};
     use crate::jq::eval::{EvalSemantics, EvalTag};
     use crate::jq::value::ReindexedDoc;
     use std::cell::RefCell;
@@ -118,10 +133,9 @@ mod imp {
         /// The node the value was built from: its document's token, and its id there.
         document: usize,
         node: usize,
-        /// `None` once [`crosses_unchanged`] has turned it down.
-        value: Option<OwnedValue>,
-        /// Whether [`crosses_unchanged`] has been asked, which only a write that bridges does.
-        checked: bool,
+        value: OwnedValue,
+        /// What [`crosses_unchanged`] said of `value`, once a write that bridges has asked.
+        crosses: Option<bool>,
         /// The address of the live bridge text that was written from `value`.
         text: Option<usize>,
     }
@@ -141,35 +155,27 @@ mod imp {
     }
 
     /// Name `value` as what the node at `cursor` materializes as under yq semantics.
-    pub fn enter<C: DocumentCursor>(cursor: &C, value: &OwnedValue) -> Scope {
+    pub fn enter<C: DocumentCursor>(cursor: &C, value: &OwnedValue, second: SecondRead) -> Scope {
         let snapshot = Snapshot {
             document: cursor.document_token(),
             node: cursor.node_id(),
-            value: Some(value.clone()),
-            checked: false,
+            value: value.clone(),
+            crosses: (second == SecondRead::Own).then_some(false),
             text: None,
         };
         Scope(CURRENT.with(|c| c.replace(Some(snapshot))))
     }
 
-    /// The value named for the node at `cursor`, where the evaluator can take it for its own.
+    /// The value named for the node at `cursor`, which a read of that cursor would build again.
     pub(crate) fn of_node<C: DocumentCursor>(cursor: &C) -> Option<OwnedValue> {
         if crate::jq::node_text::capturing() {
             return None;
         }
         CURRENT.with(|c| {
-            let mut current = c.borrow_mut();
-            let snapshot = current.as_mut()?;
-            if snapshot.node != cursor.node_id() || snapshot.document != cursor.document_token() {
-                return None;
-            }
-            if !snapshot.checked {
-                snapshot.checked = true;
-                if !snapshot.value.as_ref().is_some_and(crosses_unchanged) {
-                    snapshot.value = None;
-                }
-            }
-            snapshot.value.clone()
+            let current = c.borrow();
+            let snapshot = current.as_ref()?;
+            (snapshot.node == cursor.node_id() && snapshot.document == cursor.document_token())
+                .then(|| snapshot.value.clone())
         })
     }
 
@@ -190,7 +196,8 @@ mod imp {
 
     /// Record that `doc` was written from the named value, where `source`, what it was written
     /// from, is still that value's own storage: a handle that was written to has its own, except
-    /// for a change to a key's type alone ([`same_root_keys`]).
+    /// for a change to a key's type alone ([`same_root_keys`]). `None` where the text would not
+    /// read back as that value ([`crosses_unchanged`]).
     #[inline]
     pub(crate) fn enter_bridge<S: EvalSemantics>(
         source: &OwnedValue,
@@ -201,10 +208,19 @@ mod imp {
         }
         CURRENT.with(|c| {
             let mut current = c.borrow_mut();
-            let snapshot = current.as_mut().filter(|s| s.checked)?;
-            let named = snapshot.value.as_ref()?;
-            if !named.shares_storage_with(source) || !same_root_keys(named, source) {
+            let snapshot = current.as_mut()?;
+            let named = &snapshot.value;
+            if snapshot.crosses == Some(false)
+                || !named.shares_storage_with(source)
+                || !same_root_keys(named, source)
+            {
                 return None;
+            }
+            if snapshot.crosses.is_none() {
+                snapshot.crosses = Some(crosses_unchanged(named));
+                if snapshot.crosses == Some(false) {
+                    return None;
+                }
             }
             snapshot.text = Some(doc.text().as_ptr() as usize);
             Some(BridgeGuard(()))
@@ -222,20 +238,24 @@ mod imp {
         CURRENT.with(|c| {
             let current = c.borrow();
             let snapshot = current.as_ref().filter(|s| s.text == Some(text))?;
-            snapshot.value.clone()
+            Some(snapshot.value.clone())
         })
     }
 }
 
 #[cfg(not(feature = "std"))]
 mod imp {
-    use super::{DocumentCursor, OwnedValue};
+    use super::{DocumentCursor, OwnedValue, SecondRead};
     use crate::jq::{eval::EvalSemantics, value::ReindexedDoc};
 
     #[must_use]
     pub struct Scope(());
 
-    pub fn enter<C: DocumentCursor>(_cursor: &C, _value: &OwnedValue) -> Scope {
+    pub fn enter<C: DocumentCursor>(
+        _cursor: &C,
+        _value: &OwnedValue,
+        _second: SecondRead,
+    ) -> Scope {
         Scope(())
     }
 
@@ -287,11 +307,20 @@ mod tests {
 
     /// What `filter` answers over `yaml`, with the snapshot named or not, and the snapshot.
     fn written(yaml: &str, filter: &str, named: bool) -> (OwnedValue, OwnedValue) {
+        written_with(yaml, filter, named, SecondRead::Shared)
+    }
+
+    fn written_with(
+        yaml: &str,
+        filter: &str,
+        named: bool,
+        second: SecondRead,
+    ) -> (OwnedValue, OwnedValue) {
         let index = YamlIndex::build(yaml.as_bytes()).expect("valid YAML");
         let root = index.root(yaml.as_bytes()).first_child().expect("a root");
         let snapshot = snapshot_of(yaml);
         let expr = parse_with_mode(filter, ParserMode::Yq).expect("parses");
-        let scope = named.then(|| enter(&root, &snapshot));
+        let scope = named.then(|| enter(&root, &snapshot, second));
         let result = eval_with_cursor_using::<YqSemantics, _>(&expr, root);
         drop(scope);
         assert!(!bridged(), "the bridge text is forgotten with its document");
@@ -362,7 +391,7 @@ mod tests {
         }
     }
 
-    /// Whatever the bridge has a rule for is left to the evaluator, however deep it sits.
+    /// Whatever the bridge has a rule for is read back by the evaluator, however deep it sits.
     #[test]
     fn a_document_with_a_spelled_float_or_a_tagged_key_is_turned_down_6879() {
         for member in [
@@ -381,6 +410,65 @@ mod tests {
         }
         let nan = OwnedValue::Array(alloc::vec![OwnedValue::Float(f64::NAN)].into());
         assert!(crosses_unchanged(&nan), "a computed NaN crosses as itself");
+    }
+
+    /// The first read takes the handle whatever the document holds, since the runner's walk and
+    /// the cursor's build one value; the second reads the text where the bridge or an alias says so.
+    #[test]
+    fn a_turned_down_document_shares_its_first_read_alone_6879() {
+        for (yaml, second) in [
+            ("a: {f: .5, g: 08, h: +2.0}\nz: 0\n", SecondRead::Shared),
+            ("a: {!!int 7: x, ? [1, 2] : y}\nz: 0\n", SecondRead::Shared),
+            (
+                "a: {k: 1, k: 2, \"<<\": q}\na: {k: 3}\nz: 0\n",
+                SecondRead::Shared,
+            ),
+            (
+                "a: {t: !!float 1, i: !!int 08, s: !!str 5, c: !x v}\nz: 0\n",
+                SecondRead::Shared,
+            ),
+            (
+                "a: &x {p: 1, \"2\": ~}\nb: *x\nc: [*x, .5]\nz: 0\n",
+                SecondRead::Own,
+            ),
+            (
+                "a: &k key\nm: {*k : 1, n: &n 2017-01-02}\no: *n\nz: 0\n",
+                SecondRead::Own,
+            ),
+            (
+                "a: &x {p: 1}\nb:\n  <<: *x\n  p: 2\n  q: 3\nz: 0\n",
+                SecondRead::Own,
+            ),
+            (
+                "a: [&x {p: 1}, &y {q: .5}]\nb:\n  <<: [*x, *y]\nz: 0\n",
+                SecondRead::Own,
+            ),
+        ] {
+            let index = YamlIndex::build(yaml.as_bytes()).expect("valid YAML");
+            let root = index.root(yaml.as_bytes()).first_child().expect("a root");
+            let snapshot = snapshot_of(yaml);
+            let read = to_owned_cursor::<YqSemantics, _>(&root).expect("materializes");
+            assert!(same_tree(&snapshot, &read), "{yaml:?}");
+            assert!(snapshot.identical(&read), "{yaml:?}");
+            assert!(same_notes(&snapshot, &read), "{yaml:?}");
+            {
+                let _scope = enter(&root, &snapshot, second);
+                let first = of_node(&root).expect("the first read");
+                assert!(first.shares_storage_with(&snapshot), "{yaml:?}");
+                let doc = first.reindexed::<YqSemantics>().expect("indexes");
+                for _ in 0..2 {
+                    assert!(enter_bridge::<YqSemantics>(&first, &doc).is_none());
+                    assert!(!bridged(), "{yaml:?}");
+                }
+            }
+            for filter in [".zzz = 1", ".z |= . + 1", ".z += 1", "del(.z)"] {
+                let (plain, _) = written_with(yaml, filter, false, second);
+                let (named, snapshot) = written_with(yaml, filter, true, second);
+                assert!(named.identical(&plain), "{yaml:?} {filter}");
+                assert!(same_notes(&named, &plain), "{yaml:?} {filter}");
+                assert!(snapshot.identical(&read), "{filter} leaves the snapshot");
+            }
+        }
     }
 
     /// Each write answers as without the snapshot, and shares with it what it did not touch.
@@ -436,8 +524,8 @@ mod tests {
         let index = YamlIndex::build(yaml.as_bytes()).expect("valid YAML");
         let root = index.root(yaml.as_bytes()).first_child().expect("a root");
         let snapshot = snapshot_of(yaml);
-        let _scope = enter(&root, &snapshot);
-        let mut retyped = of_node(&root).expect("accepted");
+        let _scope = enter(&root, &snapshot, SecondRead::Shared);
+        let mut retyped = of_node(&root).expect("the first read");
         let doc = retyped.reindexed::<YqSemantics>().expect("indexes");
         assert!(enter_bridge::<YqSemantics>(&retyped, &doc).is_some());
         let OwnedValue::Object(map) = &mut retyped else {
@@ -462,15 +550,15 @@ mod tests {
         let root = sequence.first_child().expect("a root");
         let snapshot = snapshot_of(yaml);
         assert!(of_node(&root).is_none());
-        let outer = enter(&root, &snapshot);
+        let outer = enter(&root, &snapshot, SecondRead::Shared);
         assert!(of_node(&root).is_some_and(|v| v.shares_storage_with(&snapshot)));
         assert!(of_node(&root.first_child().expect("a key")).is_none());
         {
-            let declined = snapshot_of("a: 08\n");
-            let _inner = enter(&root, &declined);
-            assert!(of_node(&root).is_none(), "turned down");
+            let other = snapshot_of(yaml);
+            let _inner = enter(&root, &other, SecondRead::Shared);
+            assert!(of_node(&root).is_some_and(|v| v.shares_storage_with(&other)));
         }
-        assert!(of_node(&root).is_some());
+        assert!(of_node(&root).is_some_and(|v| v.shares_storage_with(&snapshot)));
         {
             let doc = snapshot.reindexed::<YqSemantics>().expect("indexes");
             let text = doc.text().as_ptr() as usize;

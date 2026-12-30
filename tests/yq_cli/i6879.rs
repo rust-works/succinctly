@@ -1,10 +1,10 @@
 //! A whole-document write reads the document the presentation snapshot already holds (#6879).
 //!
 //! Outputs are from yq v4.53.3. `PLAIN` is a document the evaluator shares with the snapshot,
-//! `SPELLED` one it reads for itself (its float `.5`), and `SHARED` and `TYPED` ones whose spelled
-//! scalars and typed keys do not keep them from being shared.
+//! `SPELLED` one it reads back for itself (its float `.5`), as it does `ALIASED` and `MERGED`, and
+//! `SHARED` and `TYPED` ones whose spelled scalars and typed keys do not keep them from being shared.
 
-use crate::run_yq_stdin;
+use crate::{run_yq_stdin, run_yq_stdin_with_stderr};
 use anyhow::Result;
 
 const PLAIN: &str = "users:\n  - name: ann # first\n    age: 31\n    score: 1.50\n    \
@@ -18,6 +18,10 @@ const SHARED: &str = "a: ~\nb:\nmode: 0644\nusers:\n  - name: ann # first\n    n
 const TYPED: &str = "paths:\n  /users:\n    200:\n      text: ok # fine\n    \
                      \"404\": {text: gone}\nports: {80: web, \"443\": tls, 1.5: x}\n\
                      true: on\n~: nil\n\"null\": quoted\n0x1F: hex\n";
+const ALIASED: &str =
+    "base: &b\n  p: 1 # first\n  q: .5\n  \"200\": True\nuse: *b\nlist:\n  - *b\n  \
+                       - {n: 08}\n!!int 7: seven\nname: ann\n";
+const MERGED: &str = "base: &b {p: 1, q: .5}\nsvc:\n  !!merge <<: *b\n  own: +2.0\nname: ann\n";
 
 fn check(doc: &str, rows: &[(&str, String)]) -> Result<()> {
     for (filter, want) in rows {
@@ -187,4 +191,75 @@ fn a_retyped_key_is_what_the_next_write_reads_6879() -> Result<()> {
             ),
         ],
     )
+}
+
+#[test]
+fn a_write_to_a_document_with_aliases_keeps_what_they_share_6879() -> Result<()> {
+    let q = "  q: .5\n";
+    check(
+        ALIASED,
+        &[
+            (".zzz = 1", format!("{ALIASED}zzz: 1\n")),
+            (".name |= upcase", ALIASED.replace("ann", "ANN")),
+            ("del(.name)", ALIASED.replace("name: ann\n", "")),
+            (".name = .use.q", ALIASED.replace("ann", ".5")),
+            (".use.p = 9", ALIASED.replace("p: 1", "p: 9")),
+            ("del(.use.q)", ALIASED.replace(q, "")),
+            (
+                "del(.use.q) | .list[0].p += 1",
+                ALIASED.replace(q, "").replace("p: 1", "p: 2"),
+            ),
+            (
+                ".list[].p += 1",
+                ALIASED
+                    .replace("p: 1", "p: 2")
+                    .replace("n: 08", "n: 08, p: 1"),
+            ),
+            (
+                ".use = .list[0] | .use.p = 9",
+                ALIASED.replace("p: 1", "p: 9"),
+            ),
+        ],
+    )?;
+    check(
+        MERGED,
+        &[
+            (".zzz = 1", format!("{MERGED}zzz: 1\n")),
+            (".name |= upcase", MERGED.replace("ann", "ANN")),
+            (".svc.p = 9", MERGED.replace("p: 1", "p: 9")),
+            ("del(.svc.own)", MERGED.replace("  own: +2.0\n", "")),
+        ],
+    )
+}
+
+/// A slot rebound to a value equal to its anchor's is no alias any more: the `1` a filter wrote is
+/// not the `1` that was read, which a document shared whole would not tell apart.
+#[test]
+fn a_slot_rebound_to_an_equal_value_is_written_alone_6879() -> Result<()> {
+    check(
+        "a: &x {p: 1}\nb: *x\n",
+        &[
+            (
+                ".b = {\"p\": 1} | .b.p = 9",
+                "a: &x {p: 1}\nb:\n  p: 9\n".to_string(),
+            ),
+            (".b.p = 1 | .a.p = 9", "a: &x {p: 9}\nb: *x\n".to_string()),
+        ],
+    )
+}
+
+/// Aliases nest past the limit where the text does not. yq has no such limit.
+#[test]
+fn a_write_to_a_document_too_deep_through_its_aliases_is_refused_once_6879() -> Result<()> {
+    let (open, close) = ("[".repeat(100), "]".repeat(100));
+    let doc = format!("a: &a {open}1{close}\nb: &b {open}*a {close}\nc: {open}*b {close}\nz: 0\n");
+    for filter in [".z = 1", "del(.z)"] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, &doc, &[])?;
+        assert_eq!((out.as_str(), code), ("", 1), "{filter}");
+        assert_eq!(
+            err, "Error: nesting depth exceeds limit of 256\n",
+            "{filter}"
+        );
+    }
+    Ok(())
 }

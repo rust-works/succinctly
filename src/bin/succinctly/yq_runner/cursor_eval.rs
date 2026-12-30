@@ -1807,20 +1807,7 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         (None, Vec::new())
     };
     let expr = rewritten_keys_expr.as_ref().unwrap_or(expr);
-    let alias_ctx = match needs_alias_context(expr, cursor, has_aliases, alias_sensitive)
-        .then(|| generic_to_owned_cursor::<YqSemantics, _>(&cursor))
-    {
-        Some(pristine) => {
-            let Some(pristine) = sink.materialize(DiagStyle::Yq, pristine, &no_location()) else {
-                return Ok(Vec::new());
-            };
-            Some(AliasContext::new(pristine, cursor))
-        }
-        None => None,
-    };
-    // The passes below compare a result with the document path by path, so they run only where the
-    // result is the document; the evaluator's own redirect (further down) needs no such thing.
-    let alias_sync_ctx = alias_ctx.as_ref().filter(|_| alias_sensitive);
+    let needs_alias_ctx = needs_alias_context(expr, cursor, has_aliases, alias_sensitive);
 
     // Snapshot the pristine presentation tree *before* evaluation too
     // (#739, ADR-0017): same shape-preserving-write gate as `alias_sync_ctx`
@@ -1878,6 +1865,14 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         None => to_owned_with_comments::<_, YqSemantics>(&cursor.value(), Some(&cursor)),
     }) {
         Some(snapshot) => {
+            // The alias context's own walk was the first to report a document neither can read, and
+            // its error may be another one: the snapshot's walk counts one level more.
+            let snapshot = snapshot.map_err(|e| {
+                needs_alias_ctx
+                    .then(|| generic_to_owned_cursor::<YqSemantics, _>(&cursor).err())
+                    .flatten()
+                    .unwrap_or(e)
+            });
             let Some(snapshot) = sink.materialize(DiagStyle::Yq, snapshot, &no_location()) else {
                 return Ok(Vec::new());
             };
@@ -1886,19 +1881,42 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         None => None,
     };
 
+    // #6879: the snapshot's value is what a walk of the cursor builds, so whoever reads the document
+    // takes a handle on it. Not a JSON-sourced one, whose numbers such a walk reads another way.
+    let document_value = presentation_sync_ctx
+        .as_ref()
+        .filter(|_| !snapshot_overridden && !json_sourced)
+        .map(|(pristine, _)| pristine);
+    let alias_ctx = if needs_alias_ctx {
+        let pristine = document_value.map_or_else(
+            || generic_to_owned_cursor::<YqSemantics, _>(&cursor),
+            |shared| Ok(shared.clone()),
+        );
+        let Some(pristine) = sink.materialize(DiagStyle::Yq, pristine, &no_location()) else {
+            return Ok(Vec::new());
+        };
+        Some(AliasContext::new(pristine, cursor))
+    } else {
+        None
+    };
+    // The passes below compare a result with the document path by path, so they run only where the
+    // result is the document; the evaluator's own redirect (further down) needs no such thing.
+    let alias_sync_ctx = alias_ctx.as_ref().filter(|_| alias_sensitive);
+    // With aliases or merges the evaluator reads the bridge's text back for itself: a write asks
+    // which positions are one node.
+    let second_read = if has_aliases || succinctly::yaml::may_hold_merge_keys(cursor) {
+        jq::write_snapshot::SecondRead::Own
+    } else {
+        jq::write_snapshot::SecondRead::Shared
+    };
+    let _write_snapshot =
+        document_value.map(|pristine| jq::write_snapshot::enter(&cursor, pristine, second_read));
+
     // ADR-0030 P2 (#5429): a read printed as YAML keeps, on each array element the evaluator
     // copied from a node, that node's presentation, resolved from the handle the element carries.
     // A write reconciles its own presentation by position and is not given handles; nor is a run
     // whose output is no YAML unless it encodes a YAML string (`to_yaml`, `@yaml`, `tostring`,
     // #6933). JSON-sourced input carries no YAML flow style to preserve.
-    // #6879: the evaluator's own reads of the document take the snapshot's value. Not a JSON-sourced
-    // one, whose numbers the evaluator reads another way, nor one with aliases or merges, where a
-    // write asks which positions are one node.
-    let _write_snapshot = presentation_sync_ctx
-        .as_ref()
-        .filter(|_| !snapshot_overridden && !json_sourced && !has_aliases)
-        .filter(|_| !succinctly::yaml::may_hold_merge_keys(cursor))
-        .map(|(pristine, _)| jq::write_snapshot::enter(&cursor, pristine));
     let encodes_yaml = !json_sourced && jq::presentation_src::expr_encodes_yaml(expr);
     let bad_int_json = !json_sourced && DocumentCursor::document_may_hold_bad_int(&cursor);
     let _presentation_gate = (encodes_yaml
