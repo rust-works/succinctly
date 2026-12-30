@@ -6950,8 +6950,10 @@ ruled out), even though real yq supports every one of them:
   is refused here instead.
   A flow collection prints its head inside its brackets and its foot below its line, and the head of an empty `[]` waits for the next key, as a scalar's does (`tests/yq_cli/i2796_collections.rs`).
   The foot of a block mapping or sequence goes where yq prints it: below the *next* entry's line (`b: 1` / `# x`), above the entries of a block value there (`b:` / `# x` / `  c: 1`), and after a blank line at the end of the document; `comments` holds its line comment for a later line, as `line_comment` does.
-  Still refused is the foot (or `comments`) of a block collection that is a sequence item or the last entry of a nested mapping, that stands beside a `<<` or before a collection key, that ends (or follows one that ends) in a collection with a foot, or whose next entry takes a comment of its own in the same expression.
-  So is one before a flow or empty collection, where yq writes `b:` / `# x` / `[2]` and cannot read it back (ADR-0018 rule 4(a)).
+  So does the foot of a block sequence item (`-` / `# x` / `  j: 2` where the next item is a block one), and that of the last entry of a nested collection goes below the line after the collections it ends (`tests/yq_cli/i2796_items.rs`).
+  Still refused is the foot (or `comments`) of a block collection that stands beside a `<<` or before a collection key, that ends (or follows one that ends) in a collection with a foot, or whose next entry takes a comment of its own in the same expression.
+  Also refused is one on a sequence item or the last entry of a nested collection where a later stage of the pipe reads the document (`.a[0] foot_comment = "x" | .a`), where an item it ends or the item after it has a foot, and where the document ends there and has comment lines at its end.
+  A foot before a flow or empty collection is refused too, where yq writes `b:` / `# x` / `[2]` and cannot read it back (ADR-0018 rule 4(a)).
   A text is placed after the whole pipe has run, so a later stage that copies or renames the node does not carry it: `.a foot_comment = "y" | .b = .a` prints `# y` below `a` only, and `.c = .a | del(.a)` loses it, where yq keeps it on the copy; scalar targets behave the same.
   With `-c`, a comment written into a nested flow collection sits two columns left of yq's, and the blank line yq leaves above a sequence below such a foot is missing.
   An alias target (`c: *x`) is refused too, and so is clearing the head of a

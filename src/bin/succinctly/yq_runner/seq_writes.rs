@@ -1262,6 +1262,7 @@ pub(super) fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
                 &mut value,
                 &mut comments,
                 keep_merge_tree,
+                places_held_comments,
             ) {
                 sink.report(DiagStyle::Yq, &refusal, &no_location());
                 return Ok(Some(Vec::new()));
