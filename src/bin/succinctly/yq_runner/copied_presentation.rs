@@ -2014,8 +2014,9 @@ fn overlay_new_entries(
 
 /// Make `node`, a copy, the value of a key that a `*n` merge adds. yq creates each such mapping and
 /// key anew: the lines around a key and on its own line are not copied, and a flow mapping with
-/// members turns block. Its comment stays on the node, which yq prints on a later line. A sequence
-/// is assigned as it is, with all it holds.
+/// members turns block. Its comment stays on the node, which yq prints on a later line. A mapping
+/// with members also loses an explicit `!!map`, which only restates what yq creates, and keeps any
+/// other tag. An empty mapping, and a sequence with all it holds, is assigned as it is.
 fn as_new_entry(value: &OwnedValue, node: &mut CommentTree) {
     if node.says_nothing() {
         return;
@@ -2023,8 +2024,13 @@ fn as_new_entry(value: &OwnedValue, node: &mut CommentTree) {
     let mut meta = node.meta().with_head_foot(Vec::new(), Vec::new());
     if let OwnedValue::Object(members) = value {
         meta = meta.with_value_head(Vec::new()).with_value_foot(Vec::new());
-        if meta.style == "flow" && !members.is_empty() {
-            meta.style = "";
+        if !members.is_empty() {
+            if meta.style == "flow" {
+                meta.style = "";
+            }
+            if matches!(meta.tag(), Some("!!map" | "tag:yaml.org,2002:map")) {
+                meta = meta.with_tag(None);
+            }
         }
     }
     node.set_meta(meta);

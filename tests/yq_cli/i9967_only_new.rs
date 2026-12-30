@@ -102,6 +102,23 @@ fn a_new_flow_mapping_turns_block_9967() -> Result<()> {
     )
 }
 
+/// yq creates a mapping with members without its `!!map`. Other tags stay, as does all a sequence
+/// holds.
+#[test]
+fn a_new_mapping_takes_no_map_tag_9967() -> Result<()> {
+    let head = "def:\n  m: !!map\n    a: 1\n    n: !!map {b: !!str 2}\n  e: !!map {}\n  l: !!seq\n    - !!map\n      q: 1\n    - !!map {r: 1}\n  c: !bar\n    d: !!map\n      z: 1\ng:\n  a: 1\n";
+    let added = "  m:\n    a: 1\n    n:\n      b: !!str 2\n  e: !!map {}\n  l: !!seq\n    - !!map\n      q: 1\n    - !!map {r: 1}\n  c: !bar\n    d:\n      z: 1\n";
+    let want = format!("{head}{added}");
+    check(".g *=n .def", head, &want)?;
+    check(".def as $d | .g *=n $d", head, &want)?;
+    let built = "  p:\n    a: 1\n    n:\n      b: !!str 2\n  q:\n    - !!map\n      a: 1\n      n: !!map {b: !!str 2}\n";
+    check(
+        ".g *=n {\"p\": .def.m, \"q\": [.def.m]}",
+        head,
+        &format!("{head}{built}"),
+    )
+}
+
 #[test]
 fn a_new_entry_beside_an_anchor_or_in_with_9967() -> Result<()> {
     check(
