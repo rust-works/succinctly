@@ -229,3 +229,151 @@ pub(super) fn writes_by_item(program: &Expr) -> Option<Expr> {
             .collect(),
     ))
 }
+
+/// `(T, fields)` for a `stage` that is `with(T; del(.))` or `T |= del(.)`, where `T` is `fields`, a
+/// `[]` and then `select`s that a later write can resolve.
+fn deletes_selected(stage: &Expr) -> Option<(&Expr, Vec<&str>)> {
+    let Expr::Update { path, filter } = stage else {
+        return None;
+    };
+    if !matches!(strip_parens(filter), Expr::Builtin(Builtin::Del(node))
+        if matches!(strip_parens(node), Expr::Identity))
+    {
+        return None;
+    }
+    let write = Expr::Update {
+        path: path.clone(),
+        filter: Box::new(Expr::Literal(Literal::Bool(true))),
+    };
+    if !jq::yq_update_selects_by_position(&write) {
+        return None;
+    }
+    let mut steps = Vec::new();
+    flat_stages(path, &mut steps);
+    steps.retain(|step| !matches!(step, Expr::Identity));
+    let mut fields = Vec::new();
+    for &step in &steps {
+        let Expr::Field(name) = step else {
+            break;
+        };
+        fields.push(name.as_str());
+    }
+    let selects = |step: &&Expr| matches!(step, Expr::Builtin(Builtin::Select(_)));
+    match &steps[fields.len()..] {
+        [Expr::Iterate, rest @ ..] if rest.iter().all(selects) => {
+            Some((strip_parens(path), fields))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `stage` writes a literal to one node, or deletes a field, and the mapping or sequence at
+/// `fields` is still one afterwards: it writes elsewhere, below that node, or adds to it. Not a write
+/// through a `[]` or a `select` or a `+=` of a mapping, behind which a `del` can put comments on the
+/// wrong node, nor of a copy, which keeps the line of the node it was made from.
+fn keeps_container(stage: &Expr, fields: &[&str]) -> bool {
+    let (path, value, adds) = match stage {
+        Expr::Assign { path, value } => (path, Some(value), false),
+        Expr::Update { path, filter } => (path, Some(filter), false),
+        Expr::CompoundAssign {
+            op: AssignOp::Add,
+            path,
+            value,
+        } if !matches!(strip_parens(value), Expr::Object(_)) => {
+            let adds = matches!(strip_parens(value), Expr::Array(_));
+            (path, Some(value), adds)
+        }
+        Expr::Builtin(Builtin::Del(path)) => (path, None, false),
+        _ => return false,
+    };
+    let mut steps = Vec::new();
+    flat_stages(path, &mut steps);
+    steps.retain(|step| !matches!(step, Expr::Identity));
+    let writes = match value {
+        Some(value) => is_closed_literal(value),
+        // Not an item (`.a[5]`, `.a.5`): past the end of a sequence, yq's `del` makes it longer.
+        None => matches!(steps.last(), Some(Expr::Field(name))
+            if jq::yq_parse_int64(name.as_str()).is_none()),
+    };
+    if !writes || !steps.iter().all(|step| names_a_node(step)) {
+        return false;
+    }
+    for (at, name) in fields.iter().enumerate() {
+        match steps.get(at) {
+            Some(Expr::Field(field)) if field.as_str() == *name => {}
+            Some(Expr::Field(_)) => return true,
+            _ => return false,
+        }
+    }
+    steps.len() > fields.len() || adds
+}
+
+/// Whether `stage` steps to one node, whatever the length of the sequence it is in.
+fn names_a_node(stage: &Expr) -> bool {
+    is_plain_field(stage) || matches!(stage, Expr::Index { idx, key: None } if *idx >= 0)
+}
+
+/// Whether each document below `root` has a mapping or a sequence at `fields`.
+fn holds_container<W: AsRef<[u64]> + Clone>(root: YamlCursor<'_, W>, fields: &[&str]) -> bool {
+    let is_container = |document: YamlCursor<'_, W>| {
+        let mut node = document;
+        for name in fields {
+            let YamlValue::Mapping(members) = node.value() else {
+                return false;
+            };
+            let Some(member) = members.find_cursor(name) else {
+                return false;
+            };
+            node = member;
+        }
+        matches!(node.value(), YamlValue::Mapping(_) | YamlValue::Sequence(_))
+    };
+    let YamlValue::Sequence(mut documents) = root.value() else {
+        return false;
+    };
+    while let Some((document, rest)) = documents.uncons_cursor() {
+        if !is_container(document) {
+            return false;
+        }
+        documents = rest;
+    }
+    true
+}
+
+/// `program` with its `with(T; del(.))` as the `del(T)` it is, where that selects by `line` or
+/// `column` after earlier writes (#9854), or `None`. A `del` resolves its target from the positions
+/// that those left, and takes the comments of what it deletes along; the update read each position
+/// as `0`. Only where nothing sets the two apart. yq's `with` also creates what its target misses, so
+/// the node that `T` iterates has to be there, before the program and at the `del`. And a `del` keeps
+/// each comment on its item only after one write as in [`keeps_container`], or several `=`, and before
+/// stages that step to one node. For an input without an alias or a merge key, as
+/// [`writes_by_item`].
+pub(super) fn deletes_by_line<W: AsRef<[u64]> + Clone>(
+    program: &Expr,
+    root: YamlCursor<'_, W>,
+) -> Option<Expr> {
+    if !jq::walk::uses_position_builtins(program) {
+        return None;
+    }
+    let mut stages = Vec::new();
+    flat_stages(program, &mut stages);
+    stages.retain(|stage| !matches!(stage, Expr::Identity));
+    let at = stages
+        .iter()
+        .position(|stage| deletes_selected(stage).is_some())?;
+    let (target, fields) = deletes_selected(stages[at])?;
+    let (before, after) = (&stages[..at], &stages[at + 1..]);
+    let assigns = |stage: &&Expr| matches!(stage, Expr::Assign { .. });
+    let same = jq::walk::uses_position_builtins(target)
+        && !before.is_empty()
+        && (before.len() == 1 || before.iter().all(assigns))
+        && before.iter().all(|stage| keeps_container(stage, &fields))
+        && after.iter().all(|stage| names_a_node(stage))
+        && holds_container(root, &fields);
+    if !same {
+        return None;
+    }
+    let mut rewritten: Vec<Expr> = stages.iter().map(|&stage| stage.clone()).collect();
+    rewritten[at] = Expr::Builtin(Builtin::Del(Box::new(target.clone())));
+    Some(Expr::pipe(rewritten))
+}
