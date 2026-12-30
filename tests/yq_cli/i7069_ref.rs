@@ -29,7 +29,6 @@ const ROWS: &[(&str, &str)] = &[
     (".l ref $x | $x[] |= . * 2", "a:\n  b: thing # c1\n  c: something\nl: [2, 4, 6]\nm: &m {x: 1, y: {z: 2}}\nal: *m\n\"k e/y\": 7 # k\nn:\n"),
     (".l[1] ref $x | $x = 9", "a:\n  b: thing # c1\n  c: something\nl: [1, 9, 3]\nm: &m {x: 1, y: {z: 2}}\nal: *m\n\"k e/y\": 7 # k\nn:\n"),
     (".m.y ref $x | $x.z = 5 | $x", "{z: 5}\n"),
-    (".al.x ref $x | $x = 5", "a:\n  b: thing # c1\n  c: something\nl: [1, 2, 3]\nm: &m {x: 5, y: {z: 2}}\nal: *m\n\"k e/y\": 7 # k\nn:\n"),
     (".al ref $x | $x = 5", "a:\n  b: thing # c1\n  c: something\nl: [1, 2, 3]\nm: &m {x: 1, y: {z: 2}}\nal: 5\n\"k e/y\": 7 # k\nn:\n"),
     (r#".["k e/y"] ref $x | $x = 8"#, "a:\n  b: thing # c1\n  c: something\nl: [1, 2, 3]\nm: &m {x: 1, y: {z: 2}}\nal: *m\n\"k e/y\": 8 # k\nn:\n"),
     (".n ref $x | $x.q = 1", "a:\n  b: thing # c1\n  c: something\nl: [1, 2, 3]\nm: &m {x: 1, y: {z: 2}}\nal: *m\n\"k e/y\": 7 # k\nn:\n  q: 1\n"),
@@ -53,10 +52,13 @@ fn a_ref_variable_writes_the_document_7069() -> Result<()> {
 
 /// Each is answered by yq in a way this does not reproduce, or refused by yq too.
 const REFUSED: &[(&str, &str)] = &[
-    // yq drops the write.
-    (".zz ref $x | $x = 1", "not in the document"),
-    (".a.b.c ref $x | $x = 1", "not in the document"),
-    (".l[7] ref $x | $x = 1", "not in the document"),
+    // yq writes to the anchor's node, but `.al | has("x")` is false on an alias, as in yq.
+    (".al.x ref $x | $x = 5", "does not hold itself"),
+    // yq drops the write, or pads the list.
+    (".n.q ref $x | $x = 1", "does not hold itself"),
+    (".zz ref $x | $x = 1", "does not hold itself"),
+    (".a.b.c ref $x | $x = 1", "does not hold itself"),
+    (".l[7] ref $x | $x = 1", "does not hold itself"),
     (".l[] ref $x | $x = 9", "a path to one node"),
     (".a.b, .a.c ref $x | $x = 9", "part of a filter"),
     (".a | .b ref $x | $x = 9", "part of a filter"),
@@ -84,6 +86,11 @@ fn a_ref_that_is_not_covered_is_refused_7069() -> Result<()> {
         assert_eq!((out.as_str(), code), ("", 1), "{filter}: {err}");
         assert!(err.contains(why), "{filter}: {err}");
     }
+    // yq writes a merged key to the anchor.
+    let merged = "m: &m {x: 1}\nmm:\n  <<: *m\n  k: 1\n";
+    let (out, err, code) = run_yq_stdin_with_stderr(".mm.x ref $x | $x = 5", merged, &[])?;
+    assert_eq!((out.as_str(), code), ("", 1), "{err}");
+    assert!(err.contains("does not hold itself"), "{err}");
     let (out, err, code) = run_yq_stdin_with_stderr(".n ref $x | $x = 1", DOC, &["--eval-all"])?;
     assert_eq!((out.as_str(), code), ("", 1), "{err}");
     assert!(err.contains("--eval-all"), "{err}");

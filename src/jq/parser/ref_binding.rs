@@ -3,14 +3,15 @@
 //! While nothing moves or replaces that node, `$x` is another way to write `PATH`, so the filter is
 //! read again with `PATH` in place of each `$x` (`.a.b ref $x | $x = 1` is `.a.b = 1`). yq answers
 //! the two spellings alike. They part ways where `PATH` is not in the document: yq then binds a
-//! node no document holds, and drops the writes to it. A `select` in front of the body raises an
-//! error there. A body this does not cover is refused.
+//! node no document holds, and drops most writes to it. A `select` in front of the body raises an
+//! error unless the parent `has` the last step, which is also false where the parent is an alias or
+//! gets the key from a `<<` merge; yq writes to those. A body this does not cover is refused.
 
 use super::*;
 
-/// What the filter raises over a document without the bound node.
+/// What the filter raises where the parent does not `has` the last step of the path.
 const NODE_NOT_THERE: &str =
-    "`ref` to a path that is not in the document is not supported (yq drops most writes to it, #7069)";
+    "`ref` to a node its parent does not hold itself (a missing one, or one reached through an alias or a `<<` merge) is not supported (#7069)";
 
 /// What a stage of the body does to the binding.
 enum Role {
@@ -152,7 +153,7 @@ fn path_text(steps: &[&Expr]) -> Option<String> {
     Some(text)
 }
 
-/// The stage that raises [`NODE_NOT_THERE`] over a document without the node at `steps`.
+/// The stage that raises [`NODE_NOT_THERE`] unless the parent of the node at `steps` holds it.
 fn presence_check(steps: &[&Expr]) -> Option<String> {
     let (last, parent) = steps.split_last()?;
     let mut parent = path_text(parent)?;

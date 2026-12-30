@@ -7011,7 +7011,9 @@ ruled out), even though real yq supports every one of them:
   `BODY` is read with `PATH` in place of `$x`, which yq v4.53.3 answers alike.
   Its stages may be a literal assigned to `$x` or below it (`$x.k`, `$x[0]`, `$x[]`), or added, subtracted or multiplied in, `$x |= f` and `with($x; f)` where `f` does not name `$x`, a literal metadata write, `del($x)`, and after the last use of `$x` a literal write or an update to another static path, or one read at the end.
   Refused as not supported, though yq answers them: a right side that copies a node (`$x = .c`, `.c = $x`), a `$x` used after `del($x)`, after a write to another path or inside the body of `|=`, a `ref` that does not start the filter or ends inside a comma, a `PATH` that names more than one node, holds a `<<` or a negative index, and any `ref` under `--eval-all`.
-  A `PATH` that names no node of the document is an error here; yq drops most writes through such a `$x` and prints the document with exit 0, but pads a list for an index past its end and writes a key a `<<` merge gives to the anchor.
+  A `PATH` whose parent does not hold the last step itself (`has` is false) is an error here.
+  Where the node is missing, yq drops most writes through such a `$x` and prints the document with exit 0, but pads a list for an index past its end.
+  Where the parent is an alias (`.al.x` over `al: *m`) or gets the key from a `<<` merge, yq writes to the anchor's node, as `.al.x = 5` does here.
   In a multi-document file, the documents before one that lacks the node are printed first.
 - **`style` of a tagged node** is `"tagged"` when only the tag styles it and `"<unknown>"` when it also has quotes, a block scalar or a flow collection ([#6881](https://github.com/rust-works/succinctly/issues/6881)), as in yq.
   Over an owned value (`with_entries(.value |= style)`) there is no node to read, and the getter answers `""` as it did for an untagged one.
