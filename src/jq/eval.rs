@@ -3071,6 +3071,9 @@ pub mod alias_identity {
         /// `merged` by the member's position (as [`position_key`] spells it), so a path prefix
         /// finds its member without a scan of the document's merges.
         merged_by_member: std::collections::HashMap<Vec<u8>, usize>,
+        /// Index in `merged_mappings` of each mapping's position (as [`position_key`] spells it),
+        /// as [`Self::merging_at`] finds it (#4223).
+        merging_by_position: std::collections::HashMap<Vec<u8>, usize>,
         /// Every proper prefix of a member's position.
         merged_prefixes: std::collections::HashSet<Vec<u8>>,
         /// Whether the document has a `<<`, wherever the table was narrowed to since (#9511).
@@ -3174,6 +3177,7 @@ pub mod alias_identity {
                 merged: Vec::new(),
                 merged_mappings: Vec::new(),
                 merged_by_member: std::collections::HashMap::new(),
+                merging_by_position: std::collections::HashMap::new(),
                 merged_prefixes: std::collections::HashSet::new(),
                 has_merges: false,
                 pristine: None,
@@ -3789,7 +3793,23 @@ pub mod alias_identity {
                 }
             }
             self.merged_mappings = merged_mappings;
+            self.index_merged_mappings();
             self
+        }
+
+        fn index_merged_mappings(&mut self) {
+            self.merging_by_position.clear();
+            for (idx, mm) in self.merged_mappings.iter().enumerate() {
+                if let Some(key) = position_key(&mm.mapping) {
+                    self.merging_by_position.entry(key).or_insert(idx);
+                }
+            }
+        }
+
+        /// The merge layout of the mapping at `at`; `None` where the list changed under the index.
+        fn merging_at(&self, at: &[OwnedValue]) -> Option<&MergedMapping> {
+            let idx = *self.merging_by_position.get(&position_key(at)?)?;
+            self.merged_mappings.get(idx).filter(|mm| mm.mapping == at)
         }
 
         /// This table after a write rebound some positions (#9004): the alias positions whose
@@ -5020,6 +5040,7 @@ pub mod alias_identity {
                 Some(mm)
             })
             .collect();
+        next.index_merged_mappings();
         next.detached = true;
         next
     }
@@ -9459,6 +9480,10 @@ pub mod alias_identity {
                 steps.push(step);
             }
             let at = node_position(table, doc, &steps);
+            // A write that replaced the mapping may have given it the key, with the same value.
+            if table.is_rebuilt(&at) {
+                return None;
+            }
             let Some(OwnedValue::Object(fields)) = get_value_at_path(doc, &at) else {
                 return None;
             };
@@ -9467,7 +9492,7 @@ pub mod alias_identity {
             if fields.contains_key(name) == asks_merge {
                 return None;
             }
-            let mm = table.merged_mappings.iter().find(|mm| mm.mapping == at)?;
+            let mm = table.merging_at(&at)?;
             let (mut own, mut merges, mut brought) = (false, false, false);
             // Whether the value holds all that was read there, for a mapping whose sources are
             // outside the part of the document this table is of.
@@ -11425,6 +11450,7 @@ pub mod alias_identity {
             replaced.iter().filter_map(|p| position_key(p)).collect();
         next.merged_mappings
             .retain(|mm| !position_key(&mm.mapping).is_some_and(|k| replaced_keys.contains(&k)));
+        next.index_merged_mappings();
         let mut merged = core::mem::take(&mut next.merged);
         merged.retain(|m| {
             !m.member
@@ -90806,7 +90832,12 @@ fn rewrite_select_for_alias(
         Expr::Builtin(Builtin::Has(arg)) if at_alias => {
             *changed = true;
             let new_arg = rewrite_select_for_alias(arg, at, at_alias, doc, false, changed);
-            fold_to_bool_preserving(new_arg, false)
+            // One answer per input, so none over the empty output of an earlier stage (#4223).
+            if matches!(unwrap_paren(&new_arg), Expr::Literal(_)) {
+                const_bool_per_item(false)
+            } else {
+                fold_to_bool_preserving(new_arg, false)
+            }
         }
         Expr::Builtin(Builtin::Has(arg)) => {
             let answer = match unwrap_paren(arg) {
@@ -90819,7 +90850,7 @@ fn rewrite_select_for_alias(
                 || expr.clone(),
                 |answer| {
                     *changed = true;
-                    Expr::Literal(Literal::Bool(answer))
+                    const_bool_per_item(answer)
                 },
             )
         }

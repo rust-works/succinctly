@@ -132,6 +132,42 @@ const COMPOSE_ROWS: &[(&str, &str)] = &[
         r#".services | (.[] | select(has("tag"))).new = 1 | .[] | select(has("new")) | key"#,
         r#""api""#,
     ),
+    (
+        r#"del(.services[] | select((select(.port == 99) | has("tag") | not) and ([1] | length) == 1))"#,
+        r#"{"x-base":{"image":"a","tag":1},"services":{"web":{"image":"a","tag":1,"port":80},"db":{"tag":1,"image":"pg"},"api":{"image":"api","port":81,"tag":5}}}"#,
+    ),
+    (
+        r#"del(.services[] | select((select(.port == 80) | has("tag") | not) and ([1] | length) == 1))"#,
+        r#"{"x-base":{"image":"a","tag":1},"services":{"db":{"tag":1,"image":"pg"},"api":{"image":"api","port":81,"tag":5}}}"#,
+    ),
+    (
+        r#"(.services[] | select(select(.port == 99) | has("<<"))).new = 1"#,
+        r#"{"x-base":{"image":"a","tag":1},"services":{"web":{"image":"a","tag":1,"port":80},"db":{"tag":1,"image":"pg"},"api":{"image":"api","port":81,"tag":5}}}"#,
+    ),
+    (
+        r#"(.services[] | select(select(.port == 80) | has("<<"))).new = 1"#,
+        r#"{"x-base":{"image":"a","tag":1},"services":{"web":{"image":"a","tag":1,"port":80,"new":1},"db":{"tag":1,"image":"pg"},"api":{"image":"api","port":81,"tag":5}}}"#,
+    ),
+    (
+        r#"(.services[] | select(has("tag") == false)).new = 1"#,
+        r#"{"x-base":{"image":"a","tag":1},"services":{"web":{"image":"a","tag":1,"port":80,"new":1},"db":{"tag":1,"image":"pg","new":1},"api":{"image":"api","port":81,"tag":5}}}"#,
+    ),
+    (
+        r#".services.web += {"tag": 1} | del(.services[] | select(has("tag")))"#,
+        r#"{"x-base":{"image":"a","tag":1},"services":{"db":{"tag":1,"image":"pg"}}}"#,
+    ),
+    (
+        r#".services.web *= {"tag": 1} | del(.services.web | select(has("tag")))"#,
+        r#"{"x-base":{"image":"a","tag":1},"services":{"db":{"tag":1,"image":"pg"},"api":{"image":"api","port":81,"tag":5}}}"#,
+    ),
+    (
+        r#". * {"services": {"web": {"tag": 1}}} | del(.services.web | select(has("tag")))"#,
+        r#"{"x-base":{"image":"a","tag":1},"services":{"db":{"tag":1,"image":"pg"},"api":{"image":"api","port":81,"tag":5}}}"#,
+    ),
+    (
+        r#". *= {"services": {"web": {"tag": 1}}} | del(.services.web | select(has("tag")))"#,
+        r#"{"x-base":{"image":"a","tag":1},"services":{"db":{"tag":1,"image":"pg"},"api":{"image":"api","port":81,"tag":5}}}"#,
+    ),
 ];
 
 const ITEMS: &str = "\
@@ -168,6 +204,14 @@ const ITEMS_ROWS: &[(&str, &str)] = &[
     (
         r#"del(.m[] | select(has("p") and has("q")))"#,
         r#"{"base":{"p":1},"s":[{"p":1},{"p":8},{"p":1}],"m":{"k":{"p":1,"q":2}}}"#,
+    ),
+    (
+        r#"del(.s[] | select((select(.p == 99) | has("p") | not) and ([1] | length) == 1))"#,
+        r#"{"base":{"p":1},"s":[{"p":1},{"p":8},{"p":1}],"m":{"k":{"p":1,"q":2}}}"#,
+    ),
+    (
+        r#"del(.s[2] | select((select(.p == 1) | has("p") | not) and ([1] | length) == 1))"#,
+        r#"{"base":{"p":1},"s":[{"p":1},{"p":8}],"m":{"k":{"p":1,"q":2}}}"#,
     ),
 ];
 
