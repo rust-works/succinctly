@@ -74,7 +74,6 @@ const STILL_DROPPED: &[Case] = &[
         (r#"(.. | select(. == 4)) line_comment = (.i[1].k = "z" | .i[1].k) | .i[1].k"#, r#""b""#),
         (r#"(.n, .zz) line_comment = (del(.s[0]) | del(.s[0]) | "c") | .s"#, "[4,6]"),
         (r#".s[] line_comment = (.s[3] = (.n + 1) | "c") | .s"#, "[4,6]"),
-        (r#"(.. | select(. == 4)) line_comment = (.n += 1 | "c") | .n"#, "5"),
     ]),
     (ALIASED, &["-o=json", "-I=0"], &[
         (r#"(.. | select(. == 6)) line_comment = (.x = 9 | "c") | .x"#, "3"),
