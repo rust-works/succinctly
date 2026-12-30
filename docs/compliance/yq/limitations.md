@@ -6918,7 +6918,15 @@ ruled out), even though real yq supports every one of them:
   A rename through a comma behaves as `(.c | (.d, .e) | key)` does: `=` can be refused for a duplicate key, and `|=` loses the key's quotes.
   With any other step in the path (`parent`, `..`, a `select` that reads `key`, `path` or `parent`) every write to such a target is still dropped, where yq writes it: `(.c[] | (select(key != "d") | key)) line_comment = "x"`.
   An operator assignment to one (`+=`), and a write to its `style`, `tag` or `anchor`, were dropped too and are refused now, as to `(.c.d | key)`, though yq writes them.
-  A rename in a `with` body (`with(.c; (.d | key) = "z")`) is still dropped, and one in a `|=` body (`.c |= ((.d | key) = "z")`) loses the quotes of the key, which yq keeps.
+  A rename in a `with` or `|=` body, `with(.c; (.d | key) = "z")` or `.c |= ((.d | key) = "z")`, is the plain `(.c.d | key) = "z"`, and keeps the key's quotes and the comments ([#8132](https://github.com/rust-works/succinctly/issues/8132), `tests/yq_cli/i8132_with_key_rename.rs`).
+  That covers a path of fields and indexes, and in a `with` also `.[]` and a `select` of field comparisons or `has("k")` behind a `.[]` or `..`; a `|=` over several nodes keeps its own route.
+  A mapping that several aliases share is renamed once by `with(.c[]; (.[] | key) |= "x_" + .)`, where yq renames it once for each alias.
+  The new name there is a literal, a `|=` that reads the key alone, or, below fixed steps, a path from the node.
+  Below fixed steps the body may also write literals and `del`.
+  With any other path, name or stage (`with(.l[]; (.d | key) = .k)`, `with(.c; .k = .d | (.d | key) = "z")`) the key is renamed, but the nodes the path names lose their comments and styles, which yq keeps.
+  A new name that the mapping already has is refused there too, where yq writes both keys.
+  Still dropped are a bare `key` target (`with(.c.d; key = "z")`) with such another path, name or stage, and a rename that a `|=` body follows with a `select` that fails.
+  Over a mapping that gets `d` from a `<<` merge, `with(.. | select(has("d")); (.d | key) = .k)` writes a key on that mapping, as the same body of a `|=` does, where yq leaves the mapping alone ([#4954](https://github.com/rust-works/succinctly/issues/4954), [#9250](https://github.com/rust-works/succinctly/issues/9250)).
   `(PATH | key) style = "x"` is refused in each spelling read as a key target, since a key has to be found as the node yq steps to, which the paths of a value do not say.
   Writing it needs the key nodes from the document's cursor, right in at least these cases: a `select` in `PATH` that reads `path`, `parent` or a node's metadata, an inline `<<` mapping, integer keys not written in decimal (`0x10`), an alias that a `select` picks or that an earlier stage replaced, and more than 64 targets.
   Checked by 11 `meta_assign_key_*_2796` goldens, 9 `meta_assign_keys_*_6792` ones (two of them the refused mixed shapes) and, for #2796, a differential fuzz of ~7,200 accepted writes over
