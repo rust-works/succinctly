@@ -425,19 +425,24 @@ impl<'e> WriteAnalysis<'e> {
                 })
             })
             .unwrap_or_default();
+        // #5431: a pipe that stays clear of every alias is matched as in a document without any.
+        let in_stages = !has_aliases
+            || presentation_sync_ctx.is_some_and(|(_, tree)| {
+                writes_clear_of_aliases(rewrites.pass_expr(), tree, merged_mappings)
+            });
         // #7231: a chain that writes one node twice is reconciled a stage at a time, the
         // presentation a copy brings included (the core's `staged` then keeps the whole-query copy
         // pass from running). For a document with aliases, whose writes the evaluator redirects
         // through them, only a chain that copies a node and writes below the copy, clear of every
-        // alias (#9135).
+        // alias (#9135), or one that copies none and is clear of them (#5431).
         let chained_stages = presentation_sync_ctx
-            .filter(|_| !(has_aliases && alias_groups.is_empty() && merged_mappings.is_empty()))
+            .filter(|_| in_stages || !(alias_groups.is_empty() && merged_mappings.is_empty()))
             .and_then(|_| {
                 let mut exprs = rewrites.chain_exprs().into_iter().flatten();
                 exprs.find_map(|expr| chained_write_stages(expr, &write_targets))
             })
             .filter(|stages| {
-                !has_aliases
+                in_stages
                     || copies_clear_of_aliases(stages, alias_groups, merged_mappings).is_some()
             });
         // #5431: stage-by-stage reconcile when a pipe writes an array, or modifies or deletes inside
@@ -445,7 +450,7 @@ impl<'e> WriteAnalysis<'e> {
         // inside an array whose items it has moved.
         let array_rewrite_stages =
             presentation_sync_ctx
-                .filter(|_| !has_aliases)
+                .filter(|_| in_stages)
                 .and_then(|(pristine, tree)| {
                     let (expr, keep_flow) = match rewrites.moved_writes.as_ref() {
                         Some(moved) => (&moved.expr, moved.keep_flow.as_slice()),

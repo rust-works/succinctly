@@ -8903,7 +8903,7 @@ Later-stage negative indices after earlier `del`/`delpaths` stages (`del(.arr[0]
 Some shapes are not resolved, and print the comment of the slot an element moved into rather than its own.
 A negative index into an array after an unmodelled length change (such as `.arr += ["Z"] | del(.arr[0]) | del(.arr[-1])` or a path past the end of an array that pads it before a negative index is counted), because which slot it names depends on a length the static tracker cannot know.
 A write at or past the end of the array next to a `del` matches when each stage writes a literal, copies a node or deletes one item, at a path of plain keys and indices (`.arr[5] = "Z" | del(.arr[0])`, [#9177](https://github.com/rust-works/succinctly/issues/9177)).
-It does not through `setpath`/`delpaths`, with an index in quotes (`del(.arr["0"])`), with several indices in one bracket (`del(.arr[0,1])`), when a write goes through an index into a mapping, or in a document that has an alias.
+It does not through `setpath`/`delpaths`, with an index in quotes (`del(.arr["0"])`), with several indices in one bracket (`del(.arr[0,1])`), when a write goes through an index into a mapping, or in a document that has an alias, unless the pipe stays clear of it as described for [#5431](https://github.com/rust-works/succinctly/issues/5431) below.
 Nor does it when a later `del` names an item past the end of the array (`del(.arr[0]) | .arr[5] = 5 | del(.arr[9])`, for which yq pads the array), or when a copy reads a path that is not there (`del(.arr[0]) | .arr[4] = .nope`).
 A write that fans out after the `del` (`del(.arr[0]) | .arr[] |= f`, `del(.arr[0]) | sort_keys(..)`) matches too, when the `del` itself is of the kind above ([#9187](https://github.com/rust-works/succinctly/issues/9187)).
 A write whose path is computed (`.[.K] = 5 | del(.arr[0])`, `(.m.t | parent) = 5 | del(.arr[0])`, `(.m[] | select(. == 1)) += 1 | del(.arr[0])`) is read as the same write to the nodes it names, so it matches where that one does ([#9672](https://github.com/rust-works/succinctly/issues/9672)).
@@ -8934,7 +8934,10 @@ Such a write may also name its nodes by a computed path or a comma (`.[.k][0] = 
 It is not where that makes more than 32 writes, where one target is inside another or a `del` deletes an array item beside a deeper path in that same array (`del(.arr[0], .arr[1].v)`), or where the path reads more than values, names no node, or names nodes of one branch at different depths.
 Any other pipe is matched at once, so an item may print its neighbour's comment.
 Such are pipes with a `map` that wraps or unwraps items (`map([.])`, `map(.[0])`), or a `select` that reads `key`, `path`, `parent` or presentation.
-So is any pipe over a document that has an alias, and one with a write that has to be read as others over a document that has a `<<`.
+So is one with a write that has to be read as others over a document that has an alias or a `<<`.
+In a document that has an alias, a pipe is matched a stage at a time only where each stage is one of the writes above, copies and adds no node of the document, and stays clear of every anchor, alias and `<<`.
+A stage stays clear where the path to the array goes through none of them and nothing in the array holds one (`del(.web.ports[0]) | .web.ports += ["x"]` beside `log: &log` and `db: {log: *log}`).
+The array may be a key of its own in a mapping with a `<<` (`web: {<<: *base, ports: [..]}`), where no source of the merge has that key or a `<<` itself.
 A `map` that gives the items each other's values (`.arr |= map((. % 2) + 1)` over `1` and `2`) is read as a move, alone or in such a pipe.
 A `del` by content can also uncover a mismatch that stopping the analysis used to hide: after `.d |= reverse | del(.e[] | select(.t == "b")) | del(.d[0]) | .d |= reverse` the items of `.d` print their neighbours' comments, as the same pipe without the second stage always has.
 With aliases, such a `del` can leave an alias written as its value: `del(.. | select(. == "b" or . == "c"))` over `d: [&a b, "c", *a, 0x2]` and `m: *a` prints `m: b`, where yq prints `m: *a` and cannot read its own output back.

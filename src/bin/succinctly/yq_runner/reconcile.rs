@@ -2357,6 +2357,96 @@ pub(super) fn array_rewrite_pipe<'e>(
     ((rewritten || moved()) && all_add_cleanly(&stages, pristine)).then_some(stages)
 }
 
+/// Whether each stage of `expr` is a write that [`keeps_items`] names, reads no node but the one it
+/// writes, and writes or deletes only where no anchor, alias or `<<` of the document `tree` is of
+/// reaches (#5431).
+///
+/// Such a pipe leaves all of those where they are and is redirected by none, so it is matched a stage
+/// at a time as in a document without any. A path is followed down to the first step that may name an
+/// item, whose place an earlier stage may have given to another: nothing below may hold a mark. In a
+/// mapping with a `<<`, a key of its own that no source has is a node like any other
+/// (`web: {<<: *base, ports: [..]}`), but for a `del` of the key, which the merge layout records.
+#[cold]
+#[inline(never)]
+pub(super) fn writes_clear_of_aliases(
+    expr: &Expr,
+    tree: &CommentTree,
+    merged_mappings: &[jq::MergedMapping],
+) -> bool {
+    let is_own_key = |merged: &jq::MergedMapping, key: &str| {
+        let mut own = 0;
+        merged.list_alias.is_none()
+            && merged.slots.iter().all(|slot| match slot {
+                jq::MergedSlot::Own(name) => {
+                    own += usize::from(name == key);
+                    true
+                }
+                jq::MergedSlot::Merge(sources) => sources
+                    .iter()
+                    .all(|source| source.keys.iter().all(|held| held != key && held != "<<")),
+            })
+            && own == 1
+    };
+    let is_clear = |steps: &[PathStep], deletes: bool| {
+        let keys: Vec<&str> = steps
+            .iter()
+            .map_while(|step| match step {
+                PathStep::Key(key) if jq::yq_parse_int64(key).is_none() => Some(key.as_str()),
+                _ => None,
+            })
+            .collect();
+        let merges = merged_mappings.iter().any(|merged| {
+            let depth = merged.mapping.len();
+            let reaches = merged.mapping.iter().zip(&keys).all(
+                |(step, key)| !matches!(step, OwnedValue::String(name) if name.as_str() != *key),
+            );
+            let drops_key = deletes && steps.len() == depth + 1;
+            let own = || keys.get(depth).is_some_and(|key| is_own_key(merged, key));
+            reaches && (drops_key || !own())
+        });
+        let mut node = tree;
+        for key in &keys {
+            if node.anchor_mark().is_some() || node.key_alias(key).is_some() {
+                return false;
+            }
+            // A node that is not there yet, or that says nothing.
+            let CommentTree::Object(_, fields, _) = node else {
+                return !merges;
+            };
+            let Some(field) = fields.get(*key) else {
+                return !merges;
+            };
+            node = field;
+        }
+        !merges && !tree_has_anchor_or_alias(node) && !holds_alias_mark(node)
+    };
+    let written = |stage: &Expr| -> Option<Vec<Vec<PathStep>>> {
+        let path = match strip_parens(stage) {
+            Expr::Builtin(Builtin::Del(path)) => return safe_del_paths(path),
+            Expr::Assign { path, .. }
+            | Expr::CompoundAssign { path, .. }
+            | Expr::Update { path, .. } => path,
+            _ => return None,
+        };
+        let mut steps = Vec::new();
+        if static_path_steps(path, &mut steps) {
+            return Some(vec![steps]);
+        }
+        fan_out_write_steps(stage).map(|steps| vec![steps])
+    };
+    let mut stages = Vec::new();
+    flatten_pipe_stages(expr, &mut stages);
+    stages.iter().all(|stage| {
+        keeps_items(stage)
+            && !copies_node(stage)
+            && !adds_nodes(stage)
+            && written(stage).is_some_and(|paths| {
+                let deletes = matches!(strip_parens(stage), Expr::Builtin(_));
+                paths.iter().all(|steps| is_clear(steps, deletes))
+            })
+    })
+}
+
 /// Build presentation trees for the `offset` elements prepended by `left` in `P = left + P` or
 /// `P |= left + .` (#5431), along with whether `left` is a flow array and its line comment.
 fn prepend_prefix_trees(
