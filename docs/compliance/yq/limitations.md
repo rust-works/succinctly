@@ -7772,7 +7772,11 @@ Three narrower residuals of the same fix, each captured live from v4.53.3:
   For `|=`, it may also be computed from the node alone, by arithmetic, comparisons, `and`, `or`, `not`, `//`, fields, interpolation, literals, `upcase`, `downcase`, `trim`, `tostring`, `to_number`, `length`, `test`, `sub`, `env` or `strenv` (`(.a[] | select(line == 0)) |= upcase`).
   Such an update may write a sequence or mapping only in a document without an alias, and only where its value changes (`(.s[] | select(line == 3)) |= (. // [])` does not); `. + {..}` and `. * {..}` of literals may leave a mapping as it is.
   A later write that selects by position among the items of a sequence that one of these changed is refused with the error below.
-  For `with` and `|=`, it may also be `=`, `+=`, `-=` and `*=` of literals to fields, and `del` of fields (`with(.a[] | select(line == 0); del(.x))`), but not `del(.)`.
+  For `with` and `|=`, it may also be `=`, `+=`, `-=` and `*=` of literals to fields, and `del` of fields (`with(.a[] | select(line == 0); del(.x))`).
+  A `with(T; del(.))` or `T |= del(.)` runs as `del(T)` where `T` is fields, a `[]` and such `select`s (`with(.a[] | select(line == 0); del(.))`), and otherwise each `line` in it is still `0`.
+  That holds after one earlier write, or several `=`, and only fields and indexes may follow the update.
+  Each of these writes has fields and indexes for its target and is `=`, `|=` or `+=` of a literal other than `+= {..}`, or a `del` that ends in a field, and none may replace or delete the node that the `[]` is over (`.a += [9]` is accepted; `.a = [9]`, `.a += [.b]` and `.a[] |= .` are not).
+  Nor may the document have an alias or a `<<`, or a document of the input have no mapping or sequence for the `[]`.
   After an earlier `del` of an item, a `del` of fields in such a `with` leaves the right values but can put the comments of one item on another, as it does behind any other `select` (`del(.a[0]) | with(.a[] | select(.n == "b"); del(.x))`).
   `null` is not such a literal there, nor is a sequence or mapping in `-=`, `*=n` and `*=d`.
   An update other than `|=` of a literal may not select a node below another selected one, as a `..` can.

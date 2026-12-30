@@ -154,7 +154,13 @@ pub(super) fn evaluate_yaml_direct_keeping(
     let by_item = ((transcoded_input().is_none() || !jq::walk::uses_position_builtins(expr))
         && !index.has_aliases()
         && !succinctly::yaml::may_hold_merge_keys(root))
-    .then(|| item_writes::writes_by_item(expr))
+    .then(|| {
+        // JSON has no lines in yq either.
+        let deletes = (!mark_json_sourced)
+            .then(|| item_writes::deletes_by_line(expr, root))
+            .flatten();
+        item_writes::writes_by_item(deletes.as_ref().unwrap_or(expr)).or(deletes)
+    })
     .flatten();
     let _item_tail_write = by_item
         .as_ref()
