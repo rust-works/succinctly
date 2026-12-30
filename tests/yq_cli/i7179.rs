@@ -70,8 +70,8 @@ fn eval_all_not_equal_reads_its_operands_read_only_7179() -> Result<()> {
     Ok(())
 }
 
-/// Without `--eval-all` each file is its own evaluation and an absent key is an empty operand for `!=` and
-/// `null` for `==` alike, one result per document: nothing differs from before.
+/// Without `--eval-all` each file is its own evaluation, one result per document (`i9996.rs` has the rows
+/// where the read-only operands of `!=` show there).
 #[test]
 fn plain_not_equal_stays_per_document_7179() -> Result<()> {
     let dir = TempDir::new()?;

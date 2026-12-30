@@ -713,9 +713,9 @@ pub(crate) fn yq_empty_left_skips_right(op: EmptyOperandOp) -> bool {
 ///    operator branch. Only the third is this function's business. The
 ///    missing-key half (`.zzz * 2`) is [`yq_read_only_context`]'s (#2470):
 ///    an arithmetic or `and`/`or` operand is evaluated read-only, so such a
-///    read produces zero outputs *before* reaching this table, and a
-///    comparison operand -- which is not read-only -- still sees the real
-///    `null` node.
+///    read produces zero outputs *before* reaching this table, and an
+///    operand of a comparison other than `!=` (#9996) -- which is not
+///    read-only -- still sees the real `null` node.
 pub(crate) fn yq_empty_operand_output(
     op: EmptyOperandOp,
     other: Option<&OwnedValue>,
@@ -1117,7 +1117,7 @@ fn yq_recursive_node_equal<S: EvalSemantics>(a: &OwnedValue, b: &OwnedValue, dep
 /// fabricate the missing child as a real `!!null` node with its `Key` set,
 /// which is what lets `key`/`path` answer for a position that does not
 /// exist; with it on, the miss contributes no candidate at all and the drop
-/// happens before `key`/`path` are ever reached. Three constructs force it
+/// happens before `key`/`path` are ever reached. Four constructs force it
 /// on, all live-captured against yq v4.53.3 on `a: {b: 1}`, `s: x`,
 /// `n: [1, 2]`:
 ///
@@ -1126,9 +1126,10 @@ fn yq_recursive_node_equal<S: EvalSemantics>(a: &OwnedValue, b: &OwnedValue, dep
 /// | `=`-family right side    | `.x = (.zzz \| key)`     | `x: null` |
 /// | arithmetic operand       | `(.zzz \| key) + 1`      | `1`       |
 /// | `and`/`or` operand       | `(.zzz \| key) and true` | `false`   |
+/// | `!=` operand (#9996)     | `(.zzz \| key) != "zzz"` | `true`    |
 ///
 /// and three that pointedly do **not**, which is why this is a scope rather
-/// than a blanket rule: a comparison operand (`(.zzz | key) == "zzz"` is
+/// than a blanket rule: an operand of any other comparison (`(.zzz | key) == "zzz"` is
 /// `true`), `//` (`(.zzz | key) // 5` is `"zzz"`), and `|=`'s own right side
 /// (`.x |= (.zzz | key)` is `x: "zzz"`, since `assignUpdateOperator` runs it
 /// through `SingleChildContext` instead of `ReadOnlyClone`,
@@ -16898,9 +16899,9 @@ pub(crate) struct BinaryFanoutRules {
     /// nothing there produces no output rather than a `null` node -- which is
     /// then answered by [`yq_empty_operand_output`]'s own zero-output row.
     ///
-    /// `false` for a **comparison** operand even in yq mode: real yq's
-    /// `compareOperator` does not clone its context read-only, and
-    /// `(.zzz | key) == "zzz"` is `true` there, not `false` (v4.53.3).
+    /// `false` for a **comparison** operand even in yq mode, `!=` apart (see
+    /// [`compare_fanout_rules`]): real yq's `compareOperator` does not clone its context
+    /// read-only, and `(.zzz | key) == "zzz"` is `true` there, not `false` (v4.53.3).
     pub(crate) read_only: bool,
     /// `true` for a yq-mode **arithmetic** operator under the open presentation gate (ADR-0030 P2,
     /// #5429): a result that is exactly its left scalar operand's value (kind and spelling
@@ -16943,6 +16944,47 @@ pub(crate) fn binary_fanout_rules<S: EvalSemantics>(op: EmptyOperandOp) -> Binar
         null_left_keeps_node: false,
         alias_after_any: false,
     }
+}
+
+/// [`binary_fanout_rules`] for the comparison `left op right`, whose operands yq reads read-only
+/// for `!=` alone ([`yq_ne_reads_read_only`], #9996).
+pub(crate) fn compare_fanout_rules<S: EvalSemantics>(
+    op: CompareOp,
+    left: &Expr,
+    right: &Expr,
+) -> BinaryFanoutRules {
+    BinaryFanoutRules {
+        read_only: yq_ne_reads_read_only::<S>(op, left, right),
+        ..binary_fanout_rules::<S>(EmptyOperandOp::Compare(op))
+    }
+}
+
+/// Whether evaluating `left op right` has to open yq's [read-only context](yq_read_only_context)
+/// for its operands: yq's `notEqualsOperator` evaluates both through `ReadOnlyClone`, where `==`
+/// and the orderings do not (#7179, #9996). `false` where the context is already open.
+///
+/// A write in an operand keeps the ordinary context. In a read-only one yq adds no key for it
+/// (`(.zz = 5 | .zz) != 5` is `true`), but a write here adds it in either, so only the other
+/// operand would change, and `(.zz |= . | .zz | tag) != (.yy | tag)` would go from yq's `false`
+/// to `true`.
+pub(crate) fn yq_ne_reads_read_only<S: EvalSemantics>(
+    op: CompareOp,
+    left: &Expr,
+    right: &Expr,
+) -> bool {
+    fn may_write(operand: &Expr) -> bool {
+        match operand {
+            Expr::Literal(_) | Expr::Identity | Expr::Field(_) | Expr::Index { .. } => false,
+            _ => any_subexpr(operand, &mut |e| {
+                is_assignment_expr(e) || matches!(e, Expr::Builtin(Builtin::SetPath(..)))
+            }),
+        }
+    }
+    S::READ_ONLY_ABSENT_KEY_IS_EMPTY
+        && op == CompareOp::Ne
+        && !yq_read_only_context::active()
+        && !may_write(left)
+        && !may_write(right)
 }
 
 /// The value a path-context builtin standing on the document root falls back
@@ -25238,7 +25280,7 @@ fn eval_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             left,
             right,
             optional,
-            binary_fanout_rules::<S>(EmptyOperandOp::Compare(*op)),
+            compare_fanout_rules::<S>(*op, left, right),
             |left_val, right_val| {
                 #[cfg(feature = "std")]
                 if S::TAG == EvalTag::Yq {
@@ -39563,9 +39605,9 @@ fn binary_fanout_each_with<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// inside a [read-only context](yq_read_only_context) and its sink runs under
 /// whatever scope was active before that (#2470).
 ///
-/// A pass-through when `rules.read_only` is `false` (jq mode, and a
-/// comparison operand in either mode), so nothing outside yq's arithmetic
-/// and `and`/`or` operands pays for -- or observes -- the scope. The sink
+/// A pass-through when `rules.read_only` is `false` (jq mode, and an operand
+/// of a comparison other than yq's `!=`), so nothing outside yq's arithmetic,
+/// `!=` and `and`/`or` operands pays for -- or observes -- the scope. The sink
 /// side restores the pre-enter scope rather than forcing it off: for an
 /// un-nested operand that scope is `false`, which is what makes
 /// `.zzz + 1 | .yyy` keep reading `.yyy` normally, but when the operand is
@@ -41995,7 +42037,7 @@ fn eval_compare<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         right,
         value,
         optional,
-        binary_fanout_rules::<S>(EmptyOperandOp::Compare(op)),
+        compare_fanout_rules::<S>(op, left, right),
         |left_val, right_val| try_compare_op::<S>(op, &left_val, &right_val).map(OwnedValue::Bool),
     );
     #[cfg(feature = "std")]
@@ -135000,7 +135042,12 @@ fn eval_owned_pure_in<S: EvalSemantics>(
         // operand) in both real jq and this file's own slow path, not
         // `.a.b`'s message — pinned by
         // `compare_condition_reports_the_right_operands_error_first_2048`.
+        //
+        // #9996: an operand of yq's `!=` that reads an absent key has no value for this grammar,
+        // which declines, so the evaluator answers from yq's empty-operand rule.
         Expr::Compare { op, left, right } => {
+            let _read_only =
+                yq_ne_reads_read_only::<S>(*op, left, right).then(yq_read_only_context::enter);
             let r = match eval_owned_pure_in::<S>(right, input, ResultPosition::Operand, door)? {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
