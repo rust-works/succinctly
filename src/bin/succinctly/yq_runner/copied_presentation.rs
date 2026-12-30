@@ -1798,6 +1798,10 @@ fn merge_operands(expr: &Expr) -> Option<(&Expr, &Expr)> {
 /// ([`says_what_a_copy_loses`]) or the new one holds an alias or a mis-tagged scalar. A mapping with
 /// a `<<` merge or two entries of one key text (#8161) is left alone, as in
 /// [`propagate_merged_entries`].
+///
+/// A block node merged with a flow one turns flow ([`turns_flow`], #9967): a mapping with members,
+/// and a sequence with items that the merge replaces. A mapping that would lose a comment that way
+/// ([`flow_drops_a_comment`]) stays block with everything below it.
 #[cold]
 #[inline(never)]
 fn overlay_merged_nodes(
@@ -1805,7 +1809,7 @@ fn overlay_merged_nodes(
     merged: &CommentTree,
     value: &OwnedValue,
     before: Option<&OwnedValue>,
-    added: &OwnedValue,
+    (added, added_tree): (&OwnedValue, &CommentTree),
 ) {
     let (OwnedValue::Object(members), CommentTree::Object(_, nodes, _), OwnedValue::Object(added)) =
         (value, merged, added)
@@ -1821,6 +1825,19 @@ fn overlay_merged_nodes(
         || target.meta().merge_record().is_some()
     {
         return;
+    }
+    let mut added_tree = added_tree;
+    if held.is_some_and(|held| !held.is_empty()) && turns_flow(merged, added_tree) {
+        if flow_drops_a_comment(merged) {
+            // No style for the nodes below to take.
+            added_tree = CommentTree::shared_empty();
+        } else {
+            let mut meta = target.meta().with_style("flow");
+            if merged.own().is_some() {
+                meta.comment.clone_from(&merged.meta().comment);
+            }
+            target.set_meta(meta);
+        }
     }
     let in_flow = target.style() == "flow";
     if matches!(target, CommentTree::Leaf(_) | CommentTree::Silent(_)) {
@@ -1852,7 +1869,7 @@ fn overlay_merged_nodes(
                 meta.comment.clone_from(&own.comment);
             }
             slot.set_meta(meta);
-            overlay_merged_nodes(slot, node, entry, old, new);
+            overlay_merged_nodes(slot, node, entry, old, (new, added_tree.field(key)));
             continue;
         }
         if says_what_a_copy_loses(slot)
@@ -1868,6 +1885,15 @@ fn overlay_merged_nodes(
         if !in_flow {
             unflow_merged_mappings(entry, &mut copy);
         }
+        // Compared last: `*+` keeps the block sequence it adds the items to.
+        if matches!(old, Some(OwnedValue::Array(items)) if !items.is_empty())
+            && turns_flow(node, added_tree.field(key))
+            && !flow_drops_a_comment(node)
+            && entry == new
+        {
+            let flow = copy.meta().with_style("flow");
+            copy.set_meta(flow);
+        }
         if matches!(entry, OwnedValue::Array(_)) && copy.style() != "flow" {
             // A block sequence has no line of its own: yq moves the comment of the node it
             // replaced to a later line, as the reconcile does.
@@ -1877,6 +1903,36 @@ fn overlay_merged_nodes(
         }
         *slot = copy;
     }
+}
+
+/// Whether yq writes `merged`, a mapping or sequence that a `*` merge kept from its left side, in
+/// flow style because `added`, the node merged into it, is in flow (#9967). The left node takes the
+/// right one's style only where it has none of its own, and an explicit tag counts as one.
+fn turns_flow(merged: &CommentTree, added: &CommentTree) -> bool {
+    added.style() == "flow"
+        && added.alias_name().is_none()
+        && added.meta().merge_record().is_none()
+        && merged.style().is_empty()
+        && merged.meta().tag().is_none()
+}
+
+/// Whether `tree`, written in flow style, would lose a comment (#9967): one on a key's own line
+/// (`resources: # limits` above a block mapping), a foot comment below an entry, or lines between a
+/// key and its value. yq keeps the first as `{r:, # limits`, which it mostly cannot read back.
+fn flow_drops_a_comment(tree: &CommentTree) -> bool {
+    let below =
+        |node: &CommentTree| !node.meta().foot_comment().is_empty() || flow_drops_a_comment(node);
+    !tree.meta().value_head().is_empty()
+        || !tree.meta().value_foot().is_empty()
+        || match tree {
+            CommentTree::Leaf(_) | CommentTree::Silent(_) => false,
+            CommentTree::Array(_, items) => items.iter().any(below),
+            CommentTree::Object(_, fields, keys) => {
+                keys.iter()
+                    .any(|(key, meta)| meta.shadow_count() > 0 || tree.key_comment(key).is_some())
+                    || fields.values().any(below)
+            }
+        }
 }
 
 /// Whether `tree` holds an anchor or alias, on a node or a key, a `<<` merge or a repeated key,
@@ -1977,8 +2033,9 @@ fn propagate_merge_write_keys(
             });
             if let Some(dst) = comment_tree_at_path_or_create_mut(t, &steps) {
                 overlay_merged_keys(dst, m, v);
-                if let Some((added, _)) = added {
-                    overlay_merged_nodes(dst, m, v, owned_value_at(pristine_value, at), added);
+                if let Some((added, node)) = added {
+                    let held = owned_value_at(pristine_value, at);
+                    overlay_merged_nodes(dst, m, v, held, (added, node));
                     // `a: {k: 1} # ac` takes the comment of a flow mapping merged into it.
                     if dst.style() == "flow" && m.style() == "flow" && m.own().is_some() {
                         dst.meta_mut().comment.clone_from(&m.meta().comment);
