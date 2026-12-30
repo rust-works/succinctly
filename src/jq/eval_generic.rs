@@ -61,7 +61,7 @@ use super::element_run::ElementRun;
 use super::encoder_comments::{EncoderComments, EncoderEntry, EncoderMembers, EncoderNodeComments};
 use super::error::EvalEscape;
 use super::eval::YqSetpathUncounted;
-use super::eval::{alias_division_error, alias_operand_error};
+use super::eval::{alias_division_error, alias_operand_error, alias_product_error};
 use super::eval::{
     apply_compare_op, arith_combine, as_var_refs, binary_fanout_rules, bind_def, bind_def_call,
     boolean_fanout_bools, boolean_fanout_each, bound_shape, by_key_scope,
@@ -4931,6 +4931,39 @@ fn alias_division_op<C: DocumentCursor>(
         .then_some(op)
 }
 
+/// yq's error for a `*` with an alias node on either side, where the program leaves alias nodes as
+/// they are in yq and the [`AliasProducts`] of it allow a refusal (#9511).
+///
+/// `left_known` is whether a left operand that is no alias node here is none in yq either.
+#[cold]
+#[inline(never)]
+fn alias_product_refusal<C: DocumentCursor>(
+    op: EmptyOperandOp,
+    left: (&OwnedValue, Option<&C>),
+    right: (&OwnedValue, Option<&C>),
+    left_known: bool,
+) -> Option<EvalError> {
+    if !matches!(op, EmptyOperandOp::Arith(ArithOp::Mul(_)))
+        || yq_alias_operands() < AliasOperands::AfterNode
+    {
+        return None;
+    }
+    let refuses = match alias_refusal::products() {
+        AliasProducts::Read => false,
+        AliasProducts::AliasFirst => left.1.is_some(),
+        AliasProducts::Either => left.1.is_some() || left_known,
+    };
+    if !refuses {
+        return None;
+    }
+    alias_product_error(
+        left.0,
+        left.1.and_then(DocumentCursor::alias),
+        right.0,
+        right.1.and_then(DocumentCursor::alias),
+    )
+}
+
 /// Builds the [`Flow`] that aborts a binary fanout on a `combine` error.
 #[cold]
 #[inline(never)]
@@ -5021,6 +5054,14 @@ fn yq_int_fanout_push<V: DocumentValue, S: EvalSemantics>(
         if let Some(e) = alias_division_error(op, left, right) {
             return abort.stop_with_downstream(fanout_combine_err(optional, e));
         }
+    }
+    if let Some(e) = alias_product_refusal(
+        op,
+        (outer_val, l_alias.as_ref()),
+        (inner_val, r_alias.as_ref()),
+        lc.is_some() || rules.alias_after_any,
+    ) {
+        return abort.stop_with_downstream(fanout_combine_err(optional, e));
     }
     let mul_alias_right = matches!(op, EmptyOperandOp::Arith(ArithOp::Mul(_)))
         && r_alias.is_some()
@@ -17137,16 +17178,19 @@ pub(crate) type EveryDocumentReadGuard = every_document_read::Guard;
 
 /// yq's `with_entries` over an unexploded alias node is `has no keys` (#8174): whether the run's
 /// program may raise it. `std` only, like [`file_names`]; the CLI driver sets it, and without it
-/// `with_entries` reads the anchored value. Beside it, the program's [`AliasOperands`], and whether
-/// its `pick`, `to_number` and the like of an alias are in doubt (`alias_raises_in_doubt`, #8519).
+/// `with_entries` reads the anchored value. Beside it, the program's [`AliasOperands`], whether
+/// its `pick`, `to_number` and the like of an alias are in doubt (`alias_raises_in_doubt`, #8519),
+/// and its [`AliasProducts`].
 #[cfg(any(feature = "std", test))]
 mod alias_refusal {
-    use super::AliasOperands;
+    use super::{AliasOperands, AliasProducts};
     use std::cell::Cell;
 
+    type Setting = (bool, AliasOperands, bool, AliasProducts);
+
     thread_local! {
-        static CURRENT: Cell<(bool, AliasOperands, bool)> =
-            const { Cell::new((false, AliasOperands::Read, false)) };
+        static CURRENT: Cell<Setting> =
+            const { Cell::new((false, AliasOperands::Read, false, AliasProducts::Read)) };
     }
 
     pub(crate) fn get() -> bool {
@@ -17162,8 +17206,12 @@ mod alias_refusal {
         CURRENT.with(Cell::get).2
     }
 
+    pub(crate) fn products() -> AliasProducts {
+        CURRENT.with(Cell::get).3
+    }
+
     /// Restores the previous setting when dropped.
-    pub struct Guard((bool, AliasOperands, bool));
+    pub struct Guard(Setting);
 
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -17172,9 +17220,14 @@ mod alias_refusal {
     }
 
     /// `in_doubt` holds for the scopes inside too: one may run a part of this scope's program.
-    pub(crate) fn enter(allowed: bool, operands: AliasOperands, in_doubt: bool) -> Guard {
+    pub(crate) fn enter(
+        allowed: bool,
+        operands: AliasOperands,
+        in_doubt: bool,
+        products: AliasProducts,
+    ) -> Guard {
         let in_doubt = in_doubt || CURRENT.with(Cell::get).2;
-        Guard(CURRENT.with(|c| c.replace((allowed, operands, in_doubt))))
+        Guard(CURRENT.with(|c| c.replace((allowed, operands, in_doubt, products))))
     }
 }
 
@@ -17188,9 +17241,18 @@ mod alias_refusal {
         super::AliasOperands::Read
     }
 
+    pub(crate) fn products() -> super::AliasProducts {
+        super::AliasProducts::Read
+    }
+
     pub struct Guard;
 
-    pub(crate) fn enter(_allowed: bool, _operands: super::AliasOperands, _in_doubt: bool) -> Guard {
+    pub(crate) fn enter(
+        _allowed: bool,
+        _operands: super::AliasOperands,
+        _in_doubt: bool,
+        _products: super::AliasProducts,
+    ) -> Guard {
         Guard
     }
 }
@@ -17214,6 +17276,39 @@ pub(crate) use alias_refusal::operands as yq_alias_operands;
 /// keep the anchor's value (#8519).
 #[cfg(feature = "std")]
 pub(crate) use alias_refusal::raises_in_doubt as yq_alias_raises_in_doubt;
+
+/// Which alias nodes under a program's `*` are refused (#9511), where its [`AliasOperands`] let a
+/// read refuse one: none, those on the left, or those on the right as well.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AliasProducts {
+    Read,
+    AliasFirst,
+    Either,
+}
+
+/// The [`AliasProducts`] of `program`.
+///
+/// `Read` where it may run a `*` that yq does not: a condition reads an alias's value here and its
+/// name in yq. An alias on the right is refused for what the left operand is, which other arithmetic
+/// may compute from an alias's value where yq computes it from the name.
+fn alias_products(program: &Expr) -> AliasProducts {
+    let mut arithmetic = 0;
+    let conditional = any_subexpr(program, &mut |e| {
+        arithmetic += usize::from(matches!(e, Expr::Arithmetic { .. }));
+        matches!(
+            e,
+            Expr::Builtin(Builtin::Select(_))
+                | Expr::And(..)
+                | Expr::Or(..)
+                | Expr::Alternative(..)
+        )
+    });
+    match arithmetic {
+        _ if conditional => AliasProducts::Read,
+        1 => AliasProducts::Either,
+        _ => AliasProducts::AliasFirst,
+    }
+}
 
 /// The [`AliasOperands`] of `program`: `Read` where it holds more than one `=` or `op=`, or
 /// anything but reads that leave every alias node as it is in yq (#9511).
@@ -17390,6 +17485,7 @@ pub(crate) fn enter_alias_refusal(program: Option<&Expr>) -> AliasRefusalGuard {
             .filter(|_| !in_doubt)
             .map_or(AliasOperands::Read, alias_operands),
         in_doubt,
+        program.map_or(AliasProducts::Read, alias_products),
     )
 }
 
@@ -52340,7 +52436,7 @@ fn arithmetic_fanout_rules<S: EvalSemantics>(
         rules.keeps_left_node = crate::jq::presentation_src::is_open();
         rules.null_left_keeps_node = !op.yq_null_left_copies_right();
         rules.alias_after_any = cursor_aliases != Some(false)
-            && matches!(op, ArithOp::Add | ArithOp::Sub)
+            && matches!(op, ArithOp::Add | ArithOp::Sub | ArithOp::Mul(_))
             && yq_alias_operands() == AliasOperands::AfterAny
             && !expr_may_be_alias(left, true, cursor_aliases.is_some());
     }

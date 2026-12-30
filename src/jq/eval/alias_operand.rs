@@ -1,7 +1,7 @@
-//! yq's `+` and `-` refuse an alias node on their right, and `/` and `%` on either side (#9511).
+//! yq's `+` and `-` refuse an alias node on their right, and `*`, `/` and `%` on either side (#9511).
 //!
 //! yq reads the alias itself, which has no tag. `+` and `-` accept one after a `null`, after an
-//! alias, and where a sequence appends it.
+//! alias, and where a sequence appends it. `*` accepts one before a `null`, and repeats its name.
 //! The generic evaluator sees the alias on its cursor. A write's right side runs on a value that has
 //! none, so [`refused`] asks the alias table instead, before the right side runs.
 //!
@@ -9,6 +9,7 @@
 //! `kind`, `has`, or raising builtin of an alias there, in update bodies, and in post-write reads (#8519).
 
 use super::{yq_operand_tag, ArithOp, EvalError, OwnedValue};
+use crate::yaml::{go_yaml_resolved_tag, tagged_int_failure};
 use alloc::format;
 
 /// yq's error for `left op alias`, where `left` is no alias, or `None` where yq accepts it.
@@ -50,6 +51,50 @@ pub(crate) fn alias_division_error(
         right.map_or("", yq_operand_tag),
     );
     Some(EvalError::new(format!("{left} () {verb} {right} ()")))
+}
+
+/// yq's error for `left * right`, where a side with a name is the alias node of that name, or `None`
+/// where yq answers (#9511).
+///
+/// yq multiplies by the text of an alias node, which is its name. Only a name that reads as a string
+/// is refused, since yq computes with a numeric one (`*2`).
+#[cold]
+#[inline(never)]
+pub(crate) fn alias_product_error(
+    left: &OwnedValue,
+    left_name: Option<&str>,
+    right: &OwnedValue,
+    right_name: Option<&str>,
+) -> Option<EvalError> {
+    let is_text = |name: &str| go_yaml_resolved_tag(name) == "!!str";
+    let message = match (left_name, right_name) {
+        (Some(name), _) if is_text(name) => {
+            let tag = match right_name.map(go_yaml_resolved_tag) {
+                None => yq_operand_tag(right),
+                Some("!!int") => "!!int",
+                Some(_) => "",
+            };
+            match tag {
+                "!!null" => return None,
+                "!!int" => tagged_int_failure(name),
+                tag => format!("cannot multiply  with {tag}"),
+            }
+        }
+        (None, Some(name)) if is_text(name) => match (yq_operand_tag(left), left) {
+            // yq repeats the name.
+            ("!!int", _) => {
+                let count = left.as_i64().filter(|count| *count < 0)?;
+                format!("cannot repeat string by a negative number ({count})")
+            }
+            // `!foo "3"` is a number to yq, and its tag is lost here.
+            (_, OwnedValue::String(text)) if go_yaml_resolved_tag(text.as_str()) == "!!int" => {
+                return None;
+            }
+            (tag, _) => format!("cannot multiply {tag} with "),
+        },
+        _ => return None,
+    };
+    Some(EvalError::new(message))
 }
 
 #[cfg(feature = "std")]
