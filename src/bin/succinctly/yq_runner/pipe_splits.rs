@@ -113,7 +113,7 @@ pub(super) fn split_trailing_static_nav(expr: &Expr) -> Option<(Expr, Expr, Vec<
 
 /// Whether `expr` is a document-mutating write stage that rewrites the document in place
 /// (excluding `select`/`empty`/`debug`, which can drop outputs or emit side effects).
-fn is_plain_write_stage(expr: &Expr) -> bool {
+pub(super) fn is_plain_write_stage(expr: &Expr) -> bool {
     matches!(
         strip_parens(expr),
         Expr::Assign { .. }

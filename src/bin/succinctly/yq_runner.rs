@@ -251,6 +251,9 @@ use core_analysis::*;
 mod core_encoders;
 use core_encoders::*;
 
+mod encoded_writes;
+use encoded_writes::*;
+
 mod core_passes;
 use core_passes::*;
 
