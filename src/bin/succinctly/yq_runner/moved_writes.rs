@@ -121,7 +121,7 @@ fn push_branches<'e>(path: &'e Expr, out: &mut Vec<&'e Expr>) {
 }
 
 /// The path `stage` writes or deletes, where it is a write that [`keeps_items`] may know.
-fn written_path(stage: &Expr) -> Option<&Expr> {
+pub(super) fn written_path(stage: &Expr) -> Option<&Expr> {
     match strip_parens(stage) {
         Expr::Assign { path, .. }
         | Expr::CompoundAssign { path, .. }

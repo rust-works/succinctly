@@ -80,34 +80,94 @@ fn test_9110_the_document_shows_the_write_and_keeps_its_aliases() -> Result<()> 
     Ok(())
 }
 
+/// Shapes that keep the earlier route, because the one above answers them differently from yq.
 #[test]
-fn test_9110_reads_behind_the_parent_see_every_write() -> Result<()> {
+fn test_9110_shapes_left_alone_keep_their_answers() -> Result<()> {
+    let items = "l:\n  - &i {n: a, p: 1, e: {A: 1}}\n  - {n: b, p: 2}\n  - *i\n";
+    let merge = "b: &b\n  p: 1\nl:\n  - <<: *b\n    n: a\n";
+    for (doc, filter, want) in [
+        // An array built of what is read keeps its comments and anchors.
+        (
+            DOC,
+            ".services[0] | .port = 9 | parent | [.[].name]",
+            "- web # w\n- db\n",
+        ),
+        (
+            DOC,
+            ".services[0] | .port = 9 | root | [.[\"x-env\"]]",
+            "- &env\n  A: 1\n",
+        ),
+        // `..` in the path of the write, below a node that is not there.
+        (
+            DOC,
+            ".nope | (.. | select(. == 1)) = 5 | parent | length",
+            "3\n",
+        ),
+        // `path` below an alias is that of the anchor.
+        (
+            items,
+            ".l[].e | .q = \"x\" | path, (parent | path)",
+            "- l\n- 0\n- e\n- l\n- 1\n- e\n- l\n- 0\n- e\n",
+        ),
+        // The node itself, created by the write.
+        (
+            items,
+            ".l[7] | .p = 1 | select(parent | length > 1)",
+            "p: 1\n",
+        ),
+        (items, ".l[7] | .p = 1 | parent(0)", "p: 1\n"),
+        (merge, ".l[0] | .<<.p = 3 | parent | key", "l\n"),
+    ] {
+        let (out, code) = run_yq_stdin(filter, doc, &[])?;
+        assert_eq!(code, 0, "{filter}");
+        assert_eq!(out, want, "{filter}");
+    }
     for (filter, want) in [
-        (
-            ".services[] | select(.port > 0) | .port = 9 | parent | [.[].port]",
-            "[9,9]\n[9,9]\n",
-        ),
-        (
-            ".services[] | select(.name == \"db\") | .port = 9 | .q = .name | parent | .[1] | [.port, .q]",
-            "[9,\"db\"]\n",
-        ),
-        (
-            ".services[0] | .port = 9 | root | .new = 1 | [.services[0].port, .new]",
-            "[9,1]\n",
-        ),
-        (".services[0] | .port = 9 | parent | key", "\"services\"\n"),
-        (".services[0] | .q = .name | parent | .[0].q", "\"web\"\n"),
         // yq drops an update that an alias itself is to take from its own value.
         (
-            ".services[1] | .env += {\"Z\": 1} | parent(2) | .services[1].env",
+            ".services[1] | .env += {\"Z\": 1} | parent | .[1].env",
             "{\"A\":1}\n",
         ),
-        (".services[1].nope | del(.a) | parent | length", "4\n"),
+        (
+            ".services[1] | .env += {\"Z\": 1} | parent",
+            "[{\"name\":\"web\",\"port\":80,\"env\":{\"A\":1}},{\"name\":\"db\",\"port\":1,\"env\":{\"A\":1}}]\n",
+        ),
+        (
+            ".services[1].nope | del(.a) | parent",
+            "{\"name\":\"db\",\"port\":1,\"env\":{\"A\":1},\"nope\":null}\n",
+        ),
     ] {
         let (out, code) = run_yq_stdin(filter, DOC, &["-o=json", "-I0"])?;
         assert_eq!(code, 0, "{filter}");
         assert_eq!(out, want, "{filter}");
     }
+    Ok(())
+}
+
+/// Each write goes over the document once for each picked node, so many nodes are left alone.
+#[test]
+fn test_9110_a_select_that_picks_many_nodes_is_left_alone() -> Result<()> {
+    let filter = ".l[] | select(.p == 1) | .p = 9 | parent";
+    for (count, shown) in [(16, true), (17, false)] {
+        let doc = format!("x: &x 1\ny: *x\nl:\n{}", "  - p: 1\n".repeat(count));
+        let (out, code) = run_yq_stdin(filter, &doc, &[])?;
+        assert_eq!(code, 0, "{count}");
+        if shown {
+            assert_eq!(out, "- p: 9\n".repeat(count * count), "{count}");
+        } else {
+            assert!(!out.contains('9'), "{count}: {out}");
+        }
+    }
+    Ok(())
+}
+
+/// A write in a document with merge keys expands them, and would put `z` in place of `a` (#9310).
+#[test]
+fn test_9110_a_document_with_merge_keys_is_left_alone() -> Result<()> {
+    let doc = "b: &b\n  n: x\nl:\n  - n: a\n    <<: *b\n";
+    let (out, code) = run_yq_stdin(".b | .n = \"z\" | root", doc, &[])?;
+    assert_eq!(code, 0);
+    assert!(!out.contains('z'), "{out}");
     Ok(())
 }
 

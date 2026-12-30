@@ -116,29 +116,33 @@ impl WriteThenParent<'_> {
     /// The program with each write made from the root, before the navigation, for a document with
     /// aliases (#9110): `.l[0] | .p = 9 | parent` as `.l[0].p = 9 | .l[0] | parent`. A `select` is
     /// resolved first, and each write then made on every node it picked, as yq runs one stage over
-    /// all of them. `None` leaves the filter as it is, where the two differ or are not known not to:
+    /// all of them.
     ///
-    /// - a write that [`write_below_navigation`] cannot spell (one that replaces the node), or that
-    ///   reads a node where there are several;
-    /// - an update of an alias itself from its own value (`.b += 1`), which yq drops;
-    /// - a `select` that asks an alias, which yq does not follow in every comparison;
-    /// - an `explode` for each of several nodes, or a metadata write;
-    /// - `..` or a read of a node's anchor, style or comments, where the document has merge keys,
-    ///   which the write expands.
+    /// `None` leaves the filter as it is. The rewrite reads the written document back from its text,
+    /// so this takes only what was checked against yq: keys, plain indexes and `.[]`; a `select` of
+    /// the conditions [`reads_the_same_on_missing`] takes that asks no alias; the writes of
+    /// [`is_plain_write`]; and nothing but `parent` after them, whose answer is the point of it. Not
+    /// in a document with merge keys: a write there expands them, which can put a merged value in
+    /// place of a mapping's own (#9310).
     pub(super) fn written_first<W: AsRef<[u64]> + Clone>(
         &self,
         cursor: YamlCursor<'_, W>,
     ) -> Result<Option<Expr>> {
-        let rest = pipe_of(&self.rest);
-        let reads_presentation =
-            || expr_has_descent(&rest) || jq::walk::contains_builtin(&rest, is_node_metadata_slot);
-        if !aliases_expand_within_bounds(&cursor)
-            || self
-                .writes
-                .iter()
-                .chain(&self.rest)
-                .any(|stage| count_meta_assigns(stage) > 0 && !writes_explode(stage))
-            || (succinctly::yaml::may_hold_merge_keys(cursor) && reads_presentation())
+        let plain_nav = |stage: &Expr| match strip_parens(stage) {
+            Expr::Iterate => true,
+            Expr::Builtin(Builtin::Select(cond)) => reads_the_same_on_missing(cond, true),
+            step => is_plain_step(step),
+        };
+        let climbs = |stage: &Expr| match strip_parens(stage) {
+            Expr::Builtin(Builtin::Parent) => true,
+            Expr::Builtin(Builtin::ParentN(n)) => climbs_or_is_root(n),
+            _ => false,
+        };
+        if !self.nav.iter().all(|stage| plain_nav(stage))
+            || !self.writes.iter().all(|stage| is_plain_write(stage))
+            || !self.rest.iter().all(|stage| climbs(stage))
+            || succinctly::yaml::may_hold_merge_keys(cursor)
+            || !aliases_expand_within_bounds(&cursor)
         {
             return Ok(None);
         }
@@ -155,32 +159,28 @@ impl WriteThenParent<'_> {
         Ok(target.and_then(|target| self.writes_from_root(cursor, target)))
     }
 
-    /// [`Self::written_first`] once `target` leads to the written nodes.
+    /// [`Self::written_first`] once `target` leads to the written nodes. `None` as well for
+    ///
+    /// - more than 16 nodes, as each write goes over the document once for each;
+    /// - a `del` below a node that is no mapping or sequence, which yq may turn into one;
+    /// - an update of an alias itself from its own value (`.b += 1`), which yq drops;
+    /// - an index after `.[]`, where yq writes the key `0` into a mapping and ours may refuse it.
     fn writes_from_root<W: AsRef<[u64]> + Clone>(
         &self,
         cursor: YamlCursor<'_, W>,
         target: Expr,
     ) -> Option<Expr> {
+        const MOST_NODES: usize = 16;
         let steps_of = |node: &Expr| {
             let mut steps = Vec::new();
             flatten_plain_pipe(node, &mut steps);
             steps.into_iter().cloned().collect::<Vec<Expr>>()
         };
         let nodes: Vec<Vec<Expr>> = match &target {
+            Expr::Comma(nodes) if nodes.len() > MOST_NODES => return None,
             Expr::Comma(nodes) => nodes.iter().map(steps_of).collect(),
             one => vec![steps_of(one)],
         };
-        let each = nodes.iter().flatten().any(iterates);
-        let plain = |step: &Expr| {
-            is_one_navigation(step)
-                && (iterates(step) || !matches!(strip_parens(step), Expr::Optional(_)))
-        };
-        if !nodes.iter().flatten().all(plain)
-            || ((each || nodes.len() > 1) && self.rest.iter().any(|stage| writes_explode(stage)))
-            || (nodes.len() > 1 && self.writes.iter().any(|stage| assigns_a_read(stage)))
-        {
-            return None;
-        }
         let mut stages = Vec::with_capacity(self.writes.len() * nodes.len() + self.rest.len() + 1);
         for write in &self.writes {
             for nav in &nodes {
@@ -189,11 +189,11 @@ impl WriteThenParent<'_> {
                 let moved = write_below_navigation(write, nav, &may_del)?;
                 let updated = match &moved {
                     Expr::CompoundAssign { path, .. } => Some(path),
-                    Expr::Update { path, filter } if !keeps_the_alias(filter) => Some(path),
+                    Expr::Update { path, filter } if !is_closed_literal(filter) => Some(path),
                     _ => None,
                 };
                 if updated.is_some_and(|path| leads_to_an_alias(path, cursor))
-                    || (each && steps_into_an_index(&moved, nav.len()))
+                    || (nav.iter().any(iterates) && starts_at_an_index(write))
                 {
                     return None;
                 }
@@ -205,7 +205,8 @@ impl WriteThenParent<'_> {
         Some(Expr::Pipe(stages.into_iter().collect()))
     }
 
-    /// Whether a `select` of the navigation is asked of an alias, or reads one in its condition.
+    /// Whether a `select` of the navigation is asked of an alias, or reads one in its condition: yq
+    /// does not follow the alias in every comparison.
     fn selects_by_alias<W: AsRef<[u64]> + Clone>(&self, cursor: YamlCursor<'_, W>) -> bool {
         self.nav.iter().enumerate().any(|(at, stage)| {
             let Expr::Builtin(Builtin::Select(cond)) = strip_parens(stage) else {
@@ -218,9 +219,7 @@ impl WriteThenParent<'_> {
             };
             is_alias(None)
                 || jq::walk::any_subexpr(cond, &mut |e| {
-                    let mut steps = Vec::new();
-                    flatten_plain_pipe(e, &mut steps);
-                    steps.iter().all(|step| is_one_navigation(step)) && is_alias(Some(e))
+                    matches!(e, Expr::Field(_)) && is_alias(Some(e))
                 })
         })
     }
@@ -239,47 +238,54 @@ impl WriteThenParent<'_> {
     }
 }
 
-/// Whether an update with `filter` is made at an alias as yq makes it (#9110): a literal replaces
-/// the alias, and a write below it reaches the anchor's node. yq drops a value computed from it.
-fn keeps_the_alias(filter: &Expr) -> bool {
-    match strip_parens(filter) {
-        Expr::Assign { path, .. }
-        | Expr::CompoundAssign { path, .. }
-        | Expr::Update { path, .. }
-        | Expr::Builtin(Builtin::Del(path)) => !is_the_node(path),
-        value => is_closed_literal(value),
+/// Whether `n`, of a `parent(n)`, is a literal that climbs (`1`, `2`) or `root`'s `-1`. `parent(0)`
+/// is the node itself, and `parent(-3)` can be.
+fn climbs_or_is_root(n: &Expr) -> bool {
+    let int = |expr: &Expr| match strip_parens(expr) {
+        Expr::Literal(Literal::Int(n) | Literal::NumberLiteral(NumberRepr::Int(n), _)) => Some(*n),
+        _ => None,
+    };
+    match strip_parens(n) {
+        Expr::Negate(inner) => int(inner) == Some(1),
+        n => int(n).is_some_and(|n| n > 0 || n == -1),
     }
 }
 
-/// Whether `stage` assigns anything but literals.
-fn assigns_a_read(stage: &Expr) -> bool {
-    jq::walk::any_subexpr(stage, &mut |e| {
-        matches!(
-            e,
-            Expr::Assign { value, .. }
-                | Expr::CompoundAssign { value, .. }
-                | Expr::AlternativeAssign { value, .. }
-                if !is_closed_literal(value)
-        )
-    })
+/// Whether `step` is a key or an index written in the usual way. Not `<<`, whose write changes the
+/// merge.
+fn is_plain_step(step: &Expr) -> bool {
+    match strip_parens(step) {
+        Expr::Field(name) => name != "<<",
+        Expr::Index { key, .. } => key.is_none(),
+        _ => false,
+    }
 }
 
-/// Whether `write`, moved behind a navigation of `depth` steps, goes on with an index: yq writes the
-/// key `0` where that finds a mapping, and ours may refuse it behind a `.[]`.
-fn steps_into_an_index(write: &Expr, depth: usize) -> bool {
-    let (Expr::Assign { path, .. }
-    | Expr::CompoundAssign { path, .. }
-    | Expr::AlternativeAssign { path, .. }
-    | Expr::Update { path, .. }
-    | Expr::Builtin(Builtin::Del(path))) = write
-    else {
-        return false;
+/// Whether `stage` writes a literal, or an update that does not write itself, to one node below the
+/// one it stands at, or deletes one there (#9110).
+fn is_plain_write(stage: &Expr) -> bool {
+    let plain_value = match strip_parens(stage) {
+        Expr::Assign { value, .. } | Expr::CompoundAssign { value, .. } => is_closed_literal(value),
+        Expr::Update { filter, .. } => !holds_write(filter),
+        _ => true,
     };
-    let mut steps = Vec::new();
-    flatten_plain_pipe(path, &mut steps);
-    steps
-        .get(depth)
-        .is_some_and(|step| matches!(strip_parens(step), Expr::Index { .. }))
+    plain_value
+        && written_path(stage).is_some_and(|path| {
+            let mut steps = Vec::new();
+            flatten_plain_pipe(path, &mut steps);
+            steps.iter().all(|step| is_plain_step(step))
+        })
+}
+
+/// Whether the path `stage` writes to starts at an index (`.[0] = 9`).
+fn starts_at_an_index(stage: &Expr) -> bool {
+    written_path(stage).is_some_and(|path| {
+        let mut steps = Vec::new();
+        flatten_plain_pipe(path, &mut steps);
+        steps
+            .first()
+            .is_some_and(|step| matches!(strip_parens(step), Expr::Index { .. }))
+    })
 }
 
 /// Whether `cond`, of a `select`, holds for a node that yq has just created where it holds for the

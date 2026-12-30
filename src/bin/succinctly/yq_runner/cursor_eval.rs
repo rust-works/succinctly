@@ -962,7 +962,7 @@ pub(super) fn writes_only_closed_values(rest: &Expr) -> bool {
 }
 
 /// Whether a write's target is the node it runs on (`.`, `(.)`, `.?`).
-pub(super) fn is_the_node(path: &Expr) -> bool {
+fn is_the_node(path: &Expr) -> bool {
     match strip_parens(path) {
         Expr::Identity => true,
         Expr::Optional(inner) => is_the_node(inner),
@@ -1365,7 +1365,7 @@ fn keeps_position(stage: &Expr) -> bool {
 }
 
 /// Whether `stage` steps to a member of the node before it (`.a`, `.[-1]`), or to each (`.[]`).
-pub(super) fn is_one_navigation(stage: &Expr) -> bool {
+fn is_one_navigation(stage: &Expr) -> bool {
     match strip_parens(stage) {
         Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
         Expr::Optional(inner) => is_one_navigation(inner),
