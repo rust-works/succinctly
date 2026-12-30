@@ -45039,7 +45039,13 @@ pub fn yq_keeps_empty_after_empty(stage: &Expr) -> bool {
             // A body's style runs per target, so over an empty list not at all.
             yq_navigates_only(target)
                 && (yq_is_body_style(value)
-                    || matches!(unwrap_paren(value), Expr::Literal(Literal::String(s)) if yq_is_style_name(s)))
+                    || match unwrap_paren(value) {
+                        Expr::Literal(Literal::String(s)) => yq_is_style_name(s),
+                        read @ Expr::Builtin(Builtin::StrEnv(_)) => {
+                            !yq_env_read_raises(read) && !yq_env_style_refused(read)
+                        }
+                        _ => false,
+                    })
         }
         Expr::MetaAssign {
             target,
@@ -45139,6 +45145,41 @@ fn yq_is_style_name(name: &str) -> bool {
     )
 }
 
+/// Whether `read` is an environment read whose set value names no style (#8180): `strenv(NAME)`,
+/// whose text is the value as it is, or `env(NAME)` of a lower-case word. Other `env` values are not
+/// asked: a sequence, a mapping or a quoted style name is a style yq takes.
+#[cfg(feature = "std")]
+fn yq_env_style_refused(read: &Expr) -> bool {
+    match read {
+        Expr::Builtin(Builtin::StrEnv(name)) => {
+            std::env::var(name).is_ok_and(|text| !yq_is_style_name(&text))
+        }
+        Expr::Builtin(Builtin::EnvObject(name)) => std::env::var(name).is_ok_and(|text| {
+            !yq_is_style_name(&text) && text.bytes().all(|b| b.is_ascii_lowercase())
+        }),
+        _ => false,
+    }
+}
+
+/// Without `std` there is no environment to read.
+#[cfg(not(feature = "std"))]
+fn yq_env_style_refused(_read: &Expr) -> bool {
+    false
+}
+
+/// Whether `expr` is a `false` or `null` that `//` passes over: the constant, or `env(NAME)` of one
+/// spelled in lower case (#8180).
+fn yq_is_falsy_style(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(Literal::Bool(false) | Literal::Null) => true,
+        #[cfg(feature = "std")]
+        Expr::Builtin(Builtin::EnvObject(name)) => {
+            std::env::var(name).is_ok_and(|text| text == "false" || text == "null")
+        }
+        _ => false,
+    }
+}
+
 /// Whether `rhs` is the right side of a `style =` as [`yq_body_style`] marks it (#8180).
 fn yq_is_body_style(rhs: &Expr) -> bool {
     matches!(rhs, Expr::Paren(inner) if matches!(**inner, Expr::Paren(_)))
@@ -45146,7 +45187,8 @@ fn yq_is_body_style(rhs: &Expr) -> bool {
 
 /// The constant in the right side `rhs` of a `style =` that yq evaluates whatever the context list
 /// holds and that names no style (#8180): a scalar literal or `{}`, `+` or `-` of two small ones,
-/// the first member of a comma, and what `//` answers of these. yq raises `unknown style` over an
+/// an environment read `yq_env_style_refused` knows, the first member of a comma, and what `//`
+/// answers of these. yq raises `unknown style` over an
 /// empty list too (`select(.z) | .b style = "bogus"`). The answer of `+` and `-` is not looked at,
 /// so it may be a style's name (`("dou" + "ble")`): the caller evaluates the constant.
 ///
@@ -45162,6 +45204,9 @@ pub fn yq_refused_style(rhs: &Expr) -> Option<&Expr> {
         Expr::Paren(inner) => yq_refused_style(inner),
         Expr::Literal(Literal::String(name)) => (!yq_is_style_name(name)).then_some(rhs),
         Expr::Literal(_) => Some(rhs),
+        Expr::Builtin(Builtin::StrEnv(_) | Builtin::EnvObject(_)) => {
+            yq_env_style_refused(rhs).then_some(rhs)
+        }
         Expr::Object(entries) => entries.is_empty().then_some(rhs),
         Expr::Arithmetic {
             op: ArithOp::Add | ArithOp::Sub,
@@ -45174,10 +45219,13 @@ pub fn yq_refused_style(rhs: &Expr) -> Option<&Expr> {
             .split_first()
             .filter(|(_, later)| later.iter().all(yq_empty_rhs_harmless))
             .and_then(|(first, _)| yq_refused_style(first)),
-        Expr::Alternative(left, right) => match unwrap_paren(left) {
-            Expr::Literal(Literal::Bool(false) | Literal::Null) => yq_refused_style(right),
-            _ => yq_refused_style(left),
-        },
+        Expr::Alternative(left, right) if yq_is_falsy_style(unwrap_paren(left)) => {
+            yq_refused_style(right)
+        }
+        // A falsy constant found inside the left side (`(false, "flow") // "x"`) is not its answer.
+        Expr::Alternative(left, _) => {
+            yq_refused_style(left).filter(|found| !yq_is_falsy_style(found))
+        }
         _ => None,
     }
 }
