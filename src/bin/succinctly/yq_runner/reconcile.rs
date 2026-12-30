@@ -3829,10 +3829,11 @@ pub(super) fn assign_reads_tree_by_shape(expr: &Expr) -> bool {
 /// Whether `expr` can use a sparse presentation snapshot and sparse reconciliation (#6955).
 ///
 /// No pass over these writes tells a field the document's tree has no entry for from one with an
-/// empty node: literal writes to a plain path (including iterating/filtering paths), `del`,
-/// `+=`/`-=` of a literal, `|=` of `. OP literal` for `OP` in `+ - / %`, `|=` of a string transform
-/// (`upcase`, `sub(..)`), and the pipes [`writes_scalars_apart`] names. Others do: copies, `*=`/`*`
-/// merges, other multi-stage chains and `,` branches.
+/// empty node: writes of a literal or of [`is_strenv`] to a plain path (including
+/// iterating/filtering paths), `del` of one path or of several (`del(.a, .b)`), `+=`/`-=` of a
+/// literal, `|=` of `. OP literal` for `OP` in `+ - / %`, `|=` of a string transform (`upcase`,
+/// `sub(..)`), and the pipes [`writes_scalars_apart`] names. Others do: copies, `*=`/`*` merges,
+/// other multi-stage chains and writes with a `,` in them.
 pub(super) fn uses_sparse_presentation(expr: &Expr) -> bool {
     let plain_path = |p: &Expr| {
         !holds_write(p) && !jq::walk::any_subexpr(p, &mut |e| matches!(e, Expr::Comma(_)))
@@ -3848,8 +3849,10 @@ pub(super) fn uses_sparse_presentation(expr: &Expr) -> bool {
         | Expr::Update {
             path,
             filter: value,
-        } if plain_path(path) && plain_literal(value) => true,
-        Expr::Builtin(Builtin::Del(path)) => plain_path(path),
+        } if plain_path(path) && (plain_literal(value) || is_strenv(value)) => true,
+        // A `del` alone is reconciled once, however many paths it names: [`chained_write_stages`]
+        // replays one only beside another stage.
+        Expr::Builtin(Builtin::Del(path)) => !holds_write(path),
         Expr::CompoundAssign {
             op: AssignOp::Add | AssignOp::Sub,
             path,
@@ -3871,8 +3874,16 @@ pub(super) fn uses_sparse_presentation(expr: &Expr) -> bool {
     }
 }
 
-/// Whether `expr` is a pipe of `=` and `|=` of scalar literals to static paths, no two of which may
-/// share a node (`.a = 1 | .b.c = "x"`, `.[].a = 1 | .[].b = 2`) (#6955).
+/// Whether `expr` is `strenv(NAME)`, a string that is no node of the document (#6955).
+///
+/// The passes over a write follow a right side to the nodes it reads, and this one reads none.
+/// `env(NAME)` is not one: it is a decoded document, with a presentation of its own.
+fn is_strenv(expr: &Expr) -> bool {
+    matches!(strip_parens(expr), Expr::Builtin(Builtin::StrEnv(_)))
+}
+
+/// Whether `expr` is a pipe of `=` and `|=` of scalar literals or `strenv(NAME)` to static
+/// paths, no two of which may share a node (`.a = 1 | .b.c = "x"`, `.[].a = 1 | .[].b = 2`) (#6955).
 ///
 /// [`chained_write_stages`] replays none of these, so they are reconciled once, as a lone write is.
 /// A replay edits a copy of the document's tree in place, and tells an absent entry from an empty
@@ -3891,7 +3902,7 @@ fn writes_scalars_apart(expr: &Expr) -> bool {
             return false;
         };
         let mut steps = Vec::new();
-        if !matches!(strip_parens(value), Expr::Literal(_))
+        if !(matches!(strip_parens(value), Expr::Literal(_)) || is_strenv(value))
             || !static_path_steps_each(path, true, &mut steps)
             || steps.iter().any(|step| match step {
                 PathStep::Index(i) => *i < 0,
@@ -3967,7 +3978,8 @@ pub(super) fn reconcile_presentation_at_depth(
                 pristine_tree.meta(),
                 p_fields.is_empty() && !r_fields.is_empty() && !has_copy_here(targets),
             );
-            let mut fields = IndexMap::new();
+            // Dense, there is an entry for each field of the result; sparse, for few of them.
+            let mut fields = IndexMap::with_capacity(if sparse { 0 } else { r_fields.len() });
             let mut key_comments = IndexMap::new();
             // A closed literal built every field here, so none of them can
             // have inherited anything: real yq prints `.o = {"a": "1"}` with

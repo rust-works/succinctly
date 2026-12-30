@@ -1991,8 +1991,9 @@ fn reconcile_presentation_sparse_omits_silent_fields_and_collapses_6955() {
 }
 
 /// #6955: `uses_sparse_presentation` admits plain-path literal writes, `del`, `+=`/`-=` of a
-/// literal, `|=` of `. OP literal` for `+ - / %` or of a string transform, and pipes of scalar
-/// writes apart, and rejects copies, `*` merges, commas, other chains, and arithmetic literals.
+/// literal, `|=` of `. OP literal` for `+ - / %` or of a string transform, writes of `strenv(..)`,
+/// and pipes of scalar writes apart, and rejects copies, `*` merges, writes with a comma, other
+/// chains, and arithmetic literals.
 #[test]
 fn uses_sparse_presentation_names_the_sparse_writes_6955() {
     let sparse = |filter: &str| {
@@ -2020,6 +2021,12 @@ fn uses_sparse_presentation_names_the_sparse_writes_6955() {
         ".a = 1 | .b = 2",
         ".[].a = 1 | .[].b |= \"x\"",
         "(.a = 1) | (.b.c = 2 | .b.d = 3)",
+        "del(.a, .b)",
+        "del(.[] | (.a, .b))",
+        ".a = strenv(X)",
+        "(.[] | select(.id == 0)).a = (strenv(X))",
+        ".a |= strenv(X)",
+        ".a = strenv(X) | .b.c = 1 | .b.d = strenv(Y)",
     ] {
         assert!(sparse(filter), "{filter}");
     }
@@ -2042,7 +2049,13 @@ fn uses_sparse_presentation_names_the_sparse_writes_6955() {
         ".a = 1 | del(.b)",
         ".a = 1 | .b",
         "(.a, .b) = 1",
-        "del(.a, .b)",
+        "(.a, .b) = strenv(X)",
+        ".a = env(X)",
+        ".a += strenv(X)",
+        ".a = \"v\" + strenv(X)",
+        ".a = strenv(X) | .a = 2",
+        ".a = strenv(X) | .b = .a",
+        "del(.a, .b) | .c = 1",
         "(.a, .b) |= . + 1",
         ".a |= . + .b",
         ".",
@@ -2051,8 +2064,9 @@ fn uses_sparse_presentation_names_the_sparse_writes_6955() {
     }
 }
 
-/// #6955: no pipe of writes that takes the sparse snapshot is replayed a stage at a time, which
-/// edits a copy of the snapshot in place and would read an absent entry as a new node.
+/// #6955: no pipe of writes, and no `del` of several paths, that takes the sparse snapshot is
+/// replayed a stage at a time, which edits a copy of the snapshot in place and would read an absent
+/// entry as a new node.
 #[test]
 fn a_sparse_pipe_of_writes_is_not_replayed_by_stage_6955() {
     let (value, _) = pristine_sparse_of(b"- a: 1\n  b: \"q\"\n  c: [1, 2]\n- a: 2\n  b: r\n");
@@ -2066,6 +2080,10 @@ fn a_sparse_pipe_of_writes_is_not_replayed_by_stage_6955() {
         ".[0].a = 1 | .[1].a = 2",
         ".[].a = 1 | .[].d = \"x\"",
         ".[0].c[0] = 5 | .[0].c[1] |= 6 | .[1].b = null",
+        ".[0].a = strenv(X) | .[1].a |= strenv(X) | .[1].b = 1",
+        "del(.[0].a, .[1].b)",
+        "del(.[0].c[0], .[0].c[1])",
+        "del(.[0], .[1].b)",
     ] {
         assert_eq!(stages(filter), (true, false), "{filter}");
     }

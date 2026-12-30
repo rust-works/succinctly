@@ -2854,9 +2854,9 @@ pub(super) fn apply_pristine_var_copy_spellings(
     }
 }
 
-/// Whether `value` can be a read of a node at all: a literal, a construction, arithmetic and a
-/// comma are values of their own or several, so they skip the two evaluations
-/// [`static_read_of`] costs.
+/// Whether `value` can be a read of a node at all: a literal, a `strenv(NAME)`, a construction,
+/// arithmetic and a comma are values of their own or several, so they skip the two evaluations
+/// [`static_read_of`] costs, each over a copy of the document.
 fn may_name_a_node(value: &Expr) -> bool {
     match value {
         Expr::Paren(inner) => may_name_a_node(inner),
@@ -2865,6 +2865,7 @@ fn may_name_a_node(value: &Expr) -> bool {
         | Expr::Object(_)
         | Expr::Arithmetic { .. }
         | Expr::Comma(_)
+        | Expr::Builtin(Builtin::StrEnv(_))
         | Expr::Identity => false,
         _ => true,
     }

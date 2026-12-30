@@ -1838,7 +1838,8 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // `reconcile_presentation` turns into an empty result without a walk. Not when something
     // reads or writes the tree by position or by shape: an alias mark is matched against it, a
     // metadata write (`style =`, `head_comment =`, `tag =`, ...) places something into it, and a
-    // plain assignment from a read copies a source subtree's presentation.
+    // plain assignment from a read copies a source subtree's presentation (one of `strenv(NAME)`,
+    // which `uses_sparse_presentation` admits, reads no node, #6955).
     // The gate is read only when the snapshot is taken: a read, or a run with no use for
     // comments, does not walk the expression for it.
     let json_sourced = cursor.index().is_json_sourced();
@@ -1851,7 +1852,7 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         !has_aliases
             && count_meta_assigns(expr) == 0
             && !writes_tag(expr)
-            && !assign_reads_tree_by_shape(expr)
+            && (!assign_reads_tree_by_shape(expr) || uses_sparse_presentation(expr))
     };
     // #9005: a `load`ed file brings its own `<<` keys, whatever the input holds, and
     // `-o=json` needs its merge records to expand a nested one.
