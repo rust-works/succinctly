@@ -6867,13 +6867,17 @@ ruled out), even though real yq supports every one of them:
   rule; `comments` is the line comment, then the foot, then the head (`a: 1 # x`, `# x`, a
   blank, `# x`, `b:`), and after a last entry head, a blank line and foot. In this tree the
   lines are the member's own head and foot (what `# mid` above `b:` is): the next member's
-  head for a value head, this member's foot for the rest. A node, or its successor, that
-  already owns head or foot lines is refused rather than merged (the order yq flushes them
-  in is not modelled), as is anything under a flow collection, a container target's foot or line comment (its head is part 5, below) and a text of
+  head for a value head, this member's foot for the rest. Refused are anything under a flow
+  collection, a container target's foot or line comment (its head is part 5, below) and a text of
   newlines alone.
+  Where the entry or the next one already has comment lines, a mapping value takes the text beside them as yq prints it (`tests/yq_cli/i2796_held_lines.rs`): the entry's own head stays, a head goes below a foot the entry has, and a foot goes above a head the next key has.
+  A sequence item's head replaces the one it had.
+  Still refused there, where yq writes: a head (or `comments`) where the next key has a head, since yq discards the text (ADR-0018 rule 4), and a foot, `comments`, or any text on the last entry, where the entry has a foot.
+  Also refused there: a foot, a line comment through `comments`, or a head beside a null item, on a sequence item, since yq gives the lines around a bare `-` or a nested collection to another item.
+  And refused: the first two entries of a document's root collection where the first has a foot, which yq can read as the second's head (`- 1 # l` / `# f` / blank / `# g` / `- 2`), and an entry with comment lines between its key and its value.
   Several targets (`.[] head_comment = "x"`, `(.a, .b) comments = "x"`, `|=` too) are written one by one.
   Each is judged against the comments the document held before the assignment, so the head a value leaves on the next key is not taken for a head that key owns.
-  A target whose neighbour held lines before the assignment is refused as a single target is.
+  A target whose neighbour held lines before the assignment is written or refused as a single target is.
   Targets that overlap (a collection and an entry inside it) are refused in either order.
   Checked by 13 `meta_assign_entry_*_2796` goldens, 16 `meta_assign_multi_*_2796` ones, and a differential fuzz of ~5,300 accepted writes
   over random documents with and without comments (none differed; ~4,300 more were refused).

@@ -893,12 +893,24 @@ pub(super) fn apply_meta_assign_writes(
                     "the comments the assignment began with were not kept", // patchcov: coverage tolerate-line reason="unreachable: every batch with an entry write took its snapshot above (#2796)"
                 ));
             };
+            let by_null = match write.path.split_last() {
+                Some((MetaPathStep::Index(i), parent_path)) => {
+                    matches!(owned_value_at(value, parent_path), Some(OwnedValue::Array(items))
+                        if items
+                            .iter()
+                            .skip(i.saturating_sub(1))
+                            .take(1 + usize::from(*i > 0))
+                            .any(OwnedValue::is_null))
+                }
+                _ => false,
+            };
             apply_set_entry(
                 &steps,
                 tree,
                 before,
                 container.is_some(),
                 first_key.as_deref(),
+                by_null,
                 EntryText {
                     head: head.as_ref(),
                     foot: foot.as_ref(),
@@ -1490,6 +1502,76 @@ fn grow_parent_container_for_entry(
     }
 }
 
+/// The collection an entry write is in, with what decides there where held lines stay.
+enum Holder {
+    Mapping { last_entry: bool },
+    Sequence { by_null: bool },
+}
+
+/// What [`beside_held_lines`] judges: the members an entry write involves, as the assignment found
+/// them, and what it writes.
+struct HeldLines<'a> {
+    target: Option<&'a CommentTree>,
+    /// The entry after the target, where the write can reach it.
+    next: Option<&'a CommentTree>,
+    /// The root collection's first entry, where the target is it or the one after it.
+    first: Option<&'a CommentTree>,
+    collection: Holder,
+    head: bool,
+    /// Whether anything but a head is written.
+    foot: bool,
+}
+
+/// Whether an entry write stands beside the comment lines the entries already hold as it does in
+/// yq (#2796), or the refusal.
+///
+/// go-yaml keeps the lines above and below a mapping entry on its *key* node, and a write to the
+/// value sets the value's own: it prints the value's foot, then the key's foot, then the next
+/// key's head, or the value's head where that key has none. So a head the target holds is never
+/// touched, one the next entry holds stays under a foot, and a foot the target holds stays above a
+/// head. A sequence item holds its lines itself, so a head replaces the one it had.
+fn beside_held_lines(held: &HeldLines<'_>) -> Result<(), EvalError> {
+    let has_head =
+        |node: Option<&CommentTree>| node.is_some_and(|n| !n.meta().head_comment().is_empty());
+    let has_foot =
+        |node: Option<&CommentTree>| node.is_some_and(|n| !n.meta().foot_comment().is_empty());
+    let deferred = |node: Option<&CommentTree>| {
+        node.is_some_and(|n| !n.meta().value_head().is_empty() || !n.meta().value_foot().is_empty())
+    };
+    if ![held.target, held.next]
+        .into_iter()
+        .any(|node| has_head(node) || has_foot(node))
+    {
+        return Ok(());
+    }
+    let refused = if has_foot(held.first) {
+        // Such lines can be the second entry's head in yq (`a: 1 # l` / `# f` / blank / `# g`).
+        Some("the document's first entry has comment lines below it")
+    } else if deferred(held.target) || deferred(held.next) {
+        Some("the node or the next entry has comment lines between its key and its value")
+    } else {
+        match held.collection {
+            Holder::Mapping { last_entry }
+                if has_foot(held.target) && (held.foot || last_entry) =>
+            {
+                Some("the node already has foot comment lines (in the document or from an earlier write)")
+            }
+            Holder::Mapping { .. } if held.head && has_head(held.next) => {
+                Some("the next entry already has head comment lines (in the document or from an earlier write)")
+            }
+            Holder::Sequence { .. } if held.foot => Some(
+                "a foot or line comment on a sequence item where it or the next one already has \
+                 comment lines (in the document or from an earlier write)",
+            ),
+            Holder::Sequence { by_null: true } => {
+                Some("the item is null or follows a null item, and has comment lines around it")
+            }
+            Holder::Mapping { .. } | Holder::Sequence { .. } => None,
+        }
+    };
+    refused.map_or(Ok(()), |why| Err(set_entry_unsupported(why)))
+}
+
 /// Apply a text write to a scalar mapping value or sequence item (`.a.b head_comment = "x"`,
 /// #2796), or refuse it.
 ///
@@ -1509,14 +1591,19 @@ fn grow_parent_container_for_entry(
 ///
 /// Where those lines belong in this tree is the entry-level head and foot of the member (what
 /// `# mid` above `b:` is): the next member's head for a value head, this member's foot for the
-/// rest. Any head or foot already on the members involved is refused instead of merged: the
-/// order yq flushes them in is not modelled. So is anything under a flow collection.
+/// rest. Lines the members involved already hold are left in place where yq keeps them apart from
+/// the write ([`beside_held_lines`]), and the write is refused elsewhere. So is anything under a
+/// flow collection.
+///
+/// `by_null` says the target is a sequence item that is null or follows one: yq moves the
+/// comments around a bare `-` to the next item, which this tree does not.
 pub(super) fn apply_set_entry(
     steps: &[TreeStep<'_>],
     tree: &mut CommentTree,
     before: &CommentTree,
     container: bool,
     first_key: Option<&str>,
+    by_null: bool,
     text: EntryText<'_>,
 ) -> Result<(), EvalError> {
     let EntryText { head, foot, line } = text;
@@ -1528,9 +1615,6 @@ pub(super) fn apply_set_entry(
     }
     let Some(parent) = comment_tree_at_path_or_create_mut(tree, parent_steps) else {
         return Ok(());
-    };
-    let owns_lines = |node: &CommentTree| {
-        !node.meta().head_comment().is_empty() || !node.meta().foot_comment().is_empty()
     };
     let lines_of = |head: Option<&Vec<String>>, foot: Option<&Vec<String>>, last_entry: bool| {
         // After the last member a head and a foot are separated by a blank line.
@@ -1616,35 +1700,47 @@ pub(super) fn apply_set_entry(
     }
     // What each member of the parent held when this assignment began: lines a target of the same
     // assignment deposited are not what yq's emitter would find there.
-    let held_before = |at: usize| {
-        match (comment_tree_at_path(before, parent_steps), &object_keys) {
-            (Some(CommentTree::Object(_, fields, _)), Some((cur_k, next_k))) => {
-                let key = if at == index {
-                    Some(cur_k.as_str())
-                } else {
-                    next_k.as_deref()
-                };
-                key.and_then(|k| fields.get(k))
-            }
-            (Some(CommentTree::Object(_, fields, _)), None) => {
-                fields.get_index(at).map(|(_, node)| node)
-            }
-            (Some(CommentTree::Array(_, items)), _) => items.get(at),
-            _ => None,
+    let held_before = |at: usize| match (comment_tree_at_path(before, parent_steps), &object_keys) {
+        (Some(CommentTree::Object(_, fields, _)), Some((cur_k, next_k))) => {
+            let key = if at == index {
+                Some(cur_k.as_str())
+            } else {
+                next_k.as_deref()
+            };
+            key.and_then(|k| fields.get(k))
         }
-        .is_some_and(owns_lines)
+        (Some(CommentTree::Object(_, fields, _)), None) => {
+            fields.get_index(at).map(|(_, node)| node)
+        }
+        (Some(CommentTree::Array(_, items)), _) => items.get(at),
+        _ => None,
     };
-    if held_before(index) {
-        return Err(set_entry_unsupported(
-            "the node already has head or foot comment lines (in the document or from an earlier write)",
-        ));
-    }
+    let target = held_before(index);
     // A sequence item that is a collection takes only a head, which never touches the next entry.
-    if !container && !last_entry && held_before(index + 1) {
-        return Err(set_entry_unsupported(
-            "the next entry already has head or foot comment lines (in the document or from an earlier write)",
-        ));
+    let next = if container || last_entry {
+        None
+    } else {
+        held_before(index + 1)
+    };
+    // Not `held_before(0)`, which reads any entry but the target as the one after it.
+    let first = match before {
+        CommentTree::Object(_, fields, _) => fields.get_index(0).map(|(_, node)| node),
+        CommentTree::Array(_, items) => items.first(),
+        CommentTree::Leaf(_) | CommentTree::Silent(_) => None,
     }
+    .filter(|_| parent_steps.is_empty() && index <= 1);
+    beside_held_lines(&HeldLines {
+        target,
+        next,
+        first,
+        collection: if is_map {
+            Holder::Mapping { last_entry }
+        } else {
+            Holder::Sequence { by_null }
+        },
+        head: head.is_some(),
+        foot: foot.is_some() || line.is_some(),
+    })?;
     if let Some(line) = line {
         members[index].meta_mut().comment = Some(line.clone());
     }
@@ -1656,7 +1752,8 @@ pub(super) fn apply_set_entry(
         } else {
             if let Some(head) = set_head {
                 let next = members[index + 1].meta();
-                *members[index + 1].meta_mut() = next.with_head_foot(head.clone(), Vec::new());
+                *members[index + 1].meta_mut() =
+                    next.with_head_foot(head.clone(), next.foot_comment().to_vec());
             }
             lines_of(None, set_foot, false)
         };
@@ -1667,10 +1764,14 @@ pub(super) fn apply_set_entry(
                 meta.with_head_foot(meta.head_comment().to_vec(), own_foot);
         }
     } else {
-        // A sequence item's head is its own, above it.
-        let own_head = set_head.cloned().unwrap_or_default();
-        let own_foot = lines_of(None, set_foot, last_entry);
+        // A sequence item's head is its own, above it, and replaces the one it had.
         let meta = members[index].meta();
+        let own_head = set_head.map_or_else(|| meta.head_comment().to_vec(), Clone::clone);
+        let own_foot = if set_foot.is_some() {
+            lines_of(None, set_foot, last_entry)
+        } else {
+            meta.foot_comment().to_vec()
+        };
         *members[index].meta_mut() = meta.with_head_foot(own_head, own_foot);
     }
     Ok(())

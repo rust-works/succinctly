@@ -318,6 +318,8 @@ const KNOWN_CRLF_DIVERGENCES: &[&str] = &[
     "meta_assign_clear_head_seq_items_2796",
     "meta_assign_container_head_first_foot_2796",
     "meta_assign_container_head_key_head_2796",
+    // As above, with a foot of `a`'s own under CRLF, where this write is refused.
+    "meta_assign_multi_neighbour_foot_2796",
     "standalone_comments_multi_doc_2795",
     "standalone_comments_nested_2795",
     "yaml_write_then_navigate_head_foot_of_seq_value_2706",
