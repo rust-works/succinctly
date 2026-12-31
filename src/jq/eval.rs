@@ -13556,12 +13556,17 @@ pub mod alias_identity {
     /// moves its new value to that node; [`mirror_after_write`] then follows the source into the
     /// other mappings. A member the body deleted leaves the source too, which is why
     /// [`writes_only_below_target`] keeps out a body that replaces the mapping.
+    /// `list_removals` are the items that its `del` took out of lists: where a member's item is one
+    /// of them, or stood after one, `post` holds another item at that index, and says nothing about
+    /// the source (#10033).
     pub(crate) fn adopt_body_member_edits(
         pre: &OwnedValue,
         post: &mut OwnedValue,
         targets: &[Expr],
+        list_removals: &[RemovalOp],
     ) -> Vec<RemovalOp> {
         let mut removals = Vec::new();
+        let list_removals = RemovalIndex::new(list_removals);
         with_table(|table| {
             if table.merged.is_empty() {
                 return;
@@ -13611,6 +13616,11 @@ pub mod alias_identity {
                 let slot_post = get_value_at_path(post, &member.member);
                 // Nearly every member is untouched by the body: one comparison settles it.
                 if slot_post.as_ref().is_some_and(|v| v.identical(&slot_pre)) {
+                    continue;
+                }
+                if rebase_path(&member.member, &list_removals).as_ref() != Some(&member.member)
+                    || super::holds_a_moved_item(pre, post, &member.member)
+                {
                     continue;
                 }
                 let (Some(render_pre), Some(home_pre)) = (
@@ -16584,6 +16594,7 @@ pub mod alias_identity {
         _pre: &OwnedValue,
         _post: &mut OwnedValue,
         _targets: &[Expr],
+        _list_removals: &[super::RemovalOp],
     ) -> Vec<super::RemovalOp> {
         Vec::new()
     }
@@ -73023,9 +73034,21 @@ fn flush_alias_update_range(
     rebind: Option<(alias_identity::Rebind<'_>, (bool, u32))>,
 ) {
     let below = writes_only_below_target(filter_expr);
+    let mut list_removals = Vec::new();
+    if !targets.is_empty() && below && contains_del(filter_expr) {
+        let mut del_paths = Vec::new();
+        // #9969: a body at the root ran with the table, which its own `del` has rebased.
+        for target in targets.iter().filter(|target| !is_root_path(target)) {
+            collect_below_target_del_paths(filter_expr, target, &mut del_paths);
+        }
+        for del_path in &del_paths {
+            collect_single_del_removals(pre, del_path, &mut list_removals);
+        }
+        list_removals.retain(|op| matches!(op, RemovalOp::ArrayIndices(..)));
+    }
     // #6827: a body that writes below the target (`|= (.x = 7)`) wrote a merged member's copy.
     let mut body_removals = if !targets.is_empty() && below {
-        alias_identity::adopt_body_member_edits(pre, post, targets)
+        alias_identity::adopt_body_member_edits(pre, post, targets, &list_removals)
     } else {
         Vec::new()
     };
@@ -73034,22 +73057,7 @@ fn flush_alias_update_range(
             pre, post, targets,
         ));
     }
-    if !targets.is_empty() && below && contains_del(filter_expr) {
-        let mut del_paths = Vec::new();
-        // #9969: a body at the root ran with the table, which its own `del` has rebased.
-        for target in targets.iter().filter(|target| !is_root_path(target)) {
-            collect_below_target_del_paths(filter_expr, target, &mut del_paths);
-        }
-        let mut del_ops = Vec::new();
-        for del_path in &del_paths {
-            collect_single_del_removals(pre, del_path, &mut del_ops);
-        }
-        for op in del_ops {
-            if matches!(op, RemovalOp::ArrayIndices(..)) {
-                body_removals.push(op);
-            }
-        }
-    }
+    body_removals.append(&mut list_removals);
     mark_rebuilt_update_targets(targets, filter_expr, below, pre);
     body_removals.extend_from_slice(extra_removals);
     let rep = body_removals.is_empty() && !targets.is_empty() && update_replaces_nodes(filter_expr);
@@ -73182,9 +73190,10 @@ fn body_replaces_merged_members(target: &Expr, body: &Expr, doc: &OwnedValue) ->
 }
 
 /// Whether an update has to run its body as writes to the document for
-/// [`body_replaces_merged_members`]. Not where its path, a target or the body goes through a
-/// slice: yq discards a write through one (#1101), so a later write of the body would read the
-/// document as it was, and go through the merge the first had replaced.
+/// [`body_replaces_merged_members`]. Not where its path, a target or a write of the body goes through
+/// a slice: yq discards a write through one (#1101), so a later write of the body would read the
+/// document as it was, and go through the merge the first had replaced. A slice that the body only
+/// reads (`.main = .main[1:]`, `.main |= .[1:]`) discards nothing (#10033).
 fn update_replaces_merged_members(
     path_expr: &Expr,
     targets: &[(Expr, Option<Expr>)],
@@ -73196,7 +73205,8 @@ fn update_replaces_merged_members(
             matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
         })
     };
-    if sliced(path_expr) || sliced(body) || targets.iter().any(|(target, _)| sliced(target)) {
+    let writes_a_slice = any_subexpr(body, &mut |e| written_path(e).is_some_and(sliced));
+    if sliced(path_expr) || writes_a_slice || targets.iter().any(|(target, _)| sliced(target)) {
         return false;
     }
     targets
