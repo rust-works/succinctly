@@ -85,6 +85,22 @@ fn eval_all_keeps_the_document_around_an_ireduce_10076() -> Result<()> {
     Ok(())
 }
 
+/// The same over several documents, and for a `[]` that is no fold's INIT.
+#[test]
+fn eval_all_keeps_every_document_around_an_empty_sequence_10076() -> Result<()> {
+    let doc = "b: {p: 1, q: [2]} # c\nd: &k {z: \"1\"}\ne: *k\n---\nb: {k: t} # u\n";
+    #[rustfmt::skip]
+    let rows = [
+        (".b |= (.[] as $x ireduce ([]; . + [$x|tag]))", "b:\n  - '!!int'\n  - '!!seq'\nd: &k {z: \"1\"}\ne: *k\n---\nb:\n  - '!!str'\n"),
+        (".b |= []", "b: [] # c\nd: &k {z: \"1\"}\ne: *k\n---\nb: [] # u\n"),
+    ];
+    for (filter, want) in rows {
+        let (out, code) = run_yq_stdin(filter, doc, &["--eval-all"])?;
+        assert_eq!((out.as_str(), code), (want, 0), "{filter}");
+    }
+    Ok(())
+}
+
 /// A fold that answers a node of the document, as a write's target or a copied value.
 #[test]
 fn an_ireduce_that_answers_a_document_node_still_does_10076() -> Result<()> {
