@@ -757,9 +757,9 @@ fn may_nest(a: &[MetaPathStep], b: &[MetaPathStep]) -> bool {
     })
 }
 
-/// Whether `stage` surely gives no node at, above or under any of `paths` a new value: a metadata
+/// Whether `stage` surely gives no node at, above or under `kept` a new value: a metadata
 /// write, or a literal or another node written elsewhere.
-fn keeps_values_at(stage: &Expr, paths: &[&[MetaPathStep]]) -> bool {
+fn keeps_values_at(stage: &Expr, kept: &[MetaPathStep]) -> bool {
     match stage {
         Expr::MetaAssign { slot, .. } => *slot != MetaSlot::KeyName,
         Expr::Assign { path, value }
@@ -770,21 +770,42 @@ fn keeps_values_at(stage: &Expr, paths: &[&[MetaPathStep]]) -> bool {
         | Expr::CompoundAssign { path, value, .. }
         | Expr::AlternativeAssign { path, value } => {
             (is_closed_literal(value) || static_meta_path(value).is_some())
-                && static_meta_path(path)
-                    .is_some_and(|written| paths.iter().all(|path| !may_nest(&written, path)))
+                && static_meta_path(path).is_some_and(|written| !may_nest(&written, kept))
         }
         _ => is_value_identity_stage(stage),
     }
 }
 
+/// Whether `stage`, run after a copy to `to`, leaves the copy the tag and style it was given: a
+/// value or a style once written as a string does not become its own type again.
+fn keeps_marks_at(stage: &Expr, to: &[MetaPathStep]) -> bool {
+    match stage {
+        Expr::MetaAssign {
+            slot:
+                MetaSlot::LineComment
+                | MetaSlot::HeadComment
+                | MetaSlot::FootComment
+                | MetaSlot::Comments
+                | MetaSlot::Anchor,
+            ..
+        } => true,
+        Expr::MetaAssign { target, .. } => {
+            static_meta_path(target).is_some_and(|written| !may_nest(&written, to))
+        }
+        _ => keeps_values_at(stage, to),
+    }
+}
+
 /// Where stage `nth` is `T = S`, give `T` the `tag =` and `style =` writes made so far at and under
 /// `S` (#10093): yq copies the node with them, so `.r tag = "!!str" | .c = .r` over `r: 3` is
-/// `c: "3"`, where the value alone is `3`.
+/// `c: "3"`, where the value alone is `3`. A node has one tag and one style, so the last of each
+/// counts.
 ///
 /// The writes are applied to the finished document, so only where `S` holds from the first of them
 /// to the copy, and `T` from the copy to the end, the value they were made for
-/// ([`keeps_values_at`]). yq keeps an application's tag and a style that `T` has of its own, so `T`
-/// must be absent, or a plain scalar of the document that nothing has written to.
+/// ([`keeps_values_at`]), and `T` the marks ([`keeps_marks_at`]). `S` must be there: yq writes
+/// nothing for `.z = .r.k` over `r: 3`. yq keeps an application's tag and a style that `T` has of
+/// its own, so `T` must be absent, or a plain scalar of the document that nothing has written to.
 ///
 /// `starts` is the length of `out` before each stage up to this one, `current` what the stage sees
 /// and `source` the presentation of the document the pipe began with.
@@ -806,13 +827,13 @@ fn carry_writes_to_copy(
     let (Some(to), Some(from)) = (static_meta_path(path), static_meta_path(value)) else {
         return;
     };
-    if may_nest(&to, &from) {
+    if may_nest(&to, &from) || owned_value_at(current, &from).is_none() {
         return;
     }
     // The other encoders write no style, and read a restyled scalar as a string.
     let styled = YAML_OUTPUT.load(std::sync::atomic::Ordering::SeqCst);
     let mut first = None;
-    let mut carried = Vec::new();
+    let mut carried: Vec<ResolvedMetaWrite> = Vec::new();
     for (i, write) in out.iter().enumerate() {
         if write.path.len() >= to.len() && may_nest(&write.path, &to) {
             return;
@@ -843,9 +864,14 @@ fn carry_writes_to_copy(
             _ => continue,
         };
         first.get_or_insert(i);
+        let path = [&to[..], under].concat();
+        carried.retain(|earlier| {
+            earlier.path != path
+                || core::mem::discriminant(&earlier.effect) != core::mem::discriminant(&effect)
+        });
         carried.push(ResolvedMetaWrite {
             batch: out.len(),
-            path: [&to[..], under].concat(),
+            path,
             on_key: false,
             effect,
         });
@@ -856,17 +882,23 @@ fn carry_writes_to_copy(
     let since = starts
         .partition_point(|start| *start <= first)
         .saturating_sub(1);
-    let holds = |stages: &[&Expr], paths: &[&[MetaPathStep]]| {
-        stages.iter().all(|stage| keeps_values_at(stage, paths))
+    let holds = |stages: &[&Expr], path: &[MetaPathStep]| {
+        stages.iter().all(|stage| keeps_values_at(stage, path))
     };
-    if !holds(&stages[since..nth], &[&from, &to]) || !holds(&stages[nth + 1..], &[&to]) {
+    // This refuses a copy of a copy too, whose value `current` need not have yet.
+    if !holds(&stages[since..nth], &from)
+        || !holds(&stages[since..nth], &to)
+        || !stages[nth + 1..]
+            .iter()
+            .all(|stage| keeps_marks_at(stage, &to))
+    {
         return;
     }
     let takes_both = match owned_value_at(current, &to) {
         None => true,
         Some(OwnedValue::Object(_) | OwnedValue::Array(_)) => false,
         Some(_) => {
-            holds(&stages[..since], &[&to])
+            holds(&stages[..since], &to)
                 && source
                     .and_then(|tree| comment_tree_at_path(tree, &tree_steps_of(&to)))
                     .is_some_and(|node| node.meta().style.is_empty() && node.meta().tag().is_none())
