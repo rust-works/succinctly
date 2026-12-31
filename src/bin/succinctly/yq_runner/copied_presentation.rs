@@ -263,9 +263,10 @@ pub(super) fn propagate_assign_copied_presentation(
     let mut copied_any = false;
     let stage_count = stages.len();
     let lone = stage_count == 1;
-    let has_merge_stage = stages.iter().any(|s| match s {
-        CopyStage::Assign(_, value_expr) => {
+    let has_merge_stage = stages.iter().enumerate().any(|(i, s)| match s {
+        CopyStage::Assign(path_expr, value_expr) => {
             is_assign_merge_rhs(value_expr)
+                || copies_key_listing(path_expr, value_expr, &stages[i + 1..])
                 || reshape_presentation::assign_entries_rhs_supported(value_expr)
                 || RebuiltCopy::of(value_expr).is_some()
         }
@@ -638,7 +639,8 @@ pub(super) fn propagate_assign_copied_presentation(
                 }
             }
         } else if compound_op.is_none()
-            && reshape_presentation::assign_entries_rhs_supported(value_expr)
+            && (reshape_presentation::assign_entries_rhs_supported(value_expr)
+                || copies_key_listing(path_expr, value_expr, &stages[stage + 1..]))
         {
             let base = if stage == 0 {
                 Some((pristine_value, pristine))
@@ -760,6 +762,42 @@ pub(super) fn propagate_assign_copied_presentation(
         }
     }
     copied_any
+}
+
+/// Whether `path = value` writes a `[NAV | .[] | key]` listing that no stage of `later` writes over
+/// or deletes at or above `path` (#9967): yq writes what such a stage puts there without the keys'
+/// quoting (`.k = [.m[] | key] | .k = ["y"]`).
+#[cold]
+#[inline(never)]
+fn copies_key_listing(path: &Expr, value: &Expr, later: &[CopyStage<'_>]) -> bool {
+    if reshape_presentation::key_array_nav_parts(value).is_none() {
+        return false;
+    }
+    if later.is_empty() {
+        return true;
+    }
+    let Some(targets) = write_regions(path, None) else {
+        return false;
+    };
+    let replaces = |written: &[MetaPathStep]| {
+        targets.iter().any(|(target, _)| {
+            let target = meta_path_of(target);
+            written.len() <= target.len() && same_node_or_under(written, &target)
+        })
+    };
+    !later.iter().any(|stage| match stage {
+        CopyStage::Update(_, filter) if matches!(strip_parens(filter), Expr::Identity) => false,
+        CopyStage::Assign(path, _) | CopyStage::AddSub(_, path, _) | CopyStage::Update(path, _) => {
+            write_regions(path, None).is_none_or(|regions| {
+                regions
+                    .iter()
+                    .any(|(written, _)| replaces(&meta_path_of(written)))
+            })
+        }
+        CopyStage::Del(steps) => {
+            meta_path_of_path_steps(steps).is_none_or(|written| replaces(&written))
+        }
+    })
 }
 
 /// Whether `expr` builds a sequence that is not made of literals alone. In a chain with a stage that

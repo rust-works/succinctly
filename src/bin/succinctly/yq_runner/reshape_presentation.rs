@@ -438,7 +438,7 @@ pub(super) fn replays_key_build<C: DocumentCursor>(expr: &Expr, root: &C) -> boo
 }
 
 /// If `expr` is `[NAV | .[] | key]` for an optional static navigation `NAV`, return `NAV` (#5450).
-fn key_array_nav_parts(expr: &Expr) -> Option<Vec<&Expr>> {
+pub(super) fn key_array_nav_parts(expr: &Expr) -> Option<Vec<&Expr>> {
     let Expr::Array(inner) = unwrap_paren_expr(expr) else {
         return None;
     };
