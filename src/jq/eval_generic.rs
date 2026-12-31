@@ -79754,34 +79754,7 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                     }
                     GenericResult::Owned(OwnedValue::array_from(result))
                 } else if all_objects {
-                    // Transpose array of objects: [{a: 1}, {a: 2, b: 3}] → {a: [1, 2], b: [null, 3]}
-                    let mut all_keys: Vec<&str> = Vec::new();
-                    for item in &items {
-                        if let OwnedValue::Object(obj) = item {
-                            for key in obj.keys() {
-                                if !all_keys.contains(&key) {
-                                    all_keys.push(key);
-                                }
-                            }
-                        }
-                    }
-
-                    let mut result_obj = FieldMap::new();
-                    for &key in &all_keys {
-                        let mut values = vec_with_capacity(items.len());
-                        for item in &items {
-                            if let OwnedValue::Object(obj) = item {
-                                values.push(obj.get(key).cloned().unwrap_or(OwnedValue::Null));
-                            } else {
-                                values.push(OwnedValue::Null);
-                            }
-                        }
-                        result_obj.insert_shared(
-                            SharableString::from(key),
-                            OwnedValue::array_from(values),
-                        );
-                    }
-                    GenericResult::Owned(OwnedValue::Object(result_obj.into()))
+                    GenericResult::Owned(super::eval::pivot_objects::<S>(&items))
                 } else if optional {
                     GenericResult::None
                 } else {
@@ -81824,7 +81797,7 @@ fn builtin_array_to_map_generic<S: EvalSemantics, V: DocumentValue>(
             },
         };
         let track_raw_last = last_value_cursor.is_none() && V::Cursor::HAS_DELIMITER_CHECKS;
-        let mut map: FieldMap<OwnedValue> = FieldMap::with_capacity(effective.len());
+        let mut map = ObjectBuilder::with_capacity(effective.len());
         for field in effective {
             let Some(key) = key_display_string(&field.key) else {
                 return GenericResult::Error(fields.malformed_member_error()); // patchcov: coverage tolerate-line reason="unreachable: `malformed_object_member` above already proved every key stringifies"
@@ -81842,7 +81815,9 @@ fn builtin_array_to_map_generic<S: EvalSemantics, V: DocumentValue>(
                 last_value_cursor = Some(field.value_cursor);
             }
             if apply_compare_op::<S>(CompareOp::Ne, &val, &OwnedValue::Null) {
-                map.insert(key.into_owned(), val);
+                // #10065: a key stays the string or the number it is in the mapping.
+                map.note_key::<S, _>(&key, &field.key_cursor);
+                map.push::<S>(key.into_owned(), val);
             }
         }
         if let Some(last) = last_value_cursor {
@@ -81850,7 +81825,10 @@ fn builtin_array_to_map_generic<S: EvalSemantics, V: DocumentValue>(
                 return GenericResult::Error(fields.malformed_member_error());
             }
         }
-        GenericResult::Owned(OwnedValue::Object(ObjectMapOf::from(map)))
+        // Collection keys all have the text `""`, and the last of them stands, as in yq.
+        let mut map = map.finish();
+        map.collapse();
+        GenericResult::Owned(OwnedValue::Object(map))
     } else {
         decode_failure_or(&value, false, || GenericResult::Owned(OwnedValue::object()))
     }

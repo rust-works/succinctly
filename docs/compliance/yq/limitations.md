@@ -7490,6 +7490,7 @@ untouched. The key is `tostring`'s text, so `==` and `unique` agree about a numb
 - **`pivot`'s padding** ([#6102](https://github.com/rust-works/succinctly/issues/6102)): yq pads a row that is too short with an empty node, which prints as nothing (`-` with no value, `key:` bare) and as `null` in JSON.
   `succinctly yq 'pivot'` as the whole filter does the same, and moves every other cell with its comment, quoting, anchor, alias and tag, with the keys of a mapping new strings that stay quoted when they read as another type.
   Where the `pivot` is part of a larger filter, the padding is a `null` that prints as `null`: `[pivot]` and `.x |= pivot` print `null` where yq prints nothing, and `pivot | .[1][1]` prints `null` where yq prints an empty line.
+  The keys of a mapping are new strings there too, quoted as in yq ([#10065](https://github.com/rust-works/succinctly/issues/10065)).
   `.x |= pivot` also keeps the flow style of the rows it replaces, where yq prints block sequences.
 - **`pivot` of an alias row, and of a row with a `<<` merge key** ([#6202](https://github.com/rust-works/succinctly/issues/6202)): yq reads the row nodes as they are.
   An alias row (`*name`) has no tag, so it is neither a sequence nor a mapping: `.l | pivot` over `[*row, [c]]` is `sequence contains elements of  and !!seq types`, and over `[*row, *row]` it is `can only pivot elements of !!seq or !!map types, received ` (the tag is empty).
@@ -8631,6 +8632,7 @@ A `~` written into a document prints as `null` in YAML output where yq keeps `~`
 `Null` and `NULL` (any case of `null`) are the same literal ([#8182](https://github.com/rust-works/succinctly/issues/8182)), and print as `null` in YAML output in the same way where yq keeps their text (`Null`, `[NULL]`, `Null | tostring`, and `"\(Null)"`, which is `null` here and `Null` in yq).
 
 `array_to_map` ([#5458](https://github.com/rust-works/succinctly/issues/5458), [#8287](https://github.com/rust-works/succinctly/issues/8287)) builds a string-keyed map where yq's array-index keys are ints (`.b | array_to_map | keys` is `["0","1","2"]`, yq `[0,1,2]`) and prints a nested container in block style where yq prints flow style; inside yq's read-only context (`=`, `+=`/`-=`/`*=`, `as` source, `select`, arithmetic/`and`/`or`, `_by` keys, `any_c`/`all_c`, computed indexes, `--eval-all` `[...]`), it returns `{}` as yq's `ireduce({}; .[$i | key] = $i)` does, and over an empty context (`select(false) | array_to_map`) it re-emits `{}`. Values and `-o=json` output otherwise agree on single-node inputs; operators not yet in `yq_read_only_context` (`!=`, `contains`, `join`, `split`, `sub`) and multi-item context folding (`[[1,2],[3]] | map(array_to_map)`) remain outside this scope.
+The keys of a mapping keep their type through it, as in yq (`"1"` stays a string and `2` an int, [#10065](https://github.com/rust-works/succinctly/issues/10065)); only the index keys of an array are strings.
 
 `gsub`/`scan`/`splits` specifically: real yq's lexer rejects all three outright, at any
 arity ([#1436](https://github.com/rust-works/succinctly/issues/1436)) — this isn't "3-arg
