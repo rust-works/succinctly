@@ -665,7 +665,14 @@ fn resolve_as_meta_writes(
 /// Drop each `tag =` write that a later one on the same node replaces (#2796): in yq a node has one
 /// tag, so `.a tag = "!!float" | .a tag = "!!str"` is `.a tag = "!!str"`. Applying both would take
 /// the first for a tag of the document, which is written even where it is the scalar's own.
+///
+/// Only where the output is YAML with its quotes ([`YAML_OUTPUT`]). Elsewhere [`apply_tag`] reads a
+/// quoted scalar as what its text says only when it already has a tag, so the first write is what
+/// makes `.a tag = "!foo" | .a tag = "!!int"` over `a: "1"` the number `1` that yq's JSON has.
 fn keep_last_tags(writes: &mut Vec<ResolvedMetaWrite>) {
+    if !YAML_OUTPUT.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
     let mut tags = writes
         .iter()
         .filter(|write| matches!(write.effect, MetaEffect::Tag(_)))

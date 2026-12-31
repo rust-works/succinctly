@@ -6897,8 +6897,10 @@ ruled out), even though real yq supports every one of them:
   plain text, a tag on a key node (`(.a | key) tag = ...`) and on `...` is refused, a tag written through an alias
   position reaches the alias copy (yq leaves the alias and changes the anchor's node), and the
   write is not visible to a later stage of the same pipe (`.a tag = "!!str" | .a | type`).
-  Of several `tag =` writes to one node in a pipe the last one counts, and a literal written to the node after its tag (`.a tag = "!!str" | .a = 2`, or `|=`) takes the tag off again, as in yq (`tests/yq_cli/i2796_tag_compose.rs`).
-  Still applied as if it came last is a tag written before any other value write: one that computes (`.a += 1`, which yq computes with the new tag), copies a node (`.a = .b`, `.b = .a`), has several targets (`.[] = 2`), goes through an alias (`.b.p = 2`) or replaces the mapping or sequence around the node.
+  Of several `tag =` writes to one node in a pipe the last one counts in YAML output, and a literal written to the node after a core tag (`.a tag = "!!str" | .a = 2`, or `|=`) takes the tag off again, both as in yq (`tests/yq_cli/i2796_tag_compose.rs`).
+  In other output, and with `-P`, the tags are still applied one after the other: over `a: 1`, `.a tag = "!!str" | .a tag = "!!int"` is `"1"` under `-o json`, where yq writes `1`.
+  After `tag = ""` on a node tagged in the source the literal is always written without a tag, where yq writes the tag of a literal of the type the old text has: over `a: !foo 1`, `.a tag = "" | .a = 2` is `a: 2`, and `a: !!int 2` in yq.
+  Still applied as if it came last is a tag written before any other value write: one that computes (`.a += 1`, which yq computes with the new tag), copies a node (`.a = .b`, `.b = .a`), writes a literal bound with `as` (`2 as $v | .a = $v`) or from inside a `with` (`with(.a; . = 2)`), has several targets (`.[] = 2`), goes through an alias (`.b.p = 2`) or replaces the mapping or sequence around the node.
   A quoted scalar given a core tag and then a literal prints as if the tag had not been written: over `a: "1"`, `.a tag = "!!int" | .a = 2` is `a: 2`, where yq keeps the quotes of a node whose tag stays the same and writes `a: "2"`.
   So does a flow collection given a core tag and then a literal collection of the same kind: over `a: [1]`, `.a tag = "!!str" | .a = [3]` is `a: [3]`, where yq writes the new sequence as a block.
   A `tag =` on a route that places no metadata write (behind a comma, an array

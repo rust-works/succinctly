@@ -28,10 +28,26 @@ fn the_last_tag_written_to_a_node_counts_2796() -> Result<()> {
         ("a: [1]\n", ".a tag = \"!foo\" | .a tag = \"!!seq\"", "a: [1]\n"),
         ("l:\n  - 1\n  - 2\n", ".l[] tag = \"!!float\" | .l[1] tag = \"!!str\"", "l:\n  - !!float 1\n  - \"2\"\n"),
         ("a: &x 1\nb: *x\n", ".a tag = \"!!float\" | .a tag = \"!!str\"", "a: &x \"1\"\nb: *x\n"),
-    ])?;
+    ])
+}
+
+/// JSON and `-P` type a scalar by its text once it is tagged, so there the earlier tag still matters to a
+/// quoted scalar.
+#[test]
+#[rustfmt::skip]
+fn two_tags_type_a_scalar_outside_plain_yaml_2796() -> Result<()> {
     check(&["-o=json", "-I=0"], &[
-        ("a: 1\n", ".a tag = \"!!str\" | .a tag = \"!!int\"", "{\"a\":1}\n"),
+        ("a: \"1\"\n", ".a tag = \"!foo\" | .a tag = \"!!int\"", "{\"a\":1}\n"),
+        ("a: \"1\"\n", ".a tag = \"!!float\" | .a tag = \"!foo\"", "{\"a\":1}\n"),
+        ("a: \"1\"\n", ".a tag = \"!!bool\" | .a tag = \"\"", "{\"a\":1}\n"),
+        ("a: \"true\"\n", ".a tag = \"!!int\" | .a tag = \"!!bool\"", "{\"a\":true}\n"),
+        ("a: !!float 1\n", ".a tag = \"!!str\" | .a tag = \"!!int\"", "{\"a\":1}\n"),
+        ("a: 1\n", ".a tag = \"!!str\" | .a tag = \"!!seq\"", "{\"a\":\"1\"}\n"),
+        ("a:\n", ".a tag = \"!!str\" | .a tag = \"\"", "{\"a\":\"\"}\n"),
         ("a: 1\n", ".a tag = \"!!float\" | .a tag = \"!!str\"", "{\"a\":\"1\"}\n"),
+    ])?;
+    check(&["-P"], &[
+        ("a: \"1\"\n", ".a tag = \"!foo\" | .a tag = \"!!int\"", "a: 1\n"),
     ])
 }
 
