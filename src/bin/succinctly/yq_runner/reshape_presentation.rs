@@ -5244,6 +5244,11 @@ fn trace_at_depth(
             let OwnedValue::Object(sorted) = &result else {
                 return None;
             };
+            // #10069: several collection keys share the text `""`, which is all the tree knows a
+            // key by, so their presentation could change places; none is replayed.
+            if sorted.has_shadows() {
+                return None;
+            }
             let mut fields = IndexMap::new();
             let mut keys = IndexMap::new();
             for key in sorted.keys() {

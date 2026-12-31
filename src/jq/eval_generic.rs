@@ -80711,12 +80711,13 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
             let Some(elements) = value.as_array().filter(|_| {
                 allow_alias_cursors || reordering_may_keep_cursors::<V>(cursor.as_ref())
             }) else {
-                // #2064: the bridge materializes a mapping, collapsing a repeated key before
-                // `sort`/`sort_by` could see it; yq lists every occurrence, so refuse here.
+                // #2064, #10069: the bridge materializes a mapping, spelling an alias key that
+                // names a collection `""`, and its sort does not carry a repeated key; yq
+                // keeps both, so refuse here while the document's own keys can be seen.
                 // #7141: `[2^63, 2^64)` integers also lose their `!!int` tag across the bridge.
                 if S::TAG == EvalTag::Yq && matches!(builtin, Builtin::Sort | Builtin::SortBy(_)) {
                     if let Some(fields) = value.as_object() {
-                        if let Some(err) = crate::jq::eval::yq_sort_repeated_key_error(&fields) {
+                        if let Some(err) = crate::jq::eval::yq_sort_mapping_key_error(&fields) {
                             return GenericResult::Error(err);
                         }
                     } else if value.as_array().is_none() && !optional {
