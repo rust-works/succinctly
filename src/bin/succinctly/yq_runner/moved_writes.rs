@@ -300,7 +300,7 @@ fn holds_a_comment_or_tag(tree: &CommentTree) -> bool {
             CommentTree::Array(_, items) => items.iter().any(holds_a_comment_or_tag),
             CommentTree::Object(_, fields, keys) => {
                 keys.iter()
-                    .any(|(key, _)| tree.key_comment(key).or(tree.key_tag(key)).is_some())
+                    .any(|(key, _)| tree.key_comment(key).is_some() || tree.key_tag(key).is_some())
                     || fields.values().any(holds_a_comment_or_tag)
             }
         }
