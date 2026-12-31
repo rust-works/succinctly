@@ -584,8 +584,8 @@ use super::value::{
     assert_value_tree_depth, check_value_tree_depth, cmp_f64, document_number_f64,
     infinite_float_preview_text, int_to_f64, jq_identical, jq_literal_int_to_f64, jq_numeric_cmp,
     numeric_repr_cmp, owned_value_eq, owned_value_eq_at_depth_generic, subarray_indices,
-    subarray_positions, window_matches, ArrayVec, KeyNote, NodeSource, NumberRepr, ObjectMap,
-    ObjectMapEntry, ObjectMapOf, OwnedValue, ReindexBudget, ScalarKind,
+    subarray_positions, window_matches, ArrayVec, KeyNote, KeyNotes, NodeSource, NumberRepr,
+    ObjectMap, ObjectMapEntry, ObjectMapOf, OwnedValue, ReindexBudget, ScalarKind,
 };
 
 // #7483: a call, a pipe a call leads and an `if` over an owned value, run on the tree.
@@ -49354,16 +49354,34 @@ fn builtin_unique_by<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
 }
 
-/// The error for sorting a mapping that repeats a key, or `None` (#2064). yq lists every
-/// occurrence of a repeated key in a sorted mapping; the sorted answer here is an owned map,
-/// which holds a key once, so answering would drop an entry that a sort written back with `-i`
-/// would then lose for good. A mapping the walk cannot read, or one with a key that does not
-/// decode, answers `None`: the sort itself reports those.
-pub(crate) fn yq_sort_repeated_key_error<F: DocumentFields>(fields: &F) -> Option<EvalError> {
+/// The error for sorting a mapping whose entries the answer cannot keep, or `None`: a repeated
+/// key (#2064), which this sort does not carry yet, and an alias key naming a sequence or mapping
+/// (`*k : v`, #10069), which the owned answer spells `""`. Either way a sort written back would
+/// lose an entry or its key for good. A collection key written out is neither: it is carried as
+/// its note ([`collection_key_note_of`]), so several of them are no repeated key. A mapping the
+/// walk cannot read, or one with a key that does not decode, answers `None`: the sort itself
+/// reports those.
+pub(crate) fn yq_sort_mapping_key_error<F: DocumentFields>(fields: &F) -> Option<EvalError> {
     let checked = effective_fields_checked(fields, false).ok()?;
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for field in &checked {
+        // A sequence or mapping key of the document.
+        if super::document::DocumentValue::key_collapses_as_empty(&field.key) {
+            continue;
+        }
+        // Both see through an alias; the collections written out were skipped above.
+        if super::document::DocumentValue::as_object(&field.key).is_some()
+            || super::document::DocumentValue::as_array(&field.key).is_some()
+        {
+            return Some(EvalError::new(String::from(
+                "cannot sort a mapping with an alias key naming a sequence or mapping: it would be written as \"\" and lost",
+            )));
+        }
         let (key, is_fallback) = key_display_string_kind(&field.key)?;
+        // One the bridge carried.
+        if collection_key_note_of(&field.key_cursor, &key).is_some() {
+            continue;
+        }
         // A key that does not decode is the colliding-key path's (#1813), which raises an
         // error `?` and `try` cannot suppress; leave it to the sort.
         if is_fallback {
@@ -49376,6 +49394,15 @@ pub(crate) fn yq_sort_repeated_key_error<F: DocumentFields>(fields: &F) -> Optio
         }
     }
     None
+}
+
+/// The note of a sequence or mapping key that the reindex bridge carried for `key_cursor`, whose
+/// text is `key` (ADR-0034, #6547); `None` for any other key.
+fn collection_key_note_of<C: DocumentCursor>(key_cursor: &C, key: &str) -> Option<KeyNote> {
+    match key_cursor.bridged_key_note(key) {
+        Some(Some(note @ KeyNote::Collection(_))) => Some(note.clone()),
+        _ => None,
+    }
 }
 
 /// `f` with the `key` stages that read an entry's key replaced by `key_expr` (#6099), or `None`
@@ -49425,22 +49452,24 @@ fn bind_entry_key(f: &Expr, key_expr: &Expr) -> Option<Expr> {
 ///
 /// `f` is `None` for `sort`, whose key is the value itself.
 ///
-/// A mapping with a repeated key is refused ([`yq_sort_repeated_key_error`]) rather than
-/// collapsed (see the sort section of `docs/compliance/yq/limitations.md`).
+/// A sequence or mapping key keeps its note, so it is written as it was (#10069). A mapping with
+/// a repeated key or an alias key naming a collection is refused ([`yq_sort_mapping_key_error`])
+/// rather than losing it (see the sort section of `docs/compliance/yq/limitations.md`).
 fn yq_sort_mapping<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     f: Option<&Expr>,
     fields: JsonFields<'a, W>,
     optional: bool,
 ) -> QueryResult<'a, W> {
-    if let Some(err) = yq_sort_repeated_key_error(&fields) {
+    if let Some(err) = yq_sort_mapping_key_error(&fields) {
         return QueryResult::Error(err);
     }
     let checked = match effective_fields_checked(&fields, S::COLLAPSE_DUPLICATE_KEYS) {
         Ok(checked) => checked,
         Err(e) => return QueryResult::Error(e),
     };
-    let mut keyed: Vec<(Vec<OwnedValue>, (String, bool, OwnedValue))> =
-        vec_with_capacity(checked.len());
+    // Each entry: its sort key, and its key text, fallback flag, key note and value.
+    type Entry = (String, bool, Option<KeyNote>, OwnedValue);
+    let mut keyed: Vec<(Vec<OwnedValue>, Entry)> = vec_with_capacity(checked.len());
     // #4054: see `by_key_scope`.
     let _scope = f.and_then(|_| by_key_scope::<S>());
     // #6099: a filter that reads the entry's `key` (`sort_by(key)`, `sort_by(key | downcase)`).
@@ -49450,6 +49479,7 @@ fn yq_sort_mapping<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             return QueryResult::Error(fields.malformed_member_error());
         };
         let key = key.into_owned();
+        let note = collection_key_note_of(&field.key_cursor, &key);
         let sort_key = match f {
             Some(f) => {
                 // The entry's key node, as the scalar its text resolves to: a plain `10` is an
@@ -49457,7 +49487,12 @@ fn yq_sort_mapping<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 // mapping reaches here as JSON text, which no longer says whether the key was
                 // quoted, so a quoted `"10"` resolves the same way (docs/compliance/yq).
                 let bound = if reads_key {
-                    let key_value = if is_fallback {
+                    let key_value = if let Some(value) =
+                        super::eval_generic::noted_key_value(&key, note.as_ref())
+                    {
+                        // Only a collection note is read here: the key is that node.
+                        value
+                    } else if is_fallback {
                         OwnedValue::String(key.clone().into())
                     } else {
                         if S::TAG == EvalTag::Yq {
@@ -49484,18 +49519,22 @@ fn yq_sort_mapping<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             Err(e) => return suppress_or_raise(e, optional),
         };
         let sort_key = sort_key.unwrap_or_else(|| vec![owned.clone()]);
-        keyed.push((sort_key, (key, is_fallback, owned)));
+        keyed.push((sort_key, (key, is_fallback, note, owned)));
     }
     yq_sort_by(&mut keyed, |(key, _)| key.as_slice());
-    let mut sorted = FieldMap::with_capacity(keyed.len());
+    let mut sorted = ObjectMap::with_capacity(keyed.len());
+    let mut notes = KeyNotes::new();
     let mut guard = DisplayKeyGuard::default();
-    for (_, (key, is_fallback, value)) in keyed {
-        if !guard.check(&sorted, &key, is_fallback) {
+    for (_, (key, is_fallback, note, value)) in keyed {
+        if !guard.check(&*sorted, &key, is_fallback) {
             return QueryResult::Error(EvalError::colliding_display_key(&key));
         }
-        sorted.insert(key, value);
+        notes.push(&key, note);
+        // Every collection key has the text `""`, and each keeps its entry.
+        sorted.push_occurrence(key, value);
     }
-    QueryResult::Owned(OwnedValue::Object(sorted.into()))
+    sorted.set_key_notes(notes);
+    QueryResult::Owned(OwnedValue::Object(sorted))
 }
 
 /// Builtin: sort - sort array

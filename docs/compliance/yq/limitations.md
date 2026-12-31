@@ -7618,6 +7618,9 @@ position and then by length, as `sort_by(.a, .b)` is in yq. jq mode is untouched
   key is refused** (`cannot sort a mapping with the repeated key "a"`) instead of answering
   with an entry gone, which a sort written back with `-i` would make permanent (the ADR-0018
   data-loss exception).
+  A sequence or mapping key is kept as written, several of them included ([#10069](https://github.com/rust-works/succinctly/issues/10069)).
+  A mapping that holds two of them, or one beside a `""` key, sorts without its comments, anchors and styles.
+  **An alias key naming a sequence or mapping** (`*k : v`) **is refused** where yq keeps `*k`: the sorted answer would spell the key `""` (the same data-loss exception).
   `sort_by(key)` and `sort_by(key | f)` sort by the entry's key ([#6099](https://github.com/rust-works/succinctly/issues/6099)).
   The key is the scalar its text resolves to, as a plain key is in yq (`10` is an integer and follows `9`, `null` and `true` sort by their kind).
   The mapping reaches the sort as JSON text, which no longer says whether the key was quoted, so a quoted `"10"` sorts as the integer here and as a string in yq.
