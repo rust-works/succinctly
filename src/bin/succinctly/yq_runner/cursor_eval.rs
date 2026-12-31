@@ -1895,7 +1895,7 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         let Some(pristine) = sink.materialize(DiagStyle::Yq, pristine, &no_location()) else {
             return Ok(Vec::new());
         };
-        Some(AliasContext::new(pristine, cursor))
+        Some(AliasContext::new(pristine, cursor, expr))
     } else {
         None
     };
@@ -2753,11 +2753,9 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
 
     clear_merge_records(&mut docs, &alias_outcome.cleared_merges);
     trim_merge_lists(&mut docs, &alias_outcome.trimmed_merges);
-    // A comment or style write of the filter has put its own there.
-    if need_comments
-        && !alias_outcome.restored_members.is_empty()
-        && resolved_meta_writes.is_empty()
-    {
+    // Only where the result is the document, and not after a comment or style write of the filter,
+    // which has put its own there.
+    if need_comments && alias_sync_ctx.is_some() && resolved_meta_writes.is_empty() {
         carry_restored_members(&mut docs, cursor, &alias_outcome.restored_members);
     }
 

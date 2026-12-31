@@ -2939,7 +2939,8 @@ pub struct MergedMapping {
     /// Anchor path of an alias-to-sequence merge (`<<: *n`), for spec-mode updates (#9458).
     pub list_alias: Option<Vec<OwnedValue>>,
     /// The mapping's own members that the merge overrides, for `del(.m["<<"])` (#9310). Empty for
-    /// a mapping that lists every `<<` first, and in spec mode, where an own key always wins.
+    /// a mapping that lists every `<<` first, in spec mode, where an own key always wins, and for
+    /// any program that could write a value before it deletes a `<<`: the write would be undone.
     pub overridden: Vec<OverriddenMember>,
 }
 
@@ -2955,13 +2956,9 @@ pub struct OverriddenMember {
     pub nodes: (usize, usize),
 }
 
-/// What deleting a mapping's `<<` does to its members ([`alias_identity::merge_key_delete_targets`]).
-pub(crate) struct MergeKeyDelete {
-    /// The merged keys that go with it.
-    drop_keys: Vec<String>,
-    /// The mapping's own values that the merge overrode, by key (#9310).
-    restore: Vec<(String, OwnedValue)>,
-}
+/// What deleting a mapping's `<<` does to its members: the merged keys that go with it, and the
+/// mapping's own values that the merge overrode, by key (#9310).
+pub(crate) type MergeKeyDelete = (Vec<String>, Vec<(String, OwnedValue)>);
 
 /// One atomic deletion recorded while applying `del()` or `delpaths()` (#8762).
 ///
@@ -3061,9 +3058,8 @@ pub mod alias_identity {
         pub aliases: Vec<Vec<OwnedValue>>,
     }
 
-    /// The path of an own member that a deleted `<<` had overridden, and the nodes of its key and
-    /// value ([`super::OverriddenMember::nodes`], #9310).
-    pub type RestoredMember = (Vec<OwnedValue>, (usize, usize));
+    /// The path of an own member that a deleted `<<` had overridden, and the member (#9310).
+    pub type RestoredMember = (Vec<OwnedValue>, super::OverriddenMember);
 
     /// An anchor's pristine position, and where a variable bound to an alias of it looks for what
     /// the anchor holds now ([`LiveAlias`], #9201).
@@ -3502,7 +3498,7 @@ pub mod alias_identity {
             let mut new_restored: Vec<RestoredMember> = self
                 .restored_members
                 .iter()
-                .filter_map(|(path, nodes)| Some((rebase_path(path, ops)?, *nodes)))
+                .filter_map(|(path, own)| Some((rebase_path(path, ops)?, own.clone())))
                 .collect();
             let mut new_mappings = vec_with_capacity(self.merged_mappings.len());
             for mm in &self.merged_mappings {
@@ -3512,7 +3508,7 @@ pub mod alias_identity {
                         path.push(OwnedValue::string(own.key.as_str()));
                         get_value_at_path(post, &path)?
                             .identical(&own.value)
-                            .then_some((path, own.nodes))
+                            .then(|| (path, own.clone()))
                     }));
                     continue;
                 }
@@ -12085,7 +12081,8 @@ pub mod alias_identity {
         };
         let following = following_copied_merges(&table, pre, post, Some(ops));
         let table = apply_merge_list_deletes(&table, pre, post, removals).map_or(table, Rc::new);
-        super::propagate_merged_members_rebased(pre, post, &table.merged, ops);
+        let mappings = &table.merged_mappings;
+        super::propagate_merged_members_rebased(pre, post, &table.merged, mappings, ops);
         let _ = reorder_merged_mappings(pre, post, &table.merged_mappings, Some(ops));
         super::propagate_anchor_writes_rebased(pre, post, &table.mirror_groups(pre), ops);
         let mut rebased = table.rebase(ops, pre, post);
@@ -13898,19 +13895,13 @@ pub mod alias_identity {
                 source_keys.push(slot_keys);
             }
             let winners = super::compute_merged_winners(mm, &mm.slots, &source_keys, doc, None);
-            // Only over the merged value: a write that made the key the mapping's own stands, and
-            // so does a value whose `<<` an `explode` may have written out.
+            // Nothing but deletions ran before (`MergedMapping::overridden`), so no value here is
+            // one that the filter wrote.
             let restore = mm
                 .overridden
                 .iter()
-                .filter(|own| !table.exploded.get() && own_keys.contains(own.key.as_str()))
-                .filter(|own| {
-                    let held = obj.get(own.key.as_str());
-                    winners.get(own.key.as_str()).is_some_and(|w| {
-                        held.is_some_and(|v| w.value.as_ref().is_none_or(|src| v.identical(src)))
-                    })
-                })
                 .map(|own| (own.key.clone(), own.value.clone()))
+                .filter(|(k, _)| own_keys.contains(k.as_str()) && obj.contains_key(k.as_str()))
                 .collect();
             let drop_keys: Vec<String> = obj
                 .iter()
@@ -13930,7 +13921,7 @@ pub mod alias_identity {
                     }
                 })
                 .collect();
-            Some(super::MergeKeyDelete { drop_keys, restore })
+            Some((drop_keys, restore))
         })
         .flatten()
     }
@@ -16024,8 +16015,8 @@ pub mod alias_identity {
         Vec::new()
     }
 
-    /// One restored member's path and nodes (`no_std` stand-in).
-    pub type RestoredMember = (Vec<OwnedValue>, (usize, usize));
+    /// One restored member's path and what it held (`no_std` stand-in).
+    pub type RestoredMember = (Vec<OwnedValue>, super::OverriddenMember);
 
     /// Always empty without `std`.
     pub fn restored_members() -> Vec<RestoredMember> {
@@ -147571,8 +147562,16 @@ fn propagate_merged_members_rebased(
     pre: &OwnedValue,
     post: &mut OwnedValue,
     merged: &[MergedMember],
+    mappings: &[MergedMapping],
     ops: &alias_identity::RemovalIndex<'_>,
 ) {
+    // What is left under a merged key once its `<<` went is the mapping's own (#9310).
+    let given_back = |member: &[OwnedValue]| {
+        member.split_last().is_some_and(|(_, mapping)| {
+            let restores = |mm: &MergedMapping| mm.mapping == mapping && !mm.overridden.is_empty();
+            ops.cleared_merge(mapping) && mappings.iter().any(restores)
+        })
+    };
     for member in merged {
         let Some(new_member) = alias_identity::rebase_path(&member.member, ops) else {
             continue;
@@ -147593,11 +147592,7 @@ fn propagate_merged_members_rebased(
             .and_then(|home| get_value_at_path(post, &home));
         match post_home {
             Some(new) if new.identical(&slot_pre) => {}
-            // What is left under a merged key once its `<<` went is the mapping's own (#9310).
-            _ if member
-                .member
-                .split_last()
-                .is_some_and(|(_, mapping)| ops.cleared_merge(mapping)) => {}
+            _ if given_back(&member.member) => {}
             Some(new) => {
                 replace_existing_at_path(post, &new_member, new);
             }
@@ -148680,8 +148675,7 @@ fn restore_own_members(
 /// key removals and `RemovalOp::MergeCleared` into `ops` (#8721), and give the mapping back its own
 /// values that the merge overrode (#9310).
 fn clear_merge_keys_at(doc: &mut OwnedValue, container: Vec<OwnedValue>, ops: &mut Vec<RemovalOp>) {
-    let Some(MergeKeyDelete { drop_keys, restore }) =
-        alias_identity::merge_key_delete_targets(doc, &container)
+    let Some((drop_keys, restore)) = alias_identity::merge_key_delete_targets(doc, &container)
     else {
         return;
     };
@@ -150731,7 +150725,8 @@ fn delete_redirected_paths_recording(
         }
         Err(paths) => {
             let mut builder = DeleteTrieBuilder::new(yq_mode);
-            let mut merge_cleared: Vec<(Vec<OwnedValue>, MergeKeyDelete)> = Vec::new();
+            let mut merge_cleared: Vec<Vec<OwnedValue>> = Vec::new();
+            let mut restores = Vec::new();
             let mut merge_list_deletes: Vec<(Vec<OwnedValue>, usize)> = Vec::new();
             for path in &paths {
                 if yq_mode && alias_identity::active() {
@@ -150742,13 +150737,14 @@ fn delete_redirected_paths_recording(
                         continue;
                     }
                     if let Some(container) = extract_merge_delete_container(path) {
-                        if let Some(deleted) =
+                        if let Some((drop_keys, restore)) =
                             alias_identity::merge_key_delete_targets(&doc, &container)
                         {
-                            for key in &deleted.drop_keys {
+                            for key in &drop_keys {
                                 builder.insert_expr(&container_key_expr(&container, key))?;
                             }
-                            merge_cleared.push((container, deleted));
+                            restores.push((container.clone(), restore));
+                            merge_cleared.push(container);
                         }
                     }
                 }
@@ -150762,13 +150758,13 @@ fn delete_redirected_paths_recording(
             let mut log = alias_identity::active().then(DeleteRemovals::default);
             // Before the deletions, which can move the mappings.
             let mut doc = doc;
-            for (container, deleted) in &mut merge_cleared {
-                restore_own_members(&mut doc, container, core::mem::take(&mut deleted.restore));
+            for (container, restore) in restores {
+                restore_own_members(&mut doc, &container, restore);
             }
             let mut doc =
                 delete_trie_apply_recording(doc, &trie, DELETE_TRIE_ROOT, yq_mode, log.as_mut())?;
             if let Some(log) = &mut log {
-                for (container, _) in merge_cleared {
+                for container in merge_cleared {
                     log.ops.push(RemovalOp::MergeCleared(container));
                 }
                 for (container, idx) in merge_list_deletes {
@@ -155319,7 +155315,7 @@ fn yq_del_merged_keys_at(doc: &OwnedValue, path: &[YqDelPathStep]) -> Vec<String
         })
         .collect();
     alias_identity::merge_key_delete_targets(doc, &owned_path)
-        .map(|deleted| deleted.drop_keys)
+        .map(|(drop_keys, _)| drop_keys)
         .unwrap_or_default()
 }
 

@@ -9151,6 +9151,18 @@ pub fn collect_merged_members<W: AsRef<[u64]> + Clone>(
 pub fn collect_merge_info<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
 ) -> (Vec<crate::jq::MergedMember>, Vec<crate::jq::MergedMapping>) {
+    let (members, mut mappings) = collect_merge_info_with_overridden(cursor);
+    for mapping in &mut mappings {
+        mapping.overridden.clear();
+    }
+    (members, mappings)
+}
+
+/// [`collect_merge_info`] with each mapping's [`overridden`](crate::jq::MergedMapping::overridden)
+/// members, which are right only until the filter writes a value (#9310).
+pub fn collect_merge_info_with_overridden<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+) -> (Vec<crate::jq::MergedMember>, Vec<crate::jq::MergedMapping>) {
     use crate::jq::OwnedValue;
 
     struct Pending {
@@ -9262,6 +9274,7 @@ pub fn collect_merge_info<W: AsRef<[u64]> + Clone>(
                 rendered
                     .get(name)
                     .is_some_and(|node| *node != field.value_cursor.bp_pos)
+                    && stands_alone(field.key_cursor)
                     && stands_alone(field.value_cursor)
             })
             .filter_map(|(key, field)| {

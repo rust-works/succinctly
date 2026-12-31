@@ -217,8 +217,8 @@ pub(super) fn clear_merge_records(
     }
 }
 
-/// Give each own member that a deleted `<<` had overridden its own comments and style in place of
-/// the merge source's (#9310), unless a later write changed its value.
+/// Give each own member that a deleted `<<` had overridden its own comments and style, and its
+/// key's, in place of the merge source's (#9310), unless a later write changed its value.
 #[cold]
 #[inline(never)]
 pub(super) fn carry_restored_members<W: AsRef<[u64]> + Clone>(
@@ -226,34 +226,13 @@ pub(super) fn carry_restored_members<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
     restored: &[alias_identity::RestoredMember],
 ) {
-    // The nodes are those of the document the table was read from, which a `load` replaces, so
-    // they are looked up among the ones of this document.
-    let (_, mappings) = succinctly::yaml::collect_merge_info(cursor);
-    let own: HashMap<(usize, usize), &OwnedValue> = mappings
-        .iter()
-        .flat_map(|mapping| &mapping.overridden)
-        .map(|member| (member.nodes, &member.value))
-        .collect();
-    for (path, nodes) in restored {
-        let Some(own_value) = own.get(nodes) else {
-            continue;
-        };
-        let steps: Option<Vec<TreeStep<'_>>> = path
-            .iter()
-            .map(|step| match step {
-                OwnedValue::String(k) => Some(TreeStep::Key(k.as_str())),
-                OwnedValue::Int(i) => usize::try_from(*i).ok().map(TreeStep::Index),
-                _ => None,
-            })
-            .collect();
-        let Some((TreeStep::Key(key), mapping)) = steps.as_deref().and_then(<[_]>::split_last)
-        else {
-            continue;
-        };
+    for (path, own) in restored {
         let node_at = |node: usize| cursor.index().cursor_at(node, cursor.text());
-        let (key_node, value_node) = (node_at(nodes.0), node_at(nodes.1));
-        let Ok((_, mut tree)) =
-            to_owned_with_comments::<_, YqSemantics>(&value_node.value(), Some(&value_node))
+        let (key_node, value_node) = (node_at(own.nodes.0), node_at(own.nodes.1));
+        let read = value_node.value();
+        let tree = to_owned_with_comments::<_, YqSemantics>(&read, Some(&value_node));
+        let (Ok((_, mut tree)), Some((OwnedValue::String(key), mapping))) =
+            (tree, path.split_last())
         else {
             continue;
         };
@@ -262,23 +241,40 @@ pub(super) fn carry_restored_members<W: AsRef<[u64]> + Clone>(
             DocumentCursor::head_comment_raw(&key_node),
             DocumentCursor::foot_comment_raw(&key_node),
         );
+        let comment = DocumentCursor::joined_line_comments_raw(&key_node);
+        let value_absent = comment.is_some()
+            && DocumentValue::is_null(&read)
+            && DocumentValue::as_str(&read).is_none_or(|text| text.is_empty());
+        let style = DocumentCursor::style(&key_node);
+        let tag = DocumentCursor::explicit_tag_of_non_alias(&key_node).map(str::to_string);
+        let key_meta = KeyMeta::with_properties(comment, value_absent, style, None, tag);
         for (value, comments) in docs.iter_mut() {
-            let held = path
-                .iter()
-                .try_fold(&*value, |node, step| match (node, step) {
-                    (OwnedValue::Object(fields), OwnedValue::String(k)) => fields.get(k.as_str()),
-                    (OwnedValue::Array(items), OwnedValue::Int(i)) => {
-                        items.get(usize::try_from(*i).ok()?)
-                    }
-                    _ => None,
-                });
-            if !held.is_some_and(|held| held.identical(own_value)) {
+            let node =
+                mapping
+                    .iter()
+                    .try_fold((&*value, comments), |node, step| match (node, step) {
+                        (
+                            (OwnedValue::Object(held), CommentTree::Object(_, trees, _)),
+                            OwnedValue::String(k),
+                        ) => held.get(k.as_str()).zip(trees.get_mut(k.as_str())),
+                        (
+                            (OwnedValue::Array(held), CommentTree::Array(_, trees)),
+                            OwnedValue::Int(i),
+                        ) => {
+                            let i = usize::try_from(*i).ok()?;
+                            held.get(i).zip(trees.get_mut(i))
+                        }
+                        _ => None,
+                    });
+            let Some((OwnedValue::Object(held), CommentTree::Object(_, trees, keys))) = node else {
                 continue;
-            }
-            if let Some(CommentTree::Object(_, fields, _)) =
-                comment_tree_at_path_mut(comments, mapping)
+            };
+            if held
+                .get(key.as_str())
+                .is_some_and(|v| v.identical(&own.value))
             {
-                fields.insert((*key).to_owned(), tree.clone());
+                trees.insert(key.to_string(), tree.clone());
+                *keys.entry_or_default(key.to_string()) = key_meta.clone().unwrap_or_default();
             }
         }
     }
