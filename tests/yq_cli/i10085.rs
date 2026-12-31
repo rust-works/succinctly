@@ -67,6 +67,69 @@ fn an_assignments_right_side_reads_the_nodes_tag_10085() -> Result<()> {
     Ok(())
 }
 
+/// `map_values` keeps a mapping's integer, null and collection keys.
+#[test]
+fn map_values_by_tag_keeps_the_keys_10085() -> Result<()> {
+    for (doc, filter, want) in [
+        (
+            "m: {1: a, null: b, x: !T c}\n",
+            r#".m += (.m | map_values(select(tag != "!!null")))"#,
+            "m: {1: a, null: b, x: !T c}\n",
+        ),
+        (
+            "m: {1: a, null: b, [p]: d}\n",
+            r#".m = (.m | map_values(select(tag != "!!null")))"#,
+            "m: {1: a, null: b, ? [p] : d}\n",
+        ),
+    ] {
+        let (out, code) = run_yq_stdin(filter, doc, &[])?;
+        assert_eq!((out.as_str(), code), (want, 0), "{filter}");
+    }
+    Ok(())
+}
+
+/// Equal values under different tags cannot be told apart once they are written, so a document with
+/// such a pair reads the tags off the values, as before: `!=` keeps both items, where it would keep
+/// the one that yq removes. Not yq's output, except for the last row.
+#[test]
+fn equal_values_of_different_tags_do_not_swap_10085() -> Result<()> {
+    for (doc, filter, want) in [
+        (
+            "l: [!Sub a, !Ref a]\n",
+            r#"tag != "!Sub""#,
+            "l: [!Sub a, !Ref a]\n",
+        ),
+        ("l: [!Ref a, !Sub a]\n", r#"tag == "!Sub""#, "l: []\n"),
+        (
+            "l: [2020-01-01, \"2020-01-01\"]\n",
+            r#"tag != "!!timestamp""#,
+            "l: [2020-01-01, \"2020-01-01\"]\n",
+        ),
+        (
+            "l: [2020-01-01, \"2020-01-01\"]\n",
+            r#"tag == "!!str""#,
+            "l: [2020-01-01, \"2020-01-01\"]\n",
+        ),
+        (
+            "l: [!A {x: 1, y: 2}, {y: 2, x: 1}]\n",
+            r#"tag != "!A""#,
+            "l: [!A {x: 1, y: 2}, {y: 2, x: 1}]\n",
+        ),
+        ("l: [!A 1, 1.0]\n", r#"tag != "!A""#, "l: [!A 1, 1.0]\n"),
+        // Equal values of one tag, and equal texts of different values, are no such pair.
+        (
+            "l: [!Sub a, !Sub a, 1, \"1\", b, b]\n",
+            r#"tag == "!Sub""#,
+            "l: [!Sub a, !Sub a]\n",
+        ),
+    ] {
+        let filter = format!(".l = [.l[] | select({filter})]");
+        let (out, code) = run_yq_stdin(&filter, doc, &[])?;
+        assert_eq!((out.as_str(), code), (want, 0), "{filter} over {doc}");
+    }
+    Ok(())
+}
+
 /// Each document of a stream is read by its own nodes.
 #[test]
 fn each_document_reads_its_own_tags_10085() -> Result<()> {

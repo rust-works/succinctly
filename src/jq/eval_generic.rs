@@ -7470,6 +7470,7 @@ pub fn to_owned_with_comments<V: DocumentValue, S: EvalSemantics>(
 
 mod comment_match;
 mod hcl;
+mod tag_clash;
 pub use comment_match::comment_tree_matching;
 
 /// [`to_owned_with_comments`], with one word for each subtree that says nothing (#6880).
@@ -34235,11 +34236,15 @@ fn eval_positioned_stage_generic<S: EvalSemantics, V: DocumentValue>(
 /// Whether `value`, the right side of a write to `path`, reads a `tag`, `kind` or `type` that the
 /// owned-identity route may answer from the document's nodes (#10085): off the value, an explicit
 /// tag and a timestamp are missed. The eager route keeps what this one would lose: a write inside
-/// `value`, and the text of a node that `to_yaml` or `tostring` encodes (`node_text`).
+/// `value`, the text of a node that `to_yaml` or `tostring` encodes (`node_text`), and the keys of a
+/// mapping under `map_values`, which this one makes strings.
 #[cold]
 #[inline(never)]
 fn assign_reads_node_tags(path: &Expr, value: &Expr) -> bool {
-    if !expr_reads_any_yq_node_getter(value) || yq_writes(value) {
+    if !expr_reads_any_yq_node_getter(value)
+        || yq_writes(value)
+        || crate::jq::walk::contains_builtin(value, |b| matches!(b, Builtin::MapValues(_)))
+    {
         return false;
     }
     let maps = || crate::jq::walk::contains_builtin(value, |b| matches!(b, Builtin::Map(_)));
@@ -34252,7 +34257,8 @@ fn assign_reads_node_tags(path: &Expr, value: &Expr) -> bool {
 /// Whether `expr`, a stage standing on the node at `cursor`, should run on the positioned
 /// owned-identity route (#9494, #5828, ADR-0025). In a document with an alias the eager route reads
 /// the `tag` and `kind` of the alias itself, and what follows them (`alias_operand`, #8519), so it
-/// keeps an assignment that reads them.
+/// keeps an assignment that reads them. So it does where equal values have different tags
+/// ([`tag_clash`]): there the item that a filter by tag kept would be written as the other one.
 #[inline(never)]
 fn positioned_stage_supported<S: EvalSemantics, C: DocumentCursor>(
     expr: &Expr,
@@ -34266,7 +34272,9 @@ fn positioned_stage_supported<S: EvalSemantics, C: DocumentCursor>(
             Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. } => {
                 (!expr_reads_any_node_metadata(path)
                     && (expr_reads_any_node_metadata(value)
-                        || (!cursor.document_has_aliases() && assign_reads_node_tags(path, value))))
+                        || (!cursor.document_has_aliases()
+                            && assign_reads_node_tags(path, value)
+                            && !tag_clash::equal_values_differ_in_tag::<S, C>(cursor))))
                     || (expr_reads_any_yq_node_getter(path)
                         && yq_has_detached_meta_reader_target(path))
             }
