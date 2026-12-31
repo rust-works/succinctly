@@ -71776,8 +71776,10 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // #9969: each run at one target copies and rebases the whole table, so only for a few of them.
     let few_targets = targeted.len() <= MAX_MERGED_BODY_COPIES;
     let shifts = lists_a_body_shifts(filter_expr, body_on_document && few_targets, &result);
-    // #10015: and one that rebuilds a list, where that moves an anchor to another index.
-    let mut rebuilt = rebuilt_path(filter_expr, body_on_document && few_targets);
+    // #10015: and one that rebuilds a list, where that moves an anchor to another index. Not asked
+    // of `body_on_document`: `.jobs[]` names no one item yet, so a copy within each item
+    // (`.steps = .steps[1:]`) reads as one of `.jobs` into itself there.
+    let mut rebuilt = rebuilt_path(filter_expr, S::TAG == EvalTag::Yq && few_targets);
     let moves_anchor = |target: &Expr, path: &Option<Expr>, doc: &OwnedValue| {
         path.as_ref()
             .is_some_and(|path| moves_an_anchor::<S>(target, path, filter_expr, doc))
@@ -71790,7 +71792,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     } else if rebuilt.is_some() {
         let wanted = |item: &Expr| moves_anchor(item, &rebuilt, &result);
         if let Some(items) = items_of_lone_target(&targeted, &wanted, &result)
-            .filter(|items| targets_hold_no_alias(items, &result))
+            .filter(|items| rebuilds_apart(items, filter_expr, &result))
         {
             targeted = items;
         }
@@ -71848,10 +71850,10 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let on_document = needs_document || rewrites_members || shifts_items;
     let rebuilds = !on_document
         && rebuilt.is_some()
-        && targets_hold_no_alias(&targeted, &result)
         && targeted
             .iter()
-            .any(|(target, _)| moves_anchor(target, &rebuilt, &result));
+            .any(|(target, _)| moves_anchor(target, &rebuilt, &result))
+        && rebuilds_apart(&targeted, filter_expr, &result);
     if !rebuilds {
         rebuilt = None;
     }
@@ -74039,7 +74041,7 @@ fn lists_a_body_shifts(body: &Expr, on_document: bool, doc: &OwnedValue) -> BTre
 /// `.main |= map(..)`, `.main += [..]`. `None` for any other: a second write reads what the first
 /// left, and a variable may hold an alias, which the write to the document does not always keep.
 #[inline(never)]
-fn rebuilt_path(body: &Expr, on_document: bool) -> Option<Expr> {
+fn rebuilt_path(body: &Expr, few_yq_targets: bool) -> Option<Expr> {
     fn lone_write(body: &Expr) -> Option<Expr> {
         let mut writes = Vec::new();
         if !push_body_writes(body, &mut Vec::new(), &mut writes) {
@@ -74058,7 +74060,7 @@ fn rebuilt_path(body: &Expr, on_document: bool) -> Option<Expr> {
             _ => None,
         }
     }
-    if !on_document
+    if !few_yq_targets
         || !alias_identity::active()
         || !body_runs_on_document(body)
         || needs_path_context(body)
@@ -74106,14 +74108,18 @@ fn moves_an_anchor<S: EvalSemantics>(
         .any(|anchor| get_value_at_path(&node, anchor) != get_value_at_path(&new, anchor))
 }
 
-/// Whether no target is an alias or holds one (#10015). A list that is rebuilt from an alias keeps
-/// naming the anchor's node in yq, a link that the write to the document can lose.
-fn targets_hold_no_alias(targeted: &[(Expr, Option<Expr>)], doc: &OwnedValue) -> bool {
-    targeted.iter().all(|(target, alias)| {
+/// Whether no target is an alias or holds one, and `body` copies none into itself (#10015). A list
+/// that is rebuilt from an alias keeps naming the anchor's node in yq, a link that the write to the
+/// document can lose.
+#[inline(never)]
+fn rebuilds_apart(targeted: &[(Expr, Option<Expr>)], body: &Expr, doc: &OwnedValue) -> bool {
+    let no_alias = targeted.iter().all(|(target, alias)| {
         alias.is_none()
             && alias_identity::concrete_steps(target, doc)
                 .is_some_and(|steps| !alias_identity::holds_an_alias(&steps))
-    })
+    });
+    let targets: Vec<Expr> = targeted.iter().map(|(target, _)| target.clone()).collect();
+    no_alias && !body_copies_a_node_into_itself(&targets, body, doc)
 }
 
 /// The items that a lone target `.jobs[]` iterates over, each as a target of its own, where one of

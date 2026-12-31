@@ -83,6 +83,8 @@ jobs: .jobs[] |= (.steps = [.steps[] | select(.n != "a")]) | .jobs[].steps[1].k 
 jobs: .jobs[] |= (.steps |= map(select(.n != "a"))) | .jobs[].steps[1].k = 1 -> {"jobs":[{"steps":[{"n":"b"},{"n":"c","k":1}]},{"steps":[{"n":"d"},{"n":"c","k":1}]}],"ox":{"n":"b"},"oy":{"n":"d"}}
 jobs: .jobs[] |= (.steps = .steps[1:]) | .ox.k = 1 | .oy.k = 2 -> {"jobs":[{"steps":[{"n":"b"},{"n":"c"}]},{"steps":[{"n":"d"},{"n":"c"}]}],"ox":{"n":"b","k":1},"oy":{"n":"d","k":2}}
 jobs: .jobs[] |= (.steps = [{"n":"z"},{"n":"w"}]) | .jobs[0].steps[1].k = 1 -> {"jobs":[{"steps":[{"n":"z"},{"n":"w","k":1}]},{"steps":[{"n":"z"},{"n":"w"}]}],"ox":{"n":"b"},"oy":{"n":"d"}}
+jobs: .jobs[] |= (.steps = [.steps[1], .steps[0]]) | .jobs[].steps[1].k = 1 -> {"jobs":[{"steps":[{"n":"b"},{"n":"a","k":1}]},{"steps":[{"n":"d"},{"n":"a","k":1}]}],"ox":{"n":"b"},"oy":{"n":"d"}}
+jobs: .jobs[] |= (.steps = .steps[1:]) | .jobs[].steps[1].k = 1 -> {"jobs":[{"steps":[{"n":"b"},{"n":"c","k":1}]},{"steps":[{"n":"d"},{"n":"c","k":1}]}],"ox":{"n":"b"},"oy":{"n":"d"}}
 jobs: (.jobs[1], .jobs[0]) |= (.steps = .steps[1:]) | .jobs[1].steps[1].k = 1 -> {"jobs":[{"steps":[{"n":"b"},{"n":"c"}]},{"steps":[{"n":"d"},{"n":"c","k":1}]}],"ox":{"n":"b"},"oy":{"n":"d"}}
 jobs: .jobs[] |= (.steps |= map(select(.n != "b"))) | .ox.k = 1 | .jobs[0].steps[1].k = 2 -> {"jobs":[{"steps":[{"n":"a"},{"n":"c","k":2}]},{"steps":[{"n":"a"},{"n":"d"},{"n":"c"}]}],"ox":{"n":"b","k":1},"oy":{"n":"d"}}
 "#,
