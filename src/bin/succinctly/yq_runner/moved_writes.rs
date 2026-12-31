@@ -257,7 +257,7 @@ fn are_fixed_steps(steps: &[&Expr]) -> bool {
 /// item of it (`{"k": .}`, `[1, .]`, `map([.])`, `to_entries`), out of that and literals alone (#10073).
 ///
 /// Not `[., .]`: yq adds the one node to the sequence once.
-pub(super) fn wraps_its_node(filter: &Expr) -> bool {
+fn wraps_its_node(filter: &Expr) -> bool {
     fn builds(expr: &Expr) -> bool {
         let closed = |e: &Expr| is_closed_literal(e) && !holds_comma_outside_an_array(e);
         let input = |e: &Expr| matches!(strip_parens(e), Expr::Identity) || builds(e);
@@ -283,15 +283,42 @@ pub(super) fn wraps_its_node(filter: &Expr) -> bool {
     }
 }
 
+/// Whether a node or key in `tree` has a comment or an explicit tag, on it or on lines of its own.
+fn holds_a_comment_or_tag(tree: &CommentTree) -> bool {
+    let meta = tree.meta();
+    let lines = [
+        meta.head_comment(),
+        meta.foot_comment(),
+        meta.value_head(),
+        meta.value_foot(),
+    ];
+    meta.comment.is_some()
+        || meta.tag().is_some()
+        || lines.iter().any(|lines| !lines.is_empty())
+        || match tree {
+            CommentTree::Leaf(_) | CommentTree::Silent(_) => false,
+            CommentTree::Array(_, items) => items.iter().any(holds_a_comment_or_tag),
+            CommentTree::Object(_, fields, keys) => {
+                keys.iter()
+                    .any(|(key, _)| tree.key_comment(key).or(tree.key_tag(key)).is_some())
+                    || fields.values().any(holds_a_comment_or_tag)
+            }
+        }
+}
+
 /// `expr` with the update it starts with, where that [`wraps_its_node`], written as an assignment
 /// (#10073): `P |= {"k": .}` is `P = {"k": P}`, and `P |= map([.])` is `P = (P | map([.]))`.
 ///
 /// The passes match the items of an update with the document's by position, and gave a scalar's tag
 /// and comment to the mapping or sequence around it. They follow what an assignment builds to its nodes.
 ///
-/// `None` where a later stage is anything but a write to a node apart from `P`, `P` is not fixed steps
-/// down or holds an empty collection, whose comment an assignment places otherwise, and where an
-/// assignment loses the comment of a flow mapping put after the first entry of another mapping.
+/// `None` where no node of `P` has a comment or tag to misplace: following the nodes takes a snapshot of
+/// the whole document, several times the size of a pruned one. `tree` may be the pruned one.
+///
+/// `None` too where a later stage is anything but a write to a node apart from `P`, where `P` is not
+/// fixed steps down, and where an assignment does worse: over an anchor, which it drops, an empty
+/// collection, a mis-tagged scalar, or a flow mapping with a comment put after the first entry of another
+/// mapping.
 #[cold]
 #[inline(never)]
 pub(super) fn lift_leading_wrap(
@@ -306,9 +333,10 @@ pub(super) fn lift_leading_wrap(
             let (first, later) = stages.split_first()?;
             let target = meta_path_of(&static_nav_steps(written_path(first)?)?);
             let stays_apart = |stage: &Expr| {
-                written_path(stage)
-                    .and_then(static_nav_steps)
-                    .is_some_and(|steps| !meta_paths_overlap(&meta_path_of(&steps), &target))
+                !may_move_items(stage)
+                    && written_path(stage)
+                        .and_then(static_nav_steps)
+                        .is_some_and(|steps| !meta_paths_overlap(&meta_path_of(&steps), &target))
             };
             if !later.iter().all(stays_apart) {
                 return None;
@@ -325,6 +353,7 @@ pub(super) fn lift_leading_wrap(
         return None;
     }
     let steps = static_nav_steps(path)?;
+    let node = comment_tree_at_path(tree, &steps).filter(|node| holds_a_comment_or_tag(node))?;
     let is_empty = match owned_value_at(root, &meta_path_of(&steps)) {
         Some(OwnedValue::Array(items)) => items.is_empty(),
         Some(OwnedValue::Object(fields)) => fields.is_empty(),
@@ -339,15 +368,17 @@ pub(super) fn lift_leading_wrap(
             if meta.style == "flow" && meta.comment.is_some() && !fields.is_empty())
     };
     let loses_a_comment = after_an_entry
-        && comment_tree_at_path(tree, &steps).is_some_and(|node| {
-            is_commented_flow(node)
-                || match node {
-                    CommentTree::Array(_, items) => items.iter().any(is_commented_flow),
-                    CommentTree::Object(_, fields, _) => fields.values().any(is_commented_flow),
-                    _ => false,
-                }
-        });
-    if is_empty || loses_a_comment {
+        && (is_commented_flow(node)
+            || match node {
+                CommentTree::Array(_, items) => items.iter().any(is_commented_flow),
+                CommentTree::Object(_, fields, _) => fields.values().any(is_commented_flow),
+                _ => false,
+            });
+    if is_empty
+        || loses_a_comment
+        || tree_has_anchor_or_alias(node)
+        || tree_has_any_mistagged_spelling(tree)
+    {
         return None;
     }
     let value = if matches!(filter, Expr::Builtin(_)) {

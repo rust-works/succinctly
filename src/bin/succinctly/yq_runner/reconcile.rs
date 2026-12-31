@@ -3807,12 +3807,10 @@ pub(super) fn assign_reads_tree_by_shape(expr: &Expr) -> bool {
                     && matches!(steps.last(), Some(PathStep::Key(_)))
             }
             // A fold that copies nodes is analysed as the write that copies them (#9166), and
-            // `P |= $v` as `P = $v`, which reads the bound node (#9135). So is one that builds around
-            // its node (#10073).
+            // `P |= $v` as `P = $v`, which reads the bound node (#9135).
             Expr::Update { filter, .. } => {
-                *reads |= fold_copies::is_fold_copy(expr)
-                    || matches!(strip_parens(filter), Expr::Var(_))
-                    || wraps_its_node(filter);
+                *reads |=
+                    fold_copies::is_fold_copy(expr) || matches!(strip_parens(filter), Expr::Var(_));
                 true
             }
             Expr::Identity => true,

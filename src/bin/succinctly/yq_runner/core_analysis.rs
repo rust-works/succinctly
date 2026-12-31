@@ -433,13 +433,15 @@ impl<'e> Rewrites<'e> {
         }) {
             let written = rewrites.written();
             let lifted = lift_scoped_copies(written)
-                // #10073: only where the snapshot is whole, as the assignment itself reads it.
+                .filter(|_| !may_move_items(written) && !tree_has_any_mistagged_spelling(tree))
+                // #10073: `P |= map([.])` as `P = (P | map([.]))`. Only of the program itself, for
+                // which the core took a whole snapshot.
                 .or_else(|| {
-                    assign_reads_tree_by_shape(expr)
-                        .then(|| lift_leading_wrap(written, pristine_value, tree))
+                    let unchanged = rewrites.fold_write.is_none();
+                    unchanged
+                        .then(|| lift_leading_wrap(expr, pristine_value, tree))
                         .flatten()
-                })
-                .filter(|_| !may_move_items(written) && !tree_has_any_mistagged_spelling(tree));
+                });
             if lifted.is_some() {
                 rewrites.fold_write = lifted;
             }

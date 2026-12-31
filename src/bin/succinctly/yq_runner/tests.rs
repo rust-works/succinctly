@@ -1815,8 +1815,7 @@ fn reconcile_over_a_pruned_pristine_tree_matches_the_dense_one_6880() {
 
 /// #6880: the snapshot collapses only for a write that reads the tree by neither position nor
 /// shape: a literal or computed `=`, `|=`, `+=` and `del` do; a plain `=` from a read, or `|=` of a
-/// bare variable or of a construction around its node (#10073), copies a source subtree's presentation
-/// and does not.
+/// bare variable, copies a source subtree's presentation and does not.
 #[test]
 fn assign_reads_tree_by_shape_names_the_plain_copies_only_6880() {
     let reads = |filter: &str| {
@@ -1834,23 +1833,44 @@ fn assign_reads_tree_by_shape_names_the_plain_copies_only_6880() {
         ".c = .a + 1",
         ".s as $v | .t |= $v",
         ".s as $v | .t |= ($v)",
-        ".a |= {\"v\": [1, .]}",
-        ".a |= map([.])",
-        ".a |= to_entries",
     ] {
         assert!(reads(filter), "{filter} may copy a source");
     }
-    for filter in [
-        ".a |= . + 1",
-        ".a += 1",
-        "del(.a)",
-        ".a.b |= \"x\"",
-        ".",
-        ".a |= map([1])",
-        ".a |= [., .]",
-        ".a |= map(.b)",
-    ] {
+    for filter in [".a |= . + 1", ".a += 1", "del(.a)", ".a.b |= \"x\"", "."] {
         assert!(!reads(filter), "{filter} is not a plain assignment");
+    }
+}
+
+/// #10073: an update around its items is read as an assignment, for which the core takes a whole
+/// snapshot, only where the target holds a comment or tag that an assignment keeps.
+#[test]
+fn a_wrapping_update_is_lifted_only_over_a_comment_or_tag_10073() {
+    let lifts = |filter: &str, yaml: &[u8]| {
+        let expr = jq::parse_with_mode(filter, jq::ParserMode::Yq).unwrap();
+        let (value, tree) = pristine_pruned_of(yaml);
+        lift_leading_wrap(&expr, &value, &tree).is_some()
+    };
+    for filter in [".s |= to_entries", ".s |= map([.])", ".s |= {\"v\": .}"] {
+        for yaml in [
+            "s:\n  - a # c\n  - b\n",
+            "s:\n  - !t a\n",
+            "s:\n  # c\n  - a\n",
+        ] {
+            assert!(lifts(filter, yaml.as_bytes()), "{filter} over {yaml:?}");
+        }
+        for yaml in [
+            "s:\n  - a\n  - 'b'\nz: 1 # c\n",
+            "{\"s\": [\"a\", {\"k\": 1}]}\n",
+            "s:\n  - &x a # c\n",
+            "s: [] # c\n",
+        ] {
+            assert!(!lifts(filter, yaml.as_bytes()), "{filter} over {yaml:?}");
+        }
+    }
+    let yaml = b"s:\n  - a # c\nz: 1\n";
+    assert!(lifts(".s |= [.] | .z = 2", yaml));
+    for filter in [".s |= [.] | .s[0] = 2", ".s[] |= [.]", ".s |= map(.b)"] {
+        assert!(!lifts(filter, yaml), "{filter}");
     }
 }
 
