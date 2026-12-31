@@ -22434,6 +22434,29 @@ fn yq_nested_metadata_read_under_position(exprs: &[Expr]) -> bool {
         })
 }
 
+/// Whether a pipe nested as a stage holds an `omit`/`pick` whose key list places nodes by their
+/// metadata, and a later stage reads where a node stands (#10087).
+///
+/// Run on its own, `(.[] | pick(K)) | line`, or the `(SRC) | [., [READ]]` of an `ireduce`, does not
+/// show the nested pipe that reader, so the walk would take the list and hand on no position
+/// ([`yq_omit_stage_needs_list`]). The flat pipe shows it.
+fn yq_nested_key_list_before_position(exprs: &[Expr]) -> bool {
+    fn holds(stage: &Expr) -> bool {
+        match unwrap_paren(stage) {
+            Expr::Pipe(inner) => inner.iter().any(holds),
+            Expr::Builtin(Builtin::Omit(keys) | Builtin::Pick(keys)) => {
+                yq_keys_place_nodes_by_metadata(keys)
+            }
+            _ => false,
+        }
+    }
+    exprs.iter().enumerate().any(|(i, stage)| {
+        matches!(unwrap_paren(stage), Expr::Pipe(_))
+            && holds(stage)
+            && yq_reads_node_position(&exprs[i + 1..])
+    })
+}
+
 /// (#9349) Whether a pipe nested as a stage may re-emit over an empty context and a stage reads
 /// the position. The walk runs the nested pipe for its nodes, which are none, so yq's one run over
 /// the empty list was lost: `(.x.* | select(. == "zz") | error("e")) | path` printed nothing. The
@@ -31263,6 +31286,7 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
         && (ambient_origin_detached()
             || exprs.iter().any(expr_has_slice)
             || yq_nested_metadata_read_under_position(exprs)
+            || yq_nested_key_list_before_position(exprs)
             || reads_node_metadata(exprs) & META_POS != 0
             || yq_steps_below_collected(exprs, cursor.as_ref()))
     {
@@ -42220,6 +42244,7 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
         && (ambient_origin_detached()
             || exprs.iter().any(expr_has_slice)
             || yq_nested_metadata_read_under_position(exprs)
+            || yq_nested_key_list_before_position(exprs)
             || reads_node_metadata(exprs) & META_POS != 0
             || yq_steps_below_collected(exprs, cursor.as_ref()))
     {
@@ -43299,7 +43324,8 @@ fn yq_keys_left_to_bridge(keys: &Expr) -> bool {
 /// (#8266, #8262).
 ///
 /// The walk hands on what it kept with no position, so a list that places nodes by their metadata
-/// (#10087) is read once per node instead when `rest`, the stages after it, reads one.
+/// (#10087) is read once per node instead when `rest`, the stages after it, reads one, or a stage
+/// after the union or fold that holds this pipe does ([`ScopesDeclined`]).
 fn yq_omit_stage_needs_list(stage: &Expr, rest: &[Expr]) -> bool {
     matches!(
         unwrap_paren(stage),
@@ -43307,7 +43333,9 @@ fn yq_omit_stage_needs_list(stage: &Expr, rest: &[Expr]) -> bool {
             if !yq_keys_expr_is_closed(keys)
                 && !yq_keys_expr_reads_bindings(keys)
                 && (!yq_key_reads_cursor_metadata(keys)
-                    || (yq_keys_place_nodes_by_metadata(keys) && !yq_reads_node_position(rest)))
+                    || (yq_keys_place_nodes_by_metadata(keys)
+                        && !scopes_declined()
+                        && !yq_reads_node_position(rest)))
     )
 }
 

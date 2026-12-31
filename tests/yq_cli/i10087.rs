@@ -63,6 +63,22 @@ const ROWS: &[(&str, &[&str])] = &[
     (r#"(.r, .c) | omit([.[]|select(style=="double")|key])"#, &[r#"{"n":2}"#, r#"{"p":1,"q":"2"}"#]),
     (r#".[] | select(kind=="map") | pick([.[]|select(style=="double")|key])"#, &[r#"{"q":"2"}"#, "{}"]),
     (r#".[] | select(kind=="map") | pick([.[]|select(style=="double")|key]) | path"#, &[r#"["c"]"#, r#"["r"]"#]),
+    // So does a reader after the union, or in the `ireduce`, that holds the pipe.
+    (r#"((.[]|select(kind=="map")|pick([.[]|select(style=="double")|key])), .s) | path"#, &[r#"["c"]"#, r#"["r"]"#, r#"["s"]"#]),
+    (r#"((.[]|select(kind=="map")|pick([.[]|select(style=="double")|key])), .s) | key"#, &[r#""c""#, r#""r""#, r#""s""#]),
+    (r#"((.[]|select(kind=="map")|pick([.[]|select(style=="double")|key])), .s) | line"#, &["3", "4", "7"]),
+    (r#"((.[]|select(kind=="map")|omit([.[]|select(style=="double")|key])), .s) | key"#, &[r#""c""#, r#""r""#, r#""s""#]),
+    (r#"((.[]|select(kind=="map")|omit([.[]|select(style=="double")|key])), .s) | line"#, &["3", "4", "7"]),
+    (r#"((.[]|select(kind=="map")|pick([.[]|select(style=="double")|key])), .s) | select(key=="c")"#, &[r#"{"q":"2"}"#]),
+    (r#"((.[]|select(kind=="map")|pick([.[]|select(style=="double")|key])), .s) | select(line>3) | key"#, &[r#""r""#, r#""s""#]),
+    (r#"(.[]|select(kind=="map")|pick([.[]|select(style=="double")|key])) as $i ireduce([]; . + [$i|path])"#, &[r#"[["c"],["r"]]"#]),
+    (r#"(.[]|select(kind=="map")|pick([.[]|select(style=="double")|key])) as $i ireduce([]; . + [$i|key])"#, &[r#"["c","r"]"#]),
+    (r#"(.[]|select(kind=="map")|omit([.[]|select(style=="double")|key])) as $i ireduce([]; . + [$i|key])"#, &[r#"["c","r"]"#]),
+    (r#"(.[]|select(kind=="map")|pick([.[]|select(style=="double")|key])) as $i ireduce([]; . + [$i|line])"#, &["[3,4]"]),
+    (r#"(.[]|select(kind=="map")|pick([.[]|select(style=="double")|key])) as $i ireduce([]; . + [$i|select(key=="c")])"#, &[r#"[{"q":"2"}]"#]),
+    (r#"(.[]|select(kind=="map")|pick([.[]|select(style=="double")|key])) | path"#, &[r#"["c"]"#, r#"["r"]"#]),
+    (r#"(.[]|select(kind=="map")|pick([.[]|select(style=="double")|key])) | line"#, &["3", "4"]),
+    (r#"(.[]|select(kind=="map")|pick([.[]|select(style=="double")|key])) | [key]"#, &[r#"["c"]"#, r#"["r"]"#]),
 ];
 
 #[test]
