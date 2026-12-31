@@ -400,14 +400,15 @@ impl<'e> Rewrites<'e> {
         // #9215: `with(P; del(Q))` is read as `del(P | Q)`, where the nodes that go can be told.
         // Not beside a `<<`, nor in a document with an alias unless every write stays clear of it
         // (#5431): a path may reach another node through either.
-        if let Some((pristine_value, tree)) = presentation_sync_ctx.filter(|_| {
+        if let Some(pristine) = presentation_sync_ctx.filter(|_| {
             need_comments
                 && rewrites.fold_write.is_none()
                 && !succinctly::yaml::may_hold_merge_keys(cursor)
         }) {
+            let (pristine_value, tree) = pristine;
             if let Some(lifted) = lift_scoped_dels(expr, pristine_value) {
                 let resolved =
-                    resolve_data_dels(&lifted, cursor, pristine_value, has_aliases, alias_sync_ctx);
+                    resolve_data_dels(&lifted, cursor, pristine, has_aliases, alias_sync_ctx);
                 let read = resolved.as_ref().unwrap_or(&lifted);
                 if follows_lifted_dels(read)
                     && (!has_aliases || writes_clear_of_aliases(read, tree, &[]))
@@ -446,11 +447,11 @@ impl<'e> Rewrites<'e> {
         rewrites.resolved_del =
             presentation_sync_ctx
                 .filter(|_| need_comments)
-                .and_then(|(pristine_value, _)| {
+                .and_then(|pristine| {
                     resolve_data_dels(
                         rewrites.written(),
                         cursor,
-                        pristine_value,
+                        pristine,
                         has_aliases,
                         alias_sync_ctx,
                     )
