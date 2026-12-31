@@ -754,7 +754,8 @@ pub(super) fn comment_tree_at_path_or_create_mut<'t>(
 ///   [`defers_to_own_block`] is exactly that split;
 /// - `style = "double"`/`"single"` on a non-string scalar turns it into the
 ///   quoted string, see [`plain_scalar_text`], unless `strip_style` says `-P` takes the
-///   quotes off this result again: yq then writes the scalar of its own type (#10057).
+///   quotes off this result again: yq then writes the scalar of its own type (#10057). So it
+///   does when a later write on the node takes them off ([`unquoted_later`], #10094).
 ///   A node that keeps a tag, or is given one by another write, is still turned into the
 ///   string: `-P` drops a core tag beside a number, and yq writes `!!float 1`.
 ///
@@ -797,10 +798,12 @@ pub(super) fn apply_meta_assign_writes(
     };
     let mut followers_dirty = false;
     let mut container_heads: Vec<&[MetaPathStep]> = Vec::new();
-    // Under `-P`, the nodes a write tags (#10057).
+    let unquoted = unquoted_later(writes);
+    // Under `-P`, or where a quoting style is taken off again, the nodes a write tags (#10057).
+    let keeps_types = strip_style || !unquoted.is_empty();
     let tagged: BTreeSet<&[MetaPathStep]> = writes
         .iter()
-        .filter(|write| strip_style && matches!(write.effect, MetaEffect::Tag(_)))
+        .filter(|write| keeps_types && matches!(write.effect, MetaEffect::Tag(_)))
         .map(|write| write.path.as_slice())
         .collect();
     // The comment tree as the assignment being applied found it (#2796): its targets are judged
@@ -813,7 +816,7 @@ pub(super) fn apply_meta_assign_writes(
         .filter(|write| matches!(write.effect, MetaEffect::SetEntry { .. }))
         .map(|write| write.batch)
         .collect();
-    for write in writes {
+    for (i, write) in writes.iter().enumerate() {
         if matches!(write.effect, MetaEffect::Explode) {
             if followers_dirty {
                 following.follow(value, tree);
@@ -973,10 +976,10 @@ pub(super) fn apply_meta_assign_writes(
                 // dropping any explicit tag that matches the node's implicit/resolved tag
                 // (`!!seq` on a sequence, `!!map` on a mapping, `!!str` on a scalar, etc.).
                 let (drop_tag, dropped_str_tag) = restyle_drops_tag(node_value, node.meta(), style);
-                let keeps_type = strip_style
+                let keeps_type = (strip_style || unquoted.get(i).is_some_and(|later| *later))
                     && (drop_tag || node.meta().tag().is_none())
                     && !tagged.contains(write.path.as_slice());
-                if !keeps_type && matches!(*style, "double" | "single" | "literal" | "folded") {
+                if !keeps_type && quotes_scalar(style) {
                     if let Some(plain) = typed_scalar_text(node.meta(), node_value) {
                         *node_value = OwnedValue::String(plain.into());
                     }
@@ -1042,6 +1045,45 @@ pub(super) fn apply_meta_assign_writes(
         following.follow(value, tree);
     }
     container_feet_placed(writes, value, tree, printed)
+}
+
+/// Whether a plain scalar given `style` is written as a string.
+fn quotes_scalar(style: &str) -> bool {
+    matches!(style, "double" | "single" | "literal" | "folded")
+}
+
+/// For each of `writes`, whether it quotes a node whose last style write does not (#10094): in yq a
+/// node has one style, so `.a style = "double" | .a style = ""` over `a: 1` is `a: 1`. Empty when
+/// there is no such write.
+///
+/// An `explode` gives each alias a copy of the node as it is styled there, so a style written after
+/// one does not reach back over it.
+fn unquoted_later(writes: &[ResolvedMetaWrite]) -> Vec<bool> {
+    let quotes = |write: &ResolvedMetaWrite| match write.effect {
+        MetaEffect::Style(style) => Some(quotes_scalar(style)),
+        _ => None,
+    };
+    let last_plain = writes
+        .iter()
+        .rposition(|write| quotes(write) == Some(false))
+        .unwrap_or(0);
+    if writes[..last_plain]
+        .iter()
+        .all(|write| quotes(write) != Some(true))
+    {
+        return Vec::new();
+    }
+    let mut last_quotes: BTreeMap<&[MetaPathStep], bool> = BTreeMap::new();
+    let mut unquoted = vec![false; writes.len()];
+    for (write, unquoted) in writes.iter().zip(&mut unquoted).rev() {
+        if matches!(write.effect, MetaEffect::Explode) {
+            last_quotes.clear();
+        } else if let Some(quoting) = quotes(write) {
+            let last = *last_quotes.entry(write.path.as_slice()).or_insert(quoting);
+            *unquoted = quoting && !last;
+        }
+    }
+    unquoted
 }
 
 /// The error of a `... style = "x"` whose keys this cannot write as yq does (#7069).
