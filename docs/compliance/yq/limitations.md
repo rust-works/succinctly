@@ -3090,8 +3090,10 @@ Not reproduced:
 - **A `select` over `key` in a write target binds the key only where the select's own input reaches it (#6206).**
   `(.. | select(. as $k | $k | key == "x")) = 5` reads `key` after the head of a pipe, and `(.l[-1] | select(key == 2)) = "X"` has a negative index in the path, whose key is not the index spelled.
   Both write nothing here, where yq writes to the matching nodes.
-- **`+=`, `-=`, `*=` and `//=` on a `(PATH | key)` target are a parse error.**
-  yq accepts `+=` (`(.a.x | key) += "z"` is `xz`) and errors for the others.
+- **`-=`, `*=`, `//=` and a `+=` of anything but a string literal on a `(PATH | key)` target are a parse error.**
+  `(PATH | key) += "STR"` renames the key as `(PATH | key) |= . + "STR"` does, which is what yq does (`(.a.x | key) += "z"` is `xz`, #8132).
+  yq also takes a number, boolean, null or computed right side (`+= 1`, `+= .a.x`), and errors for the other operators.
+  Both spellings read a `null`, boolean or timestamp key as its text: over `null: a`, `+= "z"` gives `nullz` where yq gives `z`, and over a timestamp key it appends where yq errors.
   Without `--jq-extensions`, `//=` is refused earlier still, as an operator yq lacks (#6981), and the key-target refusal is the one with the flag.
   They used to be a silent no-op, which discarded the write (ADR-0018 rule 4(b)); a refusal keeps the write from vanishing.
 
