@@ -506,7 +506,7 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
     // Only the paths resolved below are read without those bindings.
     let reads_key_context_elsewhere = stages.iter().any(|(var, stage)| {
         !is_key_context(*var)
-            && !(var.is_none() && matches!(data_stage(stage), Some(DataStage::Del(_))))
+            && (var.is_some() || !matches!(data_stage(stage), Some(DataStage::Del(_))))
             && jq::walk::any_subexpr(
                 stage,
                 &mut |e| matches!(e, Expr::Var(name) if key_contexts.contains(&name.as_str())),
