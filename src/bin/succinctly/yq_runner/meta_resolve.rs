@@ -717,11 +717,7 @@ fn untag_replaced_values(stage: &Expr, out: &mut [ResolvedMetaWrite]) {
     {
         return;
     }
-    let mut steps = Vec::new();
-    if !static_path_steps(path, &mut steps) {
-        return;
-    }
-    let Some(path) = meta_path_of_path_steps(&steps) else {
+    let Some(path) = static_meta_path(path) else {
         return;
     };
     let written = out.iter().rev().find_map(|write| match &write.effect {
@@ -739,6 +735,145 @@ fn untag_replaced_values(stage: &Expr, out: &mut [ResolvedMetaWrite]) {
         if matches!(write.effect, MetaEffect::Tag(_)) && write.path == path {
             write.effect = MetaEffect::Untag;
         }
+    }
+}
+
+/// `expr` as the path of one node, if it is spelled out (`.a.b`, `.l[0]`).
+fn static_meta_path(expr: &Expr) -> Option<Vec<MetaPathStep>> {
+    let mut steps = Vec::new();
+    if !static_path_steps(expr, &mut steps) {
+        return None;
+    }
+    meta_path_of_path_steps(&steps)
+}
+
+/// Whether one of two paths can be the other's node or one above it. A key and an index may name
+/// the same member (`.m["1"]` and `.m[1]`).
+fn may_nest(a: &[MetaPathStep], b: &[MetaPathStep]) -> bool {
+    a.iter().zip(b).all(|(a, b)| match (a, b) {
+        (MetaPathStep::Key(a), MetaPathStep::Key(b)) => a == b,
+        (MetaPathStep::Index(a), MetaPathStep::Index(b)) => a == b,
+        _ => true,
+    })
+}
+
+/// Whether `stage` surely gives no node at, above or under any of `paths` a new value: a metadata
+/// write, or a literal or another node written elsewhere.
+fn keeps_values_at(stage: &Expr, paths: &[&[MetaPathStep]]) -> bool {
+    match stage {
+        Expr::MetaAssign { slot, .. } => *slot != MetaSlot::KeyName,
+        Expr::Assign { path, value }
+        | Expr::Update {
+            path,
+            filter: value,
+        }
+        | Expr::CompoundAssign { path, value, .. }
+        | Expr::AlternativeAssign { path, value } => {
+            (is_closed_literal(value) || static_meta_path(value).is_some())
+                && static_meta_path(path)
+                    .is_some_and(|written| paths.iter().all(|path| !may_nest(&written, path)))
+        }
+        _ => is_value_identity_stage(stage),
+    }
+}
+
+/// Where stage `nth` is `T = S`, give `T` the `tag =` and `style =` writes made so far at and under
+/// `S` (#10093): yq copies the node with them, so `.r tag = "!!str" | .c = .r` over `r: 3` is
+/// `c: "3"`, where the value alone is `3`.
+///
+/// The writes are applied to the finished document, so only where `S` holds from the first of them
+/// to the copy, and `T` from the copy to the end, the value they were made for
+/// ([`keeps_values_at`]). yq keeps an application's tag and a style that `T` has of its own, so `T`
+/// must be absent, or a plain scalar of the document that nothing has written to.
+///
+/// `starts` is the length of `out` before each stage up to this one, `current` what the stage sees
+/// and `source` the presentation of the document the pipe began with.
+fn carry_writes_to_copy(
+    stages: &[&Expr],
+    nth: usize,
+    starts: &[usize],
+    current: &OwnedValue,
+    source: Option<&CommentTree>,
+    out: &mut Vec<ResolvedMetaWrite>,
+) {
+    let Expr::Assign { path, value } = stages[nth] else {
+        return;
+    };
+    // A stage that failed to evaluate left `current` behind.
+    if out.is_empty() || starts.len() != nth + 1 {
+        return;
+    }
+    let (Some(to), Some(from)) = (static_meta_path(path), static_meta_path(value)) else {
+        return;
+    };
+    if may_nest(&to, &from) {
+        return;
+    }
+    // The other encoders write no style, and read a restyled scalar as a string.
+    let styled = YAML_OUTPUT.load(std::sync::atomic::Ordering::SeqCst);
+    let mut first = None;
+    let mut carried = Vec::new();
+    for (i, write) in out.iter().enumerate() {
+        if write.path.len() >= to.len() && may_nest(&write.path, &to) {
+            return;
+        }
+        let Some(under) = write.path.strip_prefix(from.as_slice()) else {
+            continue;
+        };
+        let effect = match &write.effect {
+            MetaEffect::KeyStyle { .. }
+            | MetaEffect::Untag
+            | MetaEffect::Alias(_)
+            | MetaEffect::Explode
+            // Not placed on `S` itself as yq does beside a `tag = ""`.
+            | MetaEffect::Style("tagged") => return,
+            _ if write.on_key => continue,
+            // yq reads a collection tagged so as no collection once something in it is written.
+            MetaEffect::Tag(tag)
+                if tag == "!!null"
+                    && matches!(
+                        owned_value_at(current, &write.path),
+                        Some(OwnedValue::Object(_) | OwnedValue::Array(_))
+                    ) =>
+            {
+                return;
+            }
+            MetaEffect::Tag(tag) => MetaEffect::Tag(tag.clone()),
+            MetaEffect::Style(style) if styled => MetaEffect::Style(style),
+            _ => continue,
+        };
+        first.get_or_insert(i);
+        carried.push(ResolvedMetaWrite {
+            batch: out.len(),
+            path: [&to[..], under].concat(),
+            on_key: false,
+            effect,
+        });
+    }
+    let Some(first) = first else {
+        return;
+    };
+    let since = starts
+        .partition_point(|start| *start <= first)
+        .saturating_sub(1);
+    let holds = |stages: &[&Expr], paths: &[&[MetaPathStep]]| {
+        stages.iter().all(|stage| keeps_values_at(stage, paths))
+    };
+    if !holds(&stages[since..nth], &[&from, &to]) || !holds(&stages[nth + 1..], &[&to]) {
+        return;
+    }
+    let takes_both = match owned_value_at(current, &to) {
+        None => true,
+        Some(OwnedValue::Object(_) | OwnedValue::Array(_)) => false,
+        Some(_) => {
+            holds(&stages[..since], &[&to])
+                && source
+                    .and_then(|tree| comment_tree_at_path(tree, &tree_steps_of(&to)))
+                    .is_some_and(|node| node.meta().style.is_empty() && node.meta().tag().is_none())
+        }
+    };
+    if takes_both {
+        out.append(&mut carried);
     }
 }
 
@@ -762,7 +897,12 @@ fn resolve_pipeline_writes(
         .rposition(|s| reachable_meta_assigns(&[*s]) > 0)
         .unwrap_or(0);
     let mut current = std::borrow::Cow::Borrowed(current);
+    // #10093: an alias, a source tag or a merge key has a copy take more than the writes.
+    let carries = top && !nodes.shared;
+    let source = nodes.aliases;
+    let mut starts = Vec::new();
     for (i, stage) in stages.iter().enumerate() {
+        starts.push(out.len());
         match stage {
             Expr::MetaAssign {
                 target,
@@ -817,7 +957,12 @@ fn resolve_pipeline_writes(
                     None => break,
                 }
             }
-            _ => untag_replaced_values(stage, out),
+            _ => {
+                untag_replaced_values(stage, out);
+                if carries && exact {
+                    carry_writes_to_copy(stages, i, &starts, &current, source, out);
+                }
+            }
         }
         if i >= last_meta {
             break;
@@ -862,9 +1007,14 @@ fn resolve_pipeline_writes(
             }
         }
     }
-    // No metadata write is left to resolve, but a value written now can still replace a tag.
-    for stage in stages.iter().skip(last_meta + 1) {
+    // No metadata write is left to resolve, but a value written now can still replace a tag or
+    // copy a node that has one.
+    for (i, stage) in stages.iter().enumerate().skip(last_meta + 1) {
+        starts.push(out.len());
         untag_replaced_values(stage, out);
+        if carries && exact {
+            carry_writes_to_copy(stages, i, &starts, &current, source, out);
+        }
     }
     true
 }
