@@ -774,9 +774,10 @@ fn split_built_member(item: &Expr) -> Option<(Expr, Expr)> {
 }
 
 /// `made`, a construction, arithmetic or navigation run on the node at `nav`, as the same thing run
-/// on the document. `None` for any other part, and for a key that is not spelled.
-fn made_at(made: &Expr, nav: &[Expr]) -> Option<Expr> {
-    if is_closed_literal(made) {
+/// on the document. A variable, and a navigation from one, is the same wherever it is read. `None`
+/// for any other part, and for a key that is not spelled.
+pub(super) fn made_at(made: &Expr, nav: &[Expr]) -> Option<Expr> {
+    if is_closed_literal(made) || is_variable_read(made) {
         return Some(made.clone());
     }
     let at = |e: &Expr| made_at(e, nav);
@@ -1052,6 +1053,12 @@ fn split_var_rooted_nav(expr: &Expr) -> Option<(&str, Expr)> {
         }
         _ => None,
     }
+}
+
+/// Whether `expr` is a variable or fixed steps down from one (`$v`, `$d.b[0]`).
+pub(super) fn is_variable_read(expr: &Expr) -> bool {
+    matches!(strip_parens(expr), Expr::Var(_))
+        || split_var_rooted_nav(expr).is_some_and(|(_, tail)| static_nav_steps(&tail).is_some())
 }
 
 /// What one assignment's right side resolved to in [`unbound_assign_chain`].
@@ -2013,8 +2020,9 @@ impl<'e> UnbindState<'_, 'e> {
     }
 
     /// Substitute variables bound to unmutated document nodes with static paths inside a `+` / `*`
-    /// assignment RHS (`.a as $x | .c = $x + "z"`, #9171).
-    fn substitute_visible_nav(&self, expr: &Expr) -> Option<Expr> {
+    /// assignment RHS (`.a as $x | .c = $x + "z"`, #9171). With `lists`, inside a sequence it builds
+    /// too (`.d as $x | .g *= {"o": [$x]}`, #9967).
+    fn substitute_visible_nav(&self, expr: &Expr, lists: bool) -> Option<Expr> {
         let stripped = strip_parens(expr);
         if let Some(var_nav) = self.resolve_var_nav(stripped) {
             let VarNav::Node(src_path, bound_at, _) = var_nav else {
@@ -2032,14 +2040,19 @@ impl<'e> UnbindState<'_, 'e> {
                 ..
             } => Some(Expr::arithmetic(
                 *op,
-                self.substitute_visible_nav(left)?,
-                self.substitute_visible_nav(right)?,
+                self.substitute_visible_nav(left, lists)?,
+                self.substitute_visible_nav(right, lists)?,
             )),
+            Expr::Array(items) if lists => comma_items(items)
+                .into_iter()
+                .map(|item| self.substitute_visible_nav(item, lists))
+                .collect::<Option<Vec<_>>>()
+                .map(|items| Expr::array(Expr::comma(items))),
             Expr::Object(entries) => entries
                 .iter()
                 .map(|e| {
                     matches!(e.key, ObjectKey::Literal(_))
-                        .then(|| self.substitute_visible_nav(&e.value))
+                        .then(|| self.substitute_visible_nav(&e.value, lists))
                         .flatten()
                         .map(|value| jq::ObjectEntry {
                             key: e.key.clone(),
@@ -2145,7 +2158,7 @@ impl<'e> UnbindState<'_, 'e> {
             return None;
         }
         if let Some(nav_sub) = (!is_compound && one)
-            .then(|| self.substitute_visible_nav(stripped))
+            .then(|| self.substitute_visible_nav(stripped, false))
             .flatten()
             .filter(is_assign_merge_rhs)
         {
@@ -2305,7 +2318,7 @@ impl<'e> UnbindState<'_, 'e> {
         let one = target_meta_paths.len() == 1;
         let resolved_rhs = if merges {
             // Only a read says which node a merge copies: a value in its place would lose it.
-            ResolvedRhs::Expr(self.substitute_visible_nav(value_expr)?)
+            ResolvedRhs::Expr(self.substitute_visible_nav(value_expr, true)?)
         } else {
             self.resolve_assign_rhs(value_expr, compound_op.is_some(), one)?
         };
