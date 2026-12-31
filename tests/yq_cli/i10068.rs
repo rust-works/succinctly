@@ -93,7 +93,7 @@ fn each_document_has_its_own_targets_10068() -> Result<()> {
     check(docs, all, &[("(select(di == 1), .a, .a.b) = {\"b\": 7}", "{\"a\":{\"b\":7}}\n{\"b\":7}\n")])
 }
 
-/// A document with an alias keeps its own route, which answers as yq does.
+/// A target that touches an alias keeps the alias route, which answers as yq does.
 #[test]
 #[rustfmt::skip]
 fn a_document_with_an_alias_keeps_its_route_10068() -> Result<()> {

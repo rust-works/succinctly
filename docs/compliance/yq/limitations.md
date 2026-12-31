@@ -3164,12 +3164,14 @@ A write to a node that stood under one an earlier write replaced lands in the de
 `succinctly yq` writes by path, so for `=` and `op=` in one narrow shape it now runs such a write on a copy of the replaced node's old value, which raises what yq raises there (`(.d, .d.b.x) += {"c": 1}` over `d: {b: {x: 1}}` adds a map to the integer `x`) and is then dropped.
 The shape: one level of nesting between paths of plain fields and non-negative indexes that the input resolves, the outer path present in the input, each target named once, no anchor or merge home touched by a target (replacing writes that touch one use the per-step re-homing loop, [#9014](https://github.com/rust-works/succinctly/issues/9014), [#9510](https://github.com/rust-works/succinctly/issues/9510)), and no `select` or descent in the path.
 In that shape `=` and `op=` write in the order the targets are named, as yq does.
-A `=` whose right side reads nothing its targets hold leaves such a write out for any nesting, through a descent, `select` or `.[]` too ([#10068](https://github.com/rust-works/succinctly/issues/10068)): `(.. | select(tag == "!!seq")) = []` over `l: [{args: [a]}]` writes `l: []`.
+A `=` whose right side reads nothing its targets hold leaves such a write out for any nesting, through a descent, `select` or `.[]` too, in a document with no alias ([#10068](https://github.com/rust-works/succinctly/issues/10068)): `(.. | select(tag == "!!seq")) = []` over `l: [{args: [a]}]` writes `l: []`.
 Every other `=` and `op=` writes its paths in turn, as before, and differs from yq where the nesting shows (pinned in `tests/yq_cli/i8142.rs` and `tests/yq_cli/i10068.rs`):
 - an `op=` with a nested path through `.[]`, `select` or a descent, a negative index, or an index past the end (`(.d, .d[]) += {"z": 1}` over `d: {b: {x: 1}}` raises, where yq writes `d: {b: {x: 1}, z: 1}`);
 - an `op=` with an outer path the input lacks (`(.zz, .zz.k) += {"c": 1}` over `a: 1` writes `zz: {k: {c: 1}, c: 1}`, where yq writes `zz: {k: null, c: 1}`), with two levels of nesting, or with a target named twice;
 - a `=` whose right side is a path to a node that holds a target, or reads a node's layout (`(.a | ..) = .a.b` over `a: {b: {c: 1}}` writes `a: {c: 1, b: {c: {c: 1}}}`, where yq writes `a: {c: 1}`), and under `--eval-all` one whose right side reads the document;
-- a `=` whose outer target is spelled `.[]` or with a negative index (`(.l[], .l[0][0]) = [3]` over `l: [[1], [2]]` writes `l: [[[3]], [3]]`, where yq writes `l: [[3], [3]]`).
+- a `=` whose outer target is spelled `.[]` or with a negative index (`(.l[], .l[0][0]) = [3]` over `l: [[1], [2]]` writes `l: [[[3]], [3]]`, where yq writes `l: [[3], [3]]`);
+- a `=` in a document that has an alias anywhere, unless a target touches it (`(.l | ..) = {"k": 1}` beside an unrelated `q: &a 1` / `r: *a` writes into the new mapping);
+- a `=` whose right side is itself the last target (`((.l | ..), .m) = .m`), or whose replaced key holds `*` or `?`.
 
 A document with an alias into the replaced node (`(.m, .m.a.v) = 5` over `m: {a: &x {v: 1}}` / `r: *x`) now matches yq (`{"m":5,"r":{"v":5}}`) via [#9014](https://github.com/rust-works/succinctly/issues/9014)'s per-step detach and re-homing.
 
