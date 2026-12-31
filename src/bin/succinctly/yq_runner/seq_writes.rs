@@ -327,17 +327,19 @@ fn bound_pipe(stages: &[BoundStage<'_, Expr>], tail: Option<Expr>) -> Expr {
 /// line or comments. `None` for an expression with no such `del`, for one that is not a chain of
 /// writes, and where the paths cannot be told: the caller then analyses `expr` itself. Nor where the
 /// document `has_aliases` and a condition asks about the node (`kind == "scalar"`): `path` answers
-/// for the node an alias names, and the `del` for the alias.
+/// for the node an alias names, and the `del` for the alias. In such a document a bracket behind a
+/// write is looked up, and a write resolved, only where those writes stay clear of every alias (#5431).
 ///
-/// `shared` is the document's alias context. A `has` in a document with a `<<` is asked under its
-/// table, as the evaluation asks it: a merged-in key is not the mapping's own (#4223).
+/// `pristine` is the document with its presentation, and `shared` its alias context. A `has` in a
+/// document with a `<<` is asked under the alias table, as the evaluation asks it: a merged-in key is
+/// not the mapping's own (#4223).
 ///
 /// A path may read the variables of the `as` bindings around the stages (`.n as $i | del(.d[$i])`),
 /// each bound to one value. A binding that only such paths read is left out of the answer.
 pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
     expr: &Expr,
     cursor: YamlCursor<'_, W>,
-    doc: &OwnedValue,
+    pristine: &ResultWithComments,
     has_aliases: bool,
     shared: Option<&AliasContext>,
 ) -> Option<Expr> {
@@ -451,6 +453,7 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
             _ => None,
         }
     }
+    let (doc, tree) = pristine;
     let mut stages = Vec::new();
     bound_stages(expr, &mut stages);
     if !stages
@@ -499,7 +502,12 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
         .collect();
     // With an alias, `[]` may give one node twice. Beside a copy or a stage that moves items, a `del` in
     // several sequences is not replayed on the document that stage leaves (#9215).
-    let one_node = has_aliases || moves_a_sequence(expr) || may_copy_a_node(expr);
+    let moves_or_copies = moves_a_sequence(expr) || may_copy_a_node(expr);
+    let one_node = has_aliases || moves_or_copies;
+    let clear_of_aliases = |writes: &[BoundStage<'_, Expr>]| {
+        !succinctly::yaml::may_hold_merge_keys(cursor)
+            && writes_clear_of_aliases(&bound_pipe(writes, None), tree, &[])
+    };
     // Whether no write comes before the stage, which then reads the document at the cursor.
     let mut unwritten = true;
     for (at, &(var, stage)) in stages.iter().enumerate() {
@@ -523,15 +531,16 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
             DataStage::Update(path, _) | DataStage::Assign(path, _) => (path, false),
         };
         // Behind a write, a bracket is looked up in the document that the write leaves.
-        // Not beside an alias, which the write is not followed through here.
+        // Not where it writes through an alias, which is not followed here.
         let left = if !first
             && is_del
-            && !has_aliases
             && jq::walk::any_subexpr(path, &mut |e| match e {
                 Expr::IndexExpr { .. } => true,
-                Expr::Index { .. } => !one_node,
+                Expr::Index { .. } => !moves_or_copies,
                 _ => false,
-            }) {
+            })
+            && (!has_aliases || clear_of_aliases(&out[..at]))
+        {
             answers(bound_pipe(&out[..at], None))
                 .filter(|left| left.len() == 1)
                 .and_then(|mut left| left.pop())
@@ -543,7 +552,7 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
         let reached = steps_down(path, from, one_node)?;
         let computed = matches!(reached, Reached::Computed);
         if holds_write(path)
-            || (has_aliases && (asks_about_the_node(path) || !is_del))
+            || (has_aliases && asks_about_the_node(path))
             || (computed && (!is_del || rereads_differently(path)))
             // Below a binding, the `del` may run on a document that has lost where a node stood.
             || (has_binds
@@ -643,6 +652,9 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
                 },
             }
         };
+        if has_aliases && !is_del && !clear_of_aliases(&out[at..=at]) {
+            return None;
+        }
     }
     Some(bound_pipe(&out, None))
 }

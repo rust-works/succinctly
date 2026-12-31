@@ -357,17 +357,19 @@ fn reads_variables_alone(expr: &Expr) -> bool {
 /// as a write to all of `P`.
 ///
 /// `None` where there is no such update, or none that can be written so: its body has a part that is no
-/// write, one that reads another node, or one that asks where a node stands or for its metadata. Nor for
-/// a `P` that is not there, which the update creates.
+/// write, one that reads another node, or one that asks where a node stands or for its metadata, but for
+/// the key of an item ([`asks_items_for_keys_alone`]). Nor for a `P` that is not there, which the update
+/// creates.
 #[cold]
 #[inline(never)]
 pub(super) fn lift_scoped_dels(expr: &Expr, root: &OwnedValue) -> Option<Expr> {
     match expr {
         Expr::Update { path, filter } if may_move_items(filter) => {
             if holds_write(path)
-                || [path, filter]
-                    .iter()
-                    .any(|e| reads_node_context(e) || rereads_differently(e))
+                || reads_node_context(path)
+                || !asks_items_for_keys_alone(filter)
+                || rereads_differently(path)
+                || rereads_differently(filter)
             {
                 return None;
             }
@@ -418,6 +420,52 @@ pub(super) fn lift_scoped_dels(expr: &Expr, root: &OwnedValue) -> Option<Expr> {
         }
         _ => lift_stages(expr, &|stage| lift_scoped_dels(stage, root)),
     }
+}
+
+/// Whether `filter`, the filter of an update, asks where a node stands only as a `del` in it that
+/// selects items by their key does (`del(.a[] | select(key == 0))`, #5431).
+///
+/// Such a `key` is the same when the path starts at the document. Anywhere else in an update (`[key]`,
+/// `.a[-1] | select(key == 2)`, `path`) the evaluator may answer it otherwise than from there.
+fn asks_items_for_keys_alone(filter: &Expr) -> bool {
+    fn compares_key(condition: &Expr) -> bool {
+        match strip_parens(condition) {
+            Expr::Builtin(Builtin::Key) => true,
+            Expr::Compare { left, right, .. }
+            | Expr::Arithmetic { left, right, .. }
+            | Expr::And(left, right)
+            | Expr::Or(left, right) => compares_key(left) && compares_key(right),
+            read => !reads_node_context(read),
+        }
+    }
+    fn selects_by_key(path: &Expr) -> bool {
+        let mut branches = Vec::new();
+        push_branches(path, &mut branches);
+        branches.iter().all(|branch| {
+            let mut steps = Vec::new();
+            push_steps(branch, &mut steps);
+            let mut on_item = false;
+            steps.iter().all(|step| match step {
+                Expr::Builtin(Builtin::Select(condition)) => {
+                    !reads_node_context(condition) || (on_item && compares_key(condition))
+                }
+                step => {
+                    on_item = matches!(step, Expr::Iterate);
+                    !reads_node_context(step)
+                }
+            })
+        })
+    }
+    let mut parts = Vec::new();
+    push_steps(filter, &mut parts);
+    parts.iter().all(|part| match part {
+        Expr::Builtin(Builtin::Del(path)) => selects_by_key(path),
+        Expr::Builtin(Builtin::Map(each)) => asks_items_for_keys_alone(each),
+        Expr::Update { path, filter } => {
+            !reads_node_context(path) && asks_items_for_keys_alone(filter)
+        }
+        part => !reads_node_context(part),
+    })
 }
 
 /// Whether `expr` moves the items of a sequence, a `del` aside, in any of its stages.
