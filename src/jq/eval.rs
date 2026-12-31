@@ -92015,8 +92015,8 @@ fn select_reads_key(expr: &Expr) -> bool {
 ///
 /// A `key` counts where the condition's own input reaches it: bare, in a comparison, an arithmetic
 /// operand, `and`/`or`/`//`, a comma, parentheses, an `as` source or body, an `if` and its branches,
-/// and the head of a pipe. A `key` after the head
-/// of a pipe, or inside any other construct, names another node's key.
+/// the head of a pipe, and `[..]` and `{..}` where [`key_may_be_collected`] (#10047). A `key` after
+/// the head of a pipe, or inside any other construct, names another node's key.
 fn bind_select_key(cond: &Expr, frame: &Frame) -> Option<Expr> {
     // The position first: only a program that holds a `select` over `key` has one (the gate in
     // [`Frame::enter`]), so every other select returns here without walking its condition.
@@ -92030,7 +92030,7 @@ fn bind_select_key(cond: &Expr, frame: &Frame) -> Option<Expr> {
     if !contains_builtin(cond, |b| matches!(b, Builtin::Key)) {
         return None;
     }
-    fn bind(expr: &Expr, key: &Literal) -> Option<Expr> {
+    fn bind(expr: &Expr, key: &Literal, collects: &dyn Fn() -> bool) -> Option<Expr> {
         if !contains_builtin(expr, |b| matches!(b, Builtin::Key)) {
             return Some(expr.clone());
         }
@@ -92045,11 +92045,14 @@ fn bind_select_key(cond: &Expr, frame: &Frame) -> Option<Expr> {
                     return None;
                 }
                 let mut out = vec_with_capacity(stages.len());
-                out.push(bind(head, key)?);
+                out.push(bind(head, key, collects)?);
                 out.extend(rest.iter().cloned());
                 Some(Expr::pipe(out))
             }
-            Expr::Paren(_)
+            Expr::Array(_) | Expr::Object(_) if !collects() => None,
+            Expr::Array(_)
+            | Expr::Object(_)
+            | Expr::Paren(_)
             | Expr::Optional(_)
             | Expr::Negate(_)
             | Expr::Comma(_)
@@ -92062,7 +92065,7 @@ fn bind_select_key(cond: &Expr, frame: &Frame) -> Option<Expr> {
             | Expr::If { .. } => {
                 let mut whole = true;
                 let bound = map_subexprs(expr, &mut |child| {
-                    bind(child, key).unwrap_or_else(|| {
+                    bind(child, key, collects).unwrap_or_else(|| {
                         whole = false;
                         child.clone()
                     })
@@ -92072,7 +92075,110 @@ fn bind_select_key(cond: &Expr, frame: &Frame) -> Option<Expr> {
             _ => None,
         }
     }
-    bind(cond, &key)
+    bind(cond, &key, &|| key_may_be_collected(cond, &key))
+}
+
+/// Whether a `select` over `cond` may take `key`, the key of its node, into an array or object
+/// (#10047). yq collects the key node itself, and here it is a plain string or index, so only where
+/// the two answer alike:
+///
+/// - in a document whose keys are known to be plain ([`enter_yq_plain_keys_scope`]);
+/// - for a name that a plain scalar reads as a string, as the type of `1`, `true` or `~` is not known;
+/// - under a `cond` that asks nothing of the node: its tag, its spelling (`style`, or the YAML text
+///   of `tostring`, `to_yaml` and `"\(..)"`) or its place, which [`yq_place_select_passes`] answers
+///   whole. Nor `min`, `max` or `ireduce`, which do not answer in yq as they do here.
+#[inline(never)]
+fn key_may_be_collected(cond: &Expr, key: &Literal) -> bool {
+    let plain = match key {
+        Literal::String(name) => crate::yaml::go_yaml_resolved_tag(name) == "!!str",
+        _ => true,
+    };
+    plain
+        && plain_keys::get()
+        && !reads_place(cond)
+        && !any_subexpr(cond, &mut |e| match e {
+            Expr::Builtin(
+                Builtin::ToString
+                | Builtin::Type
+                | Builtin::Min
+                | Builtin::Max
+                | Builtin::MinBy(_)
+                | Builtin::MaxBy(_),
+            )
+            | Expr::Format(FormatType::Yaml | FormatType::YqYaml(_))
+            | Expr::StringInterpolation(_)
+            | Expr::Reduce { .. } => true,
+            Expr::Builtin(b) => is_yq_metadata_reader_builtin(b),
+            _ => false,
+        })
+}
+
+/// Whether the document a program runs over is known to hold plain keys only (#10047): `false` until
+/// [`enter_yq_plain_keys_scope`] says so.
+#[cfg(feature = "std")]
+mod plain_keys {
+    use std::cell::Cell;
+
+    thread_local! {
+        static PLAIN: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn get() -> bool {
+        PLAIN.with(Cell::get)
+    }
+
+    #[must_use]
+    pub struct Guard(bool);
+
+    pub(super) fn enter(plain: bool) -> Guard {
+        Guard(PLAIN.with(|c| c.replace(plain)))
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            PLAIN.with(|c| c.set(self.0));
+        }
+    }
+}
+
+#[cfg(not(feature = "std"))]
+mod plain_keys {
+    pub(super) fn get() -> bool {
+        false
+    }
+
+    #[must_use]
+    pub struct Guard;
+
+    pub(super) fn enter(_plain: bool) -> Guard {
+        Guard
+    }
+}
+
+/// Let a `select` of a write target bind a `key` it collects until the guard is dropped (#10047).
+///
+/// `plain` says that the document the program runs over has no alias, no merge key and no explicit
+/// tag, and that the program reads no other document and gives no node a tag or an alias.
+///
+/// The setting belongs to the calling thread, as the file-names table does.
+#[must_use = "the scope ends when the guard is dropped"]
+pub fn enter_yq_plain_keys_scope(plain: bool) -> YqPlainKeysScope {
+    YqPlainKeysScope(plain_keys::enter(plain))
+}
+
+/// The scope [`enter_yq_plain_keys_scope`] opens; dropping it closes the scope.
+pub struct YqPlainKeysScope(#[allow(dead_code)] plain_keys::Guard);
+
+/// Whether `expr` has a `select` that collects `key` into an array or object, the one reader of
+/// [`enter_yq_plain_keys_scope`].
+pub fn yq_selects_by_collected_key(expr: &Expr) -> bool {
+    any_subexpr(expr, &mut |e| {
+        matches!(e, Expr::Builtin(Builtin::Select(cond))
+        if any_subexpr(cond, &mut |e| {
+            matches!(e, Expr::Array(_) | Expr::Object(_))
+                && contains_builtin(e, |b| matches!(b, Builtin::Key))
+        }))
+    })
 }
 
 /// Binds `is_key` in a yq `select` / `if` condition when the path resolver stands on a mapping
