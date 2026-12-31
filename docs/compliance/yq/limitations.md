@@ -3113,6 +3113,10 @@ Not reproduced:
 - **A `select` over `key` in a write target binds the key only where the select's own input reaches it (#6206).**
   `(.. | select(. as $k | $k | key == "x")) = 5` reads `key` after the head of a pipe, and `(.l[-1] | select(key == 2)) = "X"` has a negative index in the path, whose key is not the index spelled.
   Both write nothing here, where yq writes to the matching nodes.
+  A `key` collected into `[..]` or `{..}` (`del(.l[] | select([key] | .[0] == 0))`) is bound too ([#10047](https://github.com/rust-works/succinctly/issues/10047), `tests/yq_cli/i10047.rs`), except where yq's key node may not be the plain string of its text.
+  That is a key that reads as another type (`1:`, `"1":`, `true:`, `~:`), any key of a document with an alias, and a condition that holds `tostring`, `to_yaml`, `"\(..)"`, `path` or `parent`.
+  There the write does nothing, as it does for a `select` inside the collection (`[select(key == "x")]`).
+  A key with a custom tag is bound as a plain string: over `!foo x: a`, `select([key] | contains(["x"]))` matches here and not in yq.
 - **`-=`, `*=`, `//=` and a `+=` of anything but a string literal on a `(PATH | key)` target are a parse error.**
   `(PATH | key) += "STR"` renames the key as `(PATH | key) |= . + "STR"` does, which is what yq does (`(.a.x | key) += "z"` is `xz`, #8132).
   yq also takes a number, boolean, null or computed right side (`+= 1`, `+= .a.x`), and errors for the other operators.

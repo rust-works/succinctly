@@ -4905,6 +4905,12 @@ pub mod alias_identity {
         HAS_TABLE.with(std::cell::Cell::get) && !in_update_body()
     }
 
+    /// Whether a table is installed for the document, in an update body too, where [`active`] is
+    /// `false`: the document holds an alias or a merge key (#10047).
+    pub(crate) fn installed() -> bool {
+        HAS_TABLE.with(std::cell::Cell::get)
+    }
+
     /// Expand root-relative write/delete `ps` with alias-mirrored peer paths (#9468).
     pub(crate) fn expand_paths(ps: &mut Vec<Vec<OwnedValue>>, r: bool, ok: bool) {
         if r && active() {
@@ -16063,6 +16069,11 @@ pub mod alias_identity {
 
     /// Always `false`: no table can be installed without `std`.
     pub fn active() -> bool {
+        false
+    }
+
+    /// Always `false`, as [`active`].
+    pub(crate) fn installed() -> bool {
         false
     }
 
@@ -92015,8 +92026,8 @@ fn select_reads_key(expr: &Expr) -> bool {
 ///
 /// A `key` counts where the condition's own input reaches it: bare, in a comparison, an arithmetic
 /// operand, `and`/`or`/`//`, a comma, parentheses, an `as` source or body, an `if` and its branches,
-/// and the head of a pipe. A `key` after the head
-/// of a pipe, or inside any other construct, names another node's key.
+/// the head of a pipe, and `[..]` and `{..}` where [`key_may_be_collected`] (#10047). A `key` after
+/// the head of a pipe, or inside any other construct, names another node's key.
 fn bind_select_key(cond: &Expr, frame: &Frame) -> Option<Expr> {
     // The position first: only a program that holds a `select` over `key` has one (the gate in
     // [`Frame::enter`]), so every other select returns here without walking its condition.
@@ -92030,7 +92041,7 @@ fn bind_select_key(cond: &Expr, frame: &Frame) -> Option<Expr> {
     if !contains_builtin(cond, |b| matches!(b, Builtin::Key)) {
         return None;
     }
-    fn bind(expr: &Expr, key: &Literal) -> Option<Expr> {
+    fn bind(expr: &Expr, key: &Literal, collects: &dyn Fn() -> bool) -> Option<Expr> {
         if !contains_builtin(expr, |b| matches!(b, Builtin::Key)) {
             return Some(expr.clone());
         }
@@ -92045,11 +92056,14 @@ fn bind_select_key(cond: &Expr, frame: &Frame) -> Option<Expr> {
                     return None;
                 }
                 let mut out = vec_with_capacity(stages.len());
-                out.push(bind(head, key)?);
+                out.push(bind(head, key, collects)?);
                 out.extend(rest.iter().cloned());
                 Some(Expr::pipe(out))
             }
-            Expr::Paren(_)
+            Expr::Array(_) | Expr::Object(_) if !collects() => None,
+            Expr::Array(_)
+            | Expr::Object(_)
+            | Expr::Paren(_)
             | Expr::Optional(_)
             | Expr::Negate(_)
             | Expr::Comma(_)
@@ -92062,7 +92076,7 @@ fn bind_select_key(cond: &Expr, frame: &Frame) -> Option<Expr> {
             | Expr::If { .. } => {
                 let mut whole = true;
                 let bound = map_subexprs(expr, &mut |child| {
-                    bind(child, key).unwrap_or_else(|| {
+                    bind(child, key, collects).unwrap_or_else(|| {
                         whole = false;
                         child.clone()
                     })
@@ -92072,7 +92086,34 @@ fn bind_select_key(cond: &Expr, frame: &Frame) -> Option<Expr> {
             _ => None,
         }
     }
-    bind(cond, &key)
+    bind(cond, &key, &|| key_may_be_collected(cond, &key))
+}
+
+/// Whether a `select` over `cond` may take `key`, the key of its node, into an array or object
+/// (#10047). yq collects the key node itself, and here it is a plain string or index, so not where
+/// `cond` could tell the two apart:
+///
+/// - a name that a plain scalar would not read as a string (`1`, `true`, `~`), whose type is not known;
+/// - a document with an alias or a merge key, as a key that is an alias equals no text in yq;
+/// - a `cond` that reads the node's spelling (`style`, `anchor`, or the YAML text of `tostring`,
+///   `to_yaml` and `"\(..)"`), or its place, which [`yq_place_select_passes`] answers whole.
+#[inline(never)]
+fn key_may_be_collected(cond: &Expr, key: &Literal) -> bool {
+    let plain = match key {
+        Literal::String(name) => crate::yaml::go_yaml_resolved_tag(name) == "!!str",
+        _ => true,
+    };
+    plain
+        && !alias_identity::installed()
+        && !reads_place(cond)
+        && !any_subexpr(cond, &mut |e| match e {
+            Expr::Builtin(Builtin::Tag) => false,
+            Expr::Builtin(Builtin::ToString)
+            | Expr::Format(FormatType::Yaml | FormatType::YqYaml(_))
+            | Expr::StringInterpolation(_) => true,
+            Expr::Builtin(b) => is_yq_metadata_reader_builtin(b),
+            _ => false,
+        })
 }
 
 /// Binds `is_key` in a yq `select` / `if` condition when the path resolver stands on a mapping
