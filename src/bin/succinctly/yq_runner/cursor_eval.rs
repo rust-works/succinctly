@@ -1895,7 +1895,7 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         let Some(pristine) = sink.materialize(DiagStyle::Yq, pristine, &no_location()) else {
             return Ok(Vec::new());
         };
-        Some(AliasContext::new(pristine, cursor))
+        Some(AliasContext::new(pristine, cursor, expr))
     } else {
         None
     };
@@ -2753,6 +2753,10 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
 
     clear_merge_records(&mut docs, &alias_outcome.cleared_merges);
     trim_merge_lists(&mut docs, &alias_outcome.trimmed_merges);
+    // Only where the result is the document, and no later write can have put another node there.
+    if need_comments && alias_sync_ctx.is_some_and(|ctx| ctx.ends_in_del) {
+        carry_restored_members(&mut docs, cursor, &alias_outcome.restored_members);
+    }
 
     // `-P`/`--pretty-print` (#705) forces block/plain style regardless of
     // source — a real style-clearing step, not just "there's no style data

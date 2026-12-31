@@ -217,6 +217,69 @@ pub(super) fn clear_merge_records(
     }
 }
 
+/// Give each own member that a deleted `<<` had overridden its own comments and style, and its
+/// key's, in place of the merge source's (#9310), unless a later `del` changed its value.
+#[cold]
+#[inline(never)]
+pub(super) fn carry_restored_members<W: AsRef<[u64]> + Clone>(
+    docs: &mut [ResultWithComments],
+    cursor: YamlCursor<'_, W>,
+    restored: &[alias_identity::RestoredMember],
+) {
+    for (path, own) in restored {
+        let node_at = |node: usize| cursor.index().cursor_at(node, cursor.text());
+        let (key_node, value_node) = (node_at(own.nodes.0), node_at(own.nodes.1));
+        let read = value_node.value();
+        let tree = to_owned_with_comments::<_, YqSemantics>(&read, Some(&value_node));
+        let (Ok((_, mut tree)), Some((OwnedValue::String(key), mapping))) =
+            (tree, path.split_last())
+        else {
+            continue;
+        };
+        // A member's standalone comments are its key's.
+        *tree.meta_mut() = tree.meta().with_head_foot(
+            DocumentCursor::head_comment_raw(&key_node),
+            DocumentCursor::foot_comment_raw(&key_node),
+        );
+        let comment = DocumentCursor::joined_line_comments_raw(&key_node);
+        let value_absent = comment.is_some()
+            && DocumentValue::is_null(&read)
+            && DocumentValue::as_str(&read).is_none_or(|text| text.is_empty());
+        let style = DocumentCursor::style(&key_node);
+        let tag = DocumentCursor::explicit_tag_of_non_alias(&key_node).map(str::to_string);
+        let key_meta = KeyMeta::with_properties(comment, value_absent, style, None, tag);
+        for (value, comments) in docs.iter_mut() {
+            let node =
+                mapping
+                    .iter()
+                    .try_fold((&*value, comments), |node, step| match (node, step) {
+                        (
+                            (OwnedValue::Object(held), CommentTree::Object(_, trees, _)),
+                            OwnedValue::String(k),
+                        ) => held.get(k.as_str()).zip(trees.get_mut(k.as_str())),
+                        (
+                            (OwnedValue::Array(held), CommentTree::Array(_, trees)),
+                            OwnedValue::Int(i),
+                        ) => {
+                            let i = usize::try_from(*i).ok()?;
+                            held.get(i).zip(trees.get_mut(i))
+                        }
+                        _ => None,
+                    });
+            let Some((OwnedValue::Object(held), CommentTree::Object(_, trees, keys))) = node else {
+                continue;
+            };
+            if held
+                .get(key.as_str())
+                .is_some_and(|v| v.identical(&own.value))
+            {
+                trees.insert(key.to_string(), tree.clone());
+                *keys.entry_or_default(key.to_string()) = key_meta.clone().unwrap_or_default();
+            }
+        }
+    }
+}
+
 /// Drop from a merge list each source the evaluator took out of it, or all of them.
 pub(super) fn trim_merge_lists(
     docs: &mut [ResultWithComments],

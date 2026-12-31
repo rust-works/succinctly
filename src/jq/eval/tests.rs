@@ -63501,6 +63501,7 @@ mod alias_identity_tests_1351 {
             spec_mode: false,
             is_sequence: true,
             list_alias: None,
+            overridden: Vec::new(),
         };
         sync_merged_mappings(&mut post, &pre, core::slice::from_ref(&mapping));
         let keys: Vec<String> = match get_value_at_path(&post, &[s("m")]) {

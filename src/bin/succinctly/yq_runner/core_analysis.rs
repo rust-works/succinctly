@@ -12,20 +12,29 @@ pub(super) struct AliasContext {
     pub(super) groups: Vec<alias_identity::AliasGroup>,
     pub(super) merged: Vec<jq::MergedMember>,
     pub(super) merged_mappings: Vec<jq::MergedMapping>,
+    /// [`deletes_before_it_writes`], and nothing follows the last `del` (#9310).
+    pub(super) ends_in_del: bool,
 }
 
 impl AliasContext {
-    /// The context of the document at `cursor`, whose value is `pristine`.
+    /// The context of the document at `cursor`, whose value is `pristine`, for a run of `expr`.
     pub(super) fn new<W: AsRef<[u64]> + Clone>(
         pristine: OwnedValue,
         cursor: YamlCursor<'_, W>,
+        expr: &Expr,
     ) -> Self {
-        let (merged, merged_mappings) = succinctly::yaml::collect_merge_info(cursor);
+        let gives_back = deletes_before_it_writes(expr);
+        let (merged, merged_mappings) = if gives_back.is_some() {
+            succinctly::yaml::collect_merge_info_with_overridden(cursor)
+        } else {
+            succinctly::yaml::collect_merge_info(cursor)
+        };
         Self {
             pristine,
             groups: collect_alias_groups(cursor),
             merged,
             merged_mappings,
+            ends_in_del: gives_back == Some(true),
         }
     }
 
@@ -36,6 +45,56 @@ impl AliasContext {
             .with_merged_mappings(self.merged_mappings.clone())
             .with_pristine(self.pristine.clone())
     }
+}
+
+/// Whether every `del` of `expr` runs on the document as it was read, but for earlier deletions, so
+/// that a `del` of a `<<` can give back the values it overrode with no write undone (#9310), and if
+/// so whether the last `del` ends it.
+///
+/// Lists what may run, so anything else answers `None`: up to the last `del`, navigation and
+/// `select`; after it, writes of plain values that do not name a `<<`.
+fn deletes_before_it_writes(expr: &Expr) -> Option<bool> {
+    use Expr::{Arithmetic, Assign, CompoundAssign, Field, MetaAssign, Update};
+    let is_del = |e: &Expr| matches!(e, Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_)));
+    let reads = |e: &Expr| {
+        use Expr::{Comma, Compare, Identity, Index, IndexExpr, Iterate, Optional, Paren, Pipe};
+        matches!(
+            e,
+            Field(_) | Identity | Index { .. } | Iterate | IndexExpr { .. } | Optional(_)
+        ) || matches!(
+            e,
+            Paren(_) | Pipe(_) | Comma(_) | Expr::Literal(_) | Compare { .. }
+        )
+    };
+    let deletes = |e: &Expr| match e {
+        Expr::Builtin(builtin) => matches!(builtin, Builtin::Del(_) | Builtin::Select(_)),
+        Update { filter, .. } => {
+            let filter = strip_parens(filter);
+            is_del(filter) || matches!(filter, Update { .. })
+        }
+        other => reads(other),
+    };
+    let writes = |e: &Expr| match e {
+        Field(name) => name != "<<",
+        Expr::Literal(Literal::String(text)) => text.as_str() != "<<",
+        Assign { .. }
+        | Update { .. }
+        | CompoundAssign { .. }
+        | MetaAssign { .. }
+        | Arithmetic { .. } => true,
+        other => reads(other),
+    };
+    let stages = match strip_parens(expr) {
+        Expr::Pipe(stages) => &stages[..],
+        one => core::slice::from_ref(one),
+    };
+    let holds =
+        |stage: &Expr, pred: &dyn Fn(&Expr) -> bool| jq::walk::any_subexpr(stage, &mut |e| pred(e));
+    let last = stages.iter().rposition(|stage| holds(stage, &is_del))?;
+    let (before, after) = stages.split_at(last + 1);
+    (!before.iter().any(|stage| holds(stage, &|e| !deletes(e)))
+        && !after.iter().any(|stage| holds(stage, &|e| !writes(e))))
+    .then_some(after.is_empty())
 }
 
 /// Whether `expr` contains a `*` merge that can reach aliases or `<<` merged members (#8193).
@@ -93,6 +152,7 @@ pub(super) struct AliasOutcome {
     pub(super) rebased_groups: Vec<alias_identity::RebasedAliasGroup>,
     pub(super) cleared_merges: Vec<Vec<OwnedValue>>,
     pub(super) trimmed_merges: Vec<(Vec<OwnedValue>, Vec<usize>)>,
+    pub(super) restored_members: Vec<alias_identity::RestoredMember>,
     /// #9000, #9001: a write that replaced a container above an anchor or a merge source took the
     /// sharing apart.
     pub(super) detached: Option<alias_identity::DetachedTables>,
@@ -106,6 +166,7 @@ impl AliasOutcome {
             rebased_groups: alias_identity::rebased_groups(),
             cleared_merges: alias_identity::cleared_merges(),
             trimmed_merges: alias_identity::trimmed_merge_lists(),
+            restored_members: alias_identity::restored_members(),
             detached: alias_identity::detached_tables(),
         }
     }

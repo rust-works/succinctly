@@ -462,6 +462,7 @@ pub use encode_style::{
 };
 pub use error::YamlError;
 pub use index::YamlIndex;
+pub use light::collect_merge_info_with_overridden;
 #[doc(hidden)] // shared with the `succinctly yq` DOM writer; not a supported API
 pub use light::deeper_yaml_indent;
 #[doc(hidden)] // held by the `succinctly yq` runner; not a supported API
