@@ -498,6 +498,19 @@ impl<'e> Rewrites<'e> {
         self.fold_write.as_ref().unwrap_or(self.expr)
     }
 
+    /// [`Self::written`] for the passes that look for writes outside its stages.
+    ///
+    /// Once the `del`s are resolved, a binding the parser put around them for their index keys is left
+    /// out (#5431): its source repeats the writes of the pipe to read a key, and replaces no node.
+    pub(super) fn written_stages(&self) -> &Expr {
+        let written = self.written();
+        if self.resolved_del.is_some() {
+            peel_yq_key_context_binds(written).1
+        } else {
+            written
+        }
+    }
+
     /// [`Self::written`] with the `del`s that depend on the document's data resolved.
     fn analysed(&self) -> &Expr {
         self.resolved_del.as_ref().unwrap_or_else(|| self.written())

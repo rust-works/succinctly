@@ -318,6 +318,28 @@ fn bound_pipe(stages: &[BoundStage<'_, Expr>], tail: Option<Expr>) -> Expr {
     Expr::pipe(pipe)
 }
 
+/// `path` with each index key that the parser reads from a binding of its own read in place again.
+///
+/// Behind a stage that may give several nodes yq reads a key once, from the first of them, so the parser
+/// spells `.d[] |= . | del(.d[.n])` as `first(.d[] |= .) as $c | .d[] |= . | del(.d[$c | .n])`. Behind
+/// writes there is one node, the document they leave, which the key then reads itself (#5431).
+///
+/// `outer` names the bindings around the stages. One inside `path` (`select(.l[].a[.i] == 4)`) binds the
+/// first of several nodes, and stays.
+fn with_keys_in_place(path: &Expr, outer: &[&str]) -> Expr {
+    match path {
+        Expr::Pipe(stages) if matches!(stages.first(), Some(Expr::Var(name)) if outer.contains(&name.as_str())) => {
+            Expr::pipe(
+                stages[1..]
+                    .iter()
+                    .map(|e| with_keys_in_place(e, outer))
+                    .collect(),
+            )
+        }
+        other => jq::walk::map_subexprs(other, &mut |e| with_keys_in_place(e, outer)),
+    }
+}
+
 /// `expr` with each `del(PATH)` whose `PATH` depends on the data (`del(.d[] | select(. == "b"))`,
 /// #9193, `del(.d[.n])`, `del(.l[].d[0])`, #9215) rewritten to the static paths it names. Without them
 /// nothing records which items went, and the items that stay would be matched to the document by position.
@@ -335,7 +357,9 @@ fn bound_pipe(stages: &[BoundStage<'_, Expr>], tail: Option<Expr>) -> Expr {
 /// not the mapping's own (#4223).
 ///
 /// A path may read the variables of the `as` bindings around the stages (`.n as $i | del(.d[$i])`),
-/// each bound to one value. A binding that only such paths read is left out of the answer.
+/// each bound to one value. A binding that only such paths read is left out of the answer. So is the one
+/// the parser adds for an index behind a write to several nodes ([`with_keys_in_place`]); `None` where
+/// another stage reads it.
 pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
     expr: &Expr,
     cursor: YamlCursor<'_, W>,
@@ -462,9 +486,35 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
     {
         return None;
     }
+    // #5431: the binding of an index key ([`with_keys_in_place`]), which holds the writes before it. Not
+    // where one reads a node's place or metadata, which the run may answer otherwise below a binding, or
+    // updates by a `del`, which the run logs once more for the binding.
+    let is_key_context = |var: Option<&str>| var.is_some_and(jq::is_yq_key_context_var);
+    let holds_plain_writes = |source: &Expr| {
+        !asks_about_the_node(source)
+            && !reads_node_context(source)
+            && !jq::walk::any_subexpr(source, &mut |e| {
+                matches!(e, Expr::Update { filter, .. } if jq::walk::contains_builtin(filter, |b| {
+                    matches!(b, Builtin::Del(_) | Builtin::DelPaths(_))
+                }))
+            })
+    };
+    let key_contexts: Vec<&str> = stages
+        .iter()
+        .filter_map(|(var, _)| var.filter(|_| is_key_context(*var)))
+        .collect();
+    // Only the paths resolved below are read without those bindings.
+    let reads_key_context_elsewhere = stages.iter().any(|(var, stage)| {
+        !is_key_context(*var)
+            && (var.is_some() || !matches!(data_stage(stage), Some(DataStage::Del(_))))
+            && jq::walk::any_subexpr(
+                stage,
+                &mut |e| matches!(e, Expr::Var(name) if key_contexts.contains(&name.as_str())),
+            )
+    });
     // Asked again, a source has to give the value that the run binds.
-    let binds_the_same = |source: &Expr| {
-        !holds_write(source)
+    let binds_the_same = |var: Option<&str>, source: &Expr| {
+        (!holds_write(source) || (is_key_context(var) && holds_plain_writes(source)))
             && !jq::walk::contains_builtin(source, |b| {
                 matches!(
                     b,
@@ -473,13 +523,17 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
             })
     };
     let has_binds = stages.iter().any(|(var, _)| var.is_some());
+    let binds_keys_alone = stages
+        .iter()
+        .all(|(var, _)| var.is_none() || is_key_context(*var));
     // A name bound twice may be read behind the parentheses that end the second binding.
     let bound_twice = stages.iter().enumerate().any(|(at, (var, _))| {
         var.is_some() && stages[..at].iter().any(|(earlier, _)| earlier == var)
     });
     if bound_twice
+        || reads_key_context_elsewhere
         || !stages.iter().all(|(var, stage)| match var {
-            Some(_) => binds_the_same(stage),
+            Some(_) => binds_the_same(*var, stage),
             None => is_write_chain(stage),
         })
         || condition_has_effect(expr)
@@ -513,6 +567,9 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
     for (at, &(var, stage)) in stages.iter().enumerate() {
         let first = unwritten;
         unwritten &= var.is_some();
+        if is_key_context(var) {
+            continue;
+        }
         if var.is_some() {
             // The stages behind it run once for each value it binds.
             if static_nav_steps(stage).is_none()
@@ -530,6 +587,7 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
             DataStage::Del(path) => (path, true),
             DataStage::Update(path, _) | DataStage::Assign(path, _) => (path, false),
         };
+        let path = &with_keys_in_place(path, &key_contexts);
         // Behind a write, a bracket is looked up in the document that the write leaves.
         // Not where it writes through an alias, which is not followed here.
         let left = if !first
@@ -556,7 +614,9 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
             || (computed && (!is_del || rereads_differently(path)))
             // Below a binding, the `del` may run on a document that has lost where a node stood.
             || (has_binds
-                && ((has_aliases && !first)
+                && ((has_aliases
+                    && !first
+                    && !(binds_keys_alone && clear_of_aliases(&out[..at])))
                     || asks_about_the_node(path)
                     || reads_node_context(path)))
         {
