@@ -139,6 +139,11 @@ const SELECTED: &[(&str, &str, &str)] = &[
         "with(.[]; select(tag == \"!foo\") | . = \"n\")",
         "a: !foo n\nc: d\n",
     ),
+    (
+        "a: !foo b\nc: d\ne: !foo g\n",
+        "with(.[]; select(tag != \"!!int\") | select(tag != \"!foo\") | . += \"x\")",
+        "a: !foo b\nc: dx\ne: !foo g\n",
+    ),
     // A plain timestamp is no `!!str`.
     (
         "a: 2024-01-01\nc: d\n",

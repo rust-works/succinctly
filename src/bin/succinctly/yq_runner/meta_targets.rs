@@ -1590,17 +1590,27 @@ fn resolve_select_body<W: AsRef<[u64]> + Clone>(
         && !jq::walk::any_subexpr(path, &mut |e| {
             matches!(e, Expr::RecursiveDescentWithKeys | Expr::Slice { .. })
         });
+    let mut filter = &**filter;
+    let mut selects = Vec::new();
+    while let Some((select, rest)) = with_body_select(filter) {
+        selects.push(select);
+        filter = rest;
+    }
+    let in_with = !selects.is_empty();
     let mut stages = Vec::new();
     flatten_plain_pipe(filter, &mut stages);
     let at = stages
         .iter()
-        .take_while(|stage| {
-            matches!(strip_parens(stage), Expr::Builtin(Builtin::Select(cond))
-                if compares_tags_only(cond))
-        })
+        .take_while(|stage| matches!(strip_parens(stage), Expr::Builtin(Builtin::Select(_))))
         .count();
-    let (selects, body) = stages.split_at(at);
+    let body = stages.split_off(at);
+    selects.extend(stages);
+    let by_tag = selects.iter().all(|stage| {
+        matches!(strip_parens(stage), Expr::Builtin(Builtin::Select(cond))
+            if compares_tags_only(cond))
+    });
     if !steps_only
+        || !by_tag
         || selects.is_empty()
         || body.is_empty()
         || !body.iter().all(|stage| answers_nothing_for_nothing(stage))
@@ -1628,10 +1638,46 @@ fn resolve_select_body<W: AsRef<[u64]> + Clone>(
         .iter()
         .any(|stage| jq::walk::any_subexpr(stage, &mut |e| matches!(e, Expr::Field(_))));
     let written_first = if reads_below { &all } else { &selected };
-    (all.len() == updated.len() && !holds_any_of(written_first, &all)).then(|| Expr::Update {
+    if all.len() != updated.len() || holds_any_of(written_first, &all) {
+        return None;
+    }
+    // The parentheses tell a `|=`, which yq runs last node first, from a `with` (#9506).
+    let body = pipe_of(&body);
+    Some(Expr::Update {
         path: Box::new(target),
-        filter: Box::new(pipe_of(body)),
+        filter: Box::new(if in_with {
+            body
+        } else {
+            Expr::Paren(Box::new(body))
+        }),
     })
+}
+
+/// The `select(C)` and the writes behind it of a `with(PATH; select(C) | W)` body, which the parser
+/// spells `if (reduce select(C) as $_ (false; true)) then W else . end`.
+fn with_body_select(body: &Expr) -> Option<(&Expr, &Expr)> {
+    let Expr::If {
+        cond,
+        then_branch,
+        else_branch,
+    } = body
+    else {
+        return None;
+    };
+    let Expr::Reduce {
+        input,
+        init,
+        update,
+        ..
+    } = &**cond
+    else {
+        return None;
+    };
+    (matches!(**else_branch, Expr::Identity)
+        && matches!(**input, Expr::Builtin(Builtin::Select(_)))
+        && matches!(**init, Expr::Literal(Literal::Bool(false)))
+        && matches!(**update, Expr::Literal(Literal::Bool(true))))
+    .then_some((&**input, &**then_branch))
 }
 
 /// Whether a `select` condition does nothing but compare the `tag` or `type` of its node, or of a
