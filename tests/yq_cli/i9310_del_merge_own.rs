@@ -90,13 +90,13 @@ fn other_mappings_9310() -> Result<()> {
     )
 }
 
-/// yq prints `{"p":9,"z":3}` for the first two and `{"p":5}` for the last.
+/// yq prints a `p` of 9 for the first two and `{"p":5}` for the last.
 #[test]
 fn not_given_back_yet_9310() -> Result<()> {
     check(
         FLOW,
         r#"
-        .b = 1 | del(.m["<<"]) | .m => {"p":1,"z":3}
+        .m.p = 1 | del(.m["<<"]) | .m => {"p":1,"z":3}
         delpaths([["m", "<<"]]) | .m => {"p":1,"z":3}
         "#,
     )?;

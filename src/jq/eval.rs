@@ -2940,7 +2940,7 @@ pub struct MergedMapping {
     pub list_alias: Option<Vec<OwnedValue>>,
     /// The mapping's own members that the merge overrides, for `del(.m["<<"])` (#9310). Empty for
     /// a mapping that lists every `<<` first, in spec mode, where an own key always wins, and for
-    /// any program that could write a value before it deletes a `<<`: the write would be undone.
+    /// any program that could write one of these before it deletes a `<<`: it would be undone.
     pub overridden: Vec<OverriddenMember>,
 }
 
@@ -13895,7 +13895,7 @@ pub mod alias_identity {
                 source_keys.push(slot_keys);
             }
             let winners = super::compute_merged_winners(mm, &mm.slots, &source_keys, doc, None);
-            // Only deletions ran before (`MergedMapping::overridden`): no value here was written.
+            // No write before this one reached the mapping (`MergedMapping::overridden`).
             let restore = mm
                 .overridden
                 .iter()

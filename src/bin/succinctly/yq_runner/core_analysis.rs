@@ -12,7 +12,7 @@ pub(super) struct AliasContext {
     pub(super) groups: Vec<alias_identity::AliasGroup>,
     pub(super) merged: Vec<jq::MergedMember>,
     pub(super) merged_mappings: Vec<jq::MergedMapping>,
-    /// [`deletes_before_it_writes`], and nothing follows the last `del` (#9310).
+    /// [`deletes_before_it_writes`] holds, and nothing follows the last `del` (#9310).
     pub(super) ends_in_del: bool,
 }
 
@@ -23,18 +23,27 @@ impl AliasContext {
         cursor: YamlCursor<'_, W>,
         expr: &Expr,
     ) -> Self {
-        let gives_back = deletes_before_it_writes(expr);
-        let (merged, merged_mappings) = if gives_back.is_some() {
+        let mut gives_back = deletes_before_it_writes(expr);
+        let (merged, mut merged_mappings) = if gives_back.is_some() {
             succinctly::yaml::collect_merge_info_with_overridden(cursor)
         } else {
             succinctly::yaml::collect_merge_info(cursor)
         };
+        if gives_back
+            .as_ref()
+            .is_some_and(|run| !run.writes_beside_merges(&pristine, &merged_mappings))
+        {
+            gives_back = None;
+            for mapping in &mut merged_mappings {
+                mapping.overridden.clear();
+            }
+        }
         Self {
             pristine,
             groups: collect_alias_groups(cursor),
             merged,
             merged_mappings,
-            ends_in_del: gives_back == Some(true),
+            ends_in_del: gives_back.is_some_and(|run| run.ends_in_del),
         }
     }
 
@@ -47,13 +56,56 @@ impl AliasContext {
     }
 }
 
-/// Whether every `del` of `expr` runs on the document as it was read, but for earlier deletions, so
-/// that a `del` of a `<<` can give back the values it overrode with no write undone (#9310), and if
-/// so whether the last `del` ends it.
+/// A program whose `del` of a `<<` can give back the values it overrode with no write undone
+/// (#9310), if the document agrees ([`Self::writes_beside_merges`]).
+struct DelRun<'e> {
+    /// The keys of the document that it writes before its last `del`.
+    written: Vec<&'e str>,
+    /// Whether nothing follows the last `del`.
+    ends_in_del: bool,
+}
+
+impl DelRun<'_> {
+    /// Whether no early write can reach a mapping with a `<<`: each is to a scalar or a new key of
+    /// the document, whose root merges nothing. An alias to a mapping reads as that mapping here.
+    fn writes_beside_merges(&self, doc: &OwnedValue, mappings: &[jq::MergedMapping]) -> bool {
+        if self.written.is_empty() {
+            return true;
+        }
+        let OwnedValue::Object(fields) = doc else {
+            return false;
+        };
+        let holds_nodes =
+            |v: &OwnedValue| matches!(v, OwnedValue::Object(_) | OwnedValue::Array(_));
+        !mappings.iter().any(|mm| mm.mapping.is_empty())
+            && !self
+                .written
+                .iter()
+                .any(|key| fields.get(key).is_some_and(holds_nodes))
+    }
+}
+
+/// The key that `stage` writes in its input, if it is no more than `.key = literal` (or `|=`, `+=`
+/// and its kin).
+fn literal_key_write(stage: &Expr) -> Option<&str> {
+    let (path, value) = match stage {
+        Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. } => (path, value),
+        Expr::Update { path, filter } => (path, filter),
+        _ => return None,
+    };
+    match (strip_parens(path), strip_parens(value)) {
+        (Expr::Field(key), Expr::Literal(_)) if key != "<<" => Some(key.as_str()),
+        _ => None,
+    }
+}
+
+/// The [`DelRun`] of `expr`, where every `del` runs on the document as it was read, but for earlier
+/// deletions and writes of one key of the document.
 ///
-/// Lists what may run, so anything else answers `None`: up to the last `del`, navigation and
-/// `select`; after it, writes of plain values that do not name a `<<`.
-fn deletes_before_it_writes(expr: &Expr) -> Option<bool> {
+/// Lists what may run, so anything else answers `None`: up to the last `del`, navigation, `select`
+/// and, while the input is still the document, [`literal_key_write`]; after it, writes of plain
+/// values that do not name a `<<`, `select` and `sort_keys`.
+fn deletes_before_it_writes(expr: &Expr) -> Option<DelRun<'_>> {
     use Expr::{Arithmetic, Assign, CompoundAssign, Field, MetaAssign, Update};
     let is_del = |e: &Expr| matches!(e, Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_)));
     let reads = |e: &Expr| {
@@ -81,7 +133,9 @@ fn deletes_before_it_writes(expr: &Expr) -> Option<bool> {
         | Update { .. }
         | CompoundAssign { .. }
         | MetaAssign { .. }
-        | Arithmetic { .. } => true,
+        | Arithmetic { .. }
+        | Expr::RecursiveDescent
+        | Expr::Builtin(Builtin::Select(_) | Builtin::SortKeys(_)) => true,
         other => reads(other),
     };
     let stages = match strip_parens(expr) {
@@ -92,9 +146,24 @@ fn deletes_before_it_writes(expr: &Expr) -> Option<bool> {
         |stage: &Expr, pred: &dyn Fn(&Expr) -> bool| jq::walk::any_subexpr(stage, &mut |e| pred(e));
     let last = stages.iter().rposition(|stage| holds(stage, &is_del))?;
     let (before, after) = stages.split_at(last + 1);
-    (!before.iter().any(|stage| holds(stage, &|e| !deletes(e)))
-        && !after.iter().any(|stage| holds(stage, &|e| !writes(e))))
-    .then_some(after.is_empty())
+    let mut written = Vec::new();
+    let mut at_document = true;
+    for stage in before.iter().map(strip_parens) {
+        if let Some(key) = literal_key_write(stage).filter(|_| at_document) {
+            written.push(key);
+        } else if holds(stage, &|e| !deletes(e)) {
+            return None;
+        } else {
+            at_document &= matches!(
+                stage,
+                Update { .. } | Expr::Builtin(Builtin::Del(_) | Builtin::Select(_))
+            );
+        }
+    }
+    (!after.iter().any(|stage| holds(stage, &|e| !writes(e)))).then_some(DelRun {
+        written,
+        ends_in_del: after.is_empty(),
+    })
 }
 
 /// Whether `expr` contains a `*` merge that can reach aliases or `<<` merged members (#8193).

@@ -9159,7 +9159,7 @@ pub fn collect_merge_info<W: AsRef<[u64]> + Clone>(
 }
 
 /// [`collect_merge_info`] with each mapping's [`overridden`](crate::jq::MergedMapping::overridden)
-/// members, which are right only until the filter writes a value (#9310).
+/// members, which are right only until the filter writes to the mapping (#9310).
 pub fn collect_merge_info_with_overridden<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
 ) -> (Vec<crate::jq::MergedMember>, Vec<crate::jq::MergedMapping>) {
