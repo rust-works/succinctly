@@ -376,8 +376,9 @@ pub(super) fn split_reorder_read(expr: &Expr) -> Option<(Option<Expr>, &Expr)> {
     split_static_nav_then(expr, reorders_a_sequence)
 }
 
-/// `expr` as `NAV | map(f)` for a static navigation `NAV` (none for the document itself): the
-/// navigation (`None` at the root) and the `map`; `None` for any other shape (#6986).
+/// `expr` as `NAV | map(f)` or `NAV | filter(f)` for a static navigation `NAV` (none for the
+/// document itself): the navigation (`None` at the root) and that stage; `None` for any other shape
+/// (#6986).
 ///
 /// A `map` whose body the parser answers over the list of members is parsed as
 /// `(if has-members then [.[] | f] else . end) | map(.)` ([`jq::is_yq_map_over_the_list`]); that
@@ -385,7 +386,8 @@ pub(super) fn split_reorder_read(expr: &Expr) -> Option<(Option<Expr>, &Expr)> {
 /// a plain `map`'s does (#8100).
 pub(super) fn split_map_read(expr: &Expr) -> Option<(Option<Expr>, &Expr)> {
     let (mut nav, last) = split_last_stage(expr)?;
-    if !matches!(last, Expr::Builtin(Builtin::Map(_))) {
+    // #9967: `filter(f)` takes its node's flow style as `map(select(f))` does.
+    if !matches!(last, Expr::Builtin(Builtin::Map(_) | Builtin::Filter(_))) {
         return None;
     }
     // #7018: peel chained trailing `map(...)` stages (`.a | map(.) | map(.)`).
