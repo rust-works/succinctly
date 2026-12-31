@@ -9792,17 +9792,12 @@ The comments are read from the node the result came from and, for a write (`=`, 
 The encoder runs over the value model, which keeps no node style or source spelling, so on a YAML input these still differ:
 
 - A head, line or foot comment is dropped from a value the filter rebuilds where the YAML printer drops its comments too (`with_entries(.)`, `. * {..}`, #5521) and under `--eval-all` (#4380), where yq keeps the comments of the nodes it copies.
-<<<<<<< ours
-- A boolean under an explicit tag (`!!bool True`, `!!bool yes`) is `true` or `false`, where yq writes the source text (#6292).
+- A boolean under an explicit tag whose text is no YAML 1.1 boolean word (`!!bool maybe`) is `false`, where yq writes the source text (#6292).
 - A `!!binary` scalar, and a value under a custom tag that spells a date, is a quoted string, where yq writes the text bare.
 - A date or date-time is written bare by a read ([#10034](https://github.com/rust-works/succinctly/issues/10034)): a plain (or `!!timestamp`) scalar of the document, an alias of one included, as yq writes it.
   A quoted one stays a quoted string.
   It is still quoted after a write (`.c = 1`), in a value the filter builds (`{"c": .a}`, and the results of an earlier computed stage), under `--eval-all`, and anywhere in or below a mapping that has a `<<` key, where yq writes it bare.
   yq also writes bare the spellings go-yaml reads as a timestamp and TOML does not (`2020-1-2`, `2001-12-15T2:59:43Z`, a `,` before the fraction, an offset of `+24:60`) and any text under `!!timestamp` (`abc`), so its output cannot be read back; those are quoted here (ADR-0018).
-=======
-- A boolean under an explicit tag whose text is no YAML 1.1 boolean word (`!!bool maybe`) is `false`, where yq writes the source text (#6292).
-- A timestamp (`2001-01-01`) and a `!!binary` scalar are quoted strings, where yq writes their text bare.
->>>>>>> theirs
 - yq's inline-table hint is set only by its TOML decoder, and `-p toml` writes the nodes as YAML text that is read back, so a TOML file written back as TOML (`*.toml` under `-o auto`, `-i`) writes an inline table as a table (see `-p toml` below).
   The comments of a TOML file are kept (#7170): yq's TOML decoder gives each one to a value node, and a run that writes TOML writes the YAML text with each head comment above the key it belongs to, an array's line comment after its key, and the root mapping's head comment ahead of an explicit `---`, so the encoder finds every comment where yq does.
   A comment a filter sets (`.b head_comment = "X"`, `. head_comment = "R"`) is not read for a TOML file as it is not for a YAML one (#2796): a non-empty text is refused or written beside the wrong node, where yq writes it on the value.
