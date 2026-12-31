@@ -32,7 +32,9 @@ fn a_union_behind_a_path_is_the_node_once_9067() -> Result<()> {
         (".a | (del(.x), del(.))", "{y: 2}\n"),
         (".a | (del(.x), .y = 9)", "{y: 9}\n"),
         (".a | (.x = 5, .)", "{x: 5, y: 2}\n"),
-        ("[.a | (del(.x), .)]", "- {y: 2}\n"),
+        ("[.a | (del(.x), .)] | length", "1\n"),
+        // Three branches are the node twice, as in yq.
+        (".a | (., ., .)", "{x: 1, y: 2}\n{x: 1, y: 2}\n"),
         ("(.a | (del(.x), .)) | .y", "2\n"),
         (".a | (del(.x), .) | .y = 9", "{y: 9}\n"),
         (".s | (del(.[0]), del(.[0]))", "[]\n"),

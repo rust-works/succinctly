@@ -234,12 +234,7 @@ fn union_in_turn(union: &Expr) -> Option<Vec<Expr>> {
     flat_stages(second, &mut stages);
     // A `.` passes the node on, which the stage beside it does already.
     stages.retain(|stage| !matches!(stage, Expr::Identity));
-    // Two `.`s are one by the time they are parsed, so a union of nothing else was a `del(.)` of a
-    // node with a parent beside `.` (#9067), which the parser has already turned into `.`.
-    if stages.is_empty() {
-        return Some(vec![Expr::Identity]);
-    }
-    Some(stages.into_iter().cloned().collect())
+    (!stages.is_empty()).then(|| stages.into_iter().cloned().collect())
 }
 
 /// Whether `stage` only walks down to nodes of the document.
