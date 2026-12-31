@@ -147,6 +147,27 @@ pub(super) fn unshared_document_scope(
     })
 }
 
+/// [`jq::enter_yq_plain_keys_scope`] where `expr` reads it (#10047), for input that `plain` says has no
+/// alias, no merge key and no explicit tag. A document that `expr` itself reads or decodes may have
+/// them, and so may a key that `expr` gives a tag or an alias.
+pub(super) fn plain_keys_scope(
+    expr: &Expr,
+    plain: impl FnOnce() -> bool,
+) -> Option<jq::YqPlainKeysScope> {
+    jq::yq_selects_by_collected_key(expr).then(|| {
+        let marks_a_node = jq::walk::any_subexpr(expr, &mut |e| {
+            matches!(
+                e,
+                Expr::MetaAssign {
+                    slot: MetaSlot::Tag | MetaSlot::Alias,
+                    ..
+                }
+            )
+        });
+        jq::enter_yq_plain_keys_scope(!marks_a_node && !reads_another_document(expr) && plain())
+    })
+}
+
 /// Whether `expr` reads or decodes a document of its own.
 pub(super) fn reads_another_document(expr: &Expr) -> bool {
     use Builtin::{EnvObject, EvalExpr, FromYaml, Load};

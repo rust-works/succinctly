@@ -4905,12 +4905,6 @@ pub mod alias_identity {
         HAS_TABLE.with(std::cell::Cell::get) && !in_update_body()
     }
 
-    /// Whether a table is installed for the document, in an update body too, where [`active`] is
-    /// `false`: the document holds an alias or a merge key (#10047).
-    pub(crate) fn installed() -> bool {
-        HAS_TABLE.with(std::cell::Cell::get)
-    }
-
     /// Expand root-relative write/delete `ps` with alias-mirrored peer paths (#9468).
     pub(crate) fn expand_paths(ps: &mut Vec<Vec<OwnedValue>>, r: bool, ok: bool) {
         if r && active() {
@@ -16069,11 +16063,6 @@ pub mod alias_identity {
 
     /// Always `false`: no table can be installed without `std`.
     pub fn active() -> bool {
-        false
-    }
-
-    /// Always `false`, as [`active`].
-    pub(crate) fn installed() -> bool {
         false
     }
 
@@ -92090,13 +92079,14 @@ fn bind_select_key(cond: &Expr, frame: &Frame) -> Option<Expr> {
 }
 
 /// Whether a `select` over `cond` may take `key`, the key of its node, into an array or object
-/// (#10047). yq collects the key node itself, and here it is a plain string or index, so not where
-/// `cond` could tell the two apart:
+/// (#10047). yq collects the key node itself, and here it is a plain string or index, so only where
+/// the two answer alike:
 ///
-/// - a name that a plain scalar would not read as a string (`1`, `true`, `~`), whose type is not known;
-/// - a document with an alias or a merge key, as a key that is an alias equals no text in yq;
-/// - a `cond` that reads the node's spelling (`style`, `anchor`, or the YAML text of `tostring`,
-///   `to_yaml` and `"\(..)"`), or its place, which [`yq_place_select_passes`] answers whole.
+/// - in a document whose keys are known to be plain ([`enter_yq_plain_keys_scope`]);
+/// - for a name that a plain scalar reads as a string, as the type of `1`, `true` or `~` is not known;
+/// - under a `cond` that asks nothing of the node: its tag, its spelling (`style`, or the YAML text
+///   of `tostring`, `to_yaml` and `"\(..)"`) or its place, which [`yq_place_select_passes`] answers
+///   whole. Nor `min`, `max` or `ireduce`, which do not answer in yq as they do here.
 #[inline(never)]
 fn key_may_be_collected(cond: &Expr, key: &Literal) -> bool {
     let plain = match key {
@@ -92104,16 +92094,91 @@ fn key_may_be_collected(cond: &Expr, key: &Literal) -> bool {
         _ => true,
     };
     plain
-        && !alias_identity::installed()
+        && plain_keys::get()
         && !reads_place(cond)
         && !any_subexpr(cond, &mut |e| match e {
-            Expr::Builtin(Builtin::Tag) => false,
-            Expr::Builtin(Builtin::ToString)
+            Expr::Builtin(
+                Builtin::ToString
+                | Builtin::Type
+                | Builtin::Min
+                | Builtin::Max
+                | Builtin::MinBy(_)
+                | Builtin::MaxBy(_),
+            )
             | Expr::Format(FormatType::Yaml | FormatType::YqYaml(_))
-            | Expr::StringInterpolation(_) => true,
+            | Expr::StringInterpolation(_)
+            | Expr::Reduce { .. } => true,
             Expr::Builtin(b) => is_yq_metadata_reader_builtin(b),
             _ => false,
         })
+}
+
+/// Whether the document a program runs over is known to hold plain keys only (#10047): `false` until
+/// [`enter_yq_plain_keys_scope`] says so.
+#[cfg(feature = "std")]
+mod plain_keys {
+    use std::cell::Cell;
+
+    thread_local! {
+        static PLAIN: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn get() -> bool {
+        PLAIN.with(Cell::get)
+    }
+
+    #[must_use]
+    pub struct Guard(bool);
+
+    pub(super) fn enter(plain: bool) -> Guard {
+        Guard(PLAIN.with(|c| c.replace(plain)))
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            PLAIN.with(|c| c.set(self.0));
+        }
+    }
+}
+
+#[cfg(not(feature = "std"))]
+mod plain_keys {
+    pub(super) fn get() -> bool {
+        false
+    }
+
+    #[must_use]
+    pub struct Guard;
+
+    pub(super) fn enter(_plain: bool) -> Guard {
+        Guard
+    }
+}
+
+/// Let a `select` of a write target bind a `key` it collects until the guard is dropped (#10047).
+///
+/// `plain` says that the document the program runs over has no alias, no merge key and no explicit
+/// tag, and that the program reads no other document and gives no node a tag or an alias.
+///
+/// The setting belongs to the calling thread, as the file-names table does.
+#[must_use = "the scope ends when the guard is dropped"]
+pub fn enter_yq_plain_keys_scope(plain: bool) -> YqPlainKeysScope {
+    YqPlainKeysScope(plain_keys::enter(plain))
+}
+
+/// The scope [`enter_yq_plain_keys_scope`] opens; dropping it closes the scope.
+pub struct YqPlainKeysScope(#[allow(dead_code)] plain_keys::Guard);
+
+/// Whether `expr` has a `select` that collects `key` into an array or object, the one reader of
+/// [`enter_yq_plain_keys_scope`].
+pub fn yq_selects_by_collected_key(expr: &Expr) -> bool {
+    any_subexpr(expr, &mut |e| {
+        matches!(e, Expr::Builtin(Builtin::Select(cond))
+        if any_subexpr(cond, &mut |e| {
+            matches!(e, Expr::Array(_) | Expr::Object(_))
+                && contains_builtin(e, |b| matches!(b, Builtin::Key))
+        }))
+    })
 }
 
 /// Binds `is_key` in a yq `select` / `if` condition when the path resolver stands on a mapping

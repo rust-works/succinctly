@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 
-use crate::run_yq_stdin;
+use crate::{run_yq_files, run_yq_stdin};
 
 /// (input, filter, yq's `-o=json -I=0` output). The last rows are ones where yq's collected key is not
 /// the plain string of its text, so the member stays.
@@ -92,11 +92,6 @@ const ROWS: &[(&str, &str, &str)] = &[
     ),
     (
         "m: {x: 1, y: 2}\n",
-        r#"(.m[] | select([key] | .[0] | tag == "!!str")) = 9"#,
-        r#"{"m":{"x":9,"y":9}}"#,
-    ),
-    (
-        "m: {x: 1, y: 2}\n",
         r#"(.. | select([key] | .[0] == "x")) = 9"#,
         r#"{"m":{"x":9,"y":2}}"#,
     ),
@@ -117,13 +112,33 @@ const ROWS: &[(&str, &str, &str)] = &[
     ),
     (
         "m: {x: 1, y: 2}\n",
-        r#"(.m[] | select([key, tag] | .[0] == "x")) = 9"#,
-        r#"{"m":{"x":9,"y":2}}"#,
+        r#"del(.m[] | select([key] | max == "x"))"#,
+        r#"{"m":{"x":1,"y":2}}"#,
     ),
     (
         "m: {x: 1, y: 2}\n",
         r#"(.m[] | select({"k": key, "s": style} | .k == "x")) = 9"#,
         r#"{"m":{"x":9,"y":2}}"#,
+    ),
+    (
+        "q: &x x\nm: {*x : a, y: 1}\n",
+        r#".m | del(.[] | select([key] | .[0] == "x"))"#,
+        r#"{"x":"a","y":1}"#,
+    ),
+    (
+        "{\"m\": {\"x\": 1, \"y\": 2}}\n",
+        r#"del(.m[] | select([key] | .[0] == "x"))"#,
+        r#"{"m":{"y":2}}"#,
+    ),
+    (
+        "l: [a]\n",
+        "del(.l[] | select([key] | min == 0))",
+        r#"{"l":["a"]}"#,
+    ),
+    (
+        "m: {!foo x: a}\n",
+        r#"del(.m[] | select([key] | contains(["x"])))"#,
+        r#"{"m":{"x":"a"}}"#,
     ),
     (
         "q: &x x\nm: {*x : a}\n",
@@ -187,9 +202,82 @@ fn the_document_keeps_its_presentation_10047() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_json_file_is_edited_in_place_10047() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("a.json");
+    std::fs::write(&path, r#"{"m": {"x": 1, "y": 2}}"#)?;
+    let filter = r#"del(.m[] | select([key] | .[0] == "x"))"#;
+    let args = ["-i", "-p", "json", "-o", "json", "-I=0"];
+    let (_, _, code) = run_yq_files(filter, &[&path], &args)?;
+    assert_eq!(code, 0);
+    let left = std::fs::read_to_string(&path)?;
+    assert_eq!(left.trim_end(), r#"{"m":{"y":2}}"#);
+    Ok(())
+}
+
+/// A document with an alias is left as it stands, comments and flow style included. yq keeps the
+/// member whose key is an alias, and deletes the others, which this does not.
+#[test]
+fn a_document_with_an_alias_is_left_as_it_stands_10047() -> Result<()> {
+    for (input, filter, expected) in [
+        (
+            "q: &a 1\nm:\n  # hx\n  x: {p: 0x1} # cx\n  y: *a # cy\n",
+            r#"del(.m[] | select([key] | .[0] == "x"))"#,
+            "q: &a 1\nm:\n  # hx\n  x: {p: 0x1} # cx\n  y: *a # cy\n",
+        ),
+        (
+            "q: &k x\nm:\n  *k : 5 # keep me\n  y: 2 # cy\n",
+            r#"del(.m[] | select([key] | .[0] == "y"))"#,
+            "q: &k x\nm:\n  *k : 5 # keep me\n  y: 2 # cy\n",
+        ),
+        (
+            "q: &k x\nm:\n  *k : 5 # keep me\n  y: 2 # cy\n",
+            r#"del(.m[] | select([key] | .[0] == "x"))"#,
+            "q: &k x\nm:\n  *k : 5 # keep me\n  y: 2 # cy\n",
+        ),
+    ] {
+        let (out, code) = run_yq_stdin(filter, input, &[])?;
+        assert_eq!(out, expected, "{filter} on {input:?}");
+        assert_eq!(code, 0, "{filter} on {input:?}");
+    }
+    Ok(())
+}
+
 /// Where the write still does nothing: (input, filter, this tool's answer, yq v4.53.3's). The key's
-/// type is not known, the document has an alias, or the condition may read how the key is spelled.
+/// type is not known, the document or the filter may give a key a tag or an alias, or the condition
+/// reads what kind of node the key is.
 const GAPS: &[(&str, &str, &str, &str)] = &[
+    (
+        "m: {x: 1, y: 2}\n",
+        r#"(.m[] | select([key] | .[0] | tag == "!!str")) = 9"#,
+        r#"{"m":{"x":1,"y":2}}"#,
+        r#"{"m":{"x":9,"y":9}}"#,
+    ),
+    (
+        "m: {x: 1, y: 2}\n",
+        r#"del(.m[] | select([key] | .[0] | type == "!!str"))"#,
+        r#"{"m":{"x":1,"y":2}}"#,
+        r#"{"m":{}}"#,
+    ),
+    (
+        "m: {!foo x: a}\n",
+        r#"del(.m[] | select([key] | .[0] == "x"))"#,
+        r#"{"m":{"x":"a"}}"#,
+        r#"{"m":{}}"#,
+    ),
+    (
+        "m: {x: 1, y: 2}\n",
+        r#"del(.m[] | select([key] | .[0] == "x")) | .y = ("a" | from_yaml)"#,
+        r#"{"m":{"x":1,"y":2},"y":"a"}"#,
+        r#"{"m":{"y":2},"y":"a"}"#,
+    ),
+    (
+        "m: {x: 1, y: 2}\n",
+        r#"del(.m[] | select([key] | .[0] == "x")) | .m.y tag = "!!str""#,
+        r#"{"m":{"x":1,"y":"2"}}"#,
+        r#"{"m":{"y":"2"}}"#,
+    ),
     (
         "m: {1: a}\n",
         r#"(.m[] | select([key] | .[0] == "1")) = 9"#,

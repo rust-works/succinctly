@@ -281,6 +281,9 @@ pub use eval::{enter_alias_refusal_scope, AliasRefusalScope};
 // #9131: the CLI driver says, per document, whether an update's `del(line)` may delete its node.
 #[doc(hidden)]
 pub use eval::{enter_yq_unshared_document_scope, yq_dels_by_metadata, YqUnsharedDocumentScope};
+// #10047: the CLI driver says, per file, whether a `select` of a write target may collect `key`.
+#[doc(hidden)]
+pub use eval::{enter_yq_plain_keys_scope, yq_selects_by_collected_key, YqPlainKeysScope};
 // #9447: the CLI driver moves the writes inside a program's operands to the front, per document.
 #[cfg(feature = "std")]
 #[doc(hidden)]

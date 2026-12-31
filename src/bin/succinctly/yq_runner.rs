@@ -2734,6 +2734,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                         }
                         // JSON has no alias.
                         let _unshared = unshared_document_scope(&program.expr, || true);
+                        let _plain_keys = plain_keys_scope(&program.expr, || true);
                         let results = evaluate_input(input, &program.expr, &mut sink)?;
                         // A JSON-sourced result has no presentation to carry:
                         // the empty tree is exactly what `output_value`

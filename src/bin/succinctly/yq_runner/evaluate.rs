@@ -149,6 +149,12 @@ pub(super) fn evaluate_yaml_direct_keeping(
     }
     let bytes: &[u8] = streamed.as_deref().unwrap_or(&source[..len]);
     let root = index.root(bytes);
+    // Around everything that resolves the program's targets, so that all of it finds the same ones.
+    let _plain_keys = plain_keys_scope(expr, || {
+        !index.has_aliases()
+            && !index.has_explicit_tags()
+            && !succinctly::yaml::may_hold_merge_keys(root)
+    });
     // #9854: such a write selects by where its item stands. Every line of another format is `0` in
     // yq. The tail write is then the rewritten program's, as above.
     let by_item = ((transcoded_input().is_none() || !jq::walk::uses_position_builtins(expr))
