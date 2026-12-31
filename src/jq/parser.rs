@@ -192,7 +192,21 @@ fn find_ireduce_read_end(
     last_read
 }
 
-/// Replace each `$name | ... | READ` chain in `update` with `$bound | .[]` (#6088, #9483).
+/// The variable that `read` is bound to, new for the first occurrence of a read.
+fn ireduce_read_var(read: Expr, name: &str, reads: &mut Vec<(Expr, String)>) -> Expr {
+    if let Some((_, bound)) = reads.iter().find(|(seen, _)| *seen == read) {
+        return Expr::Var(bound.clone());
+    }
+    let bound = format!("{name}\u{1}{}", reads.len());
+    reads.push((read, bound.clone()));
+    Expr::Var(bound)
+}
+
+/// Replace each `$name | ... | READ` chain in `update` with `$bound | .[]` (#6088, #9483), and each
+/// `$name | to_yaml` ([`Expr::is_yq_node_text`]) with `$bound` alone (#10076).
+///
+/// The text is a plain `$bound` because yq answers `$name` over an empty context
+/// (`select(false) | "\($x)"`), where a `.[]` stage would yield nothing.
 ///
 /// Captures up through the last hoistable node-reading stage ([`is_node_read`]) and appends the
 /// chain to `reads` the first time it is met. A read that outputs nothing (`key` of a root) then
@@ -260,7 +274,8 @@ fn replace_node_reads(
             flatten_ireduce_pipe(update, &mut flat);
             let has_read = flat.iter().enumerate().any(|(i, s)| {
                 matches!(s, Expr::Var(v) if v == name)
-                    && find_ireduce_read_end(&flat[i + 1..], name, bound_in_update).is_some()
+                    && (find_ireduce_read_end(&flat[i + 1..], name, bound_in_update).is_some()
+                        || flat.get(i + 1).is_some_and(|next| next.is_yq_node_text()))
             });
             if has_read {
                 let mut out: Vec<Expr> = Vec::new();
@@ -275,18 +290,14 @@ fn replace_node_reads(
                                 let read_expr = Expr::pipe(
                                     flat[i + 1..=end].iter().copied().cloned().collect(),
                                 );
-                                let bound = match reads.iter().find(|(seen, _)| seen == &read_expr)
-                                {
-                                    Some((_, bound)) => bound.clone(),
-                                    None => {
-                                        let bound = format!("{name}\u{1}{}", reads.len());
-                                        reads.push((read_expr, bound.clone()));
-                                        bound
-                                    }
-                                };
-                                out.push(Expr::Var(bound));
+                                out.push(ireduce_read_var(read_expr, name, reads));
                                 out.push(Expr::Iterate);
                                 i = end + 1;
+                                continue;
+                            }
+                            if let Some(text) = flat.get(i + 1).filter(|e| e.is_yq_node_text()) {
+                                out.push(ireduce_read_var((*text).clone(), name, reads));
+                                i += 2;
                                 continue;
                             }
                         }
@@ -310,8 +321,9 @@ fn replace_node_reads(
 /// Each such read chain is taken where the node is still in hand: `SRC | [., [READ], ...]` yields
 /// the element and every read chain the update makes of it, each collected as `[READ]`, `$v` is
 /// bound to the first and each read to its own variable, and the update's `$v | READ` becomes that
-/// variable's `.[]`. An update with no such read, a pattern that is not a single `$v`, and an
-/// update that binds `$v` again anywhere are left as written.
+/// variable's `.[]`. A read that is the node's text (`$v | to_yaml`, `"\($v)"`) stands in the tuple
+/// as it is, and its variable is that text (#10076). An update with no such read, a pattern that is
+/// not a single `$v`, and an update that binds `$v` again anywhere are left as written.
 #[inline(never)] // one rare call site (`ireduce`): out of line, so it does not grow the parser's inlined body (#6088)
 fn bind_ireduce_node_reads(
     source: Expr,
@@ -332,11 +344,13 @@ fn bind_ireduce_node_reads(
         return (source, patterns, update);
     }
     let mut tuple = vec![Expr::Identity];
-    tuple.extend(
-        reads
-            .iter()
-            .map(|(read, _)| Expr::Array(Box::new(read.clone()))),
-    );
+    tuple.extend(reads.iter().map(|(read, _)| {
+        if read.is_yq_node_text() {
+            read.clone()
+        } else {
+            Expr::Array(Box::new(read.clone()))
+        }
+    }));
     let source = Expr::pipe(vec![
         Expr::Paren(Box::new(source)),
         Expr::yq_ireduce_node_read_tuple_of(tuple),

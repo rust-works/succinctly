@@ -5648,6 +5648,41 @@ fn ireduce_chained_node_reads_bind_whole_chain_9483() {
     }
 }
 
+/// #10076: an encoder right after `$i` is one read, the slot of `"\($i)"` included; one after another
+/// stage of the chain is left to the value.
+#[test]
+fn ireduce_binds_the_text_of_the_loop_variables_node_10076() {
+    for (filter, expected_vars) in [
+        (".[] as $i ireduce(0; $i | to_yaml)", 2),
+        (".[] as $i ireduce(0; $i | @yaml)", 2),
+        (
+            r#".[] as $i ireduce(0; ($i | tostring) + "\($i)" + "<\($i)>")"#,
+            2,
+        ),
+        (
+            ".[] as $i ireduce(0; ($i | to_yaml) + ($i | to_yaml(4)))",
+            3,
+        ),
+        (".[] as $i ireduce(0; ($i | to_yaml) + ($i | key))", 3),
+    ] {
+        let Pattern::Array(vars) = &ireduce_patterns(filter)[0] else {
+            panic!("the text was not bound: {filter}");
+        };
+        assert_eq!(vars.len(), expected_vars, "{filter}");
+    }
+    for filter in [
+        ".[] as $i ireduce(0; $i | .a | to_yaml)",
+        ".[] as $i ireduce(0; . | to_yaml)",
+        ".[] as $i ireduce(0; $i | to_json)",
+    ] {
+        assert_eq!(
+            ireduce_patterns(filter),
+            vec![Pattern::Var("i".into())],
+            "{filter}"
+        );
+    }
+}
+
 /// #8444: in yq mode a literal string bound yq's `parseInt` reads folds into the static slice
 /// its integer would, so `.a["1":]` and `.a[1:]` are one program; a refused one, and every
 /// string in jq mode, stays a runtime bound.

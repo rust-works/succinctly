@@ -5946,6 +5946,19 @@ impl Expr {
         )
     }
 
+    /// Whether `self` is a stage that encodes its node as YAML text (`to_yaml`, `@yaml`,
+    /// `tostring`, and so the slot of `"\(.)"`), which always answers one string (#10076).
+    ///
+    /// The wrapper tuple of [`Self::yq_ireduce_node_read_tuple_of`] holds such a `READ` bare, where
+    /// every other one is collected as `[READ]`: a read ends in a node read, never in one of these.
+    pub(crate) fn is_yq_node_text(&self) -> bool {
+        matches!(
+            self,
+            Self::Builtin(Builtin::ToString)
+                | Self::Format(FormatType::Yaml | FormatType::YqYaml(_))
+        )
+    }
+
     /// The wrapper tuple with `stand_in` where its leading `.` stands, for a fold that reads
     /// nothing of the loop variable but the tuple's `READ`s (#5505). The stand-in is a `null` or an
     /// `is_key`, which [`Self::is_yq_ireduce_node_read_tuple`] knows the wrapper by too. `None` for
