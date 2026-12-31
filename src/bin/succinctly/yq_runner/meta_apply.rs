@@ -1022,6 +1022,10 @@ pub(super) fn apply_meta_assign_writes(
                 apply_tag(tag, node_value, node);
             }
             MetaEffect::Tag(_) => {}
+            MetaEffect::Untag => {
+                let untagged = node.meta().with_tag(None);
+                *node.meta_mut() = untagged;
+            }
             // Handled above, before the node is borrowed.
             MetaEffect::Clear { .. }
             | MetaEffect::SetRoot { .. }

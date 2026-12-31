@@ -474,6 +474,7 @@ pub(super) fn resolve_meta_assign_writes_with_cursor(
     if !resolve_pipeline_writes(&stages, root_value, true, true, nodes, sink, &mut out) {
         return None;
     }
+    keep_last_tags(&mut out);
     // `""` and `"flow"` keep each key's type, so only a quoting style is held to this.
     if out.iter().any(|write| {
         matches!(write.effect, MetaEffect::KeyStyle { style, .. } if !matches!(style, "" | "flow"))
@@ -661,6 +662,79 @@ fn resolve_as_meta_writes(
     Some(true)
 }
 
+/// Drop each `tag =` write that a later one on the same node replaces (#2796): in yq a node has one
+/// tag, so `.a tag = "!!float" | .a tag = "!!str"` is `.a tag = "!!str"`. Applying both would take
+/// the first for a tag of the document, which is written even where it is the scalar's own.
+fn keep_last_tags(writes: &mut Vec<ResolvedMetaWrite>) {
+    let mut tags = writes
+        .iter()
+        .filter(|write| matches!(write.effect, MetaEffect::Tag(_)))
+        .map(|write| write.batch);
+    // The targets of one assignment are not checked against each other.
+    let first = tags.next();
+    if tags.all(|batch| Some(batch) == first) {
+        return;
+    }
+    let mut later = BTreeSet::new();
+    let mut kept: Vec<bool> = writes
+        .iter()
+        .rev()
+        .map(|write| {
+            !matches!(write.effect, MetaEffect::Tag(_))
+                || later.insert((write.path.as_slice(), write.on_key))
+        })
+        .collect();
+    writes.retain(|_| kept.pop() == Some(true));
+}
+
+/// Where `stage` is `PATH = LITERAL` or `PATH |= LITERAL`, untag the node at `PATH` if an earlier
+/// stage wrote its tag (#2796). yq gives the node the literal's tag with its value, so
+/// `.a tag = "!!str" | .a = 2` is `a: 2`, where a tag applied to the finished document would quote
+/// the `2`. It keeps an application's tag (`!foo`), and a tag the literal has anyway, which a node
+/// tagged in the source goes on printing (`a: !foo 1` with `!!str` and then `"x"` is `a: !!str x`).
+///
+/// The writes stay in `out`, whose length numbers the assignments ([`ResolvedMetaWrite::batch`]).
+fn untag_replaced_values(stage: &Expr, out: &mut [ResolvedMetaWrite]) {
+    let (Expr::Assign { path, value }
+    | Expr::Update {
+        path,
+        filter: value,
+    }) = stage
+    else {
+        return;
+    };
+    if !is_closed_literal(value)
+        || !out
+            .iter()
+            .any(|write| matches!(write.effect, MetaEffect::Tag(_)))
+    {
+        return;
+    }
+    let mut steps = Vec::new();
+    if !static_path_steps(path, &mut steps) {
+        return;
+    }
+    let Some(path) = meta_path_of_path_steps(&steps) else {
+        return;
+    };
+    let written = out.iter().rev().find_map(|write| match &write.effect {
+        MetaEffect::Tag(tag) if write.path == path => Some(tag.as_str()),
+        _ => None,
+    });
+    let Some(tag) = written.filter(|tag| tag.is_empty() || tag.starts_with("!!")) else {
+        return;
+    };
+    let given = evaluate_input_quiet(&OwnedValue::Null, value).and_then(|mut values| values.pop());
+    if given.is_none_or(|given| core_tag_of(&given) == tag) {
+        return;
+    }
+    for write in out {
+        if matches!(write.effect, MetaEffect::Tag(_)) && write.path == path {
+            write.effect = MetaEffect::Untag;
+        }
+    }
+}
+
 /// Resolve the metadata writes of one flattened pipeline into `out`, `current` being the
 /// document its first stage sees. Returns `false` (already reported via `sink`) only on a
 /// genuine validation failure; see [`resolve_meta_assign_writes`] for what is not one.
@@ -736,7 +810,7 @@ fn resolve_pipeline_writes(
                     None => break,
                 }
             }
-            _ => {}
+            _ => untag_replaced_values(stage, out),
         }
         if i >= last_meta {
             break;
@@ -780,6 +854,10 @@ fn resolve_pipeline_writes(
                 None => break,
             }
         }
+    }
+    // No metadata write is left to resolve, but a value written now can still replace a tag.
+    for stage in stages.iter().skip(last_meta + 1) {
+        untag_replaced_values(stage, out);
     }
     true
 }

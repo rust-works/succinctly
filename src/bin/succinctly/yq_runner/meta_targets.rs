@@ -37,6 +37,9 @@ pub(super) enum MetaEffect {
     /// does ([`apply_tag`]): written unless it is the tag the scalar resolves to anyway, and
     /// `!!str` quotes a scalar that would read back as another type. An empty text clears the tag.
     Tag(String),
+    /// A [`Self::Tag`] whose node a later stage gave a new value (#2796, `untag_replaced_values`):
+    /// the node has no written tag, neither that one nor the document's, and keeps its value.
+    Untag,
     /// `None` clears the anchor (live-verified: `.a anchor = ""` on
     /// `a: &z 1` => `a: 1`).
     Anchor(Option<String>),
