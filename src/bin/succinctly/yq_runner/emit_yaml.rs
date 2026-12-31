@@ -603,6 +603,15 @@ pub(super) fn emit_yaml_value_at_depth(
         // ADR-0028: the document's own spelling (`~`, `Null`, nothing at all). Nothing at all
         // cannot be an item of a flow collection, where it would drop the item on reading back.
         OwnedValue::SpelledScalar(_, text) if text.is_empty() && in_flow => "null".to_string(),
+        // #6292: a word only a `!!bool` made a boolean reads back as a string without the tag.
+        OwnedValue::SpelledScalar(kind, text)
+            if depth > 0
+                && kind
+                    .as_bool()
+                    .is_some_and(|b| succinctly::yaml::bool_text_needs_tag(text, b)) =>
+        {
+            format!("!!bool {text}")
+        }
         OwnedValue::SpelledScalar(_, text) => text.to_string(),
         OwnedValue::Null => "null".to_string(),
         OwnedValue::Bool(b) => b.to_string(),
@@ -1764,11 +1773,12 @@ fn emit_tagged_scalar(
                     depth,
                     owner_indent,
                 );
-                // The explicit tag replaces the `!!float` a nested whole float adds itself, and the
-                // `!!int` a negative hex or octal result does (#3027).
+                // The explicit tag replaces the `!!float` a nested whole float adds itself, the
+                // `!!int` a negative hex or octal result does (#3027) and the `!!bool` of a `yes`.
                 match text
                     .strip_prefix("!!float ")
                     .or_else(|| text.strip_prefix("!!int "))
+                    .or_else(|| text.strip_prefix("!!bool "))
                 {
                     Some(spelling) => spelling.to_string(),
                     None => text,
@@ -1894,6 +1904,14 @@ pub(super) fn tagged_spelling<'m>(meta: &'m NodeMeta, value: &OwnedValue) -> Opt
             resolve_plain_yq(spelling),
             ResolvedScalar::Bool(other) if other != *b
         ),
+        // The value's own text (#6292); another one is stale.
+        (
+            "!!bool",
+            OwnedValue::SpelledScalar(
+                succinctly::jq::ScalarKind::True | succinctly::jq::ScalarKind::False,
+                text,
+            ),
+        ) => spelling == &**text,
         ("!!int", OwnedValue::Int(0) | OwnedValue::NumberLiteral(NumberRepr::Int(0), _))
             if spelling == "-0" =>
         {

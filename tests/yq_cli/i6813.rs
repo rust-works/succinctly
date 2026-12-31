@@ -1,8 +1,7 @@
 //! #6813: the JSON results of `PATH[]` fan-outs (field reads, arrays/objects of reads, and pure
 //! value-predicate `select(...)` filters) are written as they are produced instead of being held
 //! until the run prints them. What is printed, and in which order, is what it was: every expected
-//! output is a live capture from yq v4.53.3 (except `!!bool no` with `select`, which keeps #8181's
-//! `YQ_NODE_RULE_OFF` verdict).
+//! output is a live capture from yq v4.53.3.
 
 use std::io::Write;
 
@@ -234,13 +233,7 @@ const SLICE2_ROWS: &[(&str, &str, &[&str], &str, i32)] = &[
     (".u[] | .v", "u: [{v: False}]\n", PE, "false\n", 0),
     (".u[] | .v", "u: [{v: !foo ~}]\n", PE, "null\n", 0),
     (".u[] | .v", "u: [{v: !!null x}]\n", PE, "null\n", 1),
-    (
-        ".u[] | select(. == false)",
-        "u: [!!bool no]\n",
-        PE,
-        "false\n",
-        1,
-    ),
+    (".u[] | select(. == false)", "u: [!!bool no]\n", PE, "", 1),
     (
         ".u[] | .v",
         "u: [{v: false}]\n---\nu: [{v: true}]\n",

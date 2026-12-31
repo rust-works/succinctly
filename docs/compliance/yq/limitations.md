@@ -1095,7 +1095,9 @@ Not covered here:
   yq refuses `.k + 1` (`!!seq cannot be added to !!int`, and the same for `!!map`, `!!binary` and a custom tag; a duration error for `!!timestamp`), `.k * 2`, `.k | keys` and `.k | to_number` with errors that name the tag.
   This reads the empty string and answers `"1"` for `.k + 1`, an empty line for `.k * 2`, and the errors of a string for the other two (`!!str` differs from yq the same way for `keys` and `to_number`).
   Before this change `.k + 1` answered `1`, from a null, so it was wrong in another way.
-- `!!bool` compared with a string. yq compares a scalar's text, so an empty `!!bool` equals `""` and `!!bool yes` equals `"yes"`, where this compares the boolean ([#6292](https://github.com/rust-works/succinctly/issues/6292)).
+- An empty `!!bool` compared with a string.
+  yq compares a scalar's text, so it equals `""`, where this compares the boolean `false`.
+  A `!!bool` with one of YAML 1.1's words (`yes`, `off`, `True`) compares by its text since [#6292](https://github.com/rust-works/succinctly/issues/6292).
 - A value-less tag in a flow collection (`[!!str]`, `{a: !!str}`), which yq refuses and this reads as `[""]` ([#6293](https://github.com/rust-works/succinctly/issues/6293)).
 
 ### A lone `!` on an empty node is null (#6942)
@@ -3698,7 +3700,7 @@ It does not for `type`, `eval`, a `def` call or any other builtin; a `def` at th
 Nor for a condition the owned value reads differently on the document at hand.
 On a document with an alias or a merge key (inline or not), the owned value expanded them, where yq's `has`, `length`, `keys`, `tostring`, `contains`, `test` and the string predicates see the alias node itself and a merge key's members are not the mapping's own (`del(.[] | select(has("p")) | line)` on `d: &x {p: 1}` / `e: *x` / `f: {p: 2}` deletes nothing, where yq deletes `d` and `f`; `del(.[] | select(has("x")) | line)` on `m: {<<: {x: 1, y: 2}, z: 3}` / `n: {x: 5}` deletes nothing, where yq deletes `n`).
 On a document that spells a boolean other than `true`/`false` (`True`, `FALSE`, also under a tag of its own such as `!Foo True`), yq compares a scalar by its text (`True == true`, `True == "true"` and `True != "True"` are false, and so is `.x == .y` on `{x: True, y: true}`).
-The owned value does too since ADR-0028 P3 ([#2802](https://github.com/rust-works/succinctly/issues/2802)), but not for one under an explicit `!!bool` ([#6292](https://github.com/rust-works/succinctly/issues/6292)), and the gate does not tell the two apart: on either document `tostring` and an `==` or `!=` between a node's value and anything but a number or `null` (a string, a boolean, another node's value) keep the reader parentless (`del(.[] | select(. == "true") | line)` on `a: True` / `b: true` / `c: "true"` deletes nothing, where yq deletes `b` and `c`; `del(.[] | select(.x == .y) | line)` on `a: {x: True, y: true}` / `b: {x: 1, y: 2}` / `c: {x: 3, y: 3}` deletes nothing, where yq deletes `c`).
+The owned value does too since ADR-0028 P3 ([#2802](https://github.com/rust-works/succinctly/issues/2802)), and one under an explicit `!!bool` does since [#6292](https://github.com/rust-works/succinctly/issues/6292), except for a text that is no YAML 1.1 boolean word (`!!bool maybe`), and the gate does not tell these apart: on either document `tostring` and an `==` or `!=` between a node's value and anything but a number or `null` (a string, a boolean, another node's value) keep the reader parentless (`del(.[] | select(. == "true") | line)` on `a: True` / `b: true` / `c: "true"` deletes nothing, where yq deletes `b` and `c`; `del(.[] | select(.x == .y) | line)` on `a: {x: True, y: true}` / `b: {x: 1, y: 2}` / `c: {x: 3, y: 3}` deletes nothing, where yq deletes `c`).
 A `null` spelled other than `null` (`~`, `Null`, `NULL`, an empty value) gates `tostring` alone (`~ | tostring` is `"~"` in yq and an empty value's is `""`), since `~ == null` holds in both, and an explicit tag gates nothing of its own (`del(.[] | select(. == "keep") | line)` on `a: "keep"` / `b: "x"` / `c: keep` / `d:` / `e: !Ref y` deletes `a` and `c`, as in yq).
 The document route measures only the parts a condition consults, once per document, and only for a write or `del()` target with a reader, `key` or deriving tail, or one that selects by node metadata, `eval` or a `def` call, so `(.[] | select(.x > 1)).y = 1` measures nothing; a route with no document to measure (`--eval-all`, `-n`, a `del()` inside a collect) assumes every part.
 The gate covers the cursor too, so a metadata selection, plain writes included, refuses when its condition holds one of them on such a document (`(.[] | select(style == "" and . == "true")) = 9` on `a: True` refuses, and `(.[] | select(kind == "map" and .x == .y)).z = 1` on the pairs above refuses where yq writes `c.z`); on a document with neither, `!=`, `== null` and `tostring` over a value resolve on the cursor as before (`(.[] | select(style == "double" and . != "keep")) = "Z"` writes the double-quoted scalars but `keep`).
@@ -7361,12 +7363,15 @@ its text (`numeric_display_string`, so `==` and `tostring` agree about a compute
     A chain with an item-moving `del` that is not replayed stage by stage gives up all the copied text, where yq keeps that of the surviving items.
     Other routes — ambiguous explicit-`!!null` or non-canonical null-key ties under `sort`/`sort_by` (`.d |= sort` over `[!!null ~, !!null zzz]`, `.d |= sort_by(.k)` over `~`/`null`), path-context keys (`sort_by(key == 0)`), rebuilt sequences in aliased documents, and other steps in a rebuild (an in-place `map` in `.d = (.d | map(.a += 1) | reverse)`) — still drop mis-tagged text conservatively to avoid misattributing text onto the wrong element and wait on [ADR-0028](../../adrs/adr-0028.md) Alternative A (`OwnedValue::SpelledScalar`, [#8770](https://github.com/rust-works/succinctly/issues/8770)).
 - **Spellings `OwnedValue` cannot keep** ([#9106](https://github.com/rust-works/succinctly/issues/9106), [#6292](https://github.com/rust-works/succinctly/issues/6292)):
-  `!!bool "yes" == true` is `true` here (yq `false`, its text is `yes`).
+  A boolean under an explicit `!!bool` keeps its text since [#6292](https://github.com/rust-works/succinctly/issues/6292) where that is `true`, `yes`, `y`, `on`, `false`, `no`, `n` or `off` in lower case, capitalized or in capitals: `!!bool yes == "yes"` is `true` and `!!bool yes == true` is `false`, as in yq (`tests/yq_cli/i6292.rs`).
+  Any other text (`!!bool maybe`, `!!bool 1`, `!!bool yEs`, an empty `!!bool`) is compared and built from as the boolean it resolves to, where yq reads the text: `!!bool maybe == false` is `true` here and `false` in yq.
+  An object key built from a tagged boolean has its text and not its tag: `{(.k): 1}` over `k: !!bool yes` is `yes: 1` here and `!!bool yes: 1` in yq (`{"yes":1}` as JSON in both).
   A document boolean written `True`, `TRUE`, `False` or `FALSE` keeps that text since ADR-0028 P3, so `True == true` is `false` as in yq (`tests/yq_cli/i2802_bools.rs`).
-  Two comparisons differ because of it.
-  A tagged `True` beside an untagged one: over `a: !!bool True` / `p: True`, `.a == .p` is `true` in yq and `false` here, where the tagged one is still `true` ([#6292](https://github.com/rust-works/succinctly/issues/6292)).
+  One comparison differs because of it.
   An alias beside the text of the scalar it names: yq compares the alias node's own text, the anchor's name, so over `s: &k True` / `r: *k` `.r == "True"` is `false` there and `true` here (`.r == .s` is `false` there and `true` here too, as before).
-  A null or bool that a tag forces (`!!bool "yes"`, `!!null x`) prints its text there since [#8734](https://github.com/rust-works/succinctly/issues/8734).
+  The same holds for `s: &k !!bool yes`.
+  `has(.r)` looks up the anchor's name as yq does, but not through a binding (`.r as $k | has($k)`).
+  A null or bool that a tag forces (`!!bool maybe`, `!!null x`) prints its text there since [#8734](https://github.com/rust-works/succinctly/issues/8734).
   A document `null` written `~`, `Null`, `NULL` or as an empty value keeps that text since ADR-0028 P2 (`tostring`, interpolation, `@csv`, `@props`, an object key built from it, `unique`, `group_by(.)`, `min`, `max`, `to_entries` and YAML output agree with yq).
   It keeps the text too where a filter rebuilds the value through JSON text (`eval`, a read after a write, `--eval-all`), since [#9106](https://github.com/rust-works/succinctly/issues/9106) (`tests/yq_cli/i9106.rs`).
   A null under an explicit `!!null` keeps its text only where it is printed: `tostring` of `!!null ~` is `null` here and `~` in yq.
@@ -7476,7 +7481,7 @@ untouched. The key is `tostring`'s text, so `==` and `unique` agree about a numb
   gives `.anch | unique | length` of `3` in yq and `1` here (`group_by(.) | length` is `2` there and
   `1` here). Aliases are resolved before the key is built, so the identity is gone.
 - **Spellings `OwnedValue` cannot keep** ([#6292](https://github.com/rust-works/succinctly/issues/6292)):
-  the text a tag-forced boolean keys on (`!!bool yes`) is its resolved text here, the residual `==` has (a `0x1f` filter literal keys on its text since #7615, and a `01` one since #7999).
+  the text a tag-forced boolean keys on is its resolved text here where it is no YAML 1.1 boolean word (`!!bool maybe`), the residual `==` has (a `0x1f` filter literal keys on its text since #7615, and a `01` one since #7999).
   A document `[01, 1, 0x1f, 31, True, true] | unique` has 6 elements here as in yq, since ADR-0028 P3.
 - **Cost.** yq mode builds one `String` key per element and probes a hashed `IndexSet`/`IndexMap`
   where it used to sort values in place. Interleaved A/B against `main`, release builds, minimum of
@@ -7653,13 +7658,14 @@ What remains of that:
   `has($k)` of a collection key is yq's answer: the collection has no text, so `has([1])` on a mapping is `has("")`.
   A literal `{}` is the exception: yq gives that node the text `{}`, so `has({})` is false over `"": 1` and true over `"{}": 1`, and here it is `has("")` as for any other collection.
   An owned value cannot tell that literal from a `{}` of the document, an emptied mapping (`{"a": 1} | del(.a)`) or a `[]`, which have no text in yq either.
-- A key that a tag makes a null or a bool (`!!null x`, `!!bool True`) is that value with its text since #8734 where the node is read (`has($k)`, `to_string`), and without it wherever an owned value is compared or built from: after `(.[] | key) as $k`, `$k == "True"` is `false`, `{($k): 1}` is `{"true": 1}`, and `.new = $k` writes `true`, where yq has `true`, `{"True": 1}` and `!!bool True`.
-  The untagged key `True` agrees with yq on all of these since ADR-0028 P3 (#2802).
+- A key that a tag makes a null or a bool (`!!null x`, `!!bool maybe`) is that value with its text since #8734 where the node is read (`has($k)`, `to_string`), and without it wherever an owned value is compared or built from: after `(.[] | key) as $k`, `$k == "maybe"` is `false`, `{($k): 1}` is `{"false": 1}`, and `.new = $k` writes `false`, where yq has `true`, `{"maybe": 1}` and `!!bool maybe`.
+  The untagged key `True` agrees with yq on all of these since ADR-0028 P3 (#2802), and `!!bool yes` since [#6292](https://github.com/rust-works/succinctly/issues/6292).
+  `.new = $k` over the key `!!bool True` writes `True` without the tag, which reads back as the same boolean.
   `keys` written straight to JSON output is the exception since [#9225](https://github.com/rust-works/succinctly/issues/9225): it reads a key under `!!int`, `!!float`, `!!bool`, `!!null` or a local tag as it reads a value, so `!!bool abc: 1` prints `[false]` and `!!int 1.5: 1` is yq's `ParseInt` error.
   Every other reader of such a key list still has the text (`keys | .[0]`, `[keys]`, `to_entries`, and `keys` under a flag that leaves the streaming route, such as `--arg`), so `keys | .[0] | . == false` is `false` over `!!bool 1: 1` where yq answers `true`.
   On that JSON route `!t false` is `false` where yq writes `true`, `!t "1"` is `"1"` where yq writes `1`, and a tagged empty key stays `""` where yq writes `!!null ""` as `null`.
-  A value tagged that way (`a: !!bool True`) has the same gap, so it is not the key's to close: the value has to carry its text, which is [ADR-0028](../../adrs/adr-0028.md)'s tagged-form phase ([#6292](https://github.com/rust-works/succinctly/issues/6292)).
-  Binding the text at the key alone would have `.new = $k` write a bare `True` for `!!bool True` and the string `x` for `!!null x`.
+  A value tagged that way (`a: !!null x`) has the same gap, so it is not the key's to close: the value has to carry its text, which is [ADR-0028](../../adrs/adr-0028.md)'s tagged-form phase.
+  Binding the text at the key alone would have `.new = $k` write the string `x` for `!!null x`.
 
 **The canonical-spelling gate.** `OwnedValue` keeps no text of its own for a null, a
 bool, or a non-canonical integer -- `~`, `True` and `01` all resolve to the same
@@ -9742,7 +9748,7 @@ Eight rows differ from yq v4.53.3, each pinned out of `tests/yq_cli/i6850.rs`:
   A write whose result still holds an alias or a merge key (`.c = 1` or `del(.a)` over `a: &x ~` / `b: *x`) spells the aliased node as written too, since ADR-0028: the value carries its own text (#2802).
   A read through an alias or a merge key is spelled as its anchor's node is.
   A value a filter computes and a literal print canonically, as in yq; one copied from a document keeps its spelling through `tostring`, `join` and `--eval-all` (#2802).
-  A document sweep of the four encoders over 2,500 real YAML files differs from yq on 448 file and format pairs before this and 28 after (comment placement, #7202, and files yq refuses or reads differently), and `-o=toml` writes `true` only for a `!!bool True` (below).
+  A document sweep of the four encoders over 2,500 real YAML files differs from yq on 448 file and format pairs before this and 28 after (comment placement, #7202, and files yq refuses or reads differently), and `-o=toml` writes `true` only for a `!!bool True` (since closed by #6292).
   Every other encoder writes a null and a boolean in one spelling (`-o=csv`, `-o=tsv`, `-o=lua`, `-o=kyaml`, `-o=uri`, `-o=base64` agree with yq on every spelling probed) and `-o=json`, `-o=yaml` are unaffected.
 - An encoder that fails after earlier results printed still prints those results first, as yq does (#6923): `printf 'a: x\nb: [1]\nc: {d: e}\n' | yq -o=csv '.[]'` prints `x` and `1`, then the error, exit 1.
   A top-level comma (`.a, .b`) still prints nothing before the error, and the error line is written when it is raised, so the two streams can interleave differently on a terminal.
@@ -9782,12 +9788,17 @@ The comments are read from the node the result came from and, for a write (`=`, 
 The encoder runs over the value model, which keeps no node style or source spelling, so on a YAML input these still differ:
 
 - A head, line or foot comment is dropped from a value the filter rebuilds where the YAML printer drops its comments too (`with_entries(.)`, `. * {..}`, #5521) and under `--eval-all` (#4380), where yq keeps the comments of the nodes it copies.
+<<<<<<< ours
 - A boolean under an explicit tag (`!!bool True`, `!!bool yes`) is `true` or `false`, where yq writes the source text (#6292).
 - A `!!binary` scalar, and a value under a custom tag that spells a date, is a quoted string, where yq writes the text bare.
 - A date or date-time is written bare by a read ([#10034](https://github.com/rust-works/succinctly/issues/10034)): a plain (or `!!timestamp`) scalar of the document, an alias of one included, as yq writes it.
   A quoted one stays a quoted string.
   It is still quoted after a write (`.c = 1`), in a value the filter builds (`{"c": .a}`, and the results of an earlier computed stage), under `--eval-all`, and anywhere in or below a mapping that has a `<<` key, where yq writes it bare.
   yq also writes bare the spellings go-yaml reads as a timestamp and TOML does not (`2020-1-2`, `2001-12-15T2:59:43Z`, a `,` before the fraction, an offset of `+24:60`) and any text under `!!timestamp` (`abc`), so its output cannot be read back; those are quoted here (ADR-0018).
+=======
+- A boolean under an explicit tag whose text is no YAML 1.1 boolean word (`!!bool maybe`) is `false`, where yq writes the source text (#6292).
+- A timestamp (`2001-01-01`) and a `!!binary` scalar are quoted strings, where yq writes their text bare.
+>>>>>>> theirs
 - yq's inline-table hint is set only by its TOML decoder, and `-p toml` writes the nodes as YAML text that is read back, so a TOML file written back as TOML (`*.toml` under `-o auto`, `-i`) writes an inline table as a table (see `-p toml` below).
   The comments of a TOML file are kept (#7170): yq's TOML decoder gives each one to a value node, and a run that writes TOML writes the YAML text with each head comment above the key it belongs to, an array's line comment after its key, and the root mapping's head comment ahead of an explicit `---`, so the encoder finds every comment where yq does.
   A comment a filter sets (`.b head_comment = "X"`, `. head_comment = "R"`) is not read for a TOML file as it is not for a YAML one (#2796): a non-empty text is refused or written beside the wrong node, where yq writes it on the value.

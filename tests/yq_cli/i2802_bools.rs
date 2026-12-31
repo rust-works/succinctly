@@ -4,7 +4,7 @@
 //! depend on the spelling: `False` is falsy on every route. Every row is a live capture from
 //! yq v4.53.3. The null half is in `i2802.rs`.
 //!
-//! Not here: a text a tag forces (`!!bool yes`) is #6292, a typed mapping key is #9106.
+//! Not here: a text a tag forces (`!!bool yes`) is in `i6292.rs`, a typed mapping key is #9106.
 
 use anyhow::Result;
 
