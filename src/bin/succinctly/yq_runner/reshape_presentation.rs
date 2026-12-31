@@ -4024,54 +4024,6 @@ fn evaluated(expr: &Expr, value: &OwnedValue) -> Option<OwnedValue> {
     }
 }
 
-/// Give each string of `read` the mark (`TimeMark`) it has in `held`, the node it was read from
-/// (#10051): [`evaluated`] reads over a text that has no room for one, and a merge asks it whether
-/// an unquoted `2024-06-01` is a date of the document or a string the filter wrote.
-fn keep_string_marks(held: Option<&OwnedValue>, read: &mut OwnedValue) {
-    // Asked first, as a mutable borrow of a collection drops what it carries beside its members.
-    if !held.is_some_and(|held| string_marks_differ(held, read)) {
-        return;
-    }
-    match (held, read) {
-        (Some(OwnedValue::String(held)), OwnedValue::String(read)) => *read = held.clone(),
-        (Some(OwnedValue::Array(held)), OwnedValue::Array(read)) => {
-            for (held, read) in held.iter().zip(read.make_vec().iter_mut()) {
-                keep_string_marks(Some(held), read);
-            }
-        }
-        (Some(OwnedValue::Object(held)), OwnedValue::Object(read)) => {
-            for (key, read) in read.iter_mut() {
-                keep_string_marks(held.get(key), read);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Whether [`keep_string_marks`] has a string of `read` to mark as `held` does.
-fn string_marks_differ(held: &OwnedValue, read: &OwnedValue) -> bool {
-    match (held, read) {
-        (OwnedValue::String(held), OwnedValue::String(read)) => {
-            held.time_mark() != read.time_mark() && held == read
-        }
-        (OwnedValue::Array(held), OwnedValue::Array(read)) => {
-            held.len() == read.len()
-                && held
-                    .iter()
-                    .zip(read.iter())
-                    .any(|(held, read)| string_marks_differ(held, read))
-        }
-        (OwnedValue::Object(held), OwnedValue::Object(read)) => {
-            !held.has_shadows()
-                && read.iter().any(|(key, read)| {
-                    held.get(key)
-                        .is_some_and(|held| string_marks_differ(held, read))
-                })
-        }
-        _ => false,
-    }
-}
-
 /// `tree` without the line comment of a flow collection (`d: [1, 2] # list`): once the flow style is
 /// dropped the comment would print inside the block it becomes, not where it was written (#4380).
 pub(super) fn without_flow_collection_comments(tree: CommentTree) -> CommentTree {
@@ -4971,13 +4923,7 @@ fn trace_at_depth(
     match expr {
         Expr::Identity => Some(input.clone()),
         Expr::Paren(inner) => trace_at_depth(inner, input, active_groups, depth + 1),
-        Expr::Field(key) => {
-            let mut read = evaluated(expr, value)?;
-            if let OwnedValue::Object(members) = value {
-                keep_string_marks(members.get(key.as_str()), &mut read);
-            }
-            Some((read, field_value_tree(tree, key)))
-        }
+        Expr::Field(key) => Some((evaluated(expr, value)?, field_value_tree(tree, key))),
         Expr::Index { idx, .. } => {
             let OwnedValue::Array(items) = value else {
                 return None;
@@ -4987,11 +4933,10 @@ fn trace_at_depth(
             } else {
                 *idx
             };
-            let at = usize::try_from(index).ok();
-            let meta = at.map_or_else(CommentTree::empty, |i| tree.at_index(i).clone());
-            let mut read = evaluated(expr, value)?;
-            keep_string_marks(at.and_then(|i| items.get(i)), &mut read);
-            Some((read, meta))
+            let meta = usize::try_from(index)
+                .ok()
+                .map_or_else(CommentTree::empty, |i| tree.at_index(i).clone());
+            Some((evaluated(expr, value)?, meta))
         }
         // #7999/#4136: a literal bracket key is a field; a spelled integer key is the field of
         // its text on a mapping, the index of its value on a sequence.

@@ -97,20 +97,64 @@ fn a_plain_date_copied_over_a_quoted_string_stays_a_date_10051() -> Result<()> {
     Ok(())
 }
 
-/// The string an earlier stage wrote is copied as one. Only the copy's line is compared.
+/// A string that a stage writes where a date was copied, or where the copy reads, prints quoted. Only
+/// the line (or flow mapping) of the target is compared.
 #[test]
-fn a_date_shaped_string_of_an_earlier_stage_stays_a_string_10051() -> Result<()> {
-    for filter in [
-        ".c = \"2024-06-01\" | .a = .c",
-        ".c = \"2024-06-01\" | . * {\"a\": .c}",
+fn a_date_shaped_string_of_another_stage_stays_a_string_10051() -> Result<()> {
+    let flat = "a: \"T\"\nb: 2024-06-01\nc: 1\n";
+    let nested = "p: {a: \"T\"}\nq: {a: 2024-06-01}\n";
+    for (input, filter, expected) in [
+        (flat, ".c = \"2024-06-01\" | .a = .c", "a: \"2024-06-01\""),
+        (flat, ".b = \"2024-06-01\" | .a = .b", "a: \"2024-06-01\""),
+        (
+            flat,
+            ".c = \"2024-06-01\" | . * {\"a\": .c}",
+            "a: \"2024-06-01\"",
+        ),
+        (flat, ".a = .b | .a = \"2025-01-01\"", "a: \"2025-01-01\""),
+        (
+            nested,
+            ".p * .q | .a = \"2025-01-01\"",
+            "{a: \"2025-01-01\"}",
+        ),
+        (
+            nested,
+            ".p * .q * {\"a\": \"2025-01-01\"}",
+            "{a: \"2025-01-01\"}",
+        ),
+        (
+            nested,
+            ".p *= .q | .p.a = \"2025-01-01\"",
+            "p: {a: \"2025-01-01\"}",
+        ),
     ] {
-        let (stdout, code) = run_yq_stdin(filter, "a: \"T\"\nc: 1\n", &[])?;
+        let (stdout, code) = run_yq_stdin(filter, input, &[])?;
         assert_eq!(
             (stdout.lines().next(), code),
-            (Some("a: \"2024-06-01\""), 0),
+            (Some(expected), 0),
             "{filter}"
         );
     }
+    Ok(())
+}
+
+/// The same where the earlier stage writes the text the document has there as a date.
+#[test]
+fn a_string_written_from_the_environment_is_copied_as_one_10051() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("in.yaml");
+    std::fs::write(&file, "released: \"TBD\"\ntag_date: 2024-06-01\n")?;
+    let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
+        .args(["yq", ".tag_date = strenv(D) | .released = .tag_date"])
+        .arg(&file)
+        .env("D", "2024-06-01")
+        .stdin(Stdio::null())
+        .output()?;
+    let stdout = String::from_utf8(output.stdout)?;
+    assert_eq!(
+        (stdout.lines().next(), output.status.code()),
+        (Some("released: \"2024-06-01\""), Some(0))
+    );
     Ok(())
 }
 

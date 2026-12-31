@@ -902,6 +902,10 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     if let Some(ended) = jq::yq_end_dels_at_root(&program.expr) {
         program.expr = ended;
     }
+    ONE_COPY.store(
+        is_one_copy(&program.expr),
+        std::sync::atomic::Ordering::Relaxed,
+    );
 
     // #8162: whether an empty XML input is a document in this run, decided before any is read.
     let xml_null_is_document = string_format == Some(TranscodedInput::Xml)

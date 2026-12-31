@@ -473,14 +473,13 @@ pub(super) fn propagate_assign_copied_presentation(
                             };
                             let mut copied: Option<(CommentTree, &OwnedValue)> = None;
                             for (source, read) in &sources {
-                                let typed = typed_read(read, reads, pristine_value);
                                 let (meta, old) = match &copied {
                                     None => (target.meta().clone(), old),
                                     Some((node, held)) => {
                                         (node.meta().clone(), Some((node, *held)))
                                     }
                                 };
-                                copied = Some((copied_node(meta, source, &typed, old), *read));
+                                copied = Some((copied_node(meta, source, read, old), *read));
                             }
                             if let Some((mut copy, _)) = copied {
                                 // A copied node takes the source value's own head and foot
@@ -3192,32 +3191,6 @@ fn copied_reads<'e>(
         .then_some(reads)
 }
 
-/// `read`, the value a copy takes from one of `reads`, as the document holds it there (#10051).
-///
-/// A string the document does not hold there was written by an earlier stage (`.c = "2024-06-01" |
-/// .a = .c`), whose tree has no style to tell it from a plain date, so it is marked as a string.
-fn typed_read<'v>(
-    read: &'v OwnedValue,
-    reads: &[Vec<TreeStep<'_>>],
-    pristine_value: &'v OwnedValue,
-) -> std::borrow::Cow<'v, OwnedValue> {
-    use std::borrow::Cow;
-    let OwnedValue::String(text) = read else {
-        return Cow::Borrowed(read);
-    };
-    reads
-        .iter()
-        .filter_map(|steps| owned_value_at(pristine_value, &meta_path_of(steps)))
-        .find(|held| *held == read)
-        .map_or_else(
-            || {
-                let text = text.clone().with_time_mark(jq::TimeMark::Text);
-                Cow::Owned(OwnedValue::String(text))
-            },
-            Cow::Borrowed,
-        )
-}
-
 /// The node a plain assignment leaves at a target from a copy of `source`, the node that reads as
 /// `read` (#5249, #5257): `meta` is the target's own as the write found it, and `old` the target's
 /// node and value before the write, if it had one.
@@ -3600,12 +3573,94 @@ fn resolve_negative_indices(expr: &Expr, root: &OwnedValue) -> Option<Expr> {
     }
 }
 
+/// Whether the run's filter [`is_one_copy`]. One flag for the run, as `-P` is.
+///
+/// A copied date is written plain only then (#10051). After it, nothing but the text says what the
+/// node is, so a string that another stage writes there (`.a = .b | .a = "2025-01-01"`), or one that
+/// an earlier stage wrote where the copy reads, would print as a date.
+pub(super) static ONE_COPY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `expr` is one copy or one `*` merge of nodes as the document, the environment or the
+/// filter's own literals spell them, and nothing else: `.a = .b`, `.a = env(X)`, `.a *= .b`,
+/// `.a * .b`, `select(fi == 0) * select(fi == 1)` or `. as $i ireduce ({}; . * $i)`.
+pub(super) fn is_one_copy(expr: &Expr) -> bool {
+    fn literal(expr: &Expr) -> bool {
+        is_closed_literal(expr)
+            && !jq::walk::any_subexpr(expr, &mut |e| matches!(e, Expr::Arithmetic { .. }))
+    }
+    fn node(expr: &Expr) -> bool {
+        match strip_parens(expr) {
+            Expr::Builtin(Builtin::EnvObject(_)) => true,
+            Expr::Object(entries) => entries.iter().all(|e| {
+                let named = match &e.key {
+                    ObjectKey::Literal(_) => true,
+                    ObjectKey::Expr(key) => literal(key),
+                    ObjectKey::Bare => false,
+                };
+                named && node(&e.value)
+            }),
+            read => static_nav_steps(read).is_some() || literal(read),
+        }
+    }
+    // The documents of a run, told apart by `fi`, `di` and the like.
+    fn document(expr: &Expr) -> bool {
+        matches!(strip_parens(expr), Expr::Builtin(Builtin::Select(test))
+            if matches!(strip_parens(test), Expr::Compare { left, right, .. }
+                if matches!(**left, Expr::Builtin(_)) && literal(right)))
+    }
+    fn merge(expr: &Expr) -> Option<(&Expr, &Expr)> {
+        match strip_parens(expr) {
+            Expr::Arithmetic {
+                op: ArithOp::Mul(_),
+                left,
+                right,
+                ..
+            } => Some((left, right)),
+            _ => None,
+        }
+    }
+    match strip_parens(expr) {
+        Expr::Assign { path, value }
+        | Expr::CompoundAssign {
+            op: AssignOp::Mul(_),
+            path,
+            value,
+        } => static_nav_targets(path, false).is_some() && node(value),
+        Expr::Update { path, filter } => {
+            static_nav_targets(path, false).is_some()
+                && matches!(strip_parens(filter), Expr::Builtin(Builtin::EnvObject(_)))
+        }
+        Expr::Reduce {
+            input,
+            init,
+            update,
+            ..
+        } => {
+            matches!(**input, Expr::Identity)
+                && literal(init)
+                && merge(update).is_some_and(|(left, right)| {
+                    matches!(left, Expr::Identity) && matches!(right, Expr::Var(_))
+                })
+        }
+        other => merge(other).is_some_and(|(left, right)| {
+            (node(left) || document(left)) && (node(right) || document(right))
+        }),
+    }
+}
+
 /// The type yq gives a scalar with no tag of its own: a plain one is what its text reads as
 /// (`2024-06-01` is a `!!timestamp` and `0b11` an `!!int`, which the value holds as strings,
 /// #10051). A quoted one, and one the filter wrote (`TimeMark::Text`), is the value's type.
+///
+/// Only in a run of [`ONE_COPY`]; the value's type in any other.
 pub(super) fn untagged_scalar_type(value: &OwnedValue, style: &str) -> &'static str {
     match value {
-        OwnedValue::String(text) if style.is_empty() && text.time_mark() != jq::TimeMark::Text => {
+        OwnedValue::String(text)
+            if style.is_empty()
+                && text.time_mark() != jq::TimeMark::Text
+                && ONE_COPY.load(std::sync::atomic::Ordering::Relaxed) =>
+        {
             go_yaml_resolved_tag(text)
         }
         _ => core_tag_of(value),

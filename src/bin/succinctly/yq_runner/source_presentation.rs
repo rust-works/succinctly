@@ -403,16 +403,10 @@ fn resolve_merged_scalar<C: DocumentCursor>(
         .is_none_or(|item| same_scalar(item, &value))
         .then(|| {
             let meta = tree.meta();
-            // A custom tag does not count towards the type, which is then the text's (#10051).
-            let core = match &value {
-                OwnedValue::String(text)
-                    if meta
-                        .tag()
-                        .is_some_and(|t| super::is_custom_tag(t) && !is_non_specific_tag(t)) =>
-                {
-                    go_yaml_resolved_tag(text)
-                }
-                _ => copied_presentation::untagged_scalar_type(&value, meta.style),
+            let core = if meta.tag().is_none() {
+                copied_presentation::untagged_scalar_type(&value, meta.style)
+            } else {
+                super::core_tag_of(&value)
             };
             (meta.clone(), core)
         })
