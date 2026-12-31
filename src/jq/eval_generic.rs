@@ -9503,20 +9503,15 @@ impl<V: DocumentValue> LazySeq<V> {
         }
         let (bits, src) = self.yq_map_meta_pair();
         let mut settled = Self::from_mixed(self.drain_atomic()?);
-        settled.carry_yq_map_meta((bits, src));
-        Ok(settled)
-    }
-
-    /// Record `map` presentation bits on a sequence with no stage of its own, on a no-op one.
-    fn carry_yq_map_meta(&mut self, (bits, src): SeqMeta) {
-        if (bits, src) != (0, None) && self.instructions.is_none() {
-            self.instructions = Some(Rc::new(alloc::vec![Instruction {
+        if (bits, src) != (0, None) {
+            settled.instructions = Some(Rc::new(alloc::vec![Instruction {
                 f: Rc::new(Expr::Identity),
                 run: identity_stage::<V>,
                 yq_map_meta: bits,
                 yq_map_src: src,
             }]));
         }
+        Ok(settled)
     }
 
     /// Pull every remaining element to completion, discarding the whole
@@ -9790,7 +9785,7 @@ fn stamp_elem<V: DocumentValue>(elem: &LazyElem<V>) -> Option<SrcRef> {
     }
 }
 
-/// No-op stage that only holds `yq_map_meta`: [`LazySeq::carry_yq_map_meta`] (#7018).
+/// No-op stage preserving `yq_map_meta` across `LazySeq::settle_atomic` (#7018).
 fn identity_stage<V: DocumentValue>(
     _: &Expr,
     elem: LazyElem<V>,
@@ -32381,7 +32376,7 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         // which collapses duplicate mapping keys (#614).
         // #7171: `filter(f)` evaluates as the array it stands for.
         Expr::Builtin(Builtin::Filter(inner)) => {
-            eval_single_filter::<S, _>(inner, value, optional, cursor)
+            eval_single::<S, _>(inner, value, optional, cursor)
         }
         Expr::Paren(inner) => eval_single::<S, _>(inner, value, optional, cursor),
 
@@ -34153,8 +34148,9 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
             cursor,
             sink,
         ),
-        // yq's `filter` takes the wildcard exit, which marks what it builds (#9967).
-        Expr::Builtin(Builtin::Filter(inner)) if S::TAG != EvalTag::Yq => {
+        Expr::Builtin(Builtin::Filter(inner))
+            if S::TAG != EvalTag::Yq || !node_origin::tracking_active() =>
+        {
             eval_each_generic::<S, V>(inner, value, optional, cursor, sink)
         }
         Expr::Paren(inner) => eval_each_generic::<S, V>(inner, value, optional, cursor, sink),
@@ -35011,9 +35007,7 @@ fn eval_each_generic_fallback<V: DocumentValue>(
 ) -> Flow {
     match expr {
         Expr::Builtin(Builtin::Filter(inner)) => {
-            let mut marked =
-                |item: GenericItem<V>| sink.push(mark_yq_filter_item(item, cursor.as_ref()));
-            each_yq_fresh_generic::<V>(inner, value, optional, cursor, &mut marked)
+            each_yq_fresh_generic::<V>(inner, value, optional, cursor, sink)
         }
         Expr::SliceExpr { target, start, end }
             if ambient_origin_detached()
@@ -50821,59 +50815,14 @@ fn yq_setpath_pipe_check<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
-/// `filter(f)` as the array it stands for (#7171). yq gives that array its node's flow style and
-/// tag, as `map(select(f))` does (#9967).
-#[inline(never)]
-fn eval_single_filter<S: EvalSemantics, V: DocumentValue>(
-    array: &Expr,
-    value: V,
-    optional: bool,
-    cursor: Option<V::Cursor>,
-) -> GenericResult<V> {
-    let result = eval_single::<S, V>(array, value, optional, cursor);
-    if S::TAG != EvalTag::Yq {
-        return result;
-    }
-    match result {
-        GenericResult::LazySeq(mut seq) => {
-            seq.carry_yq_map_meta(yq_container_map_meta(cursor.as_ref()));
-            GenericResult::LazySeq(seq)
-        }
-        GenericResult::Owned(owned) => {
-            GenericResult::Owned(attach_yq_map_list_meta(owned, cursor.as_ref()))
-        }
-        other => other,
-    }
-}
-
-/// [`eval_single_filter`]'s marks for an item streamed to a sink (#9967).
-fn mark_yq_filter_item<V: DocumentValue>(
-    item: GenericItem<V>,
-    cursor: Option<&V::Cursor>,
-) -> GenericItem<V> {
-    match item {
-        GenericItem::LazySeq(mut seq) => {
-            seq.carry_yq_map_meta(yq_container_map_meta(cursor));
-            GenericItem::LazySeq(seq)
-        }
-        GenericItem::Owned(owned) => GenericItem::Owned(attach_yq_map_list_meta(owned, cursor)),
-        other => other,
-    }
-}
-
-/// The `map` presentation bits of the node at `cursor`: none for a scalar.
-fn yq_container_map_meta<C: DocumentCursor>(cursor: Option<&C>) -> SeqMeta {
-    cursor
-        .filter(|c| c.value().is_array() || c.value().is_object())
-        .map_or((0, None), |c| yq_map_meta_of(Some(c)))
-}
-
 /// Copies the mapped container's yq flow/tag presentation onto the owned array produced by the
 /// parser's two-stage `map(f)` rewrite ([`super::parser::is_yq_map_over_the_list`], #7018).
 #[cold]
 #[inline(never)]
 fn attach_yq_map_list_meta<C: DocumentCursor>(owned: OwnedValue, cursor: Option<&C>) -> OwnedValue {
-    let meta = yq_container_map_meta(cursor);
+    let meta = cursor
+        .filter(|c| c.value().is_array() || c.value().is_object())
+        .map_or((0, None), |c| yq_map_meta_of(Some(c)));
     match owned {
         OwnedValue::Array(arr) if meta != (0, None) => {
             let refs = arr
