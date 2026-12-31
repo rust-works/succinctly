@@ -340,7 +340,7 @@ fn keeps_container(stage: &Expr, fields: &[&Expr]) -> bool {
 
 /// Whether `stage` is a [`literal_write`] that leaves each node that `path` steps to in place and
 /// gives it no others: one below another field, or one to a node that is there and that `path` does
-/// not step through.
+/// not step through (`.a[0].x`, where `path` is `.a[].y`).
 fn keeps_nodes<W: AsRef<[u64]> + Clone>(
     stage: &Expr,
     path: &[&Expr],
@@ -350,10 +350,23 @@ fn keeps_nodes<W: AsRef<[u64]> + Clone>(
         return false;
     };
     let deletes = matches!(stage, Expr::Builtin(Builtin::Del(_)));
-    let keeps = match steps.iter().zip(path).find(|(step, other)| step != other) {
-        Some((Expr::Field(_), Expr::Field(_))) => return true,
-        Some((Expr::Index { .. }, Expr::Index { .. })) => true,
-        _ => steps.len() > path.len() || (steps.len() == path.len() && !deletes),
+    // A step beside a `[]` is one of those that the `[]` takes, so the steps after it decide.
+    let parting = steps
+        .iter()
+        .zip(path)
+        .position(|(step, other)| step != other && !matches!(other, Expr::Iterate));
+    let keeps = match parting {
+        Some(at) => match (steps[at], path[at]) {
+            // Nothing that this write creates is under a node that `path` steps to.
+            (Expr::Field(_), Expr::Field(_))
+                if path[..at].iter().all(|step| names_a_node(step)) =>
+            {
+                return true;
+            }
+            (Expr::Field(_), Expr::Field(_)) | (Expr::Index { .. }, Expr::Index { .. }) => true,
+            _ => false,
+        },
+        None => steps.len() > path.len() || (steps.len() == path.len() && !deletes),
     };
     keeps && each_document(root, |document| finds_all(document, &steps, false))
 }

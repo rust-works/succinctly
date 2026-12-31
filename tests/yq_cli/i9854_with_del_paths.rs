@@ -101,6 +101,8 @@ fn such_a_with_over_a_field_keeps_the_comments_9854() -> Result<()> {
         (".d = 6 | with(.items[1] | select(line == 6); del(.))", "# h\nitems:\n  # one\n  - name: a # na\n    v: 1 # va\n  # three\n  - name: c # nc\n    v: 3\nm:\n  # mk\n  k: one # ck\n  # ml\n  l: two # cl\nd: 6 # d"),
         (".d = 6 | with(.items[1] | select(line == 0) | .name; del(.))", "# h\nitems:\n  # one\n  - name: a # na\n    v: 1 # va\n  # two\n  - name: b # nb\n    v: 2 # vb\n  # three\n  - name: c # nc\n    v: 3\nm:\n  # mk\n  k: one # ck\n  # ml\n  l: two # cl\nd: 6 # d"),
         (".d = 6 | with((.items[], .m[]) | select(line > 12); del(.))", "# h\nitems:\n  # one\n  - name: a # na\n    v: 1 # va\n  # two\n  - name: b # nb\n    v: 2 # vb\n  # three\n  - name: c # nc\n    v: 3\nm: {}\nd: 6 # d"),
+        ("del(.items[0].v) | with(.items[] | select(line == 6) | .name; del(.))", "# h\nitems:\n  # one\n  - name: a # na\n  # two\n  - v: 2 # vb\n  # three\n  - name: c # nc\n    v: 3\nm:\n  # mk\n  k: one # ck\n  # ml\n  l: two # cl\nd: 5 # d"),
+        (r#".items[1].name = "z" | with(.items[] | select(line > 6) | .v; del(.))"#, "# h\nitems:\n  # one\n  - name: a # na\n    v: 1 # va\n  # two\n  - name: z # nb\n    v: 2 # vb\n  # three\n  - name: c # nc\nm:\n  # mk\n  k: one # ck\n  # ml\n  l: two # cl\nd: 5 # d"),
     ])
 }
 
