@@ -755,6 +755,8 @@ pub(super) fn comment_tree_at_path_or_create_mut<'t>(
 /// - `style = "double"`/`"single"` on a non-string scalar turns it into the
 ///   quoted string, see [`plain_scalar_text`], unless `strip_style` says `-P` takes the
 ///   quotes off this result again: yq then writes the scalar of its own type (#10057).
+///   A node that keeps a tag, or is given one by another write, is still turned into the
+///   string: `-P` drops a core tag beside a number, and yq writes `!!float 1`.
 ///
 /// A path that doesn't exist in this result (a later `del` in the pipe, or
 /// a candidate the reconciled tree has no node for) is skipped.
@@ -795,6 +797,12 @@ pub(super) fn apply_meta_assign_writes(
     };
     let mut followers_dirty = false;
     let mut container_heads: Vec<&[MetaPathStep]> = Vec::new();
+    // Under `-P`, the nodes a write tags (#10057).
+    let tagged: BTreeSet<&[MetaPathStep]> = writes
+        .iter()
+        .filter(|write| strip_style && matches!(write.effect, MetaEffect::Tag(_)))
+        .map(|write| write.path.as_slice())
+        .collect();
     // The comment tree as the assignment being applied found it (#2796): its targets are judged
     // against it, so a head one target leaves on the next entry is not that entry's own.
     let mut before_batch: Option<(usize, CommentTree)> = None;
@@ -965,7 +973,10 @@ pub(super) fn apply_meta_assign_writes(
                 // dropping any explicit tag that matches the node's implicit/resolved tag
                 // (`!!seq` on a sequence, `!!map` on a mapping, `!!str` on a scalar, etc.).
                 let (drop_tag, dropped_str_tag) = restyle_drops_tag(node_value, node.meta(), style);
-                if !strip_style && matches!(*style, "double" | "single" | "literal" | "folded") {
+                let keeps_type = strip_style
+                    && (drop_tag || node.meta().tag().is_none())
+                    && !tagged.contains(write.path.as_slice());
+                if !keeps_type && matches!(*style, "double" | "single" | "literal" | "folded") {
                     if let Some(plain) = typed_scalar_text(node.meta(), node_value) {
                         *node_value = OwnedValue::String(plain.into());
                     }
@@ -1145,7 +1156,7 @@ pub(super) fn restyle_keys(
 
 /// The text a non-string scalar is written with: the one its node was written with (`~`, `0x1F`,
 /// `True`, #3028) while that still names `value`, else the value's own.
-pub(super) fn typed_scalar_text(meta: &NodeMeta, value: &OwnedValue) -> Option<String> {
+fn typed_scalar_text(meta: &NodeMeta, value: &OwnedValue) -> Option<String> {
     meta.spelling()
         .filter(|spelling| spelling_names_value(spelling, value))
         .or_else(|| tagged_spelling(meta, value))
