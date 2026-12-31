@@ -4243,12 +4243,22 @@ fn yaml_quote_key_honors_the_source_style_3601() {
         yaml_quote_key("true", KEY_STYLE_STRING, true, false),
         "\"true\""
     );
-    // The `-P` string key that the encoder declines (a line break) falls through
-    // to the heuristic, as an unstyled key does.
+    // The `-P` string key that the encoder declines (a line break) is double-quoted,
+    // as an unstyled key is.
     assert_eq!(
         yaml_quote_key("a\nb", KEY_STYLE_STRING, false, false),
         yaml_quote_key("a\nb", "", false, false)
     );
+    // #10056: every break and control character is escaped, whatever the style.
+    for style in ["", "single", "double", KEY_STYLE_STRING] {
+        for flow in [false, true] {
+            assert_eq!(
+                yaml_quote_key("\u{7}\n\u{85}\u{2028}\u{2029}", style, flow, false),
+                r#""\a\n\N\L\P""#,
+                "{style:?} {flow}"
+            );
+        }
+    }
     // No style: a YAML key spelled like a number is a typed key and stays bare.
     assert_eq!(yaml_quote_key("1", "", false, false), "1");
     assert_eq!(yaml_quote_key("1", "", false, true), "\"1\"");

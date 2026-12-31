@@ -1434,6 +1434,8 @@ double-quotes), and a multi-line source scalar that holds a `\n` as well. The de
 The decode half landed with #4913 for a quoted scalar and a flow collection's plain scalar.
 A mapping key that holds U+2028 or U+2029 is an explicit key on the streaming route as on the write route (`? 'x\u2028  y'`, the quotes of a double-quoted one kept).
 `keys` over one writes the list item as yq does (`- 'x\u2028  y'`).
+A key with any line break in a *flow* mapping on the write route is a one-line double-quoted key with the break escaped (`{"x\Ny": 1}`, `{"x\Ly": 1}`), where yq writes an explicit key (`{? "x\Ny" : 1}`, and U+2028 and U+2029 single-quoted across lines); both read back as the same key ([#10056](https://github.com/rust-works/succinctly/issues/10056)).
+A write that puts U+0085 in a single-quoted value double-quotes it as yq does (`a: "x\Ny"`), since a raw one reads back as a space.
 `-P` keeps the quoting and continuation indent of an anchored or tagged one (`? &k 'x\u2028  y'`, `? !t 'x\u2028  y'`), and `keys | . style="flow"` writes the flow list with its continuation indent (`['x\u2028    y']`).
 U+0085 folds like a `\n` there (`'x\u0085y'` is `x y`).
 U+2028 and U+2029 stay in the value.
