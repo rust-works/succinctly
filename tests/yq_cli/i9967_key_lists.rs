@@ -82,3 +82,20 @@ fn a_written_list_of_keys_keeps_key_presentation_9967() -> Result<()> {
     }
     Ok(())
 }
+
+/// A later write of the listing's target leaves what that write puts there, without the keys'
+/// quoting.
+#[test]
+fn a_later_write_over_the_list_of_keys_is_plain_9967() -> Result<()> {
+    let doc = "m:\n  \"y\": 1\n  'z': 2\n";
+    let want = "m:\n  \"y\": 1\n  'z': 2\nk:\n  - y\n  - z\n";
+    for filter in [
+        ".k = [.m[] | key] | .k = [\"y\",\"z\"]",
+        ".k = [.m[] | key] | .k |= [\"y\",\"z\"]",
+        ".k = [.m[] | key] | del(.k) | .k = [\"y\",\"z\"]",
+    ] {
+        let (out, code) = run_yq_stdin(filter, doc, &[])?;
+        assert_eq!((out.as_str(), code), (want, 0), "{filter}");
+    }
+    Ok(())
+}
