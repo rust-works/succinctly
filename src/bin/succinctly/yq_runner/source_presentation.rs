@@ -403,10 +403,19 @@ fn resolve_merged_scalar<C: DocumentCursor>(
         .is_none_or(|item| same_scalar(item, &value))
         .then(|| {
             let meta = tree.meta();
-            let core = if meta.tag().is_none() {
-                copied_presentation::untagged_scalar_type(&value, meta.style)
-            } else {
-                super::core_tag_of(&value)
+            let core = match (meta.tag(), &value) {
+                (None, _) => copied_presentation::untagged_scalar_type(&value, meta.style),
+                // A custom tag does not count towards the type, which is the text's: a date over
+                // `!foo "2020-01-01"` keeps the quotes (#10051).
+                (Some(tag), OwnedValue::String(text))
+                    if super::is_custom_tag(tag)
+                        && !is_non_specific_tag(tag)
+                        && copied_presentation::ONE_COPY
+                            .load(std::sync::atomic::Ordering::Relaxed) =>
+                {
+                    go_yaml_resolved_tag(text)
+                }
+                _ => super::core_tag_of(&value),
             };
             (meta.clone(), core)
         })

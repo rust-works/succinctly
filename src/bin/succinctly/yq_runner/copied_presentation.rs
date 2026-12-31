@@ -3715,8 +3715,14 @@ pub(super) fn copied_scalar_presentation(
             .filter(|s| succinctly::jq::yq_bad_int_spelling(s).is_some())
     }
     let src_bad = bad(source.meta());
+    // The write saw the value change type and dropped the target's quoting and core tag, which a
+    // source of the target's own type leaves: `!!timestamp "2020-01-01"` takes `2024-06-01` as
+    // `!!timestamp "2024-06-01"` (#10051).
+    let typed_by_text = source.meta().tag().is_none() && source_type != core_tag_of(read);
     let mut meta = meta;
-    if let (false, Some(_), Some((t, _))) = (takes_style, src_bad, old_scalar) {
+    if let (false, true, Some((t, _))) =
+        (takes_style, src_bad.is_some() || typed_by_text, old_scalar)
+    {
         meta = meta
             .with_style(t.meta().style)
             .with_tag(t.meta().tag().map(str::to_string));

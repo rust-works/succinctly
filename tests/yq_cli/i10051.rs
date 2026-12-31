@@ -71,6 +71,37 @@ const ROWS: &[(&str, &str, &str)] = &[
         ".base *= .over",
         "base: {a: 2024-06-01}\nover: {a: 2024-06-01}\n",
     ),
+    // A target with a tag of the source's type keeps it, and its quotes.
+    (
+        "a: !!timestamp 2020-01-01\nb: 2024-06-01\n",
+        ".a = .b",
+        "a: !!timestamp 2024-06-01\nb: 2024-06-01\n",
+    ),
+    (
+        "a: !!int \"1\"\nb: 0b11\n",
+        ".a = .b",
+        "a: !!int \"0b11\"\nb: 0b11\n",
+    ),
+    (
+        "a: !foo \"2020-01-01\"\nb: 2024-06-01\n",
+        ".a = .b",
+        "a: !foo \"2024-06-01\"\nb: 2024-06-01\n",
+    ),
+    (
+        "base: {a: !!timestamp \"2020-01-01\"}\nover: {a: 2024-06-01}\n",
+        ".base * .over",
+        "{a: !!timestamp \"2024-06-01\"}\n",
+    ),
+    (
+        "base: {a: !foo \"2020-01-01\"}\nover: {a: 2024-06-01}\n",
+        ".base * .over",
+        "{a: !foo \"2024-06-01\"}\n",
+    ),
+    (
+        "base: {a: !!str T}\nover: {a: 2024-06-01}\n",
+        ".base * .over",
+        "{a: 2024-06-01}\n",
+    ),
     // A string the filter wrote is no date.
     (
         "base: {a: \"T\"}\n",
