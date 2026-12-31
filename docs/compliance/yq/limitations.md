@@ -8344,7 +8344,7 @@ A `del(.)` of a new node on the left of `//` (`.a[] |= ("k" | del(.) // 4)`) ans
 A comma whose last branch alone deletes (`.a[] |= (., . | del(.))`) deletes the value in yq, and here the first branch's answer keeps it.
 `with(.t; map_values((. | .q = 9), .w = 2))`, a comma whose first write sits behind `. |`, makes only the second write here, where yq makes both.
 yq's `map_values("k")` and `map_values(length)` drop the anchor of a value they replace, where its `.[] |= "k"` keeps it; inside an update (`.t |= map_values("k")`) it is kept here.
-Still different: a `sort_keys` that is a binding's source (`with(.a; sort_keys(.) as $x | .z = 1)`) sorts in yq and not here.
+Still different: a `sort_keys` that is a binding's source, or sits in a value of the kinds listed below (`with(.a; sort_keys(.) as $x | .z = 1)`) sorts in yq and not here.
 Where the mapping has a `<<`, yq sorts the entries as written, with the merge first, and here the merged keys are sorted among the others: `with(.f; sort_keys(.))` over `f: {y: *q, <<: *q, a: 0}`, as `.f |= sort_keys(.)` and `sort_keys(.f)` already did.
 On an alias, yq leaves a `sort_keys` alone and here it sorts the anchor's mapping: `with(.s; sort_keys(.))` over `s: *a`, as `.s |= sort_keys(.)` already did.
 A `map_values` there (`with(.s; map_values(. + 1))`) changes the anchor's values in yq, and here gives `.s` its own changed copy.
