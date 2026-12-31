@@ -82,6 +82,7 @@ use input_decode::{TranscodeOptions, TranscodedInput};
 use succinctly::text::stream_region::{current_region, StreamRegion};
 mod ea_presentation;
 mod fold_copies;
+mod load_merge;
 mod reshape_presentation;
 mod run_documents;
 mod run_eval_all;
@@ -882,6 +883,12 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
             jq::parse_program_spelling_yq_tilde_keys(&filter_str, args.jq_extensions)
         {
             program = spelled;
+        }
+    }
+    // #10035: before anything below looks for a `load`.
+    if !args.eval_all {
+        if let Some(merge) = load_merge::lower_bound_load(&program.expr) {
+            program.expr = merge;
         }
     }
     // #5828: before anything below asks what the program writes.
