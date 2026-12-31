@@ -1071,7 +1071,8 @@ Error: json: error calling MarshalJSON for type *yqlib.CandidateNode: … parsin
 The class is binary (`0b101`), upper-case `0O17`, a signed prefixed integer (`-0x2A`, `+0o17`), an underscored hex or binary integer past `i64`, and a float with a misplaced `_` (`1__0.5`, `1.5_`, `1_e5`).
 What differs for them:
 - `tag` is `!!str` here, `!!int` or `!!float` in yq, and `to_number` fails.
-- A computed string spelled so (`.b = "0b101"`) is written bare, as a document's plain `0b101` is echoed, where yq quotes it.
+- A string spelled so, or as a date, that a filter writes (`.b = "0b101"`, `{"d": "2027-01-01"}`, `.b = strenv(D)`) is quoted as in yq since [#10091](https://github.com/rust-works/succinctly/issues/10091), and a document's plain `0b101` is echoed.
+  When a later stage of the pipe rewrites the document (`.b = "0b101" | .c = 1`), the string can still be written bare, because its type is not carried between stages.
 
 Some of that arithmetic is refused by yq and answered here: `.a * 1.5` and `.a / 4` on `1_`, `-_1` or `+_1` (`-_1 / 4` is `-0.25`), and `.a | from_unix` on `0x_2A`.
 
@@ -1525,6 +1526,7 @@ only as text with no record of whether it was a string. A spelling yq reads as a
 likely a plain scalar of that type, and quoting it would change its type on any write, so
 `yaml::go_yaml_dom_scalar` echoes it: a key (`200: ok`, `~: v`, `2001-12-14T01:02:03Z: a`, `-1: b`),
 and a value the YAML 1.2 core schema calls a string but yq types (`2001-12-14`, `0b11`).
+Since [#10091](https://github.com/rust-works/succinctly/issues/10091) a value that is known to be a string (a literal, `strenv`, a computed string; `TimeMark::Text`) is quoted instead.
 A value the core schema types too (`true`, `1`, `null`) can only be a quoted or computed string,
 and is quoted. A JSON key or value is always a string and takes the encoder's choice. The empty key
 of a YAML document keeps its old `''`. Pinned by the `json_string_style_dom_*_3588` and
