@@ -7218,6 +7218,9 @@ One rendering divergence, readable back and pinned:
   | .a + 1` is `2`). Done to the value rather than in the emitter so an existing
   tagged scalar whose cursor reports a quoted style (`a: !!int "5"`, #747) keeps its
   current (already divergent, pre-#798) rendering.
+  Under `-P`, which takes the quotes off again, the scalar keeps its type since [#10057](https://github.com/rust-works/succinctly/issues/10057) (`tests/yq_cli/i10057.rs`): `.. style = "double"` over `a: 1` is `a: 1`, as in yq, and a core tag its text does not resolve to is written (`.a tag = "!!float"` is `a: !!float 1`).
+  Still a string there: a plain timestamp (`2020-01-01` is `"2020-01-01"`, where yq writes it plain), a style written inside `map(...)`, and one read by a later stage that runs over the written document again (`.a style = "double" | [.]`, `.a style = "double" | (.[] | select(style == "double")) line_comment = "x"`).
+  Without `-P` a style cleared by a later stage leaves the string (`.a style = "double" | .a style = ""` is `a: "1"`, and `a: 1` in yq), and so do `-o toml`, `-o lua` and `-o kyaml`, and `-o json` beside a `tag =` (`.a style = "double" | .b tag = "!!str"` is `{"a": "1", "b": "2"}`, where yq writes `"a": 1`).
 
 ### Scalar `==`/`!=` compare by text with a wildcard -- resolved ([#2785](https://github.com/rust-works/succinctly/issues/2785)); lost spellings remain
 

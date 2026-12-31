@@ -460,6 +460,21 @@ fn strip_container_alias_target(
     })
 }
 
+/// Whether the core tag of a non-string scalar is not the one its text resolves to
+/// (`.a tag = "!!float"` over `1`). The tag is then what types the node, so yq writes it under `-P`
+/// too: `!!float 1` (#10057).
+#[inline(never)]
+fn tag_retypes_scalar(meta: &NodeMeta, value: &OwnedValue) -> bool {
+    match meta.tag() {
+        Some(tag @ ("!!int" | "!!float" | "!!bool" | "!!null"))
+            if !matches!(value, OwnedValue::String(_)) =>
+        {
+            typed_scalar_text(meta, value).is_some_and(|text| go_yaml_resolved_tag(&text) != tag)
+        }
+        _ => false,
+    }
+}
+
 fn strip_presentation_style_at_depth(
     value: &OwnedValue,
     tree: &CommentTree,
@@ -518,22 +533,24 @@ fn strip_presentation_style_at_depth(
                 (Some("!!int" | "!!float"), OwnedValue::String(text))
                     if !matches!(resolve_plain_yq(text), ResolvedScalar::Str)
             );
-            CommentTree::leaf(
-                if keeps_tagged_spelling || keeps_number_tag || keeps_str_tag {
-                    next
-                } else {
-                    match tagged_text {
-                        Some((tag, text)) if tag != "!!str" => {
-                            if tag != "!!merge" && go_yaml_resolved_tag(text) == tag {
-                                next.with_tag(None)
-                            } else {
-                                next
-                            }
+            let keeps_tag = keeps_tagged_spelling
+                || keeps_number_tag
+                || keeps_str_tag
+                || tag_retypes_scalar(tree.meta(), value);
+            CommentTree::leaf(if keeps_tag {
+                next
+            } else {
+                match tagged_text {
+                    Some((tag, text)) if tag != "!!str" => {
+                        if tag != "!!merge" && go_yaml_resolved_tag(text) == tag {
+                            next.with_tag(None)
+                        } else {
+                            next
                         }
-                        _ => strip_core_tag(next, None),
                     }
-                },
-            )
+                    _ => strip_core_tag(next, None),
+                }
+            })
         }
         CommentTree::Array(meta, items) => {
             let elements = match value {

@@ -446,9 +446,14 @@ pub(super) fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
             };
             let keep_merge_tree = !succinctly::yaml::merge_anchor_to_spec()
                 && succinctly::yaml::may_hold_merge_keys(cursor);
-            if let Err(refusal) =
-                apply_meta_assign_writes(&writes, &mut value, &mut tree, keep_merge_tree, true)
-            {
+            if let Err(refusal) = apply_meta_assign_writes(
+                &writes,
+                &mut value,
+                &mut tree,
+                keep_merge_tree,
+                true,
+                strip_style,
+            ) {
                 sink.report(DiagStyle::Yq, &refusal, &no_location());
                 return Ok(Vec::new());
             }
@@ -2697,6 +2702,7 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 comments,
                 keep_merge_tree,
                 places_held_comments,
+                strip_style,
             ) {
                 // A write the comment tree cannot place exactly (#2796): no document is
                 // printed, as for any other metadata write that fails.
