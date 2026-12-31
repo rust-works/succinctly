@@ -6575,6 +6575,8 @@ fn a_spelled_scalar_decodes_only_under_the_bridge_index_9106() {
         (ScalarKind::Null, "", "null"),
         (ScalarKind::True, "True", "true"),
         (ScalarKind::False, "FALSE", "false"),
+        (ScalarKind::True, "yes", "true"),
+        (ScalarKind::False, "OFF", "false"),
     ] {
         let token = crate::json::validate::scalar_spelling_token(kind, text).expect("a token");
         let doc = format!("[{token},7]");

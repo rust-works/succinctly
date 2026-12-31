@@ -1164,6 +1164,15 @@ fn stream_owned_value_yaml_at_depth<W: core::fmt::Write>(
         {
             out.write_str("null")
         }
+        // #6292: a word only a `!!bool` made a boolean reads back as a string without the tag.
+        OwnedValue::SpelledScalar(kind, text)
+            if depth > 0
+                && kind
+                    .as_bool()
+                    .is_some_and(|b| crate::yaml::bool_text_needs_tag(text, b)) =>
+        {
+            write!(out, "!!bool {text}")
+        }
         OwnedValue::SpelledScalar(_, text) => out.write_str(text),
         OwnedValue::Null => out.write_str("null"),
         OwnedValue::Bool(true) => out.write_str("true"),

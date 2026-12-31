@@ -16142,7 +16142,8 @@ fn validate_cursor_agrees_over_json_sourced_yaml_numbers_3478() {
 #[test]
 fn only_yq_mode_builds_a_spelled_scalar_2802() {
     let doc = b"a: ~\nb: Null\nc: NULL\nd:\ne: [~, null]\nf: &x ~\ng: *x\n\
-h: True\ni: FALSE\nj: [TRUE, true, False, false, \"True\"]\nk: &y True\nl: *y\n";
+h: True\ni: FALSE\nj: [TRUE, true, False, false, \"True\"]\nk: &y True\nl: *y\n\
+m: !!bool yes\nn: !!bool \"Off\"\no: !!bool true\np: !!bool maybe\n";
     let index = crate::yaml::YamlIndex::build(doc).unwrap();
     let cursor = index
         .root(doc)
@@ -16155,8 +16156,8 @@ h: True\ni: FALSE\nj: [TRUE, true, False, false, \"True\"]\nk: &y True\nl: *y\n"
     };
     assert_eq!(spelled(to_owned_cursor::<JqSemantics, _>(&cursor)), 0);
     assert_eq!(spelled(to_owned_yaml_cursor::<JqSemantics, _>(&cursor)), 0);
-    assert_eq!(spelled(to_owned_cursor::<YqSemantics, _>(&cursor)), 13);
-    assert_eq!(spelled(to_owned_yaml_cursor::<YqSemantics, _>(&cursor)), 13);
+    assert_eq!(spelled(to_owned_cursor::<YqSemantics, _>(&cursor)), 15);
+    assert_eq!(spelled(to_owned_yaml_cursor::<YqSemantics, _>(&cursor)), 15);
 }
 
 /// #2664: the YAML scalar override ([`yaml_scalar_in_one_resolve`]) is a
@@ -16171,7 +16172,7 @@ fn yaml_one_resolve_override_agrees_with_the_accessor_chain_2664() {
             "a: -0\nb: .inf\nc: -.inf\nd: .nan\ne: 0x1F\nf: 0o7\ng: 1_000\nh: 1e3\ni: .5\nj: 007\nk: 1.0\nl: 1.50\nm: +1\nn: 0b11\n",
             "a: ~\nb: null\nc: true\nd: True\ne: yes\nf: 12345678901234567890\ng: 1e400\nh: -0.0\ni: 0.1e1\nj: 1.e5\nk: 0.30000000000000004\nl: 9223372036854775808\nm: 5e-324\n",
             "a: \"1\"\nb: '2'\nc: \"true\"\nd: \"\"\ne: 'it''s'\nf: |\n  block\n  text\ng: >\n  folded\n  text\n",
-            "a: !!str 1\nb: !!int \"5\"\nc: !!float 2\nd: !!float \"3\"\ne: !!bool \"true\"\nf: !!null x\ng: !!int 0x10\nh: !!float 100000000000000000000\ni: !!float .inf\nj: !!int abc\nk: !!custom 7\n",
+            "a: !!str 1\nb: !!int \"5\"\nc: !!float 2\nd: !!float \"3\"\ne: !!bool \"true\"\nf: !!null x\ng: !!int 0x10\nh: !!float 100000000000000000000\ni: !!float .inf\nj: !!int abc\nk: !!custom 7\nl: !!bool \"no\"\nm: !!bool True\n",
             "- !!str 1\n- !!float 2\n- !!int \"7\"\n-\n  !!str 3\n- !!float\n  4\n",
             "x: &a !!str 1\ny: *a\nz: &b !!float 2\nw: *b\nv: &c 5\nu: *c\n",
             "a: &x hello\nb: *x\nc: [*x, *x]\n",

@@ -1874,7 +1874,7 @@ fn yaml_scalar_in_one_resolve<S: EvalSemantics, W: AsRef<[u64]> + Clone>(
             // `None` skips a second resolve.
             if let Some(tag) = cursor.explicit_tag_at(None) {
                 if let Some(resolved) = crate::yaml::resolve_tagged(&text, tag) {
-                    let mut owned = resolved_scalar_to_owned::<S>(resolved, text);
+                    let mut owned = tagged_resolution_to_owned::<S>(resolved, text);
                     if S::TAG == EvalTag::Yq
                         && matches!(
                             tag,
@@ -3399,7 +3399,31 @@ fn tagged_scalar_to_owned<S: EvalSemantics, V: DocumentValue>(
 ) -> Option<OwnedValue> {
     let text = value.as_str()?;
     let resolved = crate::yaml::resolve_tagged(&text, tag)?;
-    Some(resolved_scalar_to_owned::<S>(resolved, text))
+    Some(tagged_resolution_to_owned::<S>(resolved, text))
+}
+
+/// [`resolved_scalar_to_owned`] for a scalar an explicit tag resolved: in yq mode a `!!bool` keeps
+/// the text it was written with (`yes`, `True`, #6292), as yq compares it and builds from it.
+///
+/// Only a text the reindex bridge can carry is kept: any other (`!!bool maybe`, an empty one)
+/// would come back from the bridge without its text and be taken for a value the filter wrote.
+fn tagged_resolution_to_owned<S: EvalSemantics>(
+    resolved: crate::yaml::ResolvedScalar,
+    text: Cow<'_, str>,
+) -> OwnedValue {
+    if S::TAG == EvalTag::Yq {
+        if let crate::yaml::ResolvedScalar::Bool(b) = resolved {
+            let kind = if b {
+                super::value::ScalarKind::True
+            } else {
+                super::value::ScalarKind::False
+            };
+            if let Some(spelling) = crate::json::validate::scalar_spelling(kind, &text) {
+                return OwnedValue::SpelledScalar(kind, spelling.into());
+            }
+        }
+    }
+    resolved_scalar_to_owned::<S>(resolved, text)
 }
 
 /// [`ResolvedScalar::to_owned_value`] under `S`'s number model (#1071).
@@ -59836,6 +59860,13 @@ fn eval_has_generic<S: EvalSemantics, V: DocumentValue>(
             // A mapping compares the node's text, an array reads an index (#8734).
             match tag_forced_text::<S, _>(&c, &c.value(), &owned) {
                 Some(text) if listed_object::<S, V>(&value).is_some() => OwnedValue::String(text),
+                // An alias's own text is the anchor's name, not the text the value carries (#6292).
+                _ if matches!(owned, OwnedValue::SpelledScalar(..))
+                    && c.is_alias()
+                    && listed_object::<S, V>(&value).is_some() =>
+                {
+                    OwnedValue::String(c.alias().unwrap_or_default().into())
+                }
                 _ => owned,
             }
         }
@@ -59849,8 +59880,9 @@ fn eval_has_generic<S: EvalSemantics, V: DocumentValue>(
 
 /// The text of a node that an explicit tag makes a null or a bool (`!!null x`, `!!bool True`), as a
 /// string (#8734). yq's `to_string` and `has` read that text, and `owned`, the value the node
-/// resolved to, keeps none of it (ADR-0028). `None` for every other node, an alias included (its
-/// text is the anchor's name), and in jq mode. An untagged `True` carries its own text.
+/// resolved to, may keep none of it (ADR-0028). `None` for every other node, an alias included (its
+/// text is the anchor's name), and in jq mode. An untagged `True` carries its own text, and so does
+/// a `!!bool yes` (#6292).
 fn tag_forced_text<S: EvalSemantics, C: DocumentCursor>(
     cursor: &C,
     value: &C::Value,

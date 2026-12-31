@@ -189,10 +189,14 @@ fn scalar_spelling_token_round_trips_9106() {
     assert_eq!(scalar_spelling_token(ScalarKind::Null, "null"), None);
     assert_eq!(scalar_spelling_token(ScalarKind::Null, "zzz"), None);
     assert_eq!(scalar_spelling_token(ScalarKind::True, "~"), None);
+    assert_eq!(scalar_spelling_token(ScalarKind::False, "yes"), None);
+    assert_eq!(scalar_spelling_token(ScalarKind::False, "maybe"), None);
     for other in [
         "3",
         "30",
-        "38e999e999",
+        "324e999e999",
+        "308e999e999",
+        "3100e999e999",
         "3e999e999",
         "31e999",
         "31e999e9990",

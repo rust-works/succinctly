@@ -10530,15 +10530,12 @@ fn test_yaml_explicit_tag_eq_and_arithmetic_resolve_747() -> Result<()> {
     assert_eq!(code, 0);
     assert_eq!(eq_null.trim(), "true");
 
-    // Real yq answers `false` here (captured, v4.53.3): its `==` compares
-    // the node's *text* `yes` against `true` (#2785). The tag resolves the
-    // value to `Bool(true)` on the way to `OwnedValue`, and that spelling is
-    // gone by the time `==` runs -- the same spelling class as `.a |
-    // tostring` printing `"true"` where yq prints `"yes"`. A recorded
-    // residual, not a target.
+    // `false`, as in real yq (captured, v4.53.3): its `==` compares the
+    // node's *text* `yes` against `true` (#2785), which the value keeps
+    // since #6292.
     let (eq_bool, code) = run_yq_stdin(".a == true", "a: !!bool \"yes\"\n", &[])?;
     assert_eq!(code, 0);
-    assert_eq!(eq_bool.trim(), "true");
+    assert_eq!(eq_bool.trim(), "false");
 
     // `false`, as in real yq (captured): text `5` against `5.0`. The tag
     // still makes the node a float -- `.a == 5` is `true` in both, and the

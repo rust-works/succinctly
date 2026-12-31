@@ -967,8 +967,8 @@ pub(crate) fn yq_null_ordering_is_false<S: EvalSemantics>(
 /// literal keeps its spelling through `NumberLiteral`, which is what makes
 /// `1e3 == 1000` come out `false` here too, and a document's `True` or `~`
 /// keeps its own through `SpelledScalar` (ADR-0028), so `True == true` is
-/// `false` as in yq. The residual is a text a tag forces (`!!bool yes`,
-/// #6292), which the value does not keep.
+/// `false` as in yq, and so is `!!bool yes == true` (#6292). The residual is a
+/// tagged text the value does not keep (`!!bool maybe`, an empty `!!bool`).
 ///
 /// Deliberately **not** folded into [`owned_value_eq`], #950's one shared
 /// definition for the dedup builtins: the glob makes this relation
@@ -52522,7 +52522,7 @@ const YQ_NODE_RULE_IN_PLACE: u8 = 2;
 ///
 /// Only for a program that navigates and does nothing else (`on`): there every node it prints is
 /// one yq prints too. A program that compares or tests a value can keep a node yq drops where the
-/// two disagree on what the node is (`select(. == false)` keeps `!!bool no` here and not in yq), and
+/// two disagree on what the node is (`select(. == false)` keeps `!!bool maybe` here and not in yq), and
 /// the rule would then count that node as a match and let `-i` write a file yq leaves. Such a program
 /// keeps the value's truthiness, which counts fewer matches.
 ///
@@ -62974,22 +62974,13 @@ pub(crate) fn yq_non_numeric_mapping_key_text<S: EvalSemantics>(
         OwnedValue::Bool(true) => Some("true"),
         OwnedValue::Bool(false) => Some("false"),
         OwnedValue::Null => Some("null"),
-        // ADR-0028: a spelled null keys a mapping by its own text (`~: 1`, `'': 1`).
-        OwnedValue::SpelledScalar(ScalarKind::Null, text) => Some(match &**text {
-            "~" => "~",
-            "Null" => "Null",
-            "NULL" => "NULL",
-            "" => "",
-            _ => "null",
-        }),
-        // Likewise a spelled boolean (`True: 1`).
-        OwnedValue::SpelledScalar(kind, text) => Some(match &**text {
-            "True" => "True",
-            "TRUE" => "TRUE",
-            "False" => "False",
-            "FALSE" => "FALSE",
-            _ => kind.canonical_text(),
-        }),
+        // ADR-0028: a spelled null or boolean keys a mapping by its own text (`~: 1`, `'': 1`,
+        // `True: 1`, and `yes: 1` from a `!!bool yes`, #6292). The bridge's table is the one list
+        // of those spellings.
+        OwnedValue::SpelledScalar(kind, text) => Some(
+            crate::json::validate::scalar_spelling(*kind, text)
+                .unwrap_or_else(|| kind.canonical_text()),
+        ),
         OwnedValue::Array(_) | OwnedValue::Object(_) => Some(""),
         _ => None,
     }

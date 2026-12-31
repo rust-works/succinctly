@@ -1011,6 +1011,14 @@ pub fn resolve_tagged(text: &str, tag: &str) -> Option<ResolvedScalar> {
     }
 }
 
+/// Whether `text`, written as a plain scalar, needs its `!!bool` tag to be the boolean `value`
+/// again (`yes`, `off`, #6292), as `True` and `false` do not.
+#[doc(hidden)]
+#[must_use]
+pub fn bool_text_needs_tag(text: &str, value: bool) -> bool {
+    !matches!(resolve_plain(text), ResolvedScalar::Bool(read) if read == value)
+}
+
 /// Whether every `_` in `text` has an ASCII digit on both sides, the placement Go's `ParseFloat`
 /// accepts (#6938).
 pub(crate) fn underscores_sit_between_digits(text: &str) -> bool {

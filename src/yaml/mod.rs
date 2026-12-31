@@ -482,11 +482,11 @@ pub use light::{merge_anchor_to_spec, set_merge_anchor_to_spec};
 pub use locate::{locate_offset, locate_offset_detailed, LocateResult};
 #[cfg(feature = "std")]
 pub use parser::note_front_matter_read_as_text;
-#[doc(hidden)]
-pub use scalar::overflowed_int_json_text;
 pub use scalar::whole_float_as_int;
 #[doc(hidden)]
 pub use scalar::NONFINITE_LITERALS;
+#[doc(hidden)]
+pub use scalar::{bool_text_needs_tag, overflowed_int_json_text};
 pub use scalar::{
     int_text_reads_back_as_string, is_non_specific_tag, is_signed_prefixed_int_text,
     is_spelled_float, is_spelled_int, spelled_float_json_text, spelled_int_json_text,

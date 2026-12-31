@@ -1575,9 +1575,9 @@ pub(crate) fn parse_nonfinite_literal_token(bytes: &[u8]) -> Option<&'static str
 /// reindex bridge (ADR-0028, #9106), each with what it resolves to. A token names one by its place
 /// here, so the reader hands back the static text without allocating.
 ///
-/// The boolean rows are read and written like the null ones, but nothing builds a spelled boolean
-/// yet (#2802's P3).
-const SCALAR_SPELLINGS: [(crate::jq::ScalarKind, &str); 8] = {
+/// The rows from `y` on are booleans only under an explicit `!!bool` (#6292): untagged, YAML 1.2
+/// reads those words as strings.
+const SCALAR_SPELLINGS: [(crate::jq::ScalarKind, &str); 24] = {
     use crate::jq::ScalarKind::{False, Null, True};
     [
         (Null, ""),
@@ -1588,12 +1588,28 @@ const SCALAR_SPELLINGS: [(crate::jq::ScalarKind, &str); 8] = {
         (True, "TRUE"),
         (False, "False"),
         (False, "FALSE"),
+        (True, "y"),
+        (True, "Y"),
+        (True, "yes"),
+        (True, "Yes"),
+        (True, "YES"),
+        (True, "on"),
+        (True, "On"),
+        (True, "ON"),
+        (False, "n"),
+        (False, "N"),
+        (False, "no"),
+        (False, "No"),
+        (False, "NO"),
+        (False, "off"),
+        (False, "Off"),
+        (False, "OFF"),
     ]
 };
 
 /// The token of each [`SCALAR_SPELLINGS`] entry, written out so that a document full of spelled
 /// nulls crosses without an allocation per null. The round-trip test ties the two tables together.
-const SCALAR_SPELLING_TOKENS: [&str; 8] = [
+const SCALAR_SPELLING_TOKENS: [&str; 24] = [
     "30e999e999",
     "31e999e999",
     "32e999e999",
@@ -1602,11 +1618,27 @@ const SCALAR_SPELLING_TOKENS: [&str; 8] = [
     "35e999e999",
     "36e999e999",
     "37e999e999",
+    "38e999e999",
+    "39e999e999",
+    "310e999e999",
+    "311e999e999",
+    "312e999e999",
+    "313e999e999",
+    "314e999e999",
+    "315e999e999",
+    "316e999e999",
+    "317e999e999",
+    "318e999e999",
+    "319e999e999",
+    "320e999e999",
+    "321e999e999",
+    "322e999e999",
+    "323e999e999",
 ];
 
 /// The reindex bridge's token for a null or boolean spelled `text` (`~`, an empty value, `True`,
 /// #9106): `3`, its place in [`SCALAR_SPELLINGS`], then [`NONFINITE_LITERAL_TOKEN_SUFFIX`]. `None`
-/// for a text with no place there (a tag-forced `!!null x`), which crosses as its canonical value.
+/// for a text with no place there (`!!bool maybe`, `!!null x`), which crosses as its canonical value.
 ///
 /// It follows [`nonfinite_literal_token`]: `str::parse` rejects it, the semi-index scanners read it
 /// whole as a number span, and the leading `3` keeps it apart from every other family (`4`, `5` and
@@ -1617,10 +1649,21 @@ pub(crate) fn scalar_spelling_token(
     kind: crate::jq::ScalarKind,
     text: &str,
 ) -> Option<&'static str> {
-    let index = SCALAR_SPELLINGS
-        .iter()
-        .position(|&(of, spelling)| of == kind && spelling == text)?;
+    let index = scalar_spelling_index(kind, text)?;
     Some(SCALAR_SPELLING_TOKENS[index])
+}
+
+fn scalar_spelling_index(kind: crate::jq::ScalarKind, text: &str) -> Option<usize> {
+    SCALAR_SPELLINGS
+        .iter()
+        .position(|&(of, spelling)| of == kind && spelling == text)
+}
+
+/// The table's own copy of `text` where it spells `kind`, so that a value built with it is one
+/// [`scalar_spelling_token`] can carry.
+#[must_use]
+pub(crate) fn scalar_spelling(kind: crate::jq::ScalarKind, text: &str) -> Option<&'static str> {
+    scalar_spelling_index(kind, text).map(|index| SCALAR_SPELLINGS[index].1)
 }
 
 /// Decodes a [`scalar_spelling_token`], `None` for anything else.
@@ -1628,11 +1671,16 @@ pub(crate) fn scalar_spelling_token(
 pub(crate) fn parse_scalar_spelling_token(
     bytes: &[u8],
 ) -> Option<(crate::jq::ScalarKind, &'static str)> {
-    let &[b'3', index @ b'0'..=b'7', ref suffix @ ..] = bytes else {
-        return None;
+    let index = bytes
+        .strip_prefix(b"3")?
+        .strip_suffix(NONFINITE_LITERAL_TOKEN_SUFFIX.as_bytes())?;
+    // Digits only, no leading zero: exactly what `SCALAR_SPELLING_TOKENS` holds.
+    let index = match *index {
+        [ones @ b'0'..=b'9'] => ones - b'0',
+        [tens @ b'1'..=b'9', ones @ b'0'..=b'9'] => (tens - b'0') * 10 + (ones - b'0'),
+        _ => return None,
     };
-    (suffix == NONFINITE_LITERAL_TOKEN_SUFFIX.as_bytes())
-        .then(|| SCALAR_SPELLINGS[usize::from(index - b'0')])
+    SCALAR_SPELLINGS.get(usize::from(index)).copied()
 }
 
 /// The suffix [`spelling_token`] ends in: [`NONFINITE_LITERAL_TOKEN_SUFFIX`]'s doubled exponent
