@@ -746,6 +746,10 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
             if let Some(resolved) = resolve_update_map_metadata(cursor, write) {
                 return Some(resolved);
             }
+            // `.x |= (select(tag == "!foo") | f)` is `(.x | select(tag == "!foo")) |= f` (#10061).
+            if let Some(resolved) = resolve_select_body(cursor, write, defs) {
+                return Some(resolved);
+            }
             let deleting = is_del(write);
             let meta_slot = match strip_parens(write) {
                 Expr::MetaAssign { slot, .. } => Some(*slot),
@@ -1559,9 +1563,188 @@ fn resolve_flat_update<W: AsRef<[u64]> + Clone>(
     Some(Expr::Pipe(vec![resolved, created].into()))
 }
 
+/// `PATH |= (select(C) | f)`, whose `C` compares only the `tag` or `type` of the node or of a key
+/// below it, as `(PATH | select(C)) |= f` resolved on the cursor (#10061): the body runs over the
+/// owned value, which answers the tag of a plain scalar for `!foo x` and `!!binary aGk=`.
+///
+/// `None`, where the body runs as written, unless the two are one write in yq:
+///
+/// - `f` answers nothing where the `select` does ([`answers_nothing_for_nothing`]);
+/// - no updated node is written before the condition of another reads it: none is listed twice or
+///   shared by an alias or a merge key, and none below a selected one (nor, for a condition that
+///   reads below its node, below any) is updated too;
+/// - every node on the way is there and has a path that names it, as yq's traversal creates the
+///   missing ones and a write by paths does not.
+#[cold]
+#[inline(never)]
+fn resolve_select_body<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    write: &Expr,
+    defs: &[&Expr],
+) -> Option<Expr> {
+    let Expr::Update { path, filter } = strip_parens(write) else {
+        return None;
+    };
+    let path = &**path;
+    let steps_only = is_pure_navigation(path)
+        && !jq::walk::any_subexpr(path, &mut |e| {
+            matches!(e, Expr::RecursiveDescentWithKeys | Expr::Slice { .. })
+        });
+    let mut stages = Vec::new();
+    flatten_plain_pipe(filter, &mut stages);
+    let at = stages
+        .iter()
+        .take_while(|stage| {
+            matches!(strip_parens(stage), Expr::Builtin(Builtin::Select(cond))
+                if compares_tags_only(cond))
+        })
+        .count();
+    let (selects, body) = stages.split_at(at);
+    if !steps_only
+        || selects.is_empty()
+        || body.is_empty()
+        || !body.iter().all(|stage| answers_nothing_for_nothing(stage))
+        || cursor.index().has_aliases()
+        || succinctly::yaml::may_hold_merge_keys(cursor)
+    {
+        return None;
+    }
+    let mut selection = vec![path.clone()];
+    selection.extend(selects.iter().map(|stage| (*stage).clone()));
+    let selection = Expr::pipe(selection);
+    // A refusal is an `error(...)`, which the write as it stands does not raise.
+    let target = cursor_metadata_target(cursor, &selection, defs, false, None, None)
+        .filter(|target| !jq::walk::any_subexpr(target, &mut |e| matches!(e, Expr::Error(_))))?;
+    let named = comma_alternatives(&[path])?
+        .iter()
+        .all(|way| reaches_nodes(cursor, Vec::new(), way) && paths_name_the_keys(cursor, way));
+    if !named {
+        return None;
+    }
+    let updated = cursor_answers(cursor, &[path], Builtin::PathNoArg)?;
+    let selected = cursor_answers(cursor, &[&selection], Builtin::PathNoArg)?;
+    let (all, selected) = (path_keys(&updated), path_keys(&selected));
+    let reads_below = selects
+        .iter()
+        .any(|stage| jq::walk::any_subexpr(stage, &mut |e| matches!(e, Expr::Field(_))));
+    let written_first = if reads_below { &all } else { &selected };
+    (all.len() == updated.len() && !holds_any_of(written_first, &all)).then(|| Expr::Update {
+        path: Box::new(target),
+        filter: Box::new(pipe_of(body)),
+    })
+}
+
+/// Whether a `select` condition does nothing but compare the `tag` or `type` of its node, or of a
+/// key below it (`.k | tag == "!foo"`), with string literals.
+fn compares_tags_only(cond: &Expr) -> bool {
+    let reads_tag = |e: &Expr| matches!(e, Expr::Builtin(Builtin::Tag | Builtin::Type));
+    let is_text = |e: &Expr| matches!(e, Expr::Literal(Literal::String(_)));
+    match strip_parens(cond) {
+        Expr::And(left, right) | Expr::Or(left, right) => {
+            compares_tags_only(left) && compares_tags_only(right)
+        }
+        Expr::Compare {
+            op: jq::CompareOp::Eq | jq::CompareOp::Ne,
+            left,
+            right,
+        } => {
+            let (left, right) = (strip_parens(left), strip_parens(right));
+            (reads_tag(left) && is_text(right)) || (is_text(left) && reads_tag(right))
+        }
+        Expr::Pipe(stages) => {
+            let mut rest = stages
+                .iter()
+                .skip_while(|stage| matches!(strip_parens(stage), Expr::Field(_)));
+            rest.next().is_some_and(compares_tags_only)
+                && rest.all(|stage| matches!(strip_parens(stage), Expr::Not))
+        }
+        _ => false,
+    }
+}
+
+/// Whether yq answers nothing from `stage` where the stage before it answered nothing. A literal is
+/// answered all the same (`.[] |= (select(tag == "!foo") | "r")` writes `r` to every node), and so
+/// are `[.]`, `"a\(.)"`, `. and true` and `"z" // .`, so only the forms known to are taken.
+fn answers_nothing_for_nothing(stage: &Expr) -> bool {
+    let nothing = answers_nothing_for_nothing;
+    let operand = |e: &Expr| nothing(e) || is_plain_literal(e);
+    match strip_parens(stage) {
+        Expr::Format(_) => true,
+        Expr::Pipe(stages) => stages.iter().all(nothing),
+        Expr::Alternative(left, right) => nothing(left) && operand(right),
+        Expr::Arithmetic { left, right, .. } => {
+            operand(left) && operand(right) && (nothing(left) || nothing(right))
+        }
+        Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. } => {
+            is_pure_navigation(path) && operand(value)
+        }
+        Expr::Update { path, filter } => is_pure_navigation(path) && operand(filter),
+        Expr::Builtin(builtin) => match builtin {
+            Builtin::Del(target) => is_pure_navigation(target),
+            Builtin::Split(by) | Builtin::Join(by) => is_plain_literal(by),
+            Builtin::Sub(pattern, with) => is_plain_literal(pattern) && is_plain_literal(with),
+            other => matches!(
+                other,
+                Builtin::Upcase
+                    | Builtin::Downcase
+                    | Builtin::Trim
+                    | Builtin::Length
+                    | Builtin::ToString
+                    | Builtin::ToNumber
+                    | Builtin::ToJson
+                    | Builtin::Keys
+                    | Builtin::Sort
+                    | Builtin::Reverse
+                    | Builtin::Unique
+            ),
+        },
+        other => is_pure_navigation(other),
+    }
+}
+
+/// Whether the path of each node the steps of `way` pass ends in the key as the document spells it.
+/// A path writes `0x1F` as `31`, which names another key.
+fn paths_name_the_keys<W: AsRef<[u64]> + Clone>(cursor: YamlCursor<'_, W>, way: &[&Expr]) -> bool {
+    let key = Expr::Builtin(Builtin::Key);
+    (1..=way.len()).all(|end| {
+        let mut keys = way[..end].to_vec();
+        let paths = cursor_answers(cursor, &keys, Builtin::PathNoArg);
+        keys.push(&key);
+        let texts = cursor_answers(cursor, &keys, Builtin::ToString);
+        paths.zip(texts).is_some_and(|(paths, texts)| {
+            // The root has no key.
+            let steps: Vec<&OwnedValue> = paths
+                .iter()
+                .filter_map(|path| path.as_array()?.last())
+                .collect();
+            steps.len() == texts.len()
+                && steps.iter().zip(&texts).all(|pair| match pair {
+                    (OwnedValue::Int(idx), OwnedValue::String(text)) => *idx.to_string() == **text,
+                    (step, text) => *step == text,
+                })
+        })
+    })
+}
+
 /// Whether one of the nodes at `paths` is inside another; a node listed twice is not.
 fn holds_one_another(paths: &[OwnedValue]) -> bool {
-    let keys: BTreeSet<Vec<Result<i64, &str>>> = paths
+    let keys = path_keys(paths);
+    holds_any_of(&keys, &keys)
+}
+
+/// Whether a node of `inner` is inside one of `outer`.
+fn holds_any_of(
+    outer: &BTreeSet<Vec<Result<i64, &str>>>,
+    inner: &BTreeSet<Vec<Result<i64, &str>>>,
+) -> bool {
+    inner
+        .iter()
+        .any(|key| (0..key.len()).any(|len| outer.contains(&key[..len])))
+}
+
+/// The steps of each of `paths`, each path once.
+fn path_keys(paths: &[OwnedValue]) -> BTreeSet<Vec<Result<i64, &str>>> {
+    paths
         .iter()
         .filter_map(|path| {
             let OwnedValue::Array(steps) = path else {
@@ -1578,9 +1761,7 @@ fn holds_one_another(paths: &[OwnedValue]) -> bool {
                     .collect(),
             )
         })
-        .collect();
-    keys.iter()
-        .any(|key| (0..key.len()).any(|len| keys.contains(&key[..len])))
+        .collect()
 }
 
 /// Whether two of the selected nodes are one list item: the same position in the document, which
