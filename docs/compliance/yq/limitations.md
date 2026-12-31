@@ -7022,8 +7022,7 @@ ruled out), even though real yq supports every one of them:
   Below fixed steps the body may also write literals and `del`, and may rename its own node before it writes literals (`with(.c.d; key = "z" | . = 3)`), but not before a `del` or another rename.
   With any other path, name or stage (`with(.l[]; (.d | key) = .k)`, `with(.c; .k = .d | (.d | key) = "z")`) the key is renamed, but the nodes the path names lose their comments and styles, which yq keeps.
   A new name that the mapping already has is refused there too, where yq writes both keys.
-  A key that a `<<` merges into the mapping too (`d` in `c: {<<: *x, d: 5}` where `x` has a `d`) is refused in every spelling, `(.c.d | key) = "z"` included, where yq renames the own one: the merged `d` and the `<<` would be lost here.
-  So is a key of a mapping that has a `<<` of its own and is merged into another (`k` in `b: &b {<<: *a, k: 1}` / `m: {<<: *b}`), which would drop out of `m`.
+  Those two readings, a `|=` that renames over a `.[]` and a rename of the body's own node before a literal, are for a document without a `<<`, and not for `--eval-all`: elsewhere the write is made and the rename dropped, since a key rename can lose a member that a `<<` merges.
   Still dropped are a bare `key` target (`with(.c.d; key = "z")`) with such another path, name or stage, as in `.c[] |= (key += "x" | . = 3)`, and a rename that a `|=` body follows with a `select` that fails.
   Over a mapping that gets `d` from a `<<` merge, `with(.. | select(has("d")); (.d | key) = .k)` writes a key on that mapping, as the same body of a `|=` does, where yq leaves the mapping alone ([#4954](https://github.com/rust-works/succinctly/issues/4954), [#9250](https://github.com/rust-works/succinctly/issues/9250)).
   `(PATH | key) style = "x"` is refused in each spelling read as a key target, since a key has to be found as the node yq steps to, which the paths of a value do not say.

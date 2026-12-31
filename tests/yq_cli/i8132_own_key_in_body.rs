@@ -22,7 +22,6 @@ const RENAMED: &[(&str, &str, &str)] = &[
     (DOC, r#"with(.m; .[] |= (key += "z"))"#, ALL_Z),
     (CHAIN, r#".m[] |= (key += "z")"#, "m: {xzz: 1, xz: 2}\n"),
     (ALIAS, r#".m[] |= (key += "z")"#, "b: &q {a: 1}\nm:\n  xz: *q\n  yz: *q\n"),
-    (MERGE, r#".m[] |= (key += "z")"#, "b: &q\n  xz: 1\nm:\n  !!merge <<: *q\n  yz: 2\n"),
     // The items of a sequence have no key.
     (SEQ, r#".m[] |= (key += "z")"#, SEQ),
     (DOC, r#"with(.m.x; key = "q" | . = 3)"#, X_IS_Q),
@@ -32,7 +31,6 @@ const RENAMED: &[(&str, &str, &str)] = &[
     (DOC, r#"with(.m.w; key = "q" | . = 3)"#, "# h\nm:\n  # hx\n  x: 1 # cx\n  \"y\": 'two' # cy\n  q: 3\nn: 3\n"),
     (NEST, r#"with(.m.x; key = "q" | .a = 9 | .b = 1)"#, "m:\n  q: # c\n    a: 9 # ca\n    k: 5\n    b: 1\n  y: [1, 2]\n"),
     (ALIAS, r#"with(.m.x; key = "q" | .a = 9)"#, "b: &q {a: 9}\nm:\n  q: *q\n  y: *q\n"),
-    (MERGE, r#"with(.m.x; key = "q" | . = 3)"#, "b: &q\n  q: 3\nm:\n  !!merge <<: *q\n  y: 2\n"),
 ];
 
 #[test]
@@ -50,36 +48,47 @@ fn the_own_key_is_renamed_beside_a_write_and_over_the_members_8132() -> Result<(
     Ok(())
 }
 
-/// yq writes both members of a pair that ends with one name, keeps a `<<` beside a renamed own key that
-/// it merges too, and renames a member of a mapping merged along with its own `<<`. A value of one member
-/// per key can show none of these, so nothing is written.
+/// A name that a sibling has is refused, as in a plain rename. yq writes both members, which a value of
+/// one member per key cannot hold.
 #[test]
-fn a_rename_that_would_lose_a_member_is_refused_8132() -> Result<()> {
-    const HIDES: &str = "b: &q {x: 1, z: 2}\nm: {<<: *q, x: 5, w: 2}\n";
-    const CHAINED: &str = "a: &a {x: 1}\nb: &b {<<: *a, k: 1}\nm: {<<: *b, w: 5}\n";
-    let same = "already has that key";
-    let merged = "a member that a `<<` merges would be lost";
-    for (input, filter, needle) in [
-        (DOC, r#".m[] |= (key = "q")"#, same),
-        (DOC, r#"with(.m.x; key = "y" | . = 3)"#, same),
-        (
-            "m: {x: 1, xz: 2}\n",
-            r#"with(.m.x; key += "z" | . = 3)"#,
-            same,
-        ),
-        (HIDES, r#".m[] |= (key += "z")"#, merged),
-        (HIDES, r#"with(.m.x; key = "n" | . = 3)"#, merged),
-        (HIDES, r#"(.m.x | key) = "n""#, merged),
-        (CHAINED, r#".m[] |= (key += "z")"#, merged),
-        (CHAINED, r#"(.m.k | key) = "n""#, merged),
+fn a_new_name_that_a_sibling_has_is_refused_8132() -> Result<()> {
+    for (input, filter) in [
+        (DOC, r#".m[] |= (key = "q")"#),
+        (DOC, r#"with(.m.x; key = "y" | . = 3)"#),
+        ("m: {x: 1, xz: 2}\n", r#"with(.m.x; key += "z" | . = 3)"#),
     ] {
         let (out, err, code) = run_yq_stdin_with_stderr(filter, input, &[])?;
         assert_eq!((out.as_str(), code), ("", 1), "{filter}: {err}");
-        assert!(err.contains(needle), "{filter}: {err}");
+        assert!(err.contains("already has that key"), "{filter}: {err}");
     }
-    // Another member of that mapping is still renamed (yq v4.53.3).
-    let (out, code) = run_yq_stdin(r#"(.m.w | key) = "n""#, HIDES, &[])?;
-    let want = "b: &q {x: 1, z: 2}\nm: {!!merge <<: *q, x: 5, n: 2}\n";
+    Ok(())
+}
+
+/// Over a document with a `<<`, where a key rename can lose a merged member, the rename is still
+/// dropped and the write made. yq renames the keys.
+#[test]
+fn a_document_with_a_merge_key_keeps_its_keys_8132() -> Result<()> {
+    let kept = "b: &q\n  x: 1\nm:\n  !!merge <<: *q\n  y: 2\n";
+    for (filter, want) in [
+        (r#".m[] |= (key += "z")"#, kept),
+        (r#".m[] |= (key |= . + "z")"#, kept),
+        (
+            r#"with(.m.y; key = "q" | . = 3)"#,
+            "b: &q\n  x: 1\nm:\n  !!merge <<: *q\n  y: 3\n",
+        ),
+    ] {
+        let (out, code) = run_yq_stdin(filter, MERGE, &[])?;
+        assert_eq!((out.as_str(), code), (want, 0), "{filter}");
+    }
+    Ok(())
+}
+
+/// JSON output, and a program with more stages, go by the same reading (yq v4.53.3).
+#[test]
+fn the_own_key_is_renamed_in_json_and_between_stages_8132() -> Result<()> {
+    let filter = r#".n = 4 | .m[] |= (key += "z") | .m.xz = 5"#;
+    let (out, code) = run_yq_stdin(filter, DOC, &["-o=json", "-I=0"])?;
+    let want = "{\"m\":{\"xz\":5,\"yz\":\"two\"},\"n\":4}\n";
     assert_eq!((out.as_str(), code), (want, 0));
     Ok(())
 }
