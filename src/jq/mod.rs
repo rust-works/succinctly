@@ -172,7 +172,7 @@ mod locale_time;
 mod math;
 mod node_text;
 #[cfg(feature = "regex")]
-mod onig_ffi;
+mod onig;
 mod parse_message;
 mod parser;
 

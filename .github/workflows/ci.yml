@@ -1510,10 +1510,8 @@ jobs:
           RUSTUP_TOOLCHAIN: ${{ steps.msrv.outputs.version }}
         run: cargo check --locked --features cli,simd,regex,serde
 
-  # #7965 (ADR-0031): the vendored Oniguruma, built by `build.rs` through `cc` whenever the
-  # `regex` feature is on, run on Linux and on a native Windows host with MSVC. It is the only
-  # job that compiles the C on Windows: the `Clippy` job's Windows step type-checks from Linux,
-  # where `build.rs` leaves the C out.
+  # jq mode's regex engine (`oniguruma-rs`, #9860, ADR-0038) through its wrapper, on Linux and on a
+  # native Windows host: the `Clippy` job's Windows step only type-checks, from Linux.
   oniguruma:
     name: Oniguruma (${{ matrix.os }})
     needs: gate
@@ -1529,13 +1527,12 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build the vendored Oniguruma and run its FFI tests
-        run: cargo test --locked --lib --features regex jq::onig_ffi
+      - name: Run the regex engine's tests
+        run: cargo test --locked --lib --features regex jq::onig
 
       # jq's `f_match` ported onto the library, the default engine since step 4b
       # (`tests/jq_cli/i7965.rs`). The corpus gate itself is scripts/jq-regex-corpus.py's. Not on
-      # Windows: `jq_cli_tests` does not compile there (its FIFO helpers are Unix-only), and the C
-      # build above is what only Windows checks.
+      # Windows: `jq_cli_tests` does not compile there (its FIFO helpers are Unix-only).
       - name: Run the jq adapter's CLI tests
         if: runner.os != 'Windows'
         run: cargo test --locked --features cli --test jq_cli_tests per_issue::i7965

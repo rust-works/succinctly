@@ -26,18 +26,11 @@ categories = ["data-structures", "algorithms"]
 # (`src/**/tests.rs`, `src/**/test_support.rs`) are excluded too;
 # `cargo package --verify --features cli` verifies the lib and binary build
 # without them (#8988), and `scripts/crate_size.py` keeps large test modules
-# in them (#9722). The vendored Oniguruma's README,
-# checksums and patch file, which the build never reads, stay out as well
-# (#9113); its COPYING ships, and build.rs copies the Windows config headers.
+# in them (#9722).
 include = [
     "/src/**/*",
     "!/src/**/tests.rs",
     "!/src/**/test_support.rs",
-    "/build.rs",
-    "/vendor/oniguruma/**/*",
-    "!/vendor/oniguruma/README.md",
-    "!/vendor/oniguruma/SHA256SUMS",
-    "!/vendor/oniguruma/patches/*",
     "/Cargo.toml",
     "/LICENSE",
     "/README.md",
@@ -91,11 +84,10 @@ local-zone = ["std", "dep:jiff"]
 # it, and elsewhere, the C locale's English names.
 locale-time = ["std", "dep:libc"]
 
-# Enable regex support in the jq query language. jq mode runs on the vendored
-# Oniguruma (`vendor/oniguruma`, the commit jq 1.7.1 bundles) through its FFI
-# (`src/jq/onig_ffi.rs`), which needs a C compiler (#7965, ADR-0031); yq mode
-# runs Go's dialect on the `regex` crate.
-regex = ["std", "dep:regex", "dep:aho-corasick", "dep:cc"]
+# Enable regex support in the jq query language. jq mode runs on `oniguruma-rs`,
+# a pure-Rust port of the Oniguruma commit jq 1.7.1 bundles (`src/jq/onig.rs`;
+# #9860, ADR-0038); yq mode runs Go's dialect on the `regex` crate.
+regex = ["std", "dep:regex", "dep:aho-corasick", "dep:oniguruma-rs"]
 
 # Test features (not for production)
 large-tests = []    # 1G bitvector tests (~125MB RAM)
@@ -144,6 +136,9 @@ regex = { version = "1.13.2", optional = true }
 # jq mode's literal fast path (ADR-0031 step 5): a pattern that is a literal or an alternation of
 # literals is searched leftmost-first, as Oniguruma backtracks it. Already in Cargo.lock through regex.
 aho-corasick = { version = "1.1.4", optional = true }
+# jq mode's regex engine. Its answers are those of the C at jq 1.7.1's pin, so a new version passes the
+# corpus gate (docs/guides/jq-regex-corpus.md) before it is taken (ADR-0038).
+oniguruma-rs = { version = "0.1.0", optional = true }
 
 # CLI dependencies (optional, only for binary)
 clap = { version = "4.5", features = ["derive"], optional = true }
@@ -184,10 +179,6 @@ ctrlc = { version = "3.4", optional = true }
 # the POSIX-offset-string model exactly (#3054).
 [target.'cfg(not(windows))'.dependencies]
 jiff = { version = "1.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"], optional = true }
-
-[build-dependencies]
-# Only for `regex`, which compiles the vendored Oniguruma (#7965).
-cc = { version = "1.2", optional = true }
 
 [dev-dependencies]
 criterion = "0.8"

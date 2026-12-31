@@ -730,6 +730,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
+name = "oniguruma-rs"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0858ccf19b611e7b0f2256a6172a3138d57d20c27b303b3906afd5abd81f7f0"
+
+[[package]]
 name = "oorandom"
 version = "11.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1091,7 +1097,6 @@ dependencies = [
  "anyhow",
  "automod",
  "bytemuck",
- "cc",
  "clap",
  "criterion",
  "ctrlc",
@@ -1104,6 +1109,7 @@ dependencies = [
  "md5",
  "memchr",
  "memmap2",
+ "oniguruma-rs",
  "proc-macro2",
  "proptest",
  "rand",
