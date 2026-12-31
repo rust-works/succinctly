@@ -2786,20 +2786,20 @@ type ResolvedWriteTarget = (
 /// Resolves the paths a yq write targets in `doc`, and where that raised only because a missing
 /// path's `null` was iterated (#6902), the document yq leaves instead (`zz: []` added).
 ///
-/// The write is resolved as before. Only if that raised, and the target is one plain path with no
-/// iteration after a `select` (no sibling can need the `null` placeholder, as for the lone `del()`
-/// target of #6892; yq creates a step under each node a select passed, which the creation walk has
-/// no step for), it is resolved again with the iterate over `null` yielding nothing, and the result
-/// is taken only if nothing matched *and* [`yq_filtered_target_creation`] can write what yq creates:
-/// otherwise the original error stands, so a write is never silently dropped. `create` is `false`
-/// for a caller that must not create (`sort_keys(f)`).
+/// The write is resolved as before. Only if that raised is [`yq_target_over_nothing`] asked: its
+/// answer is taken if nothing matched, and if something did (some items hold the list and others
+/// do not, #10082) the paths are resolved again in the created document, which is then the one to
+/// write to. Otherwise the original error stands, so a write is never silently dropped. `create` is
+/// `false` for a caller that must not create (`sort_keys(f)`), and `mixed` for one that cannot
+/// place the write once something matched.
 fn resolve_write_target<S: EvalSemantics>(
     path_expr: &Expr,
     doc: &OwnedValue,
     create: bool,
+    mixed: bool,
     plain_assign: bool,
     vivify_out: Option<&mut Vec<YqVivifyPath>>,
-    plain_out: Option<&mut Vec<PlainSteps>>,
+    mut plain_out: Option<&mut Vec<PlainSteps>>,
 ) -> ResolvedWriteTarget {
     let write_target = if S::TAG == EvalTag::Yq {
         if plain_assign {
@@ -2817,25 +2817,56 @@ fn resolve_write_target<S: EvalSemantics>(
         false,
         write_target,
         first_vivify,
-        plain_out,
+        plain_out.as_deref_mut(),
     );
-    if first.is_ok()
-        || !create
-        || S::TAG != EvalTag::Yq
-        || !write_target_is_one_path(path_expr)
-        || iterates_after_select(path_expr)
-    {
+    if first.is_ok() || !create || S::TAG != EvalTag::Yq {
         return (first, None);
+    }
+    match yq_target_over_nothing::<S>(path_expr, doc, write_target) {
+        Some((paths, created)) if paths.is_empty() => (Ok(paths), Some(created)),
+        Some((_, FilteredCreation::Created(doc))) if mixed => {
+            if let Some(plains) = plain_out.as_deref_mut() {
+                plains.clear();
+            }
+            match resolve_dynamic_indexes_plain::<S>(
+                path_expr,
+                &doc,
+                false,
+                write_target,
+                None,
+                plain_out,
+            ) {
+                Ok(paths) => (Ok(paths), Some(FilteredCreation::Created(doc))),
+                Err(_) => (first, None), // patchcov: coverage tolerate-line reason="defensive: the retry resolved the same path, and the created document holds a list wherever it iterated null (#10082)"
+            }
+        }
+        _ => (first, None),
+    }
+}
+
+/// The paths a yq write targets in `doc` with an iteration over `null` yielding nothing, and what
+/// yq creates as it walks there (#6902, #10082).
+///
+/// `None` unless the target is one plain path with no iteration after a `select` (no sibling can
+/// need the `null` placeholder, as for the lone `del()` target of #6892; yq creates a step under
+/// each node a select passed, which the creation walk has no step for) *and*
+/// [`yq_filtered_target_creation`] can write what yq creates.
+#[cold]
+#[inline(never)]
+fn yq_target_over_nothing<S: EvalSemantics>(
+    path_expr: &Expr,
+    doc: &OwnedValue,
+    write_target: YqWriteTarget,
+) -> Option<(Vec<Expr>, FilteredCreation)> {
+    if !write_target_is_one_path(path_expr) || iterates_after_select(path_expr) {
+        return None;
     }
     let guard = yq_single_target::enter(true);
     let retried = resolve_dynamic_indexes_with::<S>(path_expr, doc, false, write_target, None);
     drop(guard);
-    if matches!(&retried, Ok(paths) if paths.is_empty()) {
-        if let Some(created) = yq_filtered_target_creation::<S>(path_expr, doc) {
-            return (retried, Some(created));
-        }
-    }
-    (first, None)
+    let paths = retried.ok()?;
+    let created = yq_filtered_target_creation::<S>(path_expr, doc)?;
+    Some((paths, created))
 }
 
 /// Whether an iteration follows a `select` in the pipe `expr` (#6902): `(NAV | select(..)).x[]`.
@@ -69413,16 +69444,34 @@ fn yq_assign_noop_check_owned<S: EvalSemantics>(
         path_expr,
         &pristine,
         true,
+        true,
         plain_assign,
         None,
         (S::TAG == EvalTag::Yq).then_some(&mut plains),
     );
-    // #6902: nothing matched past a missing path, and yq still created the steps it walked.
-    if let Some(created) = created {
-        return Ok(YqAssignNoopCheck::Skip(match created {
-            FilteredCreation::Unchanged => pristine,
-            FilteredCreation::Created(doc) => doc,
-        }));
+    match created {
+        // #10082: some items lacked the list and others matched. yq creates the lists before it
+        // reads the right side, so the targets are prepared in the document that has them.
+        Some(FilteredCreation::Created(doc)) if matches!(&resolved, Ok(paths) if !paths.is_empty()) =>
+        {
+            let seq = match yq_resolve_sequential_assign::<S>(
+                path_expr,
+                &doc,
+                scalar_slice_noop,
+                plain_assign,
+            ) {
+                Ok(seq) => YqSeqResolved {
+                    changed: true,
+                    ..seq
+                },
+                Err(escape) => return Ok(YqAssignNoopCheck::Failed(escape)),
+            };
+            return Ok(YqAssignNoopCheck::ContinuePrepared { pristine, seq });
+        }
+        // #6902: nothing matched past a missing path, and yq still created the steps it walked.
+        Some(FilteredCreation::Created(doc)) => return Ok(YqAssignNoopCheck::Skip(doc)),
+        Some(FilteredCreation::Unchanged) => return Ok(YqAssignNoopCheck::Skip(pristine)),
+        None => {}
     }
     let mut paths = match resolved {
         Ok(paths) => paths,
@@ -71734,17 +71783,27 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         result = seq.doc;
         seq.paths
     } else {
+        // #10082: a metadata write (`TARGET |= .`, or one in the filter) keeps the raise where some
+        // items match: the CLI finds its targets by their paths in the document as it was read, where
+        // they still raise, so the write would be dropped.
+        let mixed = !matches!(unwrap_paren(filter_expr), Expr::Identity)
+            && !any_subexpr(filter_expr, &mut |e| matches!(e, Expr::MetaAssign { .. }));
         let (resolved, created) = resolve_write_target::<S>(
             path_expr,
             &result,
             !skip_absent_paths,
+            mixed,
             false,
             (!skip_absent_paths).then_some(&mut alt_vivify_paths),
             (is_yq && !skip_absent_paths).then_some(&mut plains),
         );
         drop(noop);
         if let Some(FilteredCreation::Created(doc)) = created {
-            return QueryResult::Owned(doc);
+            if !matches!(&resolved, Ok(paths) if !paths.is_empty()) {
+                return QueryResult::Owned(doc);
+            }
+            // #10082: the paths were resolved in the document with the missing lists created.
+            result = doc;
         }
         match resolved {
             Ok(paths) => {
@@ -79253,7 +79312,21 @@ pub(crate) fn yq_assign_rhs_document<S: EvalSemantics>(
         Some(&mut plains),
     ) {
         Ok(paths) => paths,
-        Err((_, escape)) => return Err(escape),
+        // #10082: some items lack a list the path iterates, which yq creates first.
+        Err((_, escape)) => {
+            return match yq_target_over_nothing::<S>(path_expr, input, write_target) {
+                Some((paths, FilteredCreation::Created(doc))) if !paths.is_empty() => {
+                    yq_resolve_sequential_assign::<S>(
+                        path_expr,
+                        &doc,
+                        ScalarNoop::from(scalar_slice_noop),
+                        plain_assign,
+                    )
+                    .map(|seq| Some(seq.doc))
+                }
+                _ => Err(escape),
+            };
+        }
     };
     let targets = yq_assign_targets_from::<S>(
         input.clone(),
