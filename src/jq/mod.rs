@@ -297,6 +297,9 @@ pub use eval::{enter_yq_setpath_uncounted_scope, YqSetpathUncounted};
 // #8199: the CLI driver decides once per program whether a `..` target creates what it walks.
 #[doc(hidden)]
 pub use eval::{enter_yq_descent_creation_scope, YqDescentCreation};
+// #10082: the CLI driver decides once per program whether it is one write that iterates and selects.
+#[doc(hidden)]
+pub use eval::{enter_yq_lone_write_scope, YqLoneWrite};
 // #7154, #7180: the CLI driver decides once per program whether per-node yq origin tracking runs.
 #[cfg(feature = "std")]
 #[doc(hidden)]

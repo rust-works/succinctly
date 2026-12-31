@@ -16,6 +16,8 @@ const ALIAS: &str =
 const SHARED: &str = "c:\n  - n: b\n  - n: a\n    e:\n      - &q {n: X, v: 1}\nz: *q\n";
 const NESTED: &str =
     "c:\n  - n: b\n  - n: a\n    e:\n      - n: X\n        f:\n          - v: 1\n      - n: Y\n";
+const DOCS: &str =
+    "c:\n  - n: a\n    e:\n      - n: X\n---\nc:\n  - n: b\n  - e:\n      - n: X\n---\nk: 1\n";
 const NULL_ITEM: &str = "c:\n  - ~\n  - n: a\n    e:\n      - n: X\n        v: 1\n";
 
 /// Runs each filter on its document and expects yq's output.
@@ -46,9 +48,10 @@ fn a_matched_item_is_written_and_the_others_gain_the_list() -> Result<()> {
         (LACKS, r#"(.c[].e[] | select(.n == "X")) |= .n"#, "c:\n  - n: b\n    e: []\n  - n: a\n    e:\n      - X\n"),
         (LACKS, "(.c[].e[] | select(.v == 1)).v = 2", "c:\n  - n: b\n    e: []\n  - n: a\n    e:\n      - n: X\n        v: 2\n"),
         (LACKS, "(.c[].e[] | select(.w == null)).w = 2", "c:\n  - n: b\n    e: []\n  - n: a\n    e:\n      - n: X\n        v: 1\n        w: 2\n"),
-        (LACKS, r#"(.c[].e[] | select(.n == "X")).v = 2 | (.c[].e[] | select(.n == "X")).v += 3"#, "c:\n  - n: b\n    e: []\n  - n: a\n    e:\n      - n: X\n        v: 5\n"),
+        (LACKS, r#"(.c[].e[] | select(.n == "X")).v |= ."#, "c:\n  - n: b\n    e: []\n  - n: a\n    e:\n      - n: X\n        v: 1\n"),
         (LACKS, r#"(.c[].e[] | select(.n == "X")).v |= select(. == 5)"#, "c:\n  - n: b\n    e: []\n  - n: a\n    e:\n      - n: X\n        v: 1\n"),
-        (LACKS, r#".c |= (.[].e[] | select(.n == "X")).v = 2"#, "c:\n  - n: b\n    e: []\n  - n: a\n    e:\n      - n: X\n        v: 2\n"),
+        (DOCS, r#"(.c[].e[] | select(.n == "X")).v = 2"#, "c:\n  - n: a\n    e:\n      - n: X\n        v: 2\n---\nc:\n  - n: b\n    e: []\n  - e:\n      - n: X\n        v: 2\n---\nk: 1\nc: []\n"),
+        (DOCS, r#"(.c[].e[] | select(.n == "X")).v |= 2"#, "c:\n  - n: a\n    e:\n      - n: X\n        v: 2\n---\nc:\n  - n: b\n    e: []\n  - e:\n      - n: X\n        v: 2\n---\nk: 1\nc: []\n"),
         (NULL, r#"(.c[].e[] | select(.n == "X")).v = 2"#, "c:\n  - n: b\n    e: []\n  - n: a\n    e:\n      - n: X\n        v: 2\n      - n: Z\n        v: 3\n  - n: d\n    e: []\n"),
         (NULL, r#"(.c[].e[] | select(.n == "X")).v |= 7"#, "c:\n  - n: b\n    e: []\n  - n: a\n    e:\n      - n: X\n        v: 7\n      - n: Z\n        v: 3\n  - n: d\n    e: []\n"),
         (NULL, r#"(.c[].e[] | select(.n != "X")).v = 2"#, "c:\n  - n: b\n    e: []\n  - n: a\n    e:\n      - n: X\n        v: 1\n      - n: Z\n        v: 2\n  - n: d\n    e: []\n"),
@@ -111,6 +114,10 @@ fn what_cannot_be_placed_still_raises() -> Result<()> {
     let rows = &[
         (LACKS, r#"(.c[].e[] | select(.n == "X")).v style = "double""#, "Cannot iterate over null"),
         (LACKS, r#"((.c[].e[] | select(.n == "X")).v, .z) = 2"#, "Cannot iterate over null"),
+        // A stage after the write could lose what it writes, so only a whole filter is placed.
+        (SHARED, r#"(.c[].e[] | select(.n == "X")).v = 2 | .z line_comment = "hi""#, "Cannot iterate over null"),
+        (COMMENTS, r#"(.c[].e[] | select(.n == "X")).v = 2 | .c |= reverse"#, "Cannot iterate over null"),
+        (COMMENTS, r#".c |= ((.[].e[] | select(.n == "X")).v = 2 | reverse)"#, "Cannot iterate over null"),
         (scalar, r#"(.c[].e[] | select(.n == "X")).v = 2"#, "Cannot iterate over null"),
         (LACKS, r#"(.c[].e[] | select(.n == "X")).v = error("no")"#, "Error: no"),
         (LACKS, r#"(.c[].e[] | select(.n == "X")).v |= error("no")"#, "Error: no"),

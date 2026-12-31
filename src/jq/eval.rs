@@ -2789,14 +2789,13 @@ type ResolvedWriteTarget = (
 /// The write is resolved as before. Only if that raised is [`yq_target_over_nothing`] asked: its
 /// answer is taken if nothing matched, and if something did (some items hold the list and others
 /// do not, #10082) the paths are resolved again in the created document, which is then the one to
-/// write to. Otherwise the original error stands, so a write is never silently dropped. `create` is
-/// `false` for a caller that must not create (`sort_keys(f)`), and `mixed` for one that cannot
-/// place the write once something matched.
+/// write to; only within [`enter_yq_lone_write_scope`]. Otherwise the original error stands, so a
+/// write is never silently dropped. `create` is `false` for a caller that must not create
+/// (`sort_keys(f)`).
 fn resolve_write_target<S: EvalSemantics>(
     path_expr: &Expr,
     doc: &OwnedValue,
     create: bool,
-    mixed: bool,
     plain_assign: bool,
     vivify_out: Option<&mut Vec<YqVivifyPath>>,
     mut plain_out: Option<&mut Vec<PlainSteps>>,
@@ -2824,7 +2823,7 @@ fn resolve_write_target<S: EvalSemantics>(
     }
     match yq_target_over_nothing::<S>(path_expr, doc, write_target) {
         Some((paths, created)) if paths.is_empty() => (Ok(paths), Some(created)),
-        Some((_, FilteredCreation::Created(doc))) if mixed => {
+        Some((_, FilteredCreation::Created(doc))) if yq_lone_write() => {
             if let Some(plains) = plain_out.as_deref_mut() {
                 plains.clear();
             }
@@ -2867,6 +2866,54 @@ fn yq_target_over_nothing<S: EvalSemantics>(
     let paths = retried.ok()?;
     let created = yq_filtered_target_creation::<S>(path_expr, doc)?;
     Some((paths, created))
+}
+
+/// Whether the run's whole filter is one selected write ([`enter_yq_lone_write_scope`]). A
+/// process-wide cell, as [`YQ_DESCENT_CREATION`] is: the evaluator may run on another thread.
+static YQ_LONE_WRITE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn yq_lone_write() -> bool {
+    YQ_LONE_WRITE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Restores the previous state when dropped.
+pub struct YqLoneWrite(bool);
+
+impl Drop for YqLoneWrite {
+    fn drop(&mut self) {
+        YQ_LONE_WRITE.store(self.0, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The CLI's scope over a filter that is one write whose target iterates and selects (#10082).
+///
+/// Only there is such a write placed where some items match and others lack the list. The CLI finds
+/// what an earlier stage wrote by that stage's paths in the document it ran on, where they raise, so
+/// a stage after it could drop a metadata write or move a comment. For the same reason the value may
+/// hold neither a metadata write nor another write of this kind.
+#[must_use]
+pub fn enter_yq_lone_write_scope(program: &Expr) -> Option<YqLoneWrite> {
+    fn iterates_and_selects(path: &Expr) -> bool {
+        any_subexpr(path, &mut |e| matches!(e, Expr::Iterate))
+            && any_subexpr(path, &mut |e| {
+                matches!(e, Expr::Builtin(Builtin::Select(_)))
+            })
+    }
+    let (path, value) = match super::eval_generic::strip_parens(program) {
+        Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. } => (path, value),
+        Expr::Update { path, filter } => (path, filter),
+        _ => return None,
+    };
+    let nested = any_subexpr(value, &mut |e| match e {
+        Expr::MetaAssign { .. } => true,
+        Expr::Assign { path, .. }
+        | Expr::Update { path, .. }
+        | Expr::CompoundAssign { path, .. }
+        | Expr::AlternativeAssign { path, .. } => iterates_and_selects(path),
+        _ => false,
+    });
+    (iterates_and_selects(path) && !nested)
+        .then(|| YqLoneWrite(YQ_LONE_WRITE.swap(true, core::sync::atomic::Ordering::Relaxed)))
 }
 
 /// Whether an iteration follows a `select` in the pipe `expr` (#6902): `(NAV | select(..)).x[]`.
@@ -69444,7 +69491,6 @@ fn yq_assign_noop_check_owned<S: EvalSemantics>(
         path_expr,
         &pristine,
         true,
-        true,
         plain_assign,
         None,
         (S::TAG == EvalTag::Yq).then_some(&mut plains),
@@ -71783,16 +71829,10 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         result = seq.doc;
         seq.paths
     } else {
-        // #10082: a metadata write (`TARGET |= .`, or one in the filter) keeps the raise where some
-        // items match: the CLI finds its targets by their paths in the document as it was read, where
-        // they still raise, so the write would be dropped.
-        let mixed = !matches!(unwrap_paren(filter_expr), Expr::Identity)
-            && !any_subexpr(filter_expr, &mut |e| matches!(e, Expr::MetaAssign { .. }));
         let (resolved, created) = resolve_write_target::<S>(
             path_expr,
             &result,
             !skip_absent_paths,
-            mixed,
             false,
             (!skip_absent_paths).then_some(&mut alt_vivify_paths),
             (is_yq && !skip_absent_paths).then_some(&mut plains),
@@ -79315,7 +79355,9 @@ pub(crate) fn yq_assign_rhs_document<S: EvalSemantics>(
         // #10082: some items lack a list the path iterates, which yq creates first.
         Err((_, escape)) => {
             return match yq_target_over_nothing::<S>(path_expr, input, write_target) {
-                Some((paths, FilteredCreation::Created(doc))) if !paths.is_empty() => {
+                Some((paths, FilteredCreation::Created(doc)))
+                    if !paths.is_empty() && yq_lone_write() =>
+                {
                     yq_resolve_sequential_assign::<S>(
                         path_expr,
                         &doc,
