@@ -2247,15 +2247,26 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 if sorted {
                     keys.sort();
                 }
-                let value = OwnedValue::Array(keys.into_iter().map(OwnedValue::string).collect());
-                // #5469: each key is its node, so it keeps that node's anchor, tag, quoting or
-                // alias, as the streaming route writes it. A sorted result is in another order.
-                let tree = (need_comments && !sorted)
-                    .then(|| reshape_presentation::key_nodes(&fields, collapse))
+                // Listing an integer past `i64` as JSON is yq's parse error (#7141).
+                if check_json_ints && bad_int_json {
+                    if let Some(e) = reshape_presentation::keys_json_int_error(&fields, collapse) {
+                        sink.report(DiagStyle::Yq, &e, &no_location());
+                        return Ok(vec![]);
+                    }
+                }
+                // #5469, #10064: each key is its node, so it keeps that node's type as well as its
+                // anchor, tag, quoting or alias, as the streaming route writes it. A sorted result
+                // is in another order, and the text formats print a key's own text.
+                let json = JSON_OUTPUT_MODE.with(core::cell::Cell::get);
+                let nodes = ((need_comments || json) && !sorted)
+                    .then(|| reshape_presentation::keys_pair(&fields, collapse))
                     .flatten();
-                Ok(vec![match tree {
-                    Some(tree) => (value, tree),
-                    None => no_comments(value),
+                Ok(vec![match nodes {
+                    Some(pair) if need_comments => pair,
+                    Some((value, _)) => no_comments(value),
+                    None => no_comments(OwnedValue::Array(
+                        keys.into_iter().map(OwnedValue::string).collect(),
+                    )),
                 }])
             }
             // Same reasoning as `LazyKeys` above, for array `keys`/
