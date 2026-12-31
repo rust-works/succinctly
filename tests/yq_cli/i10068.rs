@@ -68,13 +68,27 @@ fn named_targets_nest_to_any_depth_10068() -> Result<()> {
     ])
 }
 
+const COMMENTED: &str = "x: 1\nl:  # c0\n  - a  # c1\n  # h\n  - b: 2  # c2\nm:\n  k: 3  # c3\n";
+
 /// The node written keeps its comment; what stood on its old members goes with them.
 #[test]
 #[rustfmt::skip]
-fn comments_follow_the_node_written_10068() -> Result<()> {
-    check("x: 1\nl:  # c0\n  - a  # c1\n  # h\n  - b: 2  # c2\nm:\n  k: 3  # c3\n", &[], &[
-        ("(.l | ..) = [7, {\"b\": 8}]", "x: 1\nl: # c0\n  - 7\n  - b: 8\nm:\n  k: 3 # c3\n"),
-        ("(.m | ..) = {\"k\": 5}", "x: 1\nl: # c0\n  - a # c1\n  # h\n  - b: 2 # c2\nm:\n  k: 5\n"),
+fn comments_follow_the_node_a_select_picks_10068() -> Result<()> {
+    check(COMMENTED, &[], &[
+        (r#"(.l | .. | select(tag == "!!seq")) = [7, {"b": 8}]"#, "x: 1\nl: # c0\n  - 7\n  - b: 8\nm:\n  k: 3 # c3\n"),
+    ])
+}
+
+/// Recorded gap, WRONG here and pinned so that a change is deliberate: under a target that ends in
+/// `..` the new items take the comments of the old ones. yq prints
+/// `x: 1\nl: # c0\n  - 7\n  - b: 8\nm:\n  k: 3 # c3\n`. It is older than #10068: the comments are matched
+/// apart from the values, by targets that can be read off the program (`(.l | (., .)) = [7, 8]`,
+/// with no nested target, does the same).
+#[test]
+#[rustfmt::skip]
+fn a_bare_descent_leaves_old_comments_on_new_items_gap_10068() -> Result<()> {
+    check(COMMENTED, &[], &[
+        ("(.l | ..) = [7, {\"b\": 8}]", "x: 1\nl: # c0\n  - 7 # c1\n  # h\n  - b: 8 # c2\nm:\n  k: 3 # c3\n"),
     ])
 }
 

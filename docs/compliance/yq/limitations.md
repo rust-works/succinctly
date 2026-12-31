@@ -3173,6 +3173,9 @@ Every other `=` and `op=` writes its paths in turn, as before, and differs from 
 - a `=` in a document that has an alias anywhere, unless a target touches it (`(.l | ..) = {"k": 1}` beside an unrelated `q: &a 1` / `r: *a` writes into the new mapping);
 - a `=` whose right side is itself the last target (`((.l | ..), .m) = .m`), or whose replaced key holds `*` or `?`.
 
+Where the target ends in `..` (or names a node twice in a `,` behind a pipe), the values are yq's but the new items keep the comments that stood on the old ones.
+`(.l | ..) = [7, 8]` over a commented `l: [a, b]` in block style prints `- 7 # c1` where yq prints `- 7`; `.l = [7, 8]` and a target that ends in a `select` drop them, as yq does (pinned in `tests/yq_cli/i10068.rs`).
+
 A document with an alias into the replaced node (`(.m, .m.a.v) = 5` over `m: {a: &x {v: 1}}` / `r: *x`) now matches yq (`{"m":5,"r":{"v":5}}`) via [#9014](https://github.com/rust-works/succinctly/issues/9014)'s per-step detach and re-homing.
 
 Within the shape, still different:
