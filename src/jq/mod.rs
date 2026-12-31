@@ -432,8 +432,9 @@ pub use parser::{
     parse_program_spelling_yq_tilde_keys, parse_program_with_extra_shadowable_defs,
     parse_program_with_extra_shadowable_defs_all, parse_program_with_mode,
     parse_program_with_mode_and_extensions, parse_with_mode, parse_with_mode_and_extensions,
-    parse_yq_metadata_by_select, set_yq_string_interpolation, yq_as_whole_program,
-    yq_binds_by_reference, BreakSite, CallSite, DefSite, ParseError, ParserMode, VarSite,
+    parse_yq_metadata_by_select, parse_yq_own_key_writes, set_yq_string_interpolation,
+    yq_as_whole_program, yq_binds_by_reference, BreakSite, CallSite, DefSite, ParseError,
+    ParserMode, VarSite,
 };
 pub use resolve::{
     call_arity, resolve_all, resolve_all_jq, resolve_func_calls, resolve_func_calls_all,

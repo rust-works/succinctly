@@ -2626,9 +2626,9 @@ fn yq_metadata_with_parens(expr: Expr) -> Expr {
 /// ([`with_update_effect`]). Out of line, like [`Parser::finish_update`], to keep the frame of
 /// `parse_with_expr`, which sits in the grammar's recursion, as it was.
 #[inline(never)]
-fn finish_with(path: Expr, update: &Expr, by_select: bool) -> Expr {
+fn finish_with(path: Expr, update: &Expr, by_select: bool, own_keys: bool) -> Expr {
     if let Some(stages) = with_meta_stages(&path, update, true, by_select)
-        .or_else(|| with_key_rename_stages(&path, update, true))
+        .or_else(|| with_key_rename_stages(&path, update, true, own_keys))
     {
         return stages;
     }
@@ -2682,14 +2682,18 @@ fn rename_steps(path: &Expr, selects: bool) -> Option<Vec<&Expr>> {
 /// yq's `with(PATH; BODY)` and `PATH |= (BODY)` whose body renames a key, as the stages of the filter
 /// that keep the document's comments and quoting (#8132): `with(.m; (.old | key) = "new")` is
 /// `(.m.old | key) = "new"`. With a `PATH` that names one node by fixed steps the body may hold
-/// several stages, each a rename, a write of a literal or a `del`; else it is the one rename. A new
+/// several stages, each a rename, a write of a literal or a `del`; else it is the one rename. The
+/// rename of the node itself goes after the literals that the body writes later, if `own_keys`. A new
 /// name is a literal, for `|=` anything read from the key alone, and for `=` below such a `PATH` a
 /// path from the node.
 ///
 /// `None` for any other body, which stays an update of the nodes: the key is renamed there too, but
 /// the nodes `PATH` names lose their comments and styles.
+///
+/// `own_keys` takes two more bodies, for [`parse_yq_own_key_writes`]: a rename of the node's own key
+/// before writes of literals, and one alone in a `|=` over the members of one collection.
 #[inline(never)]
-fn with_key_rename_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Expr> {
+fn with_key_rename_stages(path: &Expr, body: &Expr, in_with: bool, own_keys: bool) -> Option<Expr> {
     fn stages_of<'e>(body: &'e Expr, out: &mut Vec<&'e Expr>) {
         match body {
             Expr::Identity => {}
@@ -2716,11 +2720,16 @@ fn with_key_rename_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Exp
     path.extend(stages.into_iter().cloned());
     let path = Expr::pipe(path);
     let at = rename_steps(&path, true)?;
-    let one_node = at
-        .iter()
-        .all(|step| matches!(step, Expr::Field(_) | Expr::Index { .. }));
-    // `|=` runs its body once per visit, and a mapping two aliases share is visited twice.
-    if !in_with && !one_node {
+    let is_fixed = |step: &Expr| matches!(step, Expr::Field(_) | Expr::Index { .. });
+    let one_node = at.iter().all(|step| is_fixed(step));
+    // `|=` runs its body once per visit, and a mapping two aliases share is visited twice. The members
+    // of one collection are visited once each, so a body that only renames their own keys is safe.
+    let own_keys_of_one_collection = own_keys
+        && matches!(at.split_last(), Some((Expr::Iterate, front))
+            if front.iter().all(|step| is_fixed(step)))
+        && matches!(writes.as_slice(), [stage]
+            if renamed_key(stage).is_some_and(|(prefix, ..)| matches!(prefix, Expr::Identity)));
+    if !in_with && !one_node && !own_keys_of_one_collection {
         return None;
     }
     if writes.len() > 1 && !one_node {
@@ -2742,12 +2751,35 @@ fn with_key_rename_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Exp
         let steps = below(target)?;
         (steps.len() > at.len()).then(|| Box::new(Expr::pipe(steps)))
     };
+    // With `own_keys` a literal can be written to the body's own node too (`with(.a; . = 3)`), short
+    // of the document.
+    let written_literal = |target: &Expr| -> Option<Box<Expr>> {
+        let steps = below(target)?;
+        let fits = steps.len() > at.len() || (own_keys && !steps.is_empty());
+        fits.then(|| Box::new(Expr::pipe(steps)))
+    };
+    let writes_literal = |stage: &Expr| match stage {
+        Expr::Assign { value, .. } => is_plain_literal(value),
+        Expr::Update { filter, .. } => is_plain_literal(filter),
+        _ => false,
+    };
     let mut rewritten = Vec::with_capacity(writes.len());
+    let mut own_rename = None;
     for (nth, &stage) in writes.iter().enumerate() {
         if let Some((prefix, value, is_update)) = renamed_key(stage) {
             let mut target = below(&prefix)?;
-            // Renaming the body's own node leaves nothing at `PATH` for a stage after it.
-            if target.is_empty() || (target.len() == at.len() && nth + 1 < writes.len()) {
+            if target.is_empty() {
+                return None;
+            }
+            // Renaming the body's own node leaves nothing at `PATH` for a stage after it, so it goes
+            // last. Literals written to the node before that change neither the key nor its new name.
+            let goes_last = target.len() == at.len() && nth + 1 < writes.len();
+            if goes_last
+                && !(own_keys
+                    && writes[nth + 1..]
+                        .iter()
+                        .all(|later| renamed_key(later).is_none() && writes_literal(later)))
+            {
                 return None;
             }
             target.push(Expr::Builtin(Builtin::Key));
@@ -2757,6 +2789,7 @@ fn with_key_rename_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Exp
                 value
             } else if !is_update
                 && one_node
+                && !goes_last
                 && is_single_static_path(&value)
                 // A `.[]` over a missing node makes it a `[]`, which the path cannot be read from.
                 && !target.contains(&Expr::Iterate)
@@ -2765,12 +2798,17 @@ fn with_key_rename_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Exp
             } else {
                 return None;
             };
-            rewritten.push(Expr::MetaAssign {
+            let rename = Expr::MetaAssign {
                 target: Box::new(Expr::pipe(target)),
                 slot: MetaSlot::KeyName,
                 value: Box::new(value),
                 is_update,
-            });
+            };
+            if goes_last {
+                own_rename = Some(rename);
+            } else {
+                rewritten.push(rename);
+            }
             continue;
         }
         rewritten.push(match stage {
@@ -2778,20 +2816,21 @@ fn with_key_rename_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Exp
                 path: target,
                 value,
             } if is_plain_literal(value) => Expr::Assign {
-                path: written(target)?,
+                path: written_literal(target)?,
                 value: value.clone(),
             },
             Expr::Update {
                 path: target,
                 filter,
             } if is_plain_literal(filter) => Expr::Update {
-                path: written(target)?,
+                path: written_literal(target)?,
                 filter: filter.clone(),
             },
             Expr::Builtin(Builtin::Del(target)) => Expr::Builtin(Builtin::Del(written(target)?)),
             _ => return None,
         });
     }
+    rewritten.extend(own_rename);
     Some(Expr::pipe(rewritten))
 }
 
@@ -5354,6 +5393,10 @@ struct Parser<'a> {
     /// Whether a metadata write behind a `select` is made as stages ([`with_filtered_meta_stages`]),
     /// which only [`parse_yq_metadata_by_select`] asks for.
     metadata_by_select: bool,
+    /// Whether a node's own key is renamed beside writes of literals and over the members of a
+    /// collection too ([`with_key_rename_stages`]), which only a reading for one document asks for
+    /// ([`parse_yq_own_key_writes`]).
+    own_key_writes: bool,
     /// How many `path(f)` arguments enclose the position being parsed. A `$name` stage there is
     /// resolved as a path, where #6821's once-over-the-list rewrite has no oracle (yq's `path` is
     /// nullary), so it is left as it was written.
@@ -7907,6 +7950,7 @@ impl<'a> Parser<'a> {
             spelled_nulls: Vec::new(),
             spell_tilde_keys: false,
             metadata_by_select: false,
+            own_key_writes: false,
             in_path_arg: 0,
             last_primary_ended_generic_optional: false,
             yq_minus_owner: None,
@@ -12587,7 +12631,12 @@ impl<'a> Parser<'a> {
             return self.wrong_arity_or_expect(start_pos, ')', vec![path, update]);
         }
         self.next();
-        Ok(finish_with(path, &update, self.metadata_by_select))
+        Ok(finish_with(
+            path,
+            &update,
+            self.metadata_by_select,
+            self.own_key_writes,
+        ))
     }
 
     /// Parse `JOIN($idx; idx_expr)`, `JOIN($idx; stream; idx_expr)` or
@@ -18663,7 +18712,7 @@ impl<'a> Parser<'a> {
     fn finish_update(&self, left: Expr, filter: Expr) -> Expr {
         let filter = if self.mode == ParserMode::Yq {
             if let Some(stages) = with_meta_stages(&left, &filter, false, self.metadata_by_select)
-                .or_else(|| with_key_rename_stages(&left, &filter, false))
+                .or_else(|| with_key_rename_stages(&left, &filter, false, self.own_key_writes))
             {
                 return stages;
             }
@@ -20224,6 +20273,17 @@ pub fn parse_program_spelling_yq_tilde_keys(
 pub fn parse_yq_metadata_by_select(input: &str, extensions: bool) -> Result<Program, ParseError> {
     let mut parser = Parser::with_mode_and_extensions(input, ParserMode::Yq, extensions);
     parser.metadata_by_select = true;
+    finish_program(parser).map_err(first_error)
+}
+
+/// [`parse_program_with_mode_and_extensions`] in yq mode, with a node's own key renamed beside
+/// writes of literals (`with(.a; key = "q" | . = 3)`) and over the members of a collection
+/// (`.m[] |= (key += "z")`), which that drops (#8132): only for a document with no merge key, where a
+/// key rename can lose a merged member.
+#[doc(hidden)]
+pub fn parse_yq_own_key_writes(input: &str, extensions: bool) -> Result<Program, ParseError> {
+    let mut parser = Parser::with_mode_and_extensions(input, ParserMode::Yq, extensions);
+    parser.own_key_writes = true;
     finish_program(parser).map_err(first_error)
 }
 
