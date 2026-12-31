@@ -6,7 +6,7 @@
 
 use anyhow::Result;
 
-use crate::run_yq_stdin;
+use crate::{run_yq_file, run_yq_stdin};
 
 const DOC: &str = "a: !foo x\nb: {p: 1, q: [2]} # c\nc: \"q\"\nd: !!str 5\ne: 2020-01-01\nf: &k {}\ng: *k\nh:\n  # head\n  k: ~ # tail\n";
 
@@ -19,13 +19,11 @@ const ROWS: &[(&str, &str, &str)] = &[
     (r#".[] as $x ireduce (""; . + "<\($x)>")"#, "\"<x><{p: 1, q: [2]} # c><q><5><2020-01-01><&k {}><*k><# head\\nk: ~ # tail>\"\n", "<x><{p: 1, q: [2]} # c><q><5><2020-01-01><&k {}><*k><# head\nk: ~ # tail>\n"),
     (r#".b as $x ireduce ([]; . + [($x|key), ($x|to_yaml), "\($x)", ($x|to_yaml(4))])"#, "[\"b\",\"{p: 1, q: [2]} # c\\n\",\"{p: 1, q: [2]} # c\",\"{p: 1, q: [2]} # c\\n\"]\n", "- b\n- |\n  {p: 1, q: [2]} # c\n- '{p: 1, q: [2]} # c'\n- |\n  {p: 1, q: [2]} # c\n"),
     (r#".[] as $x ireduce (""; . + (select($x|tag == "!!map") | "\($x);"))"#, "\"x;{p: 1, q: [2]} # c;q;5;2020-01-01;&k {};*k;# head\\nk: ~ # tail;\"\n", "x;{p: 1, q: [2]} # c;q;5;2020-01-01;&k {};*k;# head\nk: ~ # tail;\n"),
-    (".[] as $x ireduce (select(false); $x|to_yaml)", "\"# head\\nk: ~ # tail\\n\"\n", "# head\nk: ~ # tail\n\n"),
     (".zz[] as $x ireduce (7; $x|to_yaml)", "7\n", "7\n"),
     (r#".zz as $x ireduce (7; "\($x)")"#, "\"null\"\n", "null\n"),
     (r#"select(false) as $x ireduce (7; "\($x)")"#, "7\n", "7\n"),
     (r#".b[] as $x ireduce (""; . + ((3, 4) as $y ireduce (""; . + "\($y)\($x)")))"#, "\"31413[2]4[2]\"\n", "31413[2]4[2]\n"),
     (r#".b |= (.[] as $x ireduce (""; . + ($x|to_yaml)))"#, "{\"a\":\"x\",\"b\":\"1\\n[2]\\n\",\"c\":\"q\",\"d\":\"5\",\"e\":\"2020-01-01\",\"f\":{},\"g\":{},\"h\":{\"k\":null}}\n", "a: !foo x\nb: | # c\n  1\n  [2]\nc: \"q\"\nd: !!str 5\ne: 2020-01-01\nf: &k {}\ng: *k\nh:\n  # head\n  k: ~ # tail\n"),
-    (".b as $x ireduce ({}; .k = ($x|tostring))", "{\"k\":\"{p: 1, q: [2]} # c\"}\n", "k: \"{p: 1, q: [2]} # c\"\n"),
     (r#".b as $x ireduce (""; $x|to_yaml|.[])"#, "", ""),
     (".c as $x ireduce (0; . + ($x|to_yaml|length))", "4\n", "2\n"),
     (r#".b | (.[] as $x ireduce (""; $x|to_yaml)) | path"#, "[\"b\",\"q\"]\n", "- b\n- q\n"),
@@ -56,6 +54,50 @@ fn a_placed_ireduce_in_an_update_encodes_the_loop_variable_10076() -> Result<()>
             r#".m |= ((.[] as $x ireduce (""; . + ($x|key) + ($x|{encoder}))) | select(line >= 0))"#
         );
         let (out, code) = run_yq_stdin(&filter, doc, &["-o=json", "-I0"])?;
+        assert_eq!((out.as_str(), code), (want, 0), "{filter}");
+    }
+    Ok(())
+}
+
+/// `--eval-all` keeps the comments, quotes, anchors and flow style of the document such a fold is
+/// written into, with `-i` as well.
+#[test]
+fn eval_all_keeps_the_document_around_an_ireduce_10076() -> Result<()> {
+    let doc = "a: !foo x # ca\nb: {p: 1, q: [2]} # c\nc: \"q\" # cc\nd: &k {z: \"1\"}\ne: *k\n";
+    #[rustfmt::skip]
+    let rows = [
+        (r#".r = (.b[] as $x ireduce (""; . + ($x|tostring)))"#, "a: !foo x # ca\nb: {p: 1, q: [2]} # c\nc: \"q\" # cc\nd: &k {z: \"1\"}\ne: *k\nr: 1[2]\n"),
+        (r#".r = (.b[] as $x ireduce (""; . + "\($x);"))"#, "a: !foo x # ca\nb: {p: 1, q: [2]} # c\nc: \"q\" # cc\nd: &k {z: \"1\"}\ne: *k\nr: 1;[2];\n"),
+        (".d.z |= (. as $x ireduce ([]; . + [$x|to_yaml]))", "a: !foo x # ca\nb: {p: 1, q: [2]} # c\nc: \"q\" # cc\nd: &k {z: [\"1\\n\"]}\ne: *k\n"),
+        (r#".b.q[] |= (. as $x ireduce (""; . + ($x|tostring)))"#, "a: !foo x # ca\nb: {p: 1, q: [\"2\"]} # c\nc: \"q\" # cc\nd: &k {z: \"1\"}\ne: *k\n"),
+        (r#".r = (.b[] as $x ireduce (""; . + ($x|tag)))"#, "a: !foo x # ca\nb: {p: 1, q: [2]} # c\nc: \"q\" # cc\nd: &k {z: \"1\"}\ne: *k\nr: '!!int!!seq'\n"),
+    ];
+    for (filter, want) in rows {
+        let (out, code) = run_yq_stdin(filter, doc, &["--eval-all"])?;
+        assert_eq!((out.as_str(), code), (want, 0), "{filter}");
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), doc)?;
+        let path = file.path().to_string_lossy();
+        let (_, code) = run_yq_file(filter, &path, &["--eval-all", "-i"])?;
+        assert_eq!(code, 0, "{filter} -i");
+        assert_eq!(std::fs::read_to_string(file.path())?, want, "{filter} -i");
+    }
+    Ok(())
+}
+
+/// A fold that answers a node of the document, as a write's target or a copied value.
+#[test]
+fn an_ireduce_that_answers_a_document_node_still_does_10076() -> Result<()> {
+    #[rustfmt::skip]
+    let rows = [
+        ("k: 0\na: 1\nb: 2\n", r#".k = 1 | (.a as $x ireduce (.; select(($x|tostring)=="1"))) = 5"#, "5\n"),
+        ("k: 0\na: 1\nb: 2\n", r#"(.a as $x ireduce (.; select(($x|tostring)=="1"))) = 5"#, "5\n"),
+        ("k: 0\na: 1\nb: 2\n", r#"del(.a as $x ireduce (.; .b | select(($x|tostring)=="1")))"#, "k: 0\na: 1\n"),
+        ("# top\na: 1 # one\nb: # bee\n  l: []\n  m: # em\n    k: \"v\" # vee\n", ".a = (.b | (.l[] as $x ireduce (.; .m[$x|tostring] = $x)))", "# top\na:\n  l: []\n  m: # em\n    k: \"v\" # vee\nb: # bee\n  l: []\n  m: # em\n    k: \"v\" # vee\n"),
+        ("# top\na: 1 # one\nb: # bee\n  l: []\n  m: # em\n    k: \"v\" # vee\n", r#".a = (.b | (.l[] as $x ireduce (.; . + {"n": ($x|tostring)})))"#, "# top\na:\n  l: []\n  m: # em\n    k: \"v\" # vee\nb: # bee\n  l: []\n  m: # em\n    k: \"v\" # vee\n"),
+    ];
+    for (doc, filter, want) in rows {
+        let (out, code) = run_yq_stdin(filter, doc, &[])?;
         assert_eq!((out.as_str(), code), (want, 0), "{filter}");
     }
     Ok(())

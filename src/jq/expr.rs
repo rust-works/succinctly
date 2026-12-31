@@ -5926,21 +5926,25 @@ impl Expr {
 
     /// Whether `self` is a wrapper tuple built by [`Self::yq_ireduce_node_read_tuple_of`] (#9419).
     pub(crate) fn is_yq_ireduce_node_read_tuple(&self) -> bool {
+        matches!(self, Self::Array(inner) if inner.is_yq_ireduce_node_read_items())
+    }
+
+    /// Whether `self` is the comma inside a wrapper tuple built by
+    /// [`Self::yq_ireduce_node_read_tuple_of`], which is no comma of the program (#10076). Public
+    /// for the CLI's `--eval-all` gate.
+    #[doc(hidden)]
+    pub fn is_yq_ireduce_node_read_items(&self) -> bool {
         matches!(
             self,
-            Self::Array(inner)
+            Self::Comma(items)
                 if matches!(
-                    inner.as_ref(),
-                    Self::Comma(items)
+                    items.first(),
+                    Some(Self::Pipe(stages))
                         if matches!(
-                            items.first(),
-                            Some(Self::Pipe(stages))
-                                if matches!(
-                                    stages.as_slice(),
-                                    [Self::Identity
-                                        | Self::Literal(Literal::Null)
-                                        | Self::Builtin(Builtin::IsKey)]
-                                )
+                            stages.as_slice(),
+                            [Self::Identity
+                                | Self::Literal(Literal::Null)
+                                | Self::Builtin(Builtin::IsKey)]
                         )
                 )
         )

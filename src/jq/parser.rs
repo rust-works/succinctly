@@ -202,6 +202,36 @@ fn ireduce_read_var(read: Expr, name: &str, reads: &mut Vec<(Expr, String)>) -> 
     Expr::Var(bound)
 }
 
+/// Whether an `ireduce` starts from no node of the document: a literal, `[]`, `{}`, or a union of
+/// them (#10076).
+fn ireduce_init_is_built(init: &Expr) -> bool {
+    match init {
+        Expr::Literal(_) => true,
+        Expr::Paren(inner) => ireduce_init_is_built(inner),
+        Expr::Array(inner) => matches!(inner.as_ref(), Expr::Comma(items) if items.is_empty()),
+        Expr::Object(entries) => entries.is_empty(),
+        Expr::Comma(items) => items.iter().all(ireduce_init_is_built),
+        _ => false,
+    }
+}
+
+/// Whether an `ireduce` update answers a value it builds, never a node of the document or its own
+/// state written in place (#10076).
+fn ireduce_update_builds(update: &Expr) -> bool {
+    match update {
+        Expr::Paren(inner) => ireduce_update_builds(inner),
+        Expr::Pipe(stages) => stages.last().is_some_and(ireduce_update_builds),
+        Expr::Comma(items) => items.iter().all(ireduce_update_builds),
+        Expr::Literal(_)
+        | Expr::StringInterpolation(_)
+        | Expr::Array(_)
+        | Expr::Object(_)
+        | Expr::Arithmetic { .. }
+        | Expr::Compare { .. } => true,
+        text => text.is_yq_node_text(),
+    }
+}
+
 /// Replace each `$name | ... | READ` chain in `update` with `$bound | .[]` (#6088, #9483), and each
 /// `$name | to_yaml` ([`Expr::is_yq_node_text`]) with `$bound` alone (#10076).
 ///
@@ -215,6 +245,7 @@ fn replace_node_reads(
     update: &Expr,
     name: &str,
     bound_in_update: &BTreeSet<String>,
+    texts: bool,
     reads: &mut Vec<(Expr, String)>,
 ) -> Expr {
     if let Expr::If {
@@ -233,6 +264,7 @@ fn replace_node_reads(
                     else_branch,
                     name,
                     bound_in_update,
+                    texts,
                     reads,
                 )),
             };
@@ -248,17 +280,17 @@ fn replace_node_reads(
         // Preserve an already-rewritten inner `ireduce`'s `(SRC) | [., [READ], ...]` tuple so
         // flattening `input` cannot hoist the inner tuple into the outer fold (#9483).
         if let Some((inner_src, tuple)) = ireduce_node_read_tuple(input, patterns) {
-            let replaced_src = replace_node_reads(inner_src, name, bound_in_update, reads);
+            let replaced_src = replace_node_reads(inner_src, name, bound_in_update, texts, reads);
             let replaced_input =
                 Expr::pipe(vec![Expr::Paren(Box::new(replaced_src)), tuple.clone()]);
-            let replaced_init = replace_node_reads(init, name, bound_in_update, reads);
+            let replaced_init = replace_node_reads(init, name, bound_in_update, texts, reads);
             let rebinds = pattern_alternatives_var_names(patterns)
                 .iter()
                 .any(|bound| bound == name);
             let replaced_update = if rebinds {
                 (**inner_update).clone()
             } else {
-                replace_node_reads(inner_update, name, bound_in_update, reads)
+                replace_node_reads(inner_update, name, bound_in_update, texts, reads)
             };
             return Expr::Reduce {
                 input: Box::new(replaced_input),
@@ -272,10 +304,15 @@ fn replace_node_reads(
         if stages.len() > 1 {
             let mut flat: Vec<&Expr> = Vec::new();
             flatten_ireduce_pipe(update, &mut flat);
+            let text_at = |at: usize| -> Option<&Expr> {
+                flat.get(at)
+                    .copied()
+                    .filter(|e| texts && e.is_yq_node_text())
+            };
             let has_read = flat.iter().enumerate().any(|(i, s)| {
                 matches!(s, Expr::Var(v) if v == name)
                     && (find_ireduce_read_end(&flat[i + 1..], name, bound_in_update).is_some()
-                        || flat.get(i + 1).is_some_and(|next| next.is_yq_node_text()))
+                        || text_at(i + 1).is_some())
             });
             if has_read {
                 let mut out: Vec<Expr> = Vec::new();
@@ -295,14 +332,20 @@ fn replace_node_reads(
                                 i = end + 1;
                                 continue;
                             }
-                            if let Some(text) = flat.get(i + 1).filter(|e| e.is_yq_node_text()) {
-                                out.push(ireduce_read_var((*text).clone(), name, reads));
+                            if let Some(text) = text_at(i + 1) {
+                                out.push(ireduce_read_var(text.clone(), name, reads));
                                 i += 2;
                                 continue;
                             }
                         }
                     }
-                    out.push(replace_node_reads(flat[i], name, bound_in_update, reads));
+                    out.push(replace_node_reads(
+                        flat[i],
+                        name,
+                        bound_in_update,
+                        texts,
+                        reads,
+                    ));
                     i += 1;
                 }
                 return Expr::pipe(out);
@@ -310,7 +353,7 @@ fn replace_node_reads(
         }
     }
     map_subexprs(update, &mut |e| {
-        replace_node_reads(e, name, bound_in_update, reads)
+        replace_node_reads(e, name, bound_in_update, texts, reads)
     })
 }
 
@@ -324,10 +367,16 @@ fn replace_node_reads(
 /// variable's `.[]`. A read that is the node's text (`$v | to_yaml`, `"\($v)"`) stands in the tuple
 /// as it is, and its variable is that text (#10076). An update with no such read, a pattern that is
 /// not a single `$v`, and an update that binds `$v` again anywhere are left as written.
+///
+/// The text is taken only where the fold's result is a value the fold builds: over a literal or
+/// empty INIT, by an update that ends in one ([`ireduce_update_builds`]) and reads `$v` nowhere
+/// else. Any other fold may stand for a node of the document (the target of a write, a copy that
+/// keeps its comments), and the passes that follow that node know it by the fold as written.
 #[inline(never)] // one rare call site (`ireduce`): out of line, so it does not grow the parser's inlined body (#6088)
 fn bind_ireduce_node_reads(
     source: Expr,
     patterns: Vec<Pattern>,
+    init: &Expr,
     update: Expr,
 ) -> (Expr, Vec<Pattern>, Expr) {
     let [Pattern::Var(name)] = patterns.as_slice() else {
@@ -338,8 +387,15 @@ fn bind_ireduce_node_reads(
     if bound_in_update.contains(name) {
         return (source, patterns, update);
     }
+    let texts = ireduce_init_is_built(init) && ireduce_update_builds(&update);
     let mut reads: Vec<(Expr, String)> = Vec::new();
-    let replaced = replace_node_reads(&update, name, &bound_in_update, &mut reads);
+    let mut replaced = replace_node_reads(&update, name, &bound_in_update, texts, &mut reads);
+    if reads.iter().any(|(read, _)| read.is_yq_node_text())
+        && any_subexpr(&replaced, &mut |e| matches!(e, Expr::Var(v) if v == name))
+    {
+        reads.clear();
+        replaced = replace_node_reads(&update, name, &bound_in_update, false, &mut reads);
+    }
     if reads.is_empty() {
         return (source, patterns, update);
     }
@@ -19343,7 +19399,7 @@ impl<'a> Parser<'a> {
         let update = self.parse_ireduce_update()?;
         self.release_yq_minus_owner(claimed);
         self.expect(')')?;
-        let (expr, patterns, update) = bind_ireduce_node_reads(expr, patterns, update);
+        let (expr, patterns, update) = bind_ireduce_node_reads(expr, patterns, &init, update);
         Ok(Expr::Reduce {
             input: Box::new(expr),
             patterns,

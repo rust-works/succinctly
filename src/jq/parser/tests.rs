@@ -5649,7 +5649,7 @@ fn ireduce_chained_node_reads_bind_whole_chain_9483() {
 }
 
 /// #10076: an encoder right after `$i` is one read, the slot of `"\($i)"` included; one after another
-/// stage of the chain is left to the value.
+/// stage of the chain, or in a fold that may answer a node of the document, is left to the value.
 #[test]
 fn ireduce_binds_the_text_of_the_loop_variables_node_10076() {
     for (filter, expected_vars) in [
@@ -5664,6 +5664,8 @@ fn ireduce_binds_the_text_of_the_loop_variables_node_10076() {
             3,
         ),
         (".[] as $i ireduce(0; ($i | to_yaml) + ($i | key))", 3),
+        (".[] as $i ireduce((\"\", []); . + [$i | to_yaml])", 2),
+        (".[] as $i ireduce({}; . + {(\"\\($i)\"): 1})", 2),
     ] {
         let Pattern::Array(vars) = &ireduce_patterns(filter)[0] else {
             panic!("the text was not bound: {filter}");
@@ -5674,6 +5676,11 @@ fn ireduce_binds_the_text_of_the_loop_variables_node_10076() {
         ".[] as $i ireduce(0; $i | .a | to_yaml)",
         ".[] as $i ireduce(0; . | to_yaml)",
         ".[] as $i ireduce(0; $i | to_json)",
+        // The result may be a node of the document, or keep one's presentation.
+        ".[] as $i ireduce(.; . + ($i | tostring))",
+        ".[] as $i ireduce({}; .[$i | tostring] = 1)",
+        ".[] as $i ireduce(0; select(($i | tostring) == \"1\"))",
+        ".[] as $i ireduce([]; . + [$i, ($i | tostring)])",
     ] {
         assert_eq!(
             ireduce_patterns(filter),
