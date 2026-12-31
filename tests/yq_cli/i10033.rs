@@ -21,6 +21,9 @@ fn doc(name: &str) -> &'static str {
         "same" => {
             "base: &b {run: x, k: 1}\nsteps:\n  main: [{<<: *b}, {<<: *b}]\n"
         }
+        "next" => {
+            "base: &b {run: x, k: 1}\nsteps: {main: [{<<: *b}, {k: 1}]}\n"
+        }
         other => panic!("no document {other}"),
     }
 }
@@ -42,7 +45,7 @@ fn check(rows: &str) -> Result<()> {
     Ok(())
 }
 
-/// A slice that rebuilds the list in the body moves the merging item, or drops it.
+/// A body that puts another list there, or another item, edits no merged member.
 #[test]
 fn a_list_sliced_in_an_update_body_keeps_the_merge_source_10033() -> Result<()> {
     check(
@@ -57,7 +60,6 @@ steps: .steps |= (.main = .main[1:] + [{"name": key}]) -> {"base":{"run":"x","k"
 steps: .steps |= (.main -= .main[:1]) -> {"base":{"run":"x","k":1},"steps":{"main":[{"run":"x","k":1,"name":"m"},{"name":"c"}]},"z":1}
 steps: .steps |= (.main[1] = .main[2:][0]) -> {"base":{"run":"x","k":1},"steps":{"main":[{"name":"a"},{"name":"c"},{"name":"c"}]},"z":1}
 steps: .steps |= (.main[1] = .main[0:1][0] | .main[1].name = "w") -> {"base":{"run":"x","k":1},"steps":{"main":[{"name":"a"},{"name":"w"},{"name":"c"}]},"z":1}
-steps: .steps |= (.main = .main[1:] | .main[1].run = "q") -> {"base":{"run":"x","k":1},"steps":{"main":[{"run":"x","k":1,"name":"m"},{"name":"c","run":"q"}]},"z":1}
 steps: with(.steps; .main = .main[1:]) -> {"base":{"run":"x","k":1},"steps":{"main":[{"run":"x","k":1,"name":"m"},{"name":"c"}]},"z":1}
 steps: with(.steps; .main |= .[1:]) -> {"base":{"run":"x","k":1},"steps":{"main":[{"run":"x","k":1,"name":"m"},{"name":"c"}]},"z":1}
 steps: with(.steps; .main = .main[1:] | .x = 1) -> {"base":{"run":"x","k":1},"steps":{"main":[{"run":"x","k":1,"name":"m"},{"name":"c"}],"x":1},"z":1}
@@ -79,7 +81,7 @@ jobs: .jobs[] |= (.steps |= .[1:]) -> {"base":{"run":"x","k":1},"other":{"run":"
 jobs: with(.jobs[]; .steps = .steps[1:]) -> {"base":{"run":"x","k":1},"other":{"run":"o","j":2},"jobs":[{"steps":[{"run":"x","k":1,"name":"m"},{"name":"c","run":"y"}]},{"steps":[{"run":"o","k":1,"j":2,"name":"n"},{"name":"e"}]}]}
 jobs: .jobs |= (.[0].steps = .[0].steps[1:]) -> {"base":{"run":"x","k":1},"other":{"run":"o","j":2},"jobs":[{"steps":[{"run":"x","k":1,"name":"m"},{"name":"c","run":"y"}]},{"steps":[{"name":"d"},{"run":"o","k":1,"j":2,"name":"n"},{"name":"e"}]}]}
 jobs: .jobs |= (.[].steps |= .[1:]) -> {"base":{"run":"x","k":1},"other":{"run":"o","j":2},"jobs":[{"steps":[{"run":"x","k":1,"name":"m"},{"name":"c","run":"y"}]},{"steps":[{"run":"o","k":1,"j":2,"name":"n"},{"name":"e"}]}]}
-jobs: .jobs[0] |= (.steps = .steps[1:] | .steps[1].run = "q") -> {"base":{"run":"x","k":1},"other":{"run":"o","j":2},"jobs":[{"steps":[{"run":"x","k":1,"name":"m"},{"name":"c","run":"q"}]},{"steps":[{"name":"d"},{"run":"o","k":1,"j":2,"name":"n"},{"name":"e"}]}]}
+jobs: .jobs[0] |= (.steps = .steps[1:] + .steps[:1]) -> {"base":{"run":"x","k":1},"other":{"run":"o","j":2},"jobs":[{"steps":[{"run":"x","k":1,"name":"m"},{"name":"c","run":"y"},{"name":"a"}]},{"steps":[{"name":"d"},{"run":"o","k":1,"j":2,"name":"n"},{"name":"e"}]}]}
 "#,
     )
 }
@@ -94,18 +96,27 @@ env: .steps |= del(.main[1]) -> {"base":{"run":"x","env":{"A":1}},"steps":{"main
 env: .steps |= del(.main[] | select(.name == "a")) -> {"base":{"run":"x","env":{"A":1}},"steps":{"main":[{"run":"x","env":{"A":1},"name":"m"},{"name":"c","run":"y"}]}}
 env: with(.steps; del(.main[0])) -> {"base":{"run":"x","env":{"A":1}},"steps":{"main":[{"run":"x","env":{"A":1},"name":"m"},{"name":"c","run":"y"}]}}
 steps: .steps |= del(.main[0], .main[2].name) -> {"base":{"run":"x","k":1},"steps":{"main":[{"run":"x","k":1,"name":"m"},{}]},"z":1}
+steps: .steps |= (.main |= del(.[0])) -> {"base":{"run":"x","k":1},"steps":{"main":[{"run":"x","k":1,"name":"m"},{"name":"c"}]},"z":1}
 same: .steps |= del(.main[0]) -> {"base":{"run":"x","k":1},"steps":{"main":[{"run":"x","k":1}]}}
 "#,
     )
 }
 
-/// A write to a member through an item that stays, or before the list is sliced, is the source's.
+/// A write to a member through an item that stays, or in a body that also slices the list, is the source's.
 #[test]
 fn an_edit_of_a_merged_member_still_reaches_the_source_10033() -> Result<()> {
     check(
         r#"
-steps: .steps |= (.main[1].run = "q" | .main = .main[1:]) -> {"base":{"run":"q","k":1},"steps":{"main":[{"run":"q","k":1,"name":"m"},{"name":"c"}]},"z":1}
-steps: .steps |= (.main[1].run = "q" | .main |= .[1:]) -> {"base":{"run":"q","k":1},"steps":{"main":[{"run":"q","k":1,"name":"m"},{"name":"c"}]},"z":1}
+steps: .steps |= (.main |= (.[:2] | .[1].run = "q")) -> {"base":{"run":"q","k":1},"steps":{"main":[{"name":"a"},{"run":"q","k":1,"name":"m"}]},"z":1}
+steps: .steps |= (.main = .main[:2] | .main[1].run = "q") -> {"base":{"run":"q","k":1},"steps":{"main":[{"name":"a"},{"run":"q","k":1,"name":"m"}]},"z":1}
+steps: .steps |= (.main[1].run = "q" | .main = .main[:2]) -> {"base":{"run":"q","k":1},"steps":{"main":[{"name":"a"},{"run":"q","k":1,"name":"m"}]},"z":1}
+steps: .steps |= (.main = .main[:2]) | .steps.main[1].run = "q" -> {"base":{"run":"q","k":1},"steps":{"main":[{"name":"a"},{"run":"q","k":1,"name":"m"}]},"z":1}
+steps: .steps |= (.main[1] |= map_values(. + (["a", "b"][1:][0]))) -> {"base":{"run":"xb","k":"1b"},"steps":{"main":[{"name":"a"},{"run":"xb","k":"1b","name":"mb"},{"name":"c"}]},"z":1}
+same: .steps |= (.main |= (.[:1] | .[0].run = "q")) -> {"base":{"run":"q","k":1},"steps":{"main":[{"run":"q","k":1}]}}
+same: .steps |= (.main = .main[1:] | .main[0].run = "q") -> {"base":{"run":"q","k":1},"steps":{"main":[{"run":"q","k":1}]}}
+same: .steps |= (.main = .main[1:] | .main[-1].run = "q") -> {"base":{"run":"q","k":1},"steps":{"main":[{"run":"q","k":1}]}}
+same: .steps |= (.main = .main[1:]) | .steps.main[0].run = "q" -> {"base":{"run":"q","k":1},"steps":{"main":[{"run":"q","k":1}]}}
+next: .steps |= del(.main[0].run, .main[1]) -> {"base":{"k":1},"steps":{"main":[{"k":1}]}}
 steps: .steps |= (.main[1].run = .main[1:][1].name) -> {"base":{"run":"c","k":1},"steps":{"main":[{"name":"a"},{"run":"c","k":1,"name":"m"},{"name":"c"}]},"z":1}
 steps: .steps |= del(.main[1].run) -> {"base":{"k":1},"steps":{"main":[{"name":"a"},{"k":1,"name":"m"},{"name":"c"}]},"z":1}
 env: .steps |= del(.main[2], .main[1].run) -> {"base":{"env":{"A":1}},"steps":{"main":[{"name":"a"},{"env":{"A":1},"name":"m"}]}}
