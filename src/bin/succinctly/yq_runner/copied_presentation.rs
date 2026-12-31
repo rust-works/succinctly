@@ -3573,6 +3573,100 @@ fn resolve_negative_indices(expr: &Expr, root: &OwnedValue) -> Option<Expr> {
     }
 }
 
+/// Whether the run's filter [`is_one_copy`]. One flag for the run, as `-P` is.
+///
+/// A copied date is written plain only then (#10051). After it, nothing but the text says what the
+/// node is, so a string that another stage writes there (`.a = .b | .a = "2025-01-01"`), or one that
+/// an earlier stage wrote where the copy reads, would print as a date.
+pub(super) static ONE_COPY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `expr` is one copy or one `*` merge of nodes as the document, the environment or the
+/// filter's own literals spell them, and nothing else: `.a = .b`, `.a = env(X)`, `.a *= .b`,
+/// `.a * .b`, `select(fi == 0) * select(fi == 1)` or `. as $i ireduce ({}; . * $i)`.
+pub(super) fn is_one_copy(expr: &Expr) -> bool {
+    fn literal(expr: &Expr) -> bool {
+        is_closed_literal(expr)
+            && !jq::walk::any_subexpr(expr, &mut |e| matches!(e, Expr::Arithmetic { .. }))
+    }
+    fn node(expr: &Expr) -> bool {
+        match strip_parens(expr) {
+            Expr::Builtin(Builtin::EnvObject(_)) => true,
+            Expr::Object(entries) => entries.iter().all(|e| {
+                let named = match &e.key {
+                    ObjectKey::Literal(_) => true,
+                    ObjectKey::Expr(key) => literal(key),
+                    ObjectKey::Bare => false,
+                };
+                named && node(&e.value)
+            }),
+            read => static_nav_steps(read).is_some() || literal(read),
+        }
+    }
+    // The documents of a run, told apart by `fi`, `di` and the like.
+    fn document(expr: &Expr) -> bool {
+        matches!(strip_parens(expr), Expr::Builtin(Builtin::Select(test))
+            if matches!(strip_parens(test), Expr::Compare { left, right, .. }
+                if matches!(**left, Expr::Builtin(_)) && literal(right)))
+    }
+    fn merge(expr: &Expr) -> Option<(&Expr, &Expr)> {
+        match strip_parens(expr) {
+            Expr::Arithmetic {
+                op: ArithOp::Mul(_),
+                left,
+                right,
+                ..
+            } => Some((left, right)),
+            _ => None,
+        }
+    }
+    match strip_parens(expr) {
+        Expr::Assign { path, value }
+        | Expr::CompoundAssign {
+            op: AssignOp::Mul(_),
+            path,
+            value,
+        } => static_nav_targets(path, false).is_some() && node(value),
+        Expr::Update { path, filter } => {
+            static_nav_targets(path, false).is_some()
+                && matches!(strip_parens(filter), Expr::Builtin(Builtin::EnvObject(_)))
+        }
+        Expr::Reduce {
+            input,
+            init,
+            update,
+            ..
+        } => {
+            matches!(**input, Expr::Identity)
+                && literal(init)
+                && merge(update).is_some_and(|(left, right)| {
+                    matches!(left, Expr::Identity) && matches!(right, Expr::Var(_))
+                })
+        }
+        other => merge(other).is_some_and(|(left, right)| {
+            (node(left) || document(left)) && (node(right) || document(right))
+        }),
+    }
+}
+
+/// The type yq gives a scalar with no tag of its own: a plain one is what its text reads as
+/// (`2024-06-01` is a `!!timestamp` and `0b11` an `!!int`, which the value holds as strings,
+/// #10051). A quoted one, and one the filter wrote (`TimeMark::Text`), is the value's type.
+///
+/// Only in a run of [`ONE_COPY`]; the value's type in any other.
+pub(super) fn untagged_scalar_type(value: &OwnedValue, style: &str) -> &'static str {
+    match value {
+        OwnedValue::String(text)
+            if style.is_empty()
+                && text.time_mark() != jq::TimeMark::Text
+                && ONE_COPY.load(std::sync::atomic::Ordering::Relaxed) =>
+        {
+            go_yaml_resolved_tag(text)
+        }
+        _ => core_tag_of(value),
+    }
+}
+
 /// What a scalar copied by a plain assignment takes of the source's quoting and explicit tag
 /// (#5257), given the target as it was before the write. `meta` is the target's meta as the
 /// write left it (its own comment, and the quoting and tag it kept).
@@ -3600,7 +3694,7 @@ pub(super) fn copied_scalar_presentation(
                 .meta()
                 .spelling()
                 .and_then(succinctly::jq::yq_bad_int_spelling)
-                .unwrap_or_else(|| core_tag_of(value)),
+                .unwrap_or_else(|| untagged_scalar_type(value, tree.meta().style)),
         }
     }
     let old_scalar = old.filter(|(tree, value)| {
@@ -3621,8 +3715,14 @@ pub(super) fn copied_scalar_presentation(
             .filter(|s| succinctly::jq::yq_bad_int_spelling(s).is_some())
     }
     let src_bad = bad(source.meta());
+    // The write saw the value change type and dropped the target's quoting and core tag, which a
+    // source of the target's own type leaves: `!!timestamp "2020-01-01"` takes `2024-06-01` as
+    // `!!timestamp "2024-06-01"` (#10051).
+    let typed_by_text = source.meta().tag().is_none() && source_type != core_tag_of(read);
     let mut meta = meta;
-    if let (false, Some(_), Some((t, _))) = (takes_style, src_bad, old_scalar) {
+    if let (false, true, Some((t, _))) =
+        (takes_style, src_bad.is_some() || typed_by_text, old_scalar)
+    {
         meta = meta
             .with_style(t.meta().style)
             .with_tag(t.meta().tag().map(str::to_string));

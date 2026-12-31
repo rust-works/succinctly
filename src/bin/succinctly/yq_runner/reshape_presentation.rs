@@ -7,8 +7,9 @@
 use super::{
     collect_write_targets, copied_scalar_presentation, copied_tag_with_clobber, copy_takes_style,
     core_tag_of, go_yaml_resolved_tag, is_closed_literal, is_custom_tag, is_quoted_string_style,
-    reconcile_presentation, record_wearer, resolve_plain_yq, CommentTree, Expr, IndexMap,
-    KeyCounts, NodeMeta, NumberRepr, ObjectMap, OwnedValue, ResolvedScalar, ResultWithComments,
+    reconcile_presentation, record_wearer, resolve_plain_yq, untagged_scalar_type, CommentTree,
+    Expr, IndexMap, KeyCounts, NodeMeta, NumberRepr, ObjectMap, OwnedValue, ResolvedScalar,
+    ResultWithComments,
 };
 use indexmap::IndexSet;
 use std::borrow::Cow;
@@ -3890,6 +3891,7 @@ fn env_placed(expr: &Expr) -> bool {
 /// `env_document_pair`), and the node keeps a style of its own:
 /// so a path that held a styled node (`[1]`, `"x"`), a tag over a node of the same kind and a foot
 /// comment are left to the plain route, as is a path whose node had comments, an anchor or a tag.
+/// A plain date over an untagged string changes the node's type, so it is written plain (#10051).
 fn env_written(
     old: Option<(&OwnedValue, &CommentTree)>,
     new: &OwnedValue,
@@ -3911,7 +3913,11 @@ fn env_written(
         // What the old node keeps of its own: its style, its comments where the decoded node has
         // none, and (as far as this follows) its anchor and tag.
         let own = old_tree.meta();
-        if !own.style.is_empty()
+        let retyped = matches!(
+            (old_value, new),
+            (OwnedValue::String(_), OwnedValue::String(_))
+        ) && untagged_scalar_type(new, meta.style) != "!!str";
+        if (!own.style.is_empty() && !retyped)
             || own.comment.is_some()
             || own.anchor.is_some()
             || own.tag().is_some()
