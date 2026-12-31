@@ -1672,6 +1672,53 @@ pub(super) fn collect_write_targets_with_aliases_and_int_keys(
     resolve_stage_order(out)
 }
 
+/// The target of `select(C).P |= f` and its other spellings (`(select(C) | .P) |= f`,
+/// `(.P | select(C)) |= f`), which [`collect_write_targets`] does not read, where `P` is a static
+/// path to a sequence of `doc` and `f` only drops or reorders its items (#10079).
+///
+/// Whether `C` held is not asked: where it did not, the sequence is as it was, and an item is then
+/// matched with itself. That is also why no other `f` is read here, nor an [`ArrayWriteShape`] given,
+/// which would say that the items moved. The caller leaves out a document with an alias, whose mark
+/// a target drops even where nothing was written.
+#[cold]
+#[inline(never)]
+pub(super) fn selected_sequence_target(expr: &Expr, doc: &OwnedValue) -> Option<WriteTarget> {
+    fn walk(path: &Expr, selects: &mut bool, out: &mut Vec<PathStep>) -> bool {
+        match path {
+            Expr::Paren(inner) | Expr::Optional(inner) => walk(inner, selects, out),
+            Expr::Pipe(stages) => stages.iter().all(|s| walk(s, selects, out)),
+            Expr::Builtin(Builtin::Select(cond)) => {
+                *selects = true;
+                !holds_a_write(cond)
+                    && !jq::walk::any_subexpr(cond, &mut |e| matches!(e, Expr::MetaAssign { .. }))
+            }
+            other => static_path_steps(other, out),
+        }
+    }
+    let Expr::Update { path, filter } = strip_parens(expr) else {
+        return None;
+    };
+    let mut selects = false;
+    let mut steps = Vec::new();
+    if !walk(path, &mut selects, &mut steps)
+        || !selects
+        || !drops_or_sorts_items(filter)
+        || !matches!(read_owned_at(doc, &steps), Some(OwnedValue::Array(_)))
+    {
+        return None;
+    }
+    Some(WriteTarget {
+        path: steps,
+        kind: WriteKind::Set,
+        fresh: false,
+        copies: false,
+        stage: 0,
+        array_shape: ArrayWriteShape::None,
+        literal_keys: None,
+        spelled_keys: Vec::new(),
+    })
+}
+
 /// Turn every [`PathStep::Spelled`] of `targets` into the step it names in `doc`, the document the
 /// first write reads (#7999): the key of its text where the node it indexes is a mapping, the slot
 /// of its value anywhere else (a sequence, or a `null` or absent node, which the write makes a
