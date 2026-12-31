@@ -782,6 +782,8 @@ fn a_later_write_takes_the_copied_text_however_it_names_the_copy() {
         (COPY_LONE, ".x = .d | del(.d) | .n[] = 1", "n: 0\nx: [!!null d0]\n"),
         (COPY_LONE, ".x = .d | del(.d) | .q[] = 1", "n: 0\nx: [!!null d0]\nq: []\n"),
         (COPY_LONE_KEY, ".x = .m | del(.m) | .x.[] = null", "n: 0\nx: {t: !!null null}\n"),
+        // #10068: the item stood under the node written first, so only that write stays.
+        (COPY_LONE, ".x = .d | del(.d) | (.x | ..) = null", "n: 0\nx: null\n"),
         (COPY_LONE_KEY, ".x = .m | del(.m) | .x[] += null", "n: 0\nx: {t: !!null null}\n"),
         (COPY_LONE_KEY, ".x = .m | del(.m) | .x[\"t\", \"u\"] = null", "n: 0\nx: {t: !!null null, u: null}\n"),
     ];
@@ -796,7 +798,6 @@ fn a_copy_written_whole_does_not_print_the_copied_text() {
     #[rustfmt::skip]
     let rows: &[(&str, &str, &str)] = &[
         (COPY_LONE, ".x = .d | del(.d) | . += {\"x\": [null]}", "n: 0\nx: [!!null null]\n"),
-        (COPY_LONE, ".x = .d | del(.d) | (.x | ..) = null", "n: 0\nx: [!!null null]\n"),
         (COPY_LONE, ".x = .d | del(.d) | .x[0:1] = [null]", "n: 0\nx: [!!null null]\n"),
         (COPY_LONE_KEY, ".x = .m | del(.m) | .x += {\"t\": null}", "n: 0\nx: {t: !!null null}\n"),
     ];

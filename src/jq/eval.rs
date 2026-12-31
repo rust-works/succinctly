@@ -69757,6 +69757,15 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             &reread,
         )
     };
+    // #10068: a target under one written before it is in the document no more. Where the right side
+    // is read again (`again`), the write loop leaves such a target out itself.
+    if again.is_none()
+        && detached_targets::may_nest(&paths)
+        && !alias_identity::active()
+        && rhs_reread::reads_beside(value_expr, &paths, of_the_list)
+    {
+        detached_targets::drop_lost(&mut paths);
+    }
     let static_keys = S::TAG == EvalTag::Yq && path_has_only_static_fields(path_expr);
     fork_rhs_over_paths::<W, _>(
         pristine,
