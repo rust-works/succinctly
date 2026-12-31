@@ -387,7 +387,8 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
     // A computed bracket is `Computed`, whose paths [`computed_del_steps`] looks up afterwards. It is
     // taken on one known node only (yq may read the key of `.l[] | .a[.i]` once for all of them), and
     // nothing may follow it that can drop the path of an index past the end. So is a plain index on
-    // each of `Items`, the nodes that `[]` gave (`.l[].a[0]`), but where a path has to stay on `one_node`.
+    // each of `Items`, the nodes that `[]` gave (`.l[].a[0]`), but where a path has to stay on `one_node`,
+    // and so are several literal ones in a bracket (`.l[].a[0, 1]`, #10072), which read no node.
     #[derive(Clone, Copy)]
     enum Reached<'d> {
         Node(&'d OwnedValue),
@@ -427,10 +428,13 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
                 Reached::Items | Reached::Computed => Some(Reached::Computed),
                 _ => None,
             },
-            Expr::IndexExpr { target, .. } => {
-                matches!(steps_down(target, at, one_node)?, Reached::Node(_))
-                    .then_some(Reached::Computed)
-            }
+            Expr::IndexExpr { target, key } => match steps_down(target, at, one_node)? {
+                Reached::Node(_) => Some(Reached::Computed),
+                Reached::Items | Reached::Computed if names_literal_indexes(key) => {
+                    Some(Reached::Computed)
+                }
+                _ => None,
+            },
             _ if matches!(at, Reached::Computed) => None,
             Expr::Iterate if !one_node && matches!(at, Reached::Node(_) | Reached::Items) => {
                 Some(Reached::Items)
@@ -739,6 +743,17 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
         }
     }
     Some(bound_pipe(&out, None))
+}
+
+/// Whether `key` is an integer literal, or a comma of them (`.a[0, -1]`).
+fn names_literal_indexes(key: &Expr) -> bool {
+    match strip_parens(key) {
+        Expr::Comma(keys) => keys.iter().all(names_literal_indexes),
+        other => matches!(
+            static_comma_key_step(other),
+            Some(PathStep::Index(_) | PathStep::Spelled(..))
+        ),
+    }
 }
 
 /// Resolve a dynamic single-index `del(.[EXPR])` at the head of a slice/sequence write tail
