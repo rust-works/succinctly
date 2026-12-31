@@ -2753,6 +2753,13 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
 
     clear_merge_records(&mut docs, &alias_outcome.cleared_merges);
     trim_merge_lists(&mut docs, &alias_outcome.trimmed_merges);
+    // A comment or style write of the filter has put its own there.
+    if need_comments
+        && !alias_outcome.restored_members.is_empty()
+        && resolved_meta_writes.is_empty()
+    {
+        carry_restored_members(&mut docs, cursor, &alias_outcome.restored_members);
+    }
 
     // `-P`/`--pretty-print` (#705) forces block/plain style regardless of
     // source — a real style-clearing step, not just "there's no style data

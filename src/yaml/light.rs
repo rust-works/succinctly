@@ -9176,6 +9176,7 @@ pub fn collect_merge_info<W: AsRef<[u64]> + Clone>(
         slots: Vec<PendingSlot>,
         is_sequence: bool,
         list_alias_bp: Option<usize>,
+        overridden: Vec<crate::jq::OverriddenMember>,
     }
 
     fn step(key: &YamlField<'_, impl AsRef<[u64]>>) -> OwnedValue {
@@ -9212,6 +9213,66 @@ pub fn collect_merge_info<W: AsRef<[u64]> + Clone>(
             }
         }
         keys
+    }
+
+    /// Whether no anchor, alias or merge key is at or below `cursor`, so that no write to another
+    /// part of the document can change it.
+    fn stands_alone<W: AsRef<[u64]> + Clone>(cursor: YamlCursor<'_, W>) -> bool {
+        if cursor.index.get_anchor_name(cursor.bp_pos).is_some() {
+            return false;
+        }
+        match cursor.value() {
+            YamlValue::Alias { .. } => false,
+            YamlValue::Mapping(fields) => fields.listed().all(|field| {
+                !is_spec_merge_key(&field.key_cursor, &field.key())
+                    && stands_alone(field.key_cursor)
+                    && stands_alone(field.value_cursor)
+            }),
+            YamlValue::Sequence(mut rest) => {
+                while let Some((element, next)) = rest.uncons_resolved_cursor() {
+                    if !stands_alone(element) {
+                        return false;
+                    }
+                    rest = next;
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
+    /// The members of its own that a mapping's rendering (`rendered`, each key's value node) reads
+    /// from a merge source instead (#9310). One that shares a node with the rest of the document is
+    /// left out, because the value kept here would miss a write to that node.
+    fn overridden_members<W: AsRef<[u64]> + Clone>(
+        fields: &YamlFields<'_, W>,
+        rendered: &BTreeMap<String, usize>,
+    ) -> Vec<crate::jq::OverriddenMember> {
+        // By name, so that the last of a repeated key counts, as in the rendering.
+        let mut own = BTreeMap::new();
+        for field in fields.listed() {
+            let key = field.key();
+            let (name, is_fallback) = key.key_string_kind();
+            if !is_fallback && !is_spec_merge_key(&field.key_cursor, &key) {
+                own.insert(name.into_owned(), field);
+            }
+        }
+        own.into_iter()
+            .filter(|(name, field)| {
+                rendered
+                    .get(name)
+                    .is_some_and(|node| *node != field.value_cursor.bp_pos)
+                    && stands_alone(field.value_cursor)
+            })
+            .filter_map(|(key, field)| {
+                use crate::jq::{eval_generic::to_owned_yaml_cursor, YqSemantics};
+                Some(crate::jq::OverriddenMember {
+                    key,
+                    value: to_owned_yaml_cursor::<YqSemantics, _>(&field.value_cursor).ok()?,
+                    nodes: (field.key_cursor.bp_pos, field.value_cursor.bp_pos),
+                })
+            })
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9285,12 +9346,21 @@ pub fn collect_merge_info<W: AsRef<[u64]> + Clone>(
                         }
                     }
                 }
+                // Only a key listed before a `<<` can be overridden, and only in yq's own reading.
+                let may_override = has_merge_slot
+                    && !spec_mode
+                    && raw_slots
+                        .iter()
+                        .skip_while(|slot| matches!(slot, PendingSlot::Merge(_)))
+                        .any(|slot| matches!(slot, PendingSlot::Merge(_)));
+                let layout_at = pending_mappings.len();
                 if has_merge_slot {
                     pending_mappings.push(PendingMapping {
                         mapping: path.clone(),
                         slots: raw_slots,
                         is_sequence: has_seq_merge,
                         list_alias_bp,
+                        overridden: Vec::new(),
                     });
                 }
 
@@ -9370,6 +9440,9 @@ pub fn collect_merge_info<W: AsRef<[u64]> + Clone>(
                         );
                     }
                     path.pop();
+                }
+                if let Some(rendered) = rendered.filter(|_| may_override) {
+                    pending_mappings[layout_at].overridden = overridden_members(&fields, &rendered);
                 }
             }
             YamlValue::Sequence(elements) => {
@@ -9471,6 +9544,7 @@ pub fn collect_merge_info<W: AsRef<[u64]> + Clone>(
             spec_mode,
             is_sequence: pm.is_sequence,
             list_alias: pm.list_alias_bp.and_then(|bp| homes.get(&bp).cloned()),
+            overridden: pm.overridden,
         })
         .collect();
     (members, mappings)

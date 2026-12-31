@@ -93,6 +93,7 @@ pub(super) struct AliasOutcome {
     pub(super) rebased_groups: Vec<alias_identity::RebasedAliasGroup>,
     pub(super) cleared_merges: Vec<Vec<OwnedValue>>,
     pub(super) trimmed_merges: Vec<(Vec<OwnedValue>, Vec<usize>)>,
+    pub(super) restored_members: Vec<alias_identity::RestoredMember>,
     /// #9000, #9001: a write that replaced a container above an anchor or a merge source took the
     /// sharing apart.
     pub(super) detached: Option<alias_identity::DetachedTables>,
@@ -106,6 +107,7 @@ impl AliasOutcome {
             rebased_groups: alias_identity::rebased_groups(),
             cleared_merges: alias_identity::cleared_merges(),
             trimmed_merges: alias_identity::trimmed_merge_lists(),
+            restored_members: alias_identity::restored_members(),
             detached: alias_identity::detached_tables(),
         }
     }
