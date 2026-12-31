@@ -170219,7 +170219,7 @@ fn builtin_array_to_map<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 Ok(f) => f,
                 Err(e) => return QueryResult::Error(e),
             };
-            let mut map: FieldMap<OwnedValue> = FieldMap::with_capacity(checked.len());
+            let mut map = super::eval_generic::ObjectBuilder::with_capacity(checked.len());
             for field in checked {
                 let Some(key) = key_display_string(&field.key) else {
                     return QueryResult::Error(fields.malformed_member_error());
@@ -170229,10 +170229,14 @@ fn builtin_array_to_map<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     Err(e) => return suppress_or_raise(e, optional),
                 };
                 if apply_compare_op::<S>(CompareOp::Ne, &val, &OwnedValue::Null) {
-                    map.insert(key.into_owned(), val);
+                    // #10065: a key stays the string or the number it is in the mapping.
+                    map.note_key::<S, _>(&key, &field.key_cursor);
+                    map.push::<S>(key.into_owned(), val);
                 }
             }
-            QueryResult::Owned(OwnedValue::Object(ObjectMapOf::from(map)))
+            let mut map = map.finish();
+            map.collapse();
+            QueryResult::Owned(OwnedValue::Object(map))
         }
         _ => QueryResult::Owned(OwnedValue::object()),
     }
@@ -170280,7 +170284,7 @@ fn builtin_pivot<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 pivot_arrays::<W>(&items)
             } else if all_objects {
                 // Transpose array of objects
-                pivot_objects::<W>(&items)
+                QueryResult::Owned(pivot_objects::<S>(&items))
             } else {
                 // Mixed or unsupported types
                 if optional {
@@ -170339,7 +170343,10 @@ fn pivot_arrays<'a, W: Clone + AsRef<[u64]>>(items: &[OwnedValue]) -> QueryResul
 }
 
 /// Transpose array of objects: [{a: 1}, {a: 2, b: 3}] → {a: [1, 2], b: [null, 3]}
-fn pivot_objects<'a, W: Clone + AsRef<[u64]>>(items: &[OwnedValue]) -> QueryResult<'a, W> {
+///
+/// In yq every key is a new string node, whatever the rows' keys were: `{8080: a}` pivots to
+/// `"8080"` (#10065).
+pub(crate) fn pivot_objects<S: EvalSemantics>(items: &[OwnedValue]) -> OwnedValue {
     // Collect all unique keys in order of first appearance
     let mut all_keys: Vec<&str> = Vec::new();
     for item in items {
@@ -170353,7 +170360,7 @@ fn pivot_objects<'a, W: Clone + AsRef<[u64]>>(items: &[OwnedValue]) -> QueryResu
     }
 
     // Build result object with arrays for each key
-    let mut result = FieldMap::new();
+    let mut result = super::eval_generic::ObjectBuilder::with_capacity(all_keys.len());
     for &key in &all_keys {
         let mut values = vec_with_capacity(items.len());
         for item in items {
@@ -170363,13 +170370,16 @@ fn pivot_objects<'a, W: Clone + AsRef<[u64]>>(items: &[OwnedValue]) -> QueryResu
                 values.push(OwnedValue::Null);
             }
         }
-        result.insert_shared(
+        if S::TAG == EvalTag::Yq {
+            result.note_string_key(key);
+        }
+        result.push_shared_unique(
             crate::jq::SharableString::from(key),
             OwnedValue::array_from(values),
         );
     }
 
-    QueryResult::Owned(OwnedValue::Object(result.into()))
+    OwnedValue::Object(result.finish())
 }
 
 // ============================================================================
