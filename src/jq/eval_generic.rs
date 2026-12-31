@@ -18362,6 +18362,9 @@ mod update_pos {
     const HAS_HC: u8 = 4;
     const HAS_FC: u8 = 8;
     const FLAG_COPIED: u8 = 16;
+    /// A stage other than a `del` ran on this node, so a member of it, found by its key, can be
+    /// another node than the one that had the key in the document (#10088).
+    const FLAG_RESHAPED: u8 = 32;
     type Anc<'a> = &'a [(Rc<OwnedValue>, OwnedValue)];
     struct NodeMetaSnap {
         style: &'static str,
@@ -19599,6 +19602,12 @@ mod update_pos {
         let src = src.and_then(|(s, a)| a.iter().try_fold(s, |n, (_, st)| n.step(st)));
         if let Some(t) = anc.iter().try_fold(&mut tree, |n, (_, s)| n.step_mut(s)) {
             transform_node(stage, io, t, (src, tok, fl));
+            let stage = strip_parens(stage);
+            if !matches!(stage, Expr::Builtin(Builtin::Del(_)))
+                && !stage_passes_input_through(stage)
+            {
+                t.flags |= FLAG_RESHAPED;
+            }
         }
         Rc::new(tree)
     }
@@ -19626,13 +19635,15 @@ mod update_pos {
     /// on line `0`, and its `value` and a mapping's `key` are the nodes they were (#9854). Each has a
     /// tree of its own, with only the way to it: a write copies the tree of the entry it is run on,
     /// which for a tree of all entries is quadratic. `None` where the members of `value` are not
-    /// those of the node: a key written twice, a `<<`, or a document past the node cap.
+    /// those of the node: a key written twice, a `<<`, or a document past the node cap. With
+    /// `as_read`, `None` too where they may not be the document's own, but for deleted ones (#10088).
     #[cold]
     #[inline(never)]
     pub(super) fn entries_at(
         tree: &PosNode,
         anc: Anc<'_>,
         value: &OwnedValue,
+        as_read: bool,
     ) -> Option<Vec<Rc<PosNode>>> {
         let tok = tree.meta.0;
         let mut above = alloc::vec![tree];
@@ -19641,6 +19652,22 @@ mod update_pos {
             above.push(next);
         }
         let at = above.pop()?;
+        let same_members = match (&at.children, value) {
+            (PosChildren::Map(es), OwnedValue::Object(fields)) => {
+                es.len() == fields.len()
+                    && es
+                        .iter()
+                        .zip(fields.iter())
+                        .all(|(e, (name, _))| e.0 == *name)
+            }
+            (PosChildren::Seq(items), OwnedValue::Array(values)) => items.len() == values.len(),
+            _ => false,
+        };
+        let reshaped = |n: &PosNode| n.flags & FLAG_RESHAPED != 0;
+        let own_nodes = same_members && !reshaped(at) && !above.iter().any(|&n| reshaped(n));
+        if as_read && !own_nodes {
+            return None;
+        }
         let (new_pos, new_children) = match at.children {
             PosChildren::Truncated => return None,
             PosChildren::Lost => (LOST_POS, PosChildren::Lost),
@@ -19648,15 +19675,15 @@ mod update_pos {
         };
         let new = || PosNode::new(new_pos, new_children.clone());
         let entry = |key_pos: (usize, usize), mut child: PosNode| {
-            // Its key is now `value`, which is on no line.
-            child.meta.2 = None;
+            let mut key = PosNode::new(key_pos, PosChildren::None);
+            key.meta.0 = tok;
+            // The key node stands at `key` with its style and comments (#10088). The key of the
+            // child is now `value`, which is on no line.
+            let key_node = child.meta.2.take().filter(|_| own_nodes);
+            key.meta.1 = key_node.map(|id| (id, super::META_ALL | POS_NODE_EXACT));
             let mut entry = blank(tok);
             entry.children = PosChildren::Map(alloc::vec![
-                (
-                    "key".to_string(),
-                    (0, 0),
-                    PosNode::new(key_pos, PosChildren::None)
-                ),
+                ("key".to_string(), (0, 0), key),
                 ("value".to_string(), (0, 0), child),
             ]);
             entry
@@ -19702,9 +19729,10 @@ mod update_pos {
             let way = above.iter().zip(names.collect::<Vec<_>>());
             Rc::new(way.rev().fold(entry, |node, (parent, name)| {
                 let members = alloc::vec![(name, (0, 0), node)];
-                let mut parent = PosNode::new(parent.pos, PosChildren::Map(members));
-                parent.meta.0 = tok;
-                parent
+                let mut way = PosNode::new(parent.pos, PosChildren::Map(members));
+                way.meta.0 = tok;
+                way.flags = parent.flags & FLAG_RESHAPED;
+                way
             }))
         };
         Some(entries.into_iter().enumerate().map(place).collect())
@@ -20409,6 +20437,7 @@ mod update_pos {
         _: &NodePos,
         _: &[(Rc<OwnedValue>, OwnedValue)],
         _: &OwnedValue,
+        _: bool,
     ) -> Option<Vec<Rc<NodePos>>> {
         None
     }
@@ -88744,9 +88773,15 @@ fn eval_map_family_positioned<S: EvalSemantics, V: DocumentValue>(
 
 /// `id`, where `value` stands, for the entries that a `with_entries(body)` makes of it, and the
 /// position tree of each entry, so that `.value | line` and `.key | line` answer after an earlier
-/// write and in the body of a `|=`, where they were `0` (#9854). `None` where `body` reads no
-/// position, or reads a `parent`, whose other members that tree does not hold, and where `value` is
-/// an alias or has nodes of its own to ask.
+/// write and in the body of a `|=`, where they were `0` (#9854), and `style`, `anchor`, `alias` and
+/// the comments, where they were empty (#10088). `None` where `body` reads none of them, or reads a
+/// `parent`, whose other members that tree does not hold, and where `value` is an alias or has nodes
+/// of its own to ask.
+///
+/// A body that reads no position gets them only over the document's own node, unchanged but for what
+/// a `del` took out, and only where it leaves the keys alone ([`yq_entries_body_keeps_keys`]):
+/// elsewhere the member that a key names can be another node, and what it kept of its presentation
+/// would be lost.
 #[cold]
 #[inline(never)]
 fn yq_entries_pos_identity<V: DocumentValue>(
@@ -88757,19 +88792,47 @@ fn yq_entries_pos_identity<V: DocumentValue>(
     if !id.has_yq_pos_children()
         || id.has_yq_exact_cursor_node()
         || id.alias_home.is_some()
-        || !crate::jq::walk::uses_position_builtins(body)
+        || !expr_reads_any_node_metadata(body)
         || any_subexpr(body, &mut |e| {
             matches!(e, Expr::Builtin(Builtin::Parent | Builtin::ParentN(_)))
         })
     {
         return None;
     }
-    let trees = update_pos::entries_at(id.pos_tree.as_deref()?, &id.ancestors, value)?;
+    let as_read = !crate::jq::walk::uses_position_builtins(body);
+    if as_read && !yq_entries_body_keeps_keys(body) {
+        return None;
+    }
+    let trees = update_pos::entries_at(id.pos_tree.as_deref()?, &id.ancestors, value, as_read)?;
     let mut entries = id.clone();
     // The cursor is that of `value`, whose members are not the entries.
     entries.meta_cursor = None;
     entries.meta |= META_POS | META_CHILD;
     Some((entries, trees))
+}
+
+/// Whether every stage of the body of a `with_entries` only drops entries (`select(f)`, `.`) or
+/// writes at or below `.value`, so that no entry gets another key (#10088).
+#[cold]
+#[inline(never)]
+fn yq_entries_body_keeps_keys(body: &Expr) -> bool {
+    fn below_value(path: &Expr) -> bool {
+        match strip_parens(path) {
+            Expr::Field(name) => name == "value",
+            Expr::Pipe(steps) => steps.first().is_some_and(below_value),
+            _ => false,
+        }
+    }
+    owned_identity_body_stages(body)
+        .iter()
+        .all(|stage| match strip_parens(stage) {
+            Expr::Assign { path, value: rhs }
+            | Expr::Update { path, filter: rhs }
+            | Expr::CompoundAssign {
+                path, value: rhs, ..
+            } => below_value(path) && !yq_writes(path) && !yq_writes(rhs),
+            stage => yq_entries_stage_renames(stage) == Some(false),
+        })
 }
 
 /// The key filter of `stage` when it is a `sort_by`, `group_by` or `unique_by` whose key reads where
