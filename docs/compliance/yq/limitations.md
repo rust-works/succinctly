@@ -7789,10 +7789,16 @@ Three narrower residuals of the same fix, each captured live from v4.53.3:
   Such an update may write a sequence or mapping only in a document without an alias, and only where its value changes (`(.s[] | select(line == 3)) |= (. // [])` does not); `. + {..}` and `. * {..}` of literals may leave a mapping as it is.
   A later write that selects by position among the items of a sequence that one of these changed is refused with the error below.
   For `with` and `|=`, it may also be `=`, `+=`, `-=` and `*=` of literals to fields, and `del` of fields (`with(.a[] | select(line == 0); del(.x))`).
-  A `with(T; del(.))` or `T |= del(.)` runs as `del(T)` where `T` is fields, a `[]` and such `select`s (`with(.a[] | select(line == 0); del(.))`), and otherwise each `line` in it is still `0`.
+  A `with(T; del(.))` or `T |= del(.)` runs as `del(T)` where the paths of `T` are fields, `[]`, indexes from the start and such `select`s, and otherwise each `line` in it is still `0`.
+  `with(.a[] | select(line == 0); del(.))`, `with(.a[] | select(line == 0) | .n; del(.))`, `with(.a[1] | select(line == 0); del(.))` and `with((.a[], .b[]) | select(line == 0); del(.))` are such.
+  Several paths have to part at a field or an index (`(.a, .a[])` do not).
   That holds after one earlier write, or several `=`, and only fields and indexes may follow the update.
-  Each of these writes has fields and indexes for its target and is `=`, `|=` or `+=` of a literal other than `+= {..}`, or a `del` that ends in a field, and none may replace or delete the node that the `[]` is over (`.a += [9]` is accepted; `.a = [9]`, `.a += [.b]` and `.a[] |= .` are not).
-  Nor may the document have an alias or a `<<`, or a document of the input have no mapping or sequence for the `[]`.
+  Each of these writes has fields and indexes for its target and is `=`, `|=` or `+=` of a literal other than `+= {..}`, or a `del` that ends in a field, and none may replace a node that `T` goes on from or delete one that it steps to.
+  Before `with(.a[] | select(line == 0) | .n; del(.))`, `.a[0].n = 9` and `del(.a[0].x)` are accepted; `.a[0] = 9`, `del(.a[0].n)`, `.a = [9]`, `.a += [.b]` and `.a[] |= .` are not.
+  A write that adds items to a sequence that `T` steps through (`.a += [9]`) is accepted only where `T` is fields, a `[]` and then `select`s.
+  For any other `T`, a write to a node that `T` steps to, or below one, has to be to a node that the input has (`.a[0].new = 9` is not accepted there).
+  Nor may the document have an alias or a `<<`, or a document of the input lack a node that a step of `T` asks for, in an item that is not selected too: over an `a` with a scalar item, or for a missing `.x` in `.a[] | .x.y`, each `line` is still `0`.
+  Only a field that ends `T` after a `select` may be missing.
   After an earlier `del` of an item, a `del` of fields in such a `with` leaves the right values but can put the comments of one item on another, as it does behind any other `select` (`del(.a[0]) | with(.a[] | select(.n == "b"); del(.x))`).
   `null` is not such a literal there, nor is a sequence or mapping in `-=`, `*=n` and `*=d`.
   An update other than `|=` of a literal may not select a node below another selected one, as a `..` can.
