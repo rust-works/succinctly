@@ -95038,12 +95038,37 @@ fn yq_reads_regrouped_nodes<V: DocumentValue, S: EvalSemantics>(
     cursor: &V::Cursor,
 ) -> bool {
     ((yq_stage_regroups_nodes(stage) && yq_reads_list_nodes(rest))
-        || (yq_reads_object_node(stage, rest) && !cursor.may_have_merge_keys()))
+        || (yq_reads_object_node(stage, rest)
+            && !cursor.may_have_merge_keys()
+            && yq_object_variable_can_be_told::<V, S>(stage, cursor)))
         && yq_regrouped_nodes_can_be_told::<V, S>(cursor)
 }
 
+/// The value of the first field that `stage` constructs ([`yq_constructs_node`]), where it is a
+/// variable's node or one below it: that node can stand outside the input of `stage`.
+fn yq_object_variable(stage: &Expr) -> Option<&Expr> {
+    let object: &Expr = match strip_parens(stage) {
+        Expr::Builtin(Builtin::Map(f)) => f,
+        _ => stage,
+    };
+    let (_, value) = yq_object_first_field(object)?;
+    is_yq_var_head(value).then_some(value)
+}
+
+/// [`yq_regrouped_nodes_can_be_told`] for the variable's node in the first field that `stage`
+/// constructs at `cursor`, and `true` where no variable is there.
+fn yq_object_variable_can_be_told<V: DocumentValue, S: EvalSemantics>(
+    stage: &Expr,
+    cursor: &V::Cursor,
+) -> bool {
+    !cursor.document_may_hold_bad_int()
+        || yq_object_variable(stage)
+            .and_then(|value| yq_step_to_node::<V>(value, *cursor))
+            .is_none_or(|node| yq_regrouped_nodes_can_be_told::<V, S>(&node))
+}
+
 /// The key and the value of the first field of the mapping that `stage` constructs, where the value
-/// is a navigation to one node and no later field can have the same key (#4712).
+/// names one node ([`yq_names_node`]) and no later field can have the same key (#4712).
 ///
 /// yq folds the fields into the map of the first one, whose value is the document's node as it is.
 /// The later values are copies, without a line.
@@ -95058,7 +95083,19 @@ fn yq_object_first_field(stage: &Expr) -> Option<(&str, &Expr)> {
     let alone = later
         .iter()
         .all(|entry| matches!(&entry.key, ObjectKey::Literal(key) if key != name));
-    (alone && yq_only_steps(&first.value, false)).then_some((name.as_str(), &first.value))
+    (alone && yq_names_node(&first.value)).then_some((name.as_str(), &first.value))
+}
+
+/// Whether `expr` names one node of the document: it only navigates by literal keys and indexes, from
+/// its input or from a variable bound to a node (`$v`, `$v.a[1]`).
+fn yq_names_node(expr: &Expr) -> bool {
+    match strip_parens(expr) {
+        Expr::TrackedVar(var) => var.yq_var && matches!(var.node, Some(BindOrigin::Node { .. })),
+        Expr::Pipe(stages) => stages.split_first().is_none_or(|(head, steps)| {
+            yq_names_node(head) && steps.iter().all(|step| yq_only_steps(step, false))
+        }),
+        expr => yq_only_steps(expr, false),
+    }
 }
 
 /// Whether `expr` only navigates by literal keys and indexes, and by `.[]` where `iterates`.
@@ -95075,7 +95112,9 @@ fn yq_only_steps(expr: &Expr, iterates: bool) -> bool {
 /// mapping with it makes one of each element.
 fn yq_answers_once(expr: &Expr) -> bool {
     match strip_parens(expr) {
-        Expr::Literal(_) | Expr::Builtin(Builtin::Length | Builtin::ToString) => true,
+        Expr::Literal(_)
+        | Expr::TrackedVar(_)
+        | Expr::Builtin(Builtin::Length | Builtin::ToString) => true,
         Expr::Pipe(stages) => stages.iter().all(yq_answers_once),
         Expr::Arithmetic { left, right, .. } | Expr::Alternative(left, right) => {
             yq_answers_once(left) && yq_answers_once(right)
@@ -95238,10 +95277,11 @@ fn yq_object_field_node<V: DocumentValue>(
     Some(Rc::new(SliceMembers::Object(nodes)))
 }
 
-/// The node that `expr` ([`yq_only_steps`]) names from the one at `from`.
+/// The node that `expr` ([`yq_names_node`]) names from the one at `from`.
 fn yq_step_to_node<V: DocumentValue>(expr: &Expr, from: V::Cursor) -> Option<V::Cursor> {
     match strip_parens(expr) {
         Expr::Identity => Some(from),
+        Expr::TrackedVar(var) => bind_origin_cursor(&var.node, &from),
         Expr::Field(name) => {
             step_cursor_by_component::<V>(from, &OwnedValue::String(name.clone().into()))
         }
@@ -95251,7 +95291,7 @@ fn yq_step_to_node<V: DocumentValue>(expr: &Expr, from: V::Cursor) -> Option<V::
         Expr::Pipe(stages) => stages
             .iter()
             .try_fold(from, |at, stage| yq_step_to_node::<V>(stage, at)),
-        _ => None, // patchcov: coverage tolerate-line reason="unreachable: yq_object_first_field admits steps only (#4712)"
+        _ => None, // patchcov: coverage tolerate-line reason="unreachable: yq_object_first_field admits a variable and steps only (#4712)"
     }
 }
 
@@ -95471,7 +95511,8 @@ fn eval_pipe_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
     };
     if nodes.is_some() {
         id.slice_members = nodes;
-        return yq_picked_nodes_pipe::<S, V>((stages, cursor), value, id, optional, sink);
+        let list = yq_object_variable(first).is_none().then_some(cursor);
+        return yq_picked_nodes_pipe::<S, V>((stages, list), value, id, optional, sink);
     }
     if S::TAG == EvalTag::Jq {
         id = id.with_jq_ext();
@@ -95479,7 +95520,8 @@ fn eval_pipe_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
     eval_owned_identity_pipe::<S, V>(stages, Cow::Owned(value), id, optional, sink)
 }
 
-/// [`eval_owned_identity_pipe`] over `value`, a list made of nodes of the list at `list`.
+/// [`eval_owned_identity_pipe`] over `value`, a list made of nodes of the list at `list`, or of nodes
+/// that can be anywhere in the document where that is `None`.
 ///
 /// A node of that list goes out as the value it is and not as its cursor, so that a reader outside
 /// this pipe does not take the place it has in the document for its place in `value`:
@@ -95487,15 +95529,17 @@ fn eval_pipe_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
 #[cold]
 #[inline(never)]
 fn yq_picked_nodes_pipe<S: EvalSemantics, V: DocumentValue>(
-    (stages, list): (&[Expr], V::Cursor),
+    (stages, list): (&[Expr], Option<V::Cursor>),
     value: OwnedValue,
     id: OwnedIdentity<V>,
     optional: bool,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     let in_list = |node: &V::Cursor| {
-        core::iter::successors(Some(*node), DocumentCursor::document_parent)
-            .any(|at| at.same_node(&list))
+        list.is_none_or(|list| {
+            core::iter::successors(Some(*node), DocumentCursor::document_parent)
+                .any(|at| at.same_node(&list))
+        })
     };
     eval_owned_identity_stages::<S, V>(
         stages,
