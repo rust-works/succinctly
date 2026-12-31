@@ -2682,7 +2682,8 @@ fn rename_steps(path: &Expr, selects: bool) -> Option<Vec<&Expr>> {
 /// yq's `with(PATH; BODY)` and `PATH |= (BODY)` whose body renames a key, as the stages of the filter
 /// that keep the document's comments and quoting (#8132): `with(.m; (.old | key) = "new")` is
 /// `(.m.old | key) = "new"`. With a `PATH` that names one node by fixed steps the body may hold
-/// several stages, each a rename, a write of a literal or a `del`; else it is the one rename. A new
+/// several stages, each a rename, a write of a literal or a `del`; else it is the one rename. The
+/// rename of the node itself goes after the literals that the body writes later. A new
 /// name is a literal, for `|=` anything read from the key alone, and for `=` below such a `PATH` a
 /// path from the node.
 ///
@@ -2716,11 +2717,15 @@ fn with_key_rename_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Exp
     path.extend(stages.into_iter().cloned());
     let path = Expr::pipe(path);
     let at = rename_steps(&path, true)?;
-    let one_node = at
-        .iter()
-        .all(|step| matches!(step, Expr::Field(_) | Expr::Index { .. }));
-    // `|=` runs its body once per visit, and a mapping two aliases share is visited twice.
-    if !in_with && !one_node {
+    let is_fixed = |step: &Expr| matches!(step, Expr::Field(_) | Expr::Index { .. });
+    let one_node = at.iter().all(|step| is_fixed(step));
+    // `|=` runs its body once per visit, and a mapping two aliases share is visited twice. The members
+    // of one collection are visited once each, so a body that only renames their own keys is safe.
+    let own_keys_of_one_collection = matches!(at.split_last(), Some((Expr::Iterate, front))
+            if front.iter().all(|step| is_fixed(step)))
+        && matches!(writes.as_slice(), [stage]
+            if renamed_key(stage).is_some_and(|(prefix, ..)| matches!(prefix, Expr::Identity)));
+    if !in_with && !one_node && !own_keys_of_one_collection {
         return None;
     }
     if writes.len() > 1 && !one_node {
@@ -2742,12 +2747,32 @@ fn with_key_rename_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Exp
         let steps = below(target)?;
         (steps.len() > at.len()).then(|| Box::new(Expr::pipe(steps)))
     };
+    // A literal can be written to the body's own node too (`with(.a; . = 3)`), short of the document.
+    let written_literal = |target: &Expr| -> Option<Box<Expr>> {
+        let steps = below(target)?;
+        (!steps.is_empty()).then(|| Box::new(Expr::pipe(steps)))
+    };
+    let writes_literal = |stage: &Expr| match stage {
+        Expr::Assign { value, .. } => is_plain_literal(value),
+        Expr::Update { filter, .. } => is_plain_literal(filter),
+        _ => false,
+    };
     let mut rewritten = Vec::with_capacity(writes.len());
+    let mut own_rename = None;
     for (nth, &stage) in writes.iter().enumerate() {
         if let Some((prefix, value, is_update)) = renamed_key(stage) {
             let mut target = below(&prefix)?;
-            // Renaming the body's own node leaves nothing at `PATH` for a stage after it.
-            if target.is_empty() || (target.len() == at.len() && nth + 1 < writes.len()) {
+            if target.is_empty() {
+                return None;
+            }
+            // Renaming the body's own node leaves nothing at `PATH` for a stage after it, so it goes
+            // last. Literals written to the node before that change neither the key nor its new name.
+            let goes_last = target.len() == at.len() && nth + 1 < writes.len();
+            if goes_last
+                && !writes[nth + 1..]
+                    .iter()
+                    .all(|later| renamed_key(later).is_none() && writes_literal(later))
+            {
                 return None;
             }
             target.push(Expr::Builtin(Builtin::Key));
@@ -2757,6 +2782,7 @@ fn with_key_rename_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Exp
                 value
             } else if !is_update
                 && one_node
+                && !goes_last
                 && is_single_static_path(&value)
                 // A `.[]` over a missing node makes it a `[]`, which the path cannot be read from.
                 && !target.contains(&Expr::Iterate)
@@ -2765,12 +2791,17 @@ fn with_key_rename_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Exp
             } else {
                 return None;
             };
-            rewritten.push(Expr::MetaAssign {
+            let rename = Expr::MetaAssign {
                 target: Box::new(Expr::pipe(target)),
                 slot: MetaSlot::KeyName,
                 value: Box::new(value),
                 is_update,
-            });
+            };
+            if goes_last {
+                own_rename = Some(rename);
+            } else {
+                rewritten.push(rename);
+            }
             continue;
         }
         rewritten.push(match stage {
@@ -2778,20 +2809,21 @@ fn with_key_rename_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Exp
                 path: target,
                 value,
             } if is_plain_literal(value) => Expr::Assign {
-                path: written(target)?,
+                path: written_literal(target)?,
                 value: value.clone(),
             },
             Expr::Update {
                 path: target,
                 filter,
             } if is_plain_literal(filter) => Expr::Update {
-                path: written(target)?,
+                path: written_literal(target)?,
                 filter: filter.clone(),
             },
             Expr::Builtin(Builtin::Del(target)) => Expr::Builtin(Builtin::Del(written(target)?)),
             _ => return None,
         });
     }
+    rewritten.extend(own_rename);
     Some(Expr::pipe(rewritten))
 }
 

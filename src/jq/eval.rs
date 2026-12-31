@@ -12443,6 +12443,45 @@ pub mod alias_identity {
         .unwrap_or(false)
     }
 
+    /// Whether giving the member at `path` of `doc` another key loses a merged member (#8132). `doc`
+    /// holds one member per key and no merge, so it cannot show either of:
+    ///
+    /// - the member that a `<<` of the mapping merges under the same key, once that is uncovered;
+    /// - the mapping's members where another mapping merges it along with a `<<` of its own, whose
+    ///   value is then a member of that one.
+    pub(crate) fn rename_loses_a_merged_member(doc: &OwnedValue, path: &Expr) -> bool {
+        with_table(|table| {
+            if table.merged_mappings.is_empty() {
+                return false;
+            }
+            let steps = concrete_steps(path, doc);
+            let Some((OwnedValue::String(key), holder)) =
+                steps.as_deref().and_then(<[OwnedValue]>::split_last)
+            else {
+                return false;
+            };
+            let key = key.as_str();
+            let names = |source: &MergedSource, name: &str| source.keys.iter().any(|k| k == name);
+            table.merged_mappings.iter().any(|mapping| {
+                // The `<<` of a merged mapping is a member of the value, and in no slot of its own.
+                let owns = key == "<<"
+                    || mapping
+                        .slots
+                        .iter()
+                        .any(|slot| matches!(slot, MergedSlot::Own(own) if own == key));
+                let holds = mapping.mapping == holder;
+                mapping.slots.iter().any(|slot| match slot {
+                    MergedSlot::Own(_) => false,
+                    MergedSlot::Merge(sources) => sources.iter().any(|source| {
+                        (holds && owns && names(source, key))
+                            || (names(source, "<<") && source.path.as_deref() == Some(holder))
+                    }),
+                })
+            })
+        })
+        .unwrap_or(false)
+    }
+
     /// Whether `mapping` has `key` from its one `<<: *a` and after that as its own (#6838). Then yq
     /// reads and deletes the own one, as the mapping shows it, and the merged one once that is gone.
     /// `false` where `mapping` is, or lies in, one of the `sources` of another merge.
@@ -16443,6 +16482,10 @@ pub mod alias_identity {
         _named: &dyn Fn(&str) -> bool,
         _plain: &dyn Fn(&str) -> bool,
     ) -> bool {
+        false
+    }
+
+    pub(crate) fn rename_loses_a_merged_member(_doc: &OwnedValue, _path: &Expr) -> bool {
         false
     }
 
@@ -81468,6 +81511,12 @@ fn rename_members(root: &mut OwnedValue, renames: &[(Expr, NewKey)]) -> Result<(
         let Expr::Field(old_key) = unwrap_path_component(last).0 else {
             continue;
         };
+        if *old_key != new_key.text && alias_identity::rename_loses_a_merged_member(root, path) {
+            return Err(EvalError::new(format!(
+                "cannot rename key '{old_key}' to '{}': a member that a `<<` merges would be lost (#8132)",
+                new_key.text
+            )));
+        }
         let pair = (old_key.clone(), new_key.clone());
         match groups.iter_mut().find(|(known, _)| known == parents) {
             Some((_, pairs)) => pairs.push(pair),
