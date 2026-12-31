@@ -1502,9 +1502,7 @@ fn yaml_quote_string(s: &str) -> String {
         || s.starts_with(':') && (s.len() == 1 || s.chars().nth(1) == Some(' '))
         || s.contains(": ")
         || s.contains(" #")
-        || s.contains('\n')
-        || s.contains('\r')
-        || s.contains('\t')
+        || s.contains(['\n', '\r', '\t', '\u{85}', '\u{2028}', '\u{2029}'])
         || s.ends_with(':')
         || s.ends_with(' ');
 
@@ -1549,8 +1547,13 @@ fn yaml_single_quote_escaped(s: &str) -> String {
 /// single-quoted YAML scalar has no escape syntax for control characters
 /// (no `\n`, `\t`, ...), unlike double-quoted — and go-yaml's emitter writes nothing it will not
 /// write raw there either (a C1 control, U+FEFF, a character outside the BMP; #4858).
+/// U+0085, U+2028 and U+2029 are line breaks: raw on one line, U+0085 reads back as a space and the
+/// other two end an implicit key (#10056). The callers that can continue on another line write
+/// U+2028 and U+2029 single-quoted before they ask this.
 pub(super) fn can_single_quote(s: &str) -> bool {
-    !s.chars().any(|c| c.is_ascii_control()) && !succinctly::yaml::has_unwritable_char(s)
+    !s.chars()
+        .any(|c| c.is_ascii_control() || matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}'))
+        && !succinctly::yaml::has_unwritable_char(s)
 }
 
 /// A flow collection's element, with the line comment it carries (#2708): the text is the
@@ -2222,11 +2225,11 @@ fn emit_quoted_key(
 ///
 /// #3588: a key is a string with no style of its own here, so it takes the encoder's
 /// choice (`flow` is whether it sits in a `{...}` mapping), except for what
-/// `go_yaml_dom_scalar` leaves to the heuristic below: a key with a line break, which
-/// go-yaml writes in `? ` explicit-key syntax (#3587) and this writer does not, and the
-/// empty key of a YAML document. A key reaches this writer as its display text, with no
-/// record of whether it was a string, so in a YAML document one spelled like a number, a
-/// bool, a null or a timestamp (`200: ok`, `~: v`) is echoed as it is rather than quoted
+/// `go_yaml_dom_scalar` leaves to this writer: a key with a line break, which go-yaml writes
+/// in `? ` explicit-key syntax (#3587) and which is double-quoted on one line here, every break
+/// escaped (#10056), and the empty key of a YAML document. A key reaches this writer as its
+/// display text, with no record of whether it was a string, so in a YAML
+/// document one spelled like a number, a bool, a null or a timestamp (`200: ok`, `~: v`) is echoed as it is rather than quoted
 /// into a string key; `json_sourced` lifts that, since a JSON key is always a string.
 ///
 /// #3601: a key the source quoted carries that `style` and is written as it was, and is
@@ -2257,44 +2260,10 @@ pub(super) fn yaml_quote_key(s: &str, style: &str, flow: bool, json_sourced: boo
     if let Some(scalar) = go_yaml_dom_scalar(s, flow, json_sourced, true) {
         return scalar;
     }
-    // Keys have similar rules but are a bit more permissive
     if s.is_empty() {
         return "''".to_string();
     }
-
-    let needs_quoting = s.contains(':')
-        || s.contains('#')
-        || s.contains('\n')
-        || s.contains('\r')
-        || s.starts_with('-')
-        || s.starts_with('?')
-        || s.starts_with('[')
-        || s.starts_with('{')
-        || s.starts_with('"')
-        || s.starts_with('\'')
-        || s.starts_with('*')
-        || s.starts_with('&')
-        || s.starts_with('!')
-        || s.ends_with(' ');
-
-    if needs_quoting {
-        let mut result = String::with_capacity(s.len() + 2);
-        result.push('"');
-        for c in s.chars() {
-            match c {
-                '"' => result.push_str("\\\""),
-                '\\' => result.push_str("\\\\"),
-                '\n' => result.push_str("\\n"),
-                '\r' => result.push_str("\\r"),
-                '\t' => result.push_str("\\t"),
-                _ => result.push(c),
-            }
-        }
-        result.push('"');
-        result
-    } else {
-        s.to_string()
-    }
+    yaml_double_quote_escaped(s)
 }
 
 /// A document as yq's `-C` prints it (#5416): the comments and `---` lines kept from before it, in
