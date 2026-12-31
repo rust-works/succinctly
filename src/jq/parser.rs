@@ -3688,6 +3688,7 @@ fn meta_value_at(at: &Expr, target: &Expr, value: &Expr) -> Option<(Expr, bool)>
 /// - `select(f) | rest` is `if f then <rest> else . end`, so a failing select leaves the node;
 /// - a navigation then `rest` (`.b | .c = 1`, `.[] | select(..) | ..`) is `nav |= <rest>`, which
 ///   writes through to the document, creating a missing path as yq does;
+/// - a value built around writes (`[.z = 1]`, `(.z = 1) // 2`) is those writes ([`operand_writes`]);
 /// - an assignment then `rest` runs `rest` on the changed node;
 /// - anything else (a value-producing stage, whose output yq discards) is `.`.
 pub(super) fn with_update_effect(update: &Expr) -> Expr {
@@ -3732,7 +3733,69 @@ fn with_update_effect_in(update: &Expr, setpath_writes: bool) -> Expr {
         Expr::As { expr, var, body } => {
             with_binding_effect(expr, var, with_update_effect_in(body, setpath_writes))
         }
-        discarded => with_discarded_stage(discarded),
+        discarded => {
+            let mut writes = Vec::new();
+            if !operand_writes(discarded, true, &mut writes) || writes.is_empty() {
+                return with_discarded_stage(discarded);
+            }
+            // None of `writes` is a `setpath`, so `setpath_writes` does not matter.
+            Expr::pipe(writes.into_iter().map(with_update_effect).collect())
+        }
+    }
+}
+
+/// The writes that yq makes while it evaluates a value a `with` body discards (`(.z = 1) // 2`,
+/// `[.z = 1]`, `{"k": (.z = 1)}`, `(.x = 7) == 1`), in the order it makes them (#10049). `false` where
+/// `expr` holds anything but such writes and literals, so nothing it reads or raises is lost.
+///
+/// `many` is false for an operand of `==`: yq evaluates the right one once for each output of the
+/// left, so a union on the left (`(.x += 1, 3) == (.y += 1)`) repeats the write on the right. The
+/// right side of `//` holds no write, since it runs only where the left is falsy. An object of
+/// several entries is left out, as `{"l": 1, "k": (.x = .)}` is an error in yq.
+fn operand_writes<'e>(expr: &'e Expr, many: bool, writes: &mut Vec<&'e Expr>) -> bool {
+    match expr {
+        Expr::Literal(_) => true,
+        Expr::Paren(inner) => operand_writes(inner, many, writes),
+        Expr::Array(inner) => operand_writes(inner, true, writes),
+        Expr::Comma(items) if many => items.iter().all(|item| operand_writes(item, many, writes)),
+        Expr::Object(entries) => {
+            entries.len() <= 1
+                && entries.iter().all(|entry| {
+                    matches!(entry.key, ObjectKey::Literal(_))
+                        && operand_writes(&entry.value, many, writes)
+                })
+        }
+        Expr::Compare {
+            op: CompareOp::Eq,
+            left,
+            right,
+        } => operand_writes(left, false, writes) && operand_writes(right, false, writes),
+        Expr::Alternative(left, right) => {
+            operand_writes(left, many, writes) && {
+                let on_the_left = writes.len();
+                operand_writes(right, many, writes) && writes.len() == on_the_left
+            }
+        }
+        write if writes_the_node_once(write) => {
+            writes.push(write);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Whether `expr` is a write, or a pipe of them, that answers the one node it is given
+/// ([`operand_writes`]). A metadata write is none: it is a stage of the filter ([`with_meta_stages`]).
+fn writes_the_node_once(expr: &Expr) -> bool {
+    match expr {
+        Expr::Paren(inner) => writes_the_node_once(inner),
+        Expr::Pipe(stages) => !stages.is_empty() && stages.iter().all(writes_the_node_once),
+        Expr::Builtin(builtin) if !writes_its_input(builtin) => false,
+        Expr::Assign { .. }
+        | Expr::Update { .. }
+        | Expr::CompoundAssign { .. }
+        | Expr::Builtin(_) => !any_subexpr(expr, &mut |e| matches!(e, Expr::MetaAssign { .. })),
+        _ => false,
     }
 }
 

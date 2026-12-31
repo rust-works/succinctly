@@ -113,16 +113,16 @@ fn test_with_applies_a_delete_in_its_update_6840() -> Result<()> {
 }
 
 /// What still differs, pinned so a change to it is a decision (the yq answers are in
-/// `docs/compliance/yq/limitations.md`, captured from v4.53.3): a write wrapped in `//`. Each row
-/// is `(filter, what succinctly prints, what yq prints)`.
+/// `docs/compliance/yq/limitations.md`, captured from v4.53.3): a write in an operand of `!=`
+/// (#10049). Each row is `(filter, what succinctly prints, what yq prints)`.
 #[test]
 fn test_with_delete_residuals_stay_recorded_6840() -> Result<()> {
     #[rustfmt::skip]
     let rows: &[(&str, &str, &str)] = &[
         (
-            "with(.a; (.z = 1) // 2)",
+            "with(.a; (.x = 7) != 1)",
             "{\"a\":{\"x\":1,\"y\":2},\"b\":[1,2,3]}\n",
-            "{\"a\":{\"x\":1,\"y\":2,\"z\":1},\"b\":[1,2,3]}\n",
+            "{\"a\":{\"x\":7,\"y\":2},\"b\":[1,2,3]}\n",
         ),
     ];
     for (filter, ours, yq) in rows {
