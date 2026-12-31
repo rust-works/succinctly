@@ -17296,13 +17296,7 @@ fn alias_products(program: &Expr) -> AliasProducts {
     let mut arithmetic = 0;
     let conditional = any_subexpr(program, &mut |e| {
         arithmetic += usize::from(matches!(e, Expr::Arithmetic { .. }));
-        matches!(
-            e,
-            Expr::Builtin(Builtin::Select(_))
-                | Expr::And(..)
-                | Expr::Or(..)
-                | Expr::Alternative(..)
-        )
+        is_conditional(e)
     });
     match arithmetic {
         _ if conditional => AliasProducts::Read,
@@ -17311,10 +17305,20 @@ fn alias_products(program: &Expr) -> AliasProducts {
     }
 }
 
+/// Whether `expr` runs a part of itself, or passes its input on, by the truth of another part.
+fn is_conditional(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Builtin(Builtin::Select(_)) | Expr::And(..) | Expr::Or(..) | Expr::Alternative(..)
+    )
+}
+
 /// The [`AliasOperands`] of `program`: `Read` where it holds more than one `=` or `op=`, or
 /// anything but reads that leave every alias node as it is in yq (#9511).
 ///
 /// `explode` and an encoder (`tojson`) replace them, and `eval` runs a program this does not see.
+/// `map(f)` reads as `[.[] | f]` does, but beside a write or a condition it keeps the program at
+/// `Read`: the condition may pass on an alias that yq drops.
 fn alias_operands(program: &Expr) -> AliasOperands {
     // Trailing pure encoders (`tojson`, `@json`, ...) run after the stages before them (#9511).
     let is_enc = |e: &Expr| {
@@ -17333,7 +17337,12 @@ fn alias_operands(program: &Expr) -> AliasOperands {
     let mut reads = AliasOperands::AfterAny;
     let mut write_var_ok = true;
     let mut slices = false;
+    let mut maps = false;
     let mut inspect = |e: &Expr| match e {
+        Expr::Builtin(Builtin::Map(_)) => {
+            maps = true;
+            false
+        }
         Expr::Assign { .. } | Expr::CompoundAssign { .. } | Expr::Update { .. } => {
             writes += 1;
             false
@@ -17374,7 +17383,8 @@ fn alias_operands(program: &Expr) -> AliasOperands {
         }
         other => !is_navigation(other),
     };
-    let in_doubt = core.iter().any(|stage| any_subexpr(stage, &mut inspect));
+    let in_doubt = core.iter().any(|stage| any_subexpr(stage, &mut inspect))
+        || (maps && (writes > 0 || any_subexpr(program, &mut is_conditional)));
     match writes {
         0 if !in_doubt && !slices => reads,
         1.. if !in_doubt && write_var_ok && direct_pipe_writes(core) => AliasOperands::InWrites,
