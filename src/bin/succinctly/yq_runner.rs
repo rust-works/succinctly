@@ -971,6 +971,10 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     }
     // #8199: a `..` target with no match still creates what comes before it.
     let _descent_creation = jq::enter_yq_descent_creation_scope(&program.expr);
+    // #10082: a selected write over items of which some lack the list, where it is the whole filter.
+    let _lone_write = (!args.eval_all)
+        .then(|| jq::enter_yq_lone_write_scope(&program.expr))
+        .flatten();
     // #9128, #9181: a pipe nested as an operand answers yq's empty-stage rule, outside a write
     // too; asked of the program as written, as the scope above is. Also under `--eval-all`, where
     // multi-stage tails handed off per entry are declined (`ReemitDeclined::carry`) so a top-level
