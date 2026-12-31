@@ -3807,10 +3807,12 @@ pub(super) fn assign_reads_tree_by_shape(expr: &Expr) -> bool {
                     && matches!(steps.last(), Some(PathStep::Key(_)))
             }
             // A fold that copies nodes is analysed as the write that copies them (#9166), and
-            // `P |= $v` as `P = $v`, which reads the bound node (#9135).
+            // `P |= $v` as `P = $v`, which reads the bound node (#9135). So is one that builds around
+            // its node (#10073).
             Expr::Update { filter, .. } => {
-                *reads |=
-                    fold_copies::is_fold_copy(expr) || matches!(strip_parens(filter), Expr::Var(_));
+                *reads |= fold_copies::is_fold_copy(expr)
+                    || matches!(strip_parens(filter), Expr::Var(_))
+                    || wraps_its_node(filter);
                 true
             }
             Expr::Identity => true,
@@ -3875,7 +3877,7 @@ pub(super) fn uses_sparse_presentation(expr: &Expr) -> bool {
 
 /// Whether the closed literal `value` holds a `,` that may make it several values (`(1, 2)`,
 /// `{"a": (1, 2)}`), as one between an array's items (`["x", "y"]`) does not (#6955).
-fn holds_comma_outside_an_array(value: &Expr) -> bool {
+pub(super) fn holds_comma_outside_an_array(value: &Expr) -> bool {
     match strip_parens(value) {
         Expr::Array(_) => false,
         Expr::Object(entries) => entries.iter().any(|entry| {

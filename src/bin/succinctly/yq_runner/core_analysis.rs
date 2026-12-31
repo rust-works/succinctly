@@ -428,12 +428,18 @@ impl<'e> Rewrites<'e> {
         // #9967: `with(P; .k = .j)` is read as `P.k = P.j`, whose nodes the copy passes can tell. Not
         // beside a `del` that moves items, nor over a mis-tagged scalar, whose text a write in an
         // update gives up in its own way.
-        if let Some((_, tree)) = presentation_sync_ctx.filter(|_| {
+        if let Some((pristine_value, tree)) = presentation_sync_ctx.filter(|_| {
             need_comments && !has_aliases && !succinctly::yaml::may_hold_merge_keys(cursor)
         }) {
-            let lifted = lift_scoped_copies(rewrites.written()).filter(|_| {
-                !may_move_items(rewrites.written()) && !tree_has_any_mistagged_spelling(tree)
-            });
+            let written = rewrites.written();
+            let lifted = lift_scoped_copies(written)
+                // #10073: only where the snapshot is whole, as the assignment itself reads it.
+                .or_else(|| {
+                    assign_reads_tree_by_shape(expr)
+                        .then(|| lift_leading_wrap(written, pristine_value, tree))
+                        .flatten()
+                })
+                .filter(|_| !may_move_items(written) && !tree_has_any_mistagged_spelling(tree));
             if lifted.is_some() {
                 rewrites.fold_write = lifted;
             }

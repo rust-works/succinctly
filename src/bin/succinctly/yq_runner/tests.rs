@@ -1815,7 +1815,8 @@ fn reconcile_over_a_pruned_pristine_tree_matches_the_dense_one_6880() {
 
 /// #6880: the snapshot collapses only for a write that reads the tree by neither position nor
 /// shape: a literal or computed `=`, `|=`, `+=` and `del` do; a plain `=` from a read, or `|=` of a
-/// bare variable, copies a source subtree's presentation and does not.
+/// bare variable or of a construction around its node (#10073), copies a source subtree's presentation
+/// and does not.
 #[test]
 fn assign_reads_tree_by_shape_names_the_plain_copies_only_6880() {
     let reads = |filter: &str| {
@@ -1833,10 +1834,22 @@ fn assign_reads_tree_by_shape_names_the_plain_copies_only_6880() {
         ".c = .a + 1",
         ".s as $v | .t |= $v",
         ".s as $v | .t |= ($v)",
+        ".a |= {\"v\": [1, .]}",
+        ".a |= map([.])",
+        ".a |= to_entries",
     ] {
         assert!(reads(filter), "{filter} may copy a source");
     }
-    for filter in [".a |= . + 1", ".a += 1", "del(.a)", ".a.b |= \"x\"", "."] {
+    for filter in [
+        ".a |= . + 1",
+        ".a += 1",
+        "del(.a)",
+        ".a.b |= \"x\"",
+        ".",
+        ".a |= map([1])",
+        ".a |= [., .]",
+        ".a |= map(.b)",
+    ] {
         assert!(!reads(filter), "{filter} is not a plain assignment");
     }
 }
