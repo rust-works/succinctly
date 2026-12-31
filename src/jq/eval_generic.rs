@@ -33672,7 +33672,7 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         | Expr::CompoundAssign { .. }
         | Expr::AlternativeAssign { .. }
         | Expr::Update { .. }
-            if positioned_stage_supported::<S, _>(expr, cursor.as_ref()) =>
+            if positioned_stage_supported::<S, _>(expr, &cursor) =>
         {
             collect_each_generic::<S, V>(expr, value, optional, cursor)
         }
@@ -34262,7 +34262,8 @@ fn assign_reads_node_tags(path: &Expr, value: &Expr) -> bool {
 #[inline(never)]
 fn positioned_stage_supported<S: EvalSemantics, C: DocumentCursor>(
     expr: &Expr,
-    cursor: Option<&C>,
+    // By reference: an `Option<&C>` made in the caller grows the frame of every recursion level.
+    cursor: &Option<C>,
 ) -> bool {
     let Some(cursor) = cursor else {
         return false;
@@ -34523,7 +34524,7 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
         | Expr::CompoundAssign { .. }
         | Expr::AlternativeAssign { .. }
         | Expr::Update { .. }
-            if positioned_stage_supported::<S, _>(expr, cursor.as_ref()) =>
+            if positioned_stage_supported::<S, _>(expr, &cursor) =>
         {
             eval_positioned_stage_generic::<S, V>(expr, cursor.expect("guarded"), optional, sink)
         }
