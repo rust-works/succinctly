@@ -53000,7 +53000,7 @@ fn format_toml_commented(
     value: &OwnedValue,
     comments: &super::encoder_comments::EncoderComments,
 ) -> Result<String, EvalError> {
-    use super::encoder_comments::EncoderComments;
+    use super::encoder_comments::{EncoderComments, EncoderMembers};
     struct Toml {
         out: String,
         wrote_root_attr: bool,
@@ -53021,8 +53021,15 @@ fn format_toml_commented(
             .collect::<Vec<_>>()
             .join(".")
     }
-    fn scalar(value: &OwnedValue) -> String {
+    fn scalar(value: &OwnedValue, comments: &EncoderComments) -> String {
         match value {
+            // A date in the source stays one (#10034).
+            OwnedValue::String(s)
+                if matches!(comments.members, EncoderMembers::BareTimestamp)
+                    && super::encoder_comments::is_toml_datetime(s) =>
+            {
+                s.to_string()
+            }
             OwnedValue::String(s) => go_quote(s),
             other if other.is_null() => "\"\"".to_string(),
             other => props_value_to_string(other, false),
@@ -53041,25 +53048,37 @@ fn format_toml_commented(
             _ => true,
         }
     }
-    fn inline_array(items: &[OwnedValue], depth: usize) -> String {
+    fn inline_array(items: &[OwnedValue], comments: &EncoderComments, depth: usize) -> String {
         assert_value_tree_depth(depth);
-        let parts: Vec<String> = items.iter().map(|item| inline(item, depth + 1)).collect();
+        let parts: Vec<String> = items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| inline(item, comments.item(index), depth + 1))
+            .collect();
         format!("[{}]", parts.join(", "))
     }
-    fn inline_table(entries: &ObjectMap, depth: usize) -> String {
+    fn inline_table(entries: &ObjectMap, comments: &EncoderComments, depth: usize) -> String {
         assert_value_tree_depth(depth);
         let parts: Vec<String> = entries
             .occurrences()
-            .filter(|(_, value)| !value.is_null())
-            .map(|(name, value)| format!("{} = {}", key(name), inline(value, depth + 1)))
+            .enumerate()
+            .filter(|(_, (_, value))| !value.is_null())
+            .map(|(index, (name, value))| {
+                let (_, value_comments) = comments.entry(index, name);
+                format!(
+                    "{} = {}",
+                    key(name),
+                    inline(value, value_comments, depth + 1)
+                )
+            })
             .collect();
         format!("{{ {} }}", parts.join(", "))
     }
-    fn inline(value: &OwnedValue, depth: usize) -> String {
+    fn inline(value: &OwnedValue, comments: &EncoderComments, depth: usize) -> String {
         match value {
-            OwnedValue::Array(items) => inline_array(items, depth),
-            OwnedValue::Object(entries) => inline_table(entries, depth),
-            other => scalar(other),
+            OwnedValue::Array(items) => inline_array(items, comments, depth),
+            OwnedValue::Object(entries) => inline_table(entries, comments, depth),
+            other => scalar(other, comments),
         }
     }
     /// ` # text` after a line, as yq's encoder puts a line comment: two spaces, and a `# ` when it has no `#`.
@@ -53096,7 +53115,7 @@ fn format_toml_commented(
             self.wrote_root_attr = true;
             self.comment(&comments.own.head);
             let line = with_line_comment(
-                format!("{} = {}", key(name), scalar(value)),
+                format!("{} = {}", key(name), scalar(value, comments)),
                 &comments.own.line,
             );
             self.out.push_str(&line);
@@ -53133,7 +53152,7 @@ fn format_toml_commented(
                         self.out.push('\n');
                     }
                     self.out.push_str("  ");
-                    self.out.push_str(&inline(item, 1));
+                    self.out.push_str(&inline(item, comments.item(index), 1));
                     self.out.push_str(",\n");
                     if index + 1 < items.len() {
                         self.out.push('\n');
@@ -53143,7 +53162,7 @@ fn format_toml_commented(
                 return;
             }
             let line = with_line_comment(
-                format!("{} = {}", key(name), inline_array(items, 0)),
+                format!("{} = {}", key(name), inline_array(items, comments, 0)),
                 &comments.own.line,
             );
             self.out.push_str(&line);

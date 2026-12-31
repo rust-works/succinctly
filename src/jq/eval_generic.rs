@@ -10816,6 +10816,31 @@ fn encoder_node_comments<C: DocumentCursor>(node: &C) -> EncoderNodeComments {
     }
 }
 
+/// Whether `-o=toml` writes the scalar at `cursor` bare, as the date or date-time it is (#10034): a
+/// plain timestamp or one tagged `!!timestamp`, spelled as TOML spells one. An alias is its target.
+fn toml_writes_bare<C: DocumentCursor>(cursor: &C) -> bool {
+    let target = cursor.alias_target_cursor();
+    let node = target.as_ref().unwrap_or(cursor);
+    let value = node.value();
+    let Some(text) = value.as_str() else {
+        return false;
+    };
+    if !super::encoder_comments::is_toml_datetime(&text) {
+        return false;
+    }
+    match node
+        .explicit_tag()
+        .filter(|tag| !crate::yaml::is_non_specific_tag(tag))
+    {
+        None => plain_timestamp(node, &value),
+        Some("!!timestamp" | "!<tag:yaml.org,2002:timestamp>") => {
+            !node.canonicalize_numbers()
+                && crate::yaml::go_yaml_resolved_tag(&text) == "!!timestamp"
+        }
+        Some(_) => false,
+    }
+}
+
 /// The comments of the node at `cursor` and of everything below it, in the shape of its value, for
 /// the encoders that write comments (`format_yq_commented`): a mapping entry has its key's comments and
 /// its value's tree, a sequence item its own.
@@ -10844,6 +10869,8 @@ fn collect_encoder_comments<C: DocumentCursor>(cursor: &C, depth: usize) -> Enco
             items.push(collect_encoder_comments(&element, depth + 1));
         }
         EncoderMembers::Seq(items)
+    } else if toml_writes_bare(cursor) {
+        EncoderMembers::BareTimestamp
     } else {
         EncoderMembers::None
     };
@@ -32631,11 +32658,13 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         }
         // #7117, #7159: yq's XML and Lua encoders write each node's comments, read from the nodes the
         // value came from; the XML one also the first document's leading comments ahead of the first
-        // element.
+        // element. TOML also reads off the nodes which strings are dates (#10034), comments or not.
         Expr::Format(FormatType::YqOutput(encoder))
             if S::TAG == EvalTag::Yq
                 && yq_encoder_writes_comments(encoder)
-                && cursor.is_some_and(|c| c.document_has_comments()) =>
+                && cursor.is_some_and(|c| {
+                    matches!(encoder, YqOutputEncoder::Toml(_)) || c.document_has_comments()
+                }) =>
         {
             let owned = owned_or_suppress!(
                 owned_for_format::<_, S>(&FormatType::YqOutput(encoder.clone()), &value, cursor),
