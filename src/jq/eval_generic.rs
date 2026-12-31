@@ -7445,6 +7445,7 @@ pub fn to_owned_with_comments<V: DocumentValue, S: EvalSemantics>(
 }
 
 mod comment_match;
+mod hcl;
 pub use comment_match::comment_tree_matching;
 
 /// [`to_owned_with_comments`], with one word for each subtree that says nothing (#6880).
@@ -32680,6 +32681,12 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
                 Ok(text) => GenericResult::Owned(OwnedValue::String(text.into())),
                 Err(e) => GenericResult::Error(e),
             }
+        }
+        // #7245: only a cursor on the document has a kind, and the style that HCL is written from.
+        Expr::Format(FormatType::YqOutput(YqOutputEncoder::Hcl))
+            if S::TAG == EvalTag::Yq && cursor.is_some_and(|c| c.kind() == Some("map")) =>
+        {
+            hcl::encode(cursor)
         }
         Expr::Format(format_type @ (FormatType::Json | FormatType::YqJson(_)))
             if S::TAG == EvalTag::Yq

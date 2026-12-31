@@ -51933,6 +51933,7 @@ pub fn yq_encoder_reads_spelling(encoder: &YqOutputEncoder) -> bool {
             | YqOutputEncoder::Props { .. }
             | YqOutputEncoder::Shell(..)
             | YqOutputEncoder::Ini
+            | YqOutputEncoder::Hcl
     )
 }
 
@@ -52613,7 +52614,7 @@ pub fn yq_owned_no_match(value: &OwnedValue) -> bool {
 
 /// Record that an encoder encoded `value` (#6923), read from the node [`set_output_encoder_node`]
 /// gave, if any (#8181).
-fn note_output_encoder_result(value: &OwnedValue) {
+pub(crate) fn note_output_encoder_result(value: &OwnedValue) {
     let node = ENCODER_NODE_VERDICT.swap(0, core::sync::atomic::Ordering::Relaxed);
     let value_no_match = yq_owned_no_match(value);
     let node_no_match = node & ENCODER_NODE_NO_MATCH != 0;
@@ -52659,6 +52660,17 @@ fn format_yq_output<S: EvalSemantics>(
         YqOutputEncoder::Csv(comma) => format_yq_csv::<S>(value, *comma, true),
         YqOutputEncoder::Lua(options) => format_lua(value, options),
         YqOutputEncoder::Ini => format_ini(value),
+        // A mapping of the document is encoded from its nodes, by `eval_generic::hcl` (#7245).
+        YqOutputEncoder::Hcl => {
+            let what = match value {
+                OwnedValue::Object(_) => "an alias or a built mapping is not supported yet",
+                OwnedValue::Array(_) => {
+                    "HCL encoder expects a mapping at the root level, got SequenceNode"
+                }
+                scalar => return Ok(format!("{}\n", props_value_to_string(scalar, false))),
+            };
+            Err(EvalError::new(format!("failed to encode HCL: {what}")))
+        }
         YqOutputEncoder::Toml(_) => format_toml(value),
         // #7093: unwrapped, a string result is its own text, as for `-o=json -r`; a collection, and every
         // other scalar, print as they do wrapped.

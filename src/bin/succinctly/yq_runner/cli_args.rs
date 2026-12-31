@@ -324,6 +324,25 @@ pub(super) fn refuse_conflicting_flags(
     Ok(())
 }
 
+/// Refuses what `-o hcl` does not write yet (#7245): its encoder needs the style of every node, so it
+/// reads YAML and JSON documents, through a filter that hands on their nodes as they are.
+pub(super) fn refuse_hcl_run(
+    args: &YqCommand,
+    string_format: Option<TranscodedInput>,
+    filter: &Expr,
+) -> Result<()> {
+    let rebuilds = args.eval_all || args.slurp || args.raw_input || args.split_exp.is_some();
+    let restyles = args.pretty_print || args.sort_keys || args.front_matter.is_some();
+    if rebuilds || restyles || string_format.is_some() || !is_pure_navigation(filter) {
+        anyhow::bail!(
+            "-o hcl supports only YAML and JSON input, a filter that navigates (`.`, `.a`, `.[0]`, \
+             `.[]`), and none of --eval-all, --slurp, --raw-input, --split-exp, --front-matter, \
+             --prettyPrint and --sort-keys yet (#7245)"
+        );
+    }
+    Ok(())
+}
+
 /// Collapse a top-level `Partial(prefix, Error|Break)` into a bare
 /// `Error`/`Break`, discarding `prefix`. Real yq streams nothing before a
 /// top-level error/break (#2392) — `evaluate_yaml_cursor` and

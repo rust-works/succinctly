@@ -3984,6 +3984,8 @@ pub enum YqOutputEncoder {
     Tsv,
     /// `-o=ini`
     Ini,
+    /// `-o=hcl` (#7245)
+    Hcl,
     /// `-o=toml`, and where the comments it writes were read from (#7170)
     Toml(TomlCommentSource),
     /// `-o=kyaml`, with `-I` as the indent, whether `-r` / `--unwrapScalar` prints a string result as

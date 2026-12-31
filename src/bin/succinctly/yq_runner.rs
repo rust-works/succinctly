@@ -821,6 +821,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         args.jq_extensions,
     )
     .map_err(|e| anyhow::anyhow!("parse error: {e}"))?;
+    if split_exp_format == OutputFormat::Hcl {
+        refuse_hcl_run(&args, string_format, &program.expr)?;
+    }
     if args.eval_all && jq::yq_binds_by_reference(&program.expr) {
         anyhow::bail!("`ref` is not supported with --eval-all (#7069)");
     }
@@ -1079,6 +1082,12 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
             let encode = Expr::Format(FormatType::YqOutput(format));
             program.expr = Expr::Pipe(vec![program.expr, encode].into());
         }
+    }
+    if split_exp_format == OutputFormat::Hcl {
+        // #7245: a nested pipe with one computed result (a missing `.b`) hands on copies, which have no style.
+        let mut stages = Vec::new();
+        flat_stages(&program.expr, &mut stages);
+        program.expr = pipe_of(&stages);
     }
     let split_for_enc = split_encoder
         .as_ref()

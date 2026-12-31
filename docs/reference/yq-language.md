@@ -874,7 +874,7 @@ same kind of thing as the rest of this table — extra, off by default.
 |-----------------------|-----------------------------------------------|
 | `-r, --unwrapScalar[=BOOL]` | Output raw strings without quotes (default: true for YAML and props output, false for the rest) |
 | `-I, --indent N`      | Indent level (0 = compact for JSON, 4 spaces for YAML, #2606) |
-| `-o, --output-format` | Output format: `auto` (default), `yaml`, `json`, `props`, `shell`, `csv`, `tsv`, `base64`, `uri`, `lua`, `ini`, `toml`, `kyaml`, `xml` |
+| `-o, --output-format` | Output format: `auto` (default), `yaml`, `json`, `props`, `shell`, `csv`, `tsv`, `base64`, `uri`, `lua`, `ini`, `toml`, `kyaml`, `xml`, `hcl` |
 | `-i, --inplace`       | Update file in place                          |
 | `-0, --nul-output`    | Use NUL separator instead of newline          |
 | `--no-doc`            | Omit document separators (`---`)              |
