@@ -331,8 +331,8 @@ pub(super) struct FallbackStreamState<'a> {
 
 /// Whether a YAML output takes the DOM route for the whole input instead of the M2 streamers:
 /// `--sort-keys` over aliases (#1350, #2486), whose sort can invert an anchor and its alias, and a
-/// sort of a mapping, which the streamers write without its entries' presentation (#4386). The
-/// one definition both the stdin and the per-file site read.
+/// sort of a mapping, which the streamers write without its entries' presentation (#4386), or any
+/// sort over a document with a sequence or mapping key (#10069). The one definition both the stdin and the per-file site read.
 ///
 /// An array of the document's own nodes (#3475, [`is_array_of_nodes`]) streams from their cursors, so
 /// a YAML document with an alias takes the DOM route instead: the streamers write an `*alias` whose
@@ -349,6 +349,7 @@ pub(super) fn needs_dom_fallback(
     output_format == OutputFormat::Yaml
         && ((sort_keys && index.has_aliases())
             || sorts_a_mapping(expr, index, bytes)
+            || sorts_over_collection_keys(expr, index, bytes)
             || reorders_a_flow_sequence(expr, index, bytes)
             || maps_a_commented_flow_collection(expr, index, bytes)
             || maps_a_decorated_null_document(expr, index, bytes)
@@ -673,6 +674,42 @@ fn sorts_a_mapping(expr: &Expr, index: &YamlIndex, bytes: &[u8]) -> bool {
         docs = rest;
     }
     false
+}
+
+/// Whether `expr` sorts anywhere inside it and some document of `bytes` has a sequence or mapping
+/// key (#10069). A sorted mapping is an owned object, and the streamers write such a key of one as
+/// `""`; the DOM route writes it as yq does, also for `map(sort)` and `.[] | sort`.
+fn sorts_over_collection_keys(expr: &Expr, index: &YamlIndex, bytes: &[u8]) -> bool {
+    fn holds_one<W: AsRef<[u64]> + Clone>(cursor: YamlCursor<'_, W>, depth: usize) -> bool {
+        // A document nested too deep is refused by the evaluation itself.
+        if check_nesting_depth(depth).is_err() {
+            return false;
+        }
+        match cursor.value() {
+            YamlValue::Mapping(fields) => {
+                for field in fields {
+                    if matches!(field.key(), YamlValue::Mapping(_) | YamlValue::Sequence(_))
+                        || holds_one(field.value_cursor(), depth + 1)
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
+            YamlValue::Sequence(mut elements) => {
+                while let Some((element, rest)) = elements.uncons_resolved_cursor() {
+                    if holds_one(element, depth + 1) {
+                        return true;
+                    }
+                    elements = rest;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+    jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::Sort | Builtin::SortBy(_)))
+        && any_document(index, bytes, |doc| holds_one(doc, 0))
 }
 
 pub(super) fn stream_yaml_sort_keys_alias_fallback<W: Write>(
