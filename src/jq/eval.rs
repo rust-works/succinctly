@@ -168946,11 +168946,11 @@ fn eval_yq_match_stream_with(
                 Cow::Owned(Expr::Pipe(stages[..iter_pos].to_vec().into()))
             };
             let tail = &stages[iter_pos + 1..];
-            if tail.is_empty()
-                || tail
-                    .iter()
-                    .all(|st| matches!(unwrap_paren(st), Expr::Builtin(Builtin::Select(_))))
-            {
+            // The reindexed copy of an element below has no place in the list (#10087).
+            if tail.iter().all(|st| {
+                matches!(unwrap_paren(st), Expr::Builtin(Builtin::Select(_)))
+                    && !needs_path_context(st)
+            }) {
                 if let Some(YqMatchNode::Seq(items)) =
                     eval_yq_match_node_with(ctx, prefix_expr.as_ref(), optional, depth + 1)?
                 {

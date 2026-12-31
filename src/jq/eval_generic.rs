@@ -22435,6 +22435,29 @@ fn yq_nested_metadata_read_under_position(exprs: &[Expr]) -> bool {
         })
 }
 
+/// Whether a pipe nested as a stage holds an `omit`/`pick` whose key list places nodes by their
+/// metadata, and a later stage reads where a node stands (#10087).
+///
+/// Run on its own, `(.[] | pick(K)) | line`, or the `(SRC) | [., [READ]]` of an `ireduce`, does not
+/// show the nested pipe that reader, so the walk would take the list and hand on no position
+/// ([`yq_omit_stage_needs_list`]). The flat pipe shows it.
+fn yq_nested_key_list_before_position(exprs: &[Expr]) -> bool {
+    fn holds(stage: &Expr) -> bool {
+        match unwrap_paren(stage) {
+            Expr::Pipe(inner) => inner.iter().any(holds),
+            Expr::Builtin(Builtin::Omit(keys) | Builtin::Pick(keys)) => {
+                yq_keys_place_nodes_by_metadata(keys)
+            }
+            _ => false,
+        }
+    }
+    exprs.iter().enumerate().any(|(i, stage)| {
+        matches!(unwrap_paren(stage), Expr::Pipe(_))
+            && holds(stage)
+            && yq_reads_node_position(&exprs[i + 1..])
+    })
+}
+
 /// (#9349) Whether a pipe nested as a stage may re-emit over an empty context and a stage reads
 /// the position. The walk runs the nested pipe for its nodes, which are none, so yq's one run over
 /// the empty list was lost: `(.x.* | select(. == "zz") | error("e")) | path` printed nothing. The
@@ -31264,6 +31287,7 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
         && (ambient_origin_detached()
             || exprs.iter().any(expr_has_slice)
             || yq_nested_metadata_read_under_position(exprs)
+            || yq_nested_key_list_before_position(exprs)
             || reads_node_metadata(exprs) & META_POS != 0
             || yq_steps_below_collected(exprs, cursor.as_ref()))
     {
@@ -42257,6 +42281,7 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
         && (ambient_origin_detached()
             || exprs.iter().any(expr_has_slice)
             || yq_nested_metadata_read_under_position(exprs)
+            || yq_nested_key_list_before_position(exprs)
             || reads_node_metadata(exprs) & META_POS != 0
             || yq_steps_below_collected(exprs, cursor.as_ref()))
     {
@@ -43317,15 +43342,37 @@ fn yq_stage_fans_out(stage: &Expr) -> bool {
     }
 }
 
+/// Whether an `omit`/`pick` key list selects nodes by their metadata and reads where they stand
+/// (`[.[] | select(style == "double") | key]`, #10087).
+///
+/// Only the document's own node answers both: the bridge's copy has a position, but no style,
+/// comment, anchor or line. A list that reads the position alone keeps the bridge's route.
+fn yq_keys_place_nodes_by_metadata(keys: &Expr) -> bool {
+    needs_path_context(keys) && expr_reads_any_yq_node_getter(keys)
+}
+
+/// Whether an `omit`/`pick` key list over a document node is left to the bridge.
+fn yq_keys_left_to_bridge(keys: &Expr) -> bool {
+    (needs_path_context(keys) && !yq_keys_place_nodes_by_metadata(keys))
+        || crate::jq::eval::has_pattern_alternatives(keys)
+}
+
 /// Whether `stage` is a non-closed `omit(keys)` or `pick(keys)` that reads its context list
 /// (#8266, #8262).
-fn yq_omit_stage_needs_list(stage: &Expr) -> bool {
+///
+/// The walk hands on what it kept with no position, so a list that places nodes by their metadata
+/// (#10087) is read once per node instead when `rest`, the stages after it, reads one, or a stage
+/// after the union or fold that holds this pipe does ([`ScopesDeclined`]).
+fn yq_omit_stage_needs_list(stage: &Expr, rest: &[Expr]) -> bool {
     matches!(
         unwrap_paren(stage),
         Expr::Builtin(Builtin::Omit(keys) | Builtin::Pick(keys))
             if !yq_keys_expr_is_closed(keys)
                 && !yq_keys_expr_reads_bindings(keys)
-                && !yq_key_reads_cursor_metadata(keys)
+                && (!yq_key_reads_cursor_metadata(keys)
+                    || (yq_keys_place_nodes_by_metadata(keys)
+                        && !scopes_declined()
+                        && !yq_reads_node_position(rest)))
     )
 }
 
@@ -43343,7 +43390,9 @@ fn yq_pipe_has_list_stage(stages: &[Expr], seen: bool) -> bool {
                 other if *seen && yq_object_has_bare_entry(other) => return true,
                 other if *seen && yq_scope_stage(other, false, false).is_some() => return true,
                 other if *seen && yq_error_reads_the_list(other) => return true,
-                other if *fanned_out && yq_omit_stage_needs_list(other) => return true,
+                other if *fanned_out && yq_omit_stage_needs_list(other, &stages[i + 1..]) => {
+                    return true;
+                }
                 Expr::Pipe(inner) => {
                     if walk(inner, seen, fanned_out, folded) {
                         return true;
@@ -45744,7 +45793,7 @@ fn yq_list_stage_over(
         // On an empty context list (`entries == 0`), yq still evaluates `keys` so errors like
         // `select(false) | omit(error("e"))` surface.
         if (entries == 0 || several || stages[..i].iter().any(yq_stage_fans_out))
-            && yq_omit_stage_needs_list(stage)
+            && yq_omit_stage_needs_list(stage, &stages[i + 1..])
         {
             found = Some((i, YqListStage::OmitKeys));
             break;
@@ -78395,9 +78444,7 @@ fn yq_omit_pick_of_document_object<V: DocumentValue>(
     // For `pick` on an unexploded alias node (`.r | pick([0x0])`), yq raises after evaluating keys.
     if !omit && yq_unexploded_alias(cursor) {
         let lowered = crate::jq::eval::yq_lower_omit_keys_meta(keys_expr);
-        if needs_path_context(lowered.as_ref())
-            || crate::jq::eval::has_pattern_alternatives(lowered.as_ref())
-        {
+        if yq_keys_left_to_bridge(lowered.as_ref()) {
             return None;
         }
         validate_cursor::<YqSemantics, _>(cursor).ok()?;
@@ -78415,7 +78462,7 @@ fn yq_omit_pick_of_document_object<V: DocumentValue>(
     let fields = value.as_object_listed()?;
     let lowered = crate::jq::eval::yq_lower_omit_keys_meta(keys_expr);
     let keys_expr = lowered.as_ref();
-    if needs_path_context(keys_expr) || crate::jq::eval::has_pattern_alternatives(keys_expr) {
+    if yq_keys_left_to_bridge(keys_expr) {
         return None;
     }
     // STYLE-0012: each `.ok()?` below hands malformed/undecodable members to the bridge, which
@@ -78518,6 +78565,48 @@ fn stamp_array_cursors<C: DocumentCursor>(array: OwnedValue, cursors: &[C]) -> O
         return array;
     }
     with_elem_sources(array, cursors.iter().map(stamp_cursor).collect())
+}
+
+/// yq's `pick(keys)` over a document sequence whose key list reads node metadata (#10087).
+///
+/// The list is evaluated on the document's own node, and the `pick` then runs on the indices it
+/// gave: the bridge would evaluate it over a copy that has no style, comment, anchor or line.
+#[cold]
+#[inline(never)]
+fn yq_pick_of_sequence_by_metadata<V: DocumentValue>(
+    keys_expr: &Expr,
+    value: &V,
+    optional: bool,
+    cursor: Option<&V::Cursor>,
+) -> Option<GenericResult<V>> {
+    let cursor = cursor?;
+    if yq_unexploded_alias(cursor)
+        || !value.is_array()
+        || !expr_reads_any_yq_node_getter(keys_expr)
+        || crate::jq::eval::has_pattern_alternatives(keys_expr)
+    {
+        return None;
+    }
+    let lowered = crate::jq::eval::yq_lower_omit_keys_meta(keys_expr);
+    let keys =
+        eval_single::<YqSemantics, V>(lowered.as_ref(), value.clone(), optional, Some(*cursor));
+    let resolved = match keys.collect_owned_with_escape::<YqSemantics>() {
+        Ok((_, Some(control))) => return Some(partial_generic(Vec::new(), control)),
+        // yq takes the first output, and no output lists nothing.
+        Ok((lists, None)) => match lists.into_iter().next() {
+            Some(OwnedValue::Array(keys)) => yq_resolved_array_expr(&keys),
+            Some(other) => resolved_key_expr(other),
+            None => yq_resolved_array_expr(&[]),
+        },
+        Err(e) if suppresses(&e, optional) => return Some(GenericResult::None),
+        Err(e) => return Some(GenericResult::Error(e)),
+    };
+    Some(eval_single::<YqSemantics, V>(
+        &Expr::Builtin(Builtin::Pick(Box::new(resolved))),
+        value.clone(),
+        optional,
+        Some(*cursor),
+    ))
 }
 
 /// Evaluate yq's `pick(keys)` over a document sequence under the presentation gate, stamping each
@@ -78691,7 +78780,7 @@ fn yq_omit_of_document_sequence<S: EvalSemantics, V: DocumentValue>(
     }
     let lowered = crate::jq::eval::yq_lower_omit_keys_meta(keys_expr);
     let keys_expr = lowered.as_ref();
-    if needs_path_context(keys_expr) || crate::jq::eval::has_pattern_alternatives(keys_expr) {
+    if yq_keys_left_to_bridge(keys_expr) {
         return None;
     }
     // STYLE-0012: `.ok()?` hands decode failures on the target to the bridge, which raises (or
@@ -81759,6 +81848,14 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                     }
                 }
                 if let Builtin::Pick(keys) = builtin {
+                    if let Some(answer) = yq_pick_of_sequence_by_metadata::<V>(
+                        keys,
+                        &value,
+                        optional,
+                        cursor.as_ref(),
+                    ) {
+                        return answer;
+                    }
                     if crate::jq::presentation_src::is_open() {
                         if let Some(answer) = yq_pick_of_document_sequence::<V>(
                             keys,
