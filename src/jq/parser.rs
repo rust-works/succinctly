@@ -6285,6 +6285,12 @@ fn yq_always_answers(expr: &Expr) -> bool {
     }
 }
 
+/// Whether `expr` is `del(.)`.
+fn is_del_of_input(expr: &Expr) -> bool {
+    matches!(super::eval::unwrap_paren(expr), Expr::Builtin(Builtin::Del(target))
+        if matches!(super::eval::unwrap_paren(target), Expr::Identity))
+}
+
 /// `expr` inside its parentheses.
 fn unwrap_paren_mut(expr: &mut Expr) -> &mut Expr {
     match expr {
@@ -6385,10 +6391,21 @@ fn yq_pass_on_child_self_del(expr: &mut Expr, has_parent: bool) -> bool {
             yq_pass_on_through_pipe(stages, input).has_parent
         }
         Expr::Comma(branches) => {
+            let del_beside = branches.len() == 2 && branches.iter().any(is_del_of_input);
             let mut all = true;
             // Every branch is rewritten, so this must not stop at the first parentless one.
-            for branch in branches {
+            for branch in branches.iter_mut() {
                 all &= walk(branch, has_parent);
+            }
+            // #9067: `del(.)` passed the node on, so beside `.` it is the node once, as `., .` is.
+            // Only here can it be told from the two `.`s that `., ., .` leaves, which yq answers
+            // twice.
+            if del_beside
+                && branches
+                    .iter()
+                    .all(|b| matches!(super::eval::unwrap_paren(b), Expr::Identity))
+            {
+                branches.pop();
             }
             all
         }

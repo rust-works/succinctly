@@ -237,20 +237,44 @@ fn union_in_turn(union: &Expr) -> Option<Vec<Expr>> {
     (!stages.is_empty()).then(|| stages.into_iter().cloned().collect())
 }
 
+/// Whether `stage` only walks down to nodes of the document.
+fn is_navigation(stage: &Expr) -> bool {
+    let mut steps = Vec::new();
+    flat_stages(stage, &mut steps);
+    steps.iter().all(|step| {
+        matches!(
+            step,
+            Expr::Identity | Expr::Field(_) | Expr::Index { .. } | Expr::Iterate
+        )
+    })
+}
+
+/// The stages that run in turn for `expr`, where it is a [union that can](union_in_turn), or starts
+/// with one once it has navigated to the node (#9067: `.a | (del(.x), .)`).
+fn leading_union_in_turn(expr: &Expr) -> Option<Vec<Expr>> {
+    let Expr::Pipe(stages) = strip_parens(expr) else {
+        return union_in_turn(expr);
+    };
+    let at = stages.iter().position(|stage| !is_navigation(stage))?;
+    let mut out = stages[..at].to_vec();
+    out.extend(leading_union_in_turn(&stages[at])?);
+    out.extend_from_slice(&stages[at + 1..]);
+    Some(out)
+}
+
 /// `W1 | W2` for a `program` that is, collects or starts with a union `W1, W2` of two writes to the
-/// document (#5828). yq writes to the document in place, so `W2` sees what `W1` wrote, and a union
-/// holds a node once: `.a = 1, .b = 2` is one document with both. The evaluator gives each branch a
-/// copy, and printed two documents with one write each, which `-i` wrote to the file.
+/// document (#5828), with plain navigation allowed ahead of it (#9067). yq writes to the document in
+/// place, so `W2` sees what `W1` wrote, and a union holds a node once: `.a = 1, .b = 2` is one
+/// document with both. The evaluator gives each branch a copy, and printed two documents with one
+/// write each, which `-i` wrote to the file.
 #[cold]
 #[inline(never)]
 pub(super) fn union_of_writes_in_turn(program: &Expr) -> Option<Expr> {
     match strip_parens(program) {
-        Expr::Array(items) => Some(Expr::Array(Box::new(Expr::pipe(union_in_turn(items)?)))),
-        Expr::Pipe(stages) => {
-            let mut in_turn = union_in_turn(stages.first()?)?;
-            in_turn.extend(stages.iter().skip(1).cloned());
-            Some(Expr::pipe(in_turn))
-        }
+        Expr::Array(items) => Some(Expr::Array(Box::new(Expr::pipe(leading_union_in_turn(
+            items,
+        )?)))),
+        pipe @ Expr::Pipe(_) => leading_union_in_turn(pipe).map(Expr::pipe),
         // `W, .` is `W` alone, which the parser splits where it is the whole program (#8140).
         union => union_in_turn(union).map(|stages| jq::yq_as_whole_program(Expr::pipe(stages))),
     }
