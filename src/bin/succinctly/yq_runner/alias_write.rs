@@ -552,6 +552,7 @@ pub(super) fn eval_with_reindexed_doc(
     let bytes = yaml.as_bytes();
     if let Ok(mut index) = YamlIndex::build_yq(bytes) {
         index.render_merges_through_aliases_only();
+        index.mark_rewritten();
         let root = index.root(bytes);
         if let YamlValue::Sequence(docs) = root.value() {
             if let Some((doc_cursor, _)) = docs.uncons_cursor() {

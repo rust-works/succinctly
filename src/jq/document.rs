@@ -1024,6 +1024,12 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         false
     }
 
+    /// Whether this node's text is a value the run wrote out to read again (#10034), in which a plain
+    /// scalar need not be one of the input.
+    fn is_rewritten(&self) -> bool {
+        false
+    }
+
     /// This node's head comment as yq's properties encoder reads it (#6922, #7034): one entry per
     /// line, `#` and all, with the comment after a bare `-` the node is the first child of, an empty
     /// entry for the blank lines between that and its own block, an empty last entry for the line

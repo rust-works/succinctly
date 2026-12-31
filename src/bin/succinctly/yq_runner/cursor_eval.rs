@@ -483,7 +483,7 @@ pub(super) fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
         if let Some(results) = seq_results {
             let mut encoded = Vec::with_capacity(results.len());
             for (value, tree) in results {
-                match jq::format_yq_encoder_from_tree(encoder, &value, &tree, Some(&cursor)) {
+                match jq::format_yq_encoder_from_tree(encoder, &value, &tree, Some(&cursor), None) {
                     Ok(text) => {
                         encoded.push((OwnedValue::String(text.into()), CommentTree::empty()));
                     }

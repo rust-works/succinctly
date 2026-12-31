@@ -151,6 +151,8 @@ pub struct YamlIndex<W = Vec<u64>> {
     /// [`Self::mark_synthesized_empty`]: its line break is not a blank line of the input, so a write over it
     /// prints none. Off by default.
     synthesized_empty: bool,
+    /// Whether the text is a value the run wrote and reads again, set by [`Self::mark_rewritten`].
+    rewritten: bool,
     /// Whether the text was read as yq reads an input whose byte-order mark was dropped (#5357), set
     /// by [`Self::build_yq_after_bom`]: there is no header, so a first document with no content
     /// prints as a document of its own, not as the header's line break. Off by default.
@@ -595,6 +597,7 @@ impl YamlIndex<Vec<u64>> {
             merge_rendering_aliases_only: false,
             owned_merges_aliases_only: false,
             synthesized_empty: false,
+            rewritten: false,
             after_bom: false,
             read_without_header: false,
             slurped_header: false,
@@ -688,6 +691,7 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
             merge_rendering_aliases_only: false,
             owned_merges_aliases_only: false,
             synthesized_empty: false,
+            rewritten: false,
             after_bom: false,
             read_without_header: false,
             slurped_header: false,
@@ -824,6 +828,18 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
     /// reads from is not a blank line of the input, which a write would otherwise print above its result.
     pub fn mark_synthesized_empty(&mut self) {
         self.synthesized_empty = true;
+    }
+
+    /// Marks the text as a value the run wrote out to read again (#10034): a string a filter made can
+    /// stand in it plain, so a plain date in it need not be one of the input.
+    pub fn mark_rewritten(&mut self) {
+        self.rewritten = true;
+    }
+
+    /// Whether [`Self::mark_rewritten`] was called.
+    #[inline]
+    pub(crate) fn rewritten(&self) -> bool {
+        self.rewritten
     }
 
     /// Records that the text was read as yq reads a YAML input whose leading header it

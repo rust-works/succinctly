@@ -10842,6 +10842,15 @@ fn toml_writes_bare<C: DocumentCursor>(cursor: &C) -> bool {
     }
 }
 
+/// [`collect_date_marks`] of a node of the input; none for one of a text the run wrote itself, where a
+/// string a filter made can be spelled as a plain date.
+fn date_marks<C: DocumentCursor>(cursor: &C) -> Option<EncoderComments> {
+    if cursor.is_rewritten() {
+        return None;
+    }
+    collect_date_marks(cursor, 0)
+}
+
 /// Which strings of the node at `cursor` `-o=toml` writes bare (#10034), as a tree in the shape of its
 /// value that holds no comment, or `None` when there is none, which a walk that allocates nothing says.
 ///
@@ -11297,11 +11306,15 @@ fn restore_comment_breaks(comments: &mut EncoderComments, pristine: &EncoderComm
 /// from the document. The first document's leading block is the pristine document's, whatever the write did
 /// to the first node, when the result is the document (its root has the header or the explicit `---` in
 /// front of it).
+///
+/// `written` is for `-o=toml` (#10034): the paths of everything the program may have changed in
+/// `pristine`, when that is known. A date of the document outside them is written bare, as it was read.
 pub fn format_yq_encoder_from_tree<C: DocumentCursor>(
     encoder: &YqOutputEncoder,
     value: &OwnedValue,
     tree: &CommentTree,
     pristine: Option<&C>,
+    written: Option<&[Vec<OwnedValue>]>,
 ) -> Result<String, EvalError> {
     let mut comments = encoder_comments_of_tree(value, tree, 0);
     let respelled = yq_encoder_reads_spelling(encoder)
@@ -11357,6 +11370,15 @@ pub fn format_yq_encoder_from_tree<C: DocumentCursor>(
             &mut leading,
             first_key.as_deref(),
         );
+    }
+    if let (Some(written), Some(mut original)) = (written, original) {
+        if let Some(marks) = pristine.and_then(date_marks) {
+            super::encoder_comments::overlay_date_marks(&mut original, marks);
+            for path in written {
+                super::encoder_comments::forget_date_marks(&mut original, path);
+            }
+            super::encoder_comments::carry_date_marks(&mut comments, &original);
+        }
     }
     format_yq_commented(encoder, value, &comments, &leading)
 }
@@ -32755,7 +32777,7 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
                         EncoderComments::default()
                     };
                     if matches!(encoder, YqOutputEncoder::Toml(_)) {
-                        if let Some(marks) = collect_date_marks(c, 0) {
+                        if let Some(marks) = date_marks(c) {
                             if c.document_has_comments() {
                                 super::encoder_comments::overlay_date_marks(&mut comments, marks);
                             } else {
