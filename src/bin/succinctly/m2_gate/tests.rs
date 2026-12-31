@@ -541,11 +541,14 @@ fn eval_all_write_pipe_gate_4380() {
         ".a = 1 | .b.c?", ".a = 1 | (.b | .c)", "select(.k == \"x\") | .a = 1",
         "select(.k) | select(fi == 0) | del(.a)", "select(.k) | .a |= . + 1",
         ".a = 1 | .b style = \"double\"", ".a line_comment = \"q\" | .a = 1 | .b anchor = \"k\"",
+        // A navigation by fields in front, `sort_keys`, and `with`, which parses as a pure `|=`.
+        ".a | .b = 1", ".a.b? | del(.c) | .d", ".a | sort_keys(.)", "select(.k) | .a | .b = 1",
+        "sort_keys(.)", "sort_keys(..)", "sort_keys(.a[]) | .b = 1", "with(.m; .p = 3)",
     ];
     #[rustfmt::skip]
     let no = [
         ".a", "select(.a)", "select(.a) | .b", ". = 1 | .a = 2", ".a = .b | .c = 1", "(.a, .b) = 1",
-        ".a | .b = 1", ".a = 1 | .b[]", ".a = 1 | .b[0]", ".a = 1 | length", ".a = 1 | select(.a)",
+        ".a[0] | .b = 1", ".a[] | .b = 1", ".a = 1 | .b[]", ".a = 1 | .b[0]", ".a = 1 | length", ".a = 1 | select(.a)",
         // An index step's node is reached once per document of the list.
         "del(.a[0]) | .b = 1", ".a[0] += 1 | .b = 1", ".a[0] |= . + 1 | .b = 1",
         "del(.) | .a = 1", "del(.a, .)", "del(..) | .a = 1", ".a = 1 | explode(.)",
@@ -555,6 +558,8 @@ fn eval_all_write_pipe_gate_4380() {
         "del(.a) | .a line_comment = \"q\"", ".a anchor = \"k\" | .a += 1",
         ".a = 1 | .b tag = \"!!str\"", ".a = 1 | .b head_comment = \"q\"",
         ".a = 1 | .b line_comment = .c", ".a = 1 | .b line_comment |= \"q\"",
+        ".a | .b style = \"double\"", "sort_keys(.a[0])", "sort_keys(.) | .a[0] += 1",
+        "sort_keys(.) | .a line_comment = \"q\"", "sort_keys(.a[1:])",
     ];
     for f in ok {
         assert!(admits(f), "{f}");

@@ -522,16 +522,16 @@ pub fn eval_all_single_doc_write_per_document(expr: &Expr) -> bool {
 }
 
 /// Whether `expr` is a pipe of writes that `yq ea` answers a document at a time (#4380): optional
-/// node-local or origin `select(...)` stages, one or more of the writes [`ea_pipe_write`] admits,
-/// and an optional navigation by fields after them (`.a = 1 | .b = 2`, `del(.a, .b)`,
-/// `del(.a) | .b = 1 | .b`, `select(.kind == "X") | .n = 3`).
+/// node-local or origin `select(...)` stages, optional navigation by fields, one or more of the
+/// writes [`ea_pipe_write`] admits, and an optional navigation by fields after them
+/// (`.a = 1 | .b = 2`, `del(.a, .b)`, `.m | .p = 5`, `sort_keys(.)`, `select(.kind == "X") | .n = 3`).
 ///
 /// Every stage maps each node of the context list on its own, so the pipe does too, whatever the
 /// number of documents; the plain route's presentation is then `ea`'s. The caller still evaluates
 /// the list first, and takes the list's answer where the sources and the pipe spell no presentation.
 ///
 /// A metadata write stays out behind a `select`, whose dropped documents the plain route would
-/// evaluate it over, and where [`metadata_beside_literals_only`] says no.
+/// evaluate it over, behind a navigation, and where [`metadata_beside_literals_only`] says no.
 #[cold]
 #[inline(never)]
 pub fn eval_all_write_pipe_per_document(expr: &Expr) -> bool {
@@ -541,16 +541,21 @@ pub fn eval_all_write_pipe_per_document(expr: &Expr) -> bool {
         .iter()
         .take_while(|stage| is_rename_select(stage) || is_origin_select(stage))
         .count();
-    let writes = stages[selects..]
+    let steps = stages[selects..]
+        .iter()
+        .take_while(|stage| fields_only(stage))
+        .count();
+    let written = &stages[selects + steps..];
+    let writes = written
         .iter()
         .take_while(|stage| ea_pipe_write(stage))
         .count();
-    let (writes, tail) = stages[selects..].split_at(writes);
+    let (writes, tail) = written.split_at(writes);
     let metadata = writes
         .iter()
         .any(|stage| matches!(stage, Expr::MetaAssign { .. }));
     !writes.is_empty()
-        && (!metadata || (selects == 0 && metadata_beside_literals_only(writes)))
+        && (!metadata || (selects + steps == 0 && metadata_beside_literals_only(writes)))
         && tail.iter().all(|stage| fields_only(stage))
 }
 
@@ -569,9 +574,9 @@ fn metadata_beside_literals_only(writes: &[&Expr]) -> bool {
     })
 }
 
-/// A write stage of [`eval_all_write_pipe_per_document`], below a step down from the document: a
+/// A write stage of [`eval_all_write_pipe_per_document`], below a step down from its input: a
 /// literal `=`, `|=` or compound assignment, a pure `|=`, a `del`, or a literal line comment, style
-/// or anchor. `yq ea` reaches an index step's node once per document of the list, so only the
+/// or anchor; or a `sort_keys` of `.`, `..` or such a step. `yq ea` reaches an index step's node once per document of the list, so only the
 /// writes that say the same thing twice take one.
 fn ea_pipe_write(stage: &Expr) -> bool {
     fn literal(value: &Expr) -> bool {
@@ -589,7 +594,17 @@ fn ea_pipe_write(stage: &Expr) -> bool {
         flatten_pipe(path, &mut steps);
         steps.into_iter().all(steps_down)
     }
+    // Sorting a node's keys twice says the same thing, so `.` and `..` are admitted too.
+    fn sorts(path: &Expr) -> bool {
+        let mut stages = Vec::new();
+        flatten_pipe(path, &mut stages);
+        !has_index_step(path)
+            && stages.into_iter().all(|step| {
+                matches!(step, Expr::Identity | Expr::RecursiveDescent) || steps_down(step)
+            })
+    }
     match stage {
+        Expr::Builtin(Builtin::SortKeys(Some(path))) => sorts(path),
         Expr::Assign { path, value } => steps(path) && literal(value),
         Expr::Update { path, filter } => {
             steps(path)
