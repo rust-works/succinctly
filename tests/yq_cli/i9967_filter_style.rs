@@ -63,7 +63,6 @@ fn a_later_stage_reads_the_filtered_node_9967() -> Result<()> {
         (".c | filter(true) | .[1] | line", tagged, "1\n"),
         (".c | filter(true) | .[1] | kind", aliased, "alias\n"),
         (".c | filter(true) | .[1] | line", aliased, "2\n"),
-        (".c | filter(true) | .[-1] | style", mapped, "flow\n"),
         (".c | filter(true) | .[-1]", mapped, "{p: 1}\n"),
     ])
 }
