@@ -473,13 +473,14 @@ pub(super) fn propagate_assign_copied_presentation(
                             };
                             let mut copied: Option<(CommentTree, &OwnedValue)> = None;
                             for (source, read) in &sources {
+                                let typed = typed_read(read, reads, pristine_value);
                                 let (meta, old) = match &copied {
                                     None => (target.meta().clone(), old),
                                     Some((node, held)) => {
                                         (node.meta().clone(), Some((node, *held)))
                                     }
                                 };
-                                copied = Some((copied_node(meta, source, read, old), *read));
+                                copied = Some((copied_node(meta, source, &typed, old), *read));
                             }
                             if let Some((mut copy, _)) = copied {
                                 // A copied node takes the source value's own head and foot
@@ -3191,6 +3192,32 @@ fn copied_reads<'e>(
         .then_some(reads)
 }
 
+/// `read`, the value a copy takes from one of `reads`, as the document holds it there (#10051).
+///
+/// A string the document does not hold there was written by an earlier stage (`.c = "2024-06-01" |
+/// .a = .c`), whose tree has no style to tell it from a plain date, so it is marked as a string.
+fn typed_read<'v>(
+    read: &'v OwnedValue,
+    reads: &[Vec<TreeStep<'_>>],
+    pristine_value: &'v OwnedValue,
+) -> std::borrow::Cow<'v, OwnedValue> {
+    use std::borrow::Cow;
+    let OwnedValue::String(text) = read else {
+        return Cow::Borrowed(read);
+    };
+    reads
+        .iter()
+        .filter_map(|steps| owned_value_at(pristine_value, &meta_path_of(steps)))
+        .find(|held| *held == read)
+        .map_or_else(
+            || {
+                let text = text.clone().with_time_mark(jq::TimeMark::Text);
+                Cow::Owned(OwnedValue::String(text))
+            },
+            Cow::Borrowed,
+        )
+}
+
 /// The node a plain assignment leaves at a target from a copy of `source`, the node that reads as
 /// `read` (#5249, #5257): `meta` is the target's own as the write found it, and `old` the target's
 /// node and value before the write, if it had one.
@@ -3573,6 +3600,18 @@ fn resolve_negative_indices(expr: &Expr, root: &OwnedValue) -> Option<Expr> {
     }
 }
 
+/// The type yq gives a scalar with no tag of its own: a plain one is what its text reads as
+/// (`2024-06-01` is a `!!timestamp` and `0b11` an `!!int`, which the value holds as strings,
+/// #10051). A quoted one, and one the filter wrote (`TimeMark::Text`), is the value's type.
+pub(super) fn untagged_scalar_type(value: &OwnedValue, style: &str) -> &'static str {
+    match value {
+        OwnedValue::String(text) if style.is_empty() && text.time_mark() != jq::TimeMark::Text => {
+            go_yaml_resolved_tag(text)
+        }
+        _ => core_tag_of(value),
+    }
+}
+
 /// What a scalar copied by a plain assignment takes of the source's quoting and explicit tag
 /// (#5257), given the target as it was before the write. `meta` is the target's meta as the
 /// write left it (its own comment, and the quoting and tag it kept).
@@ -3600,7 +3639,7 @@ pub(super) fn copied_scalar_presentation(
                 .meta()
                 .spelling()
                 .and_then(succinctly::jq::yq_bad_int_spelling)
-                .unwrap_or_else(|| core_tag_of(value)),
+                .unwrap_or_else(|| untagged_scalar_type(value, tree.meta().style)),
         }
     }
     let old_scalar = old.filter(|(tree, value)| {

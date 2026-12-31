@@ -7,8 +7,9 @@
 use super::{
     collect_write_targets, copied_scalar_presentation, copied_tag_with_clobber, copy_takes_style,
     core_tag_of, go_yaml_resolved_tag, is_closed_literal, is_custom_tag, is_quoted_string_style,
-    reconcile_presentation, record_wearer, resolve_plain_yq, CommentTree, Expr, IndexMap,
-    KeyCounts, NodeMeta, NumberRepr, ObjectMap, OwnedValue, ResolvedScalar, ResultWithComments,
+    reconcile_presentation, record_wearer, resolve_plain_yq, untagged_scalar_type, CommentTree,
+    Expr, IndexMap, KeyCounts, NodeMeta, NumberRepr, ObjectMap, OwnedValue, ResolvedScalar,
+    ResultWithComments,
 };
 use indexmap::IndexSet;
 use std::borrow::Cow;
@@ -3890,6 +3891,7 @@ fn env_placed(expr: &Expr) -> bool {
 /// `env_document_pair`), and the node keeps a style of its own:
 /// so a path that held a styled node (`[1]`, `"x"`), a tag over a node of the same kind and a foot
 /// comment are left to the plain route, as is a path whose node had comments, an anchor or a tag.
+/// A plain date over an untagged string changes the node's type, so it is written plain (#10051).
 fn env_written(
     old: Option<(&OwnedValue, &CommentTree)>,
     new: &OwnedValue,
@@ -3911,7 +3913,11 @@ fn env_written(
         // What the old node keeps of its own: its style, its comments where the decoded node has
         // none, and (as far as this follows) its anchor and tag.
         let own = old_tree.meta();
-        if !own.style.is_empty()
+        let retyped = matches!(
+            (old_value, new),
+            (OwnedValue::String(_), OwnedValue::String(_))
+        ) && untagged_scalar_type(new, meta.style) != "!!str";
+        if (!own.style.is_empty() && !retyped)
             || own.comment.is_some()
             || own.anchor.is_some()
             || own.tag().is_some()
@@ -4015,6 +4021,54 @@ fn evaluated(expr: &Expr, value: &OwnedValue) -> Option<OwnedValue> {
         QueryResult::One(v) => jq::eval_generic::to_owned::<YqSemantics, _>(&v).ok(),
         QueryResult::OneCursor(c) => jq::eval_generic::to_owned_cursor::<YqSemantics, _>(&c).ok(),
         _ => None,
+    }
+}
+
+/// Give each string of `read` the mark (`TimeMark`) it has in `held`, the node it was read from
+/// (#10051): [`evaluated`] reads over a text that has no room for one, and a merge asks it whether
+/// an unquoted `2024-06-01` is a date of the document or a string the filter wrote.
+fn keep_string_marks(held: Option<&OwnedValue>, read: &mut OwnedValue) {
+    // Asked first, as a mutable borrow of a collection drops what it carries beside its members.
+    if !held.is_some_and(|held| string_marks_differ(held, read)) {
+        return;
+    }
+    match (held, read) {
+        (Some(OwnedValue::String(held)), OwnedValue::String(read)) => *read = held.clone(),
+        (Some(OwnedValue::Array(held)), OwnedValue::Array(read)) => {
+            for (held, read) in held.iter().zip(read.make_vec().iter_mut()) {
+                keep_string_marks(Some(held), read);
+            }
+        }
+        (Some(OwnedValue::Object(held)), OwnedValue::Object(read)) => {
+            for (key, read) in read.iter_mut() {
+                keep_string_marks(held.get(key), read);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether [`keep_string_marks`] has a string of `read` to mark as `held` does.
+fn string_marks_differ(held: &OwnedValue, read: &OwnedValue) -> bool {
+    match (held, read) {
+        (OwnedValue::String(held), OwnedValue::String(read)) => {
+            held.time_mark() != read.time_mark() && held == read
+        }
+        (OwnedValue::Array(held), OwnedValue::Array(read)) => {
+            held.len() == read.len()
+                && held
+                    .iter()
+                    .zip(read.iter())
+                    .any(|(held, read)| string_marks_differ(held, read))
+        }
+        (OwnedValue::Object(held), OwnedValue::Object(read)) => {
+            !held.has_shadows()
+                && read.iter().any(|(key, read)| {
+                    held.get(key)
+                        .is_some_and(|held| string_marks_differ(held, read))
+                })
+        }
+        _ => false,
     }
 }
 
@@ -4917,7 +4971,13 @@ fn trace_at_depth(
     match expr {
         Expr::Identity => Some(input.clone()),
         Expr::Paren(inner) => trace_at_depth(inner, input, active_groups, depth + 1),
-        Expr::Field(key) => Some((evaluated(expr, value)?, field_value_tree(tree, key))),
+        Expr::Field(key) => {
+            let mut read = evaluated(expr, value)?;
+            if let OwnedValue::Object(members) = value {
+                keep_string_marks(members.get(key.as_str()), &mut read);
+            }
+            Some((read, field_value_tree(tree, key)))
+        }
         Expr::Index { idx, .. } => {
             let OwnedValue::Array(items) = value else {
                 return None;
@@ -4927,10 +4987,11 @@ fn trace_at_depth(
             } else {
                 *idx
             };
-            let meta = usize::try_from(index)
-                .ok()
-                .map_or_else(CommentTree::empty, |i| tree.at_index(i).clone());
-            Some((evaluated(expr, value)?, meta))
+            let at = usize::try_from(index).ok();
+            let meta = at.map_or_else(CommentTree::empty, |i| tree.at_index(i).clone());
+            let mut read = evaluated(expr, value)?;
+            keep_string_marks(at.and_then(|i| items.get(i)), &mut read);
+            Some((read, meta))
         }
         // #7999/#4136: a literal bracket key is a field; a spelled integer key is the field of
         // its text on a mapping, the index of its value on a sequence.
