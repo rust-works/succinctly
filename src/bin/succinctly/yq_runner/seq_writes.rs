@@ -562,6 +562,27 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
         {
             return None;
         }
+        // #5431: the paths are asked for without the alias table, so a condition does not see what an
+        // earlier write changed through an alias. Not where that gives a `del` other nodes.
+        if has_aliases && is_del && !first && !clear_of_aliases(&out[..at]) {
+            let written = |shares: bool| {
+                let _shared_nodes = shared
+                    .filter(|_| shares)
+                    .map(|ctx| alias_identity::enter(ctx.table()));
+                answers(bound_pipe(&out[..at], None))
+            };
+            let query = Expr::Builtin(Builtin::Path(Box::new(path.clone())));
+            let named = |docs: &[OwnedValue]| -> Option<Vec<Vec<OwnedValue>>> {
+                docs.iter()
+                    .map(|doc| evaluate_input_quiet(doc, &query))
+                    .collect()
+            };
+            if let (Some(apart), Some(through)) = (written(false), written(true)) {
+                if apart != through && named(&apart) != named(&through) {
+                    return None;
+                }
+            }
+        }
         // Parentheses say that the write resolves a `line` of its target after an earlier write, as
         // `=` and `del` do, and a `|=` only where the evaluator does too (#4712).
         let reads_position = !first
@@ -652,7 +673,8 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
                 },
             }
         };
-        if has_aliases && !is_del && !clear_of_aliases(&out[at..=at]) {
+        // Nor one behind a write that an alias leads elsewhere: its condition may read what changed.
+        if has_aliases && !is_del && !clear_of_aliases(&out[..=at]) {
             return None;
         }
     }

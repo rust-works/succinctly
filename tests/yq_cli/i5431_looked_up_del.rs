@@ -12,6 +12,8 @@ const PLAIN: &str = "m:\n  arr:\n    # ha\n    - a # ca\n    - \"b\" # cb\n    -
 const ALIAS: &str = "q: &q 1\nr: *q\nm:\n  arr:\n    # ha\n    - a # ca\n    - \"b\" # cb\n    - 'c' # cc\n  o: # co\n    x: [p, \"q\", 'r'] # cx\n    y: 2 # cy\n  k: 1 # ck\nl:\n  - v: # v0\n      - a # a0\n      - \"b\" # b0\n  - v: # v1\n      - c # c1\n      - 'd' # d1\nn: 1 # cn\n";
 const DOC: &str = "x: &x 1\nn: 0\ns: # cs\n  i: 1\nd:\n  # ha\n  - a # ca\n  - \"b\" # cb\n  # hc\n  - 'c' # cc\njobs:\n  - name: a # na\n    v: 1 # va\n  - name: \"b\" # nb\n    v: 0x2 # vb\n  - name: c # nc\ne: *x\n";
 const KEYS: &str = "a: &w {z: 1} # w\nb: *w # d\nm:\n  arr:\n    - a # ca\n    - \"b\" # cb\n    - &n 'c' # cc\n  s:\n    - p # cp\n    - 'r' # cr\n";
+const SHARED: &str = "a: &x {k: 1} # a\nb: *x # b\ns: # cs\n  - !foo \"p\" # cp\n  - q # cq\nd:\n  - \"u\" # cu\n  - v # cv\n  - 'w' # cw\n";
+const ITEMS: &str = "- &x {k: 1} # a\n- *x # b\n- \"u\" # cu\n- v # cv\n- 'w' # cw\n";
 
 fn assert_rows(rows: &[(&str, &str, &str)]) -> Result<()> {
     let mut wrong = Vec::new();
@@ -98,6 +100,24 @@ fn writes_that_meet_an_alias_are_left_as_they_were_5431() -> Result<()> {
         (KEYS, ".z = 1 | del(.m.arr[2])", "a: &w {z: 1} # w\nb: *w # d\nm:\n  arr:\n    - a # ca\n    - \"b\" # cb\n  s:\n    - p # cp\n    - 'r' # cr\nz: 1\n"),
         (KEYS, "(.. | select(. == 1)) = 5 | del(.m.s)", "a: &w {z: 5} # w\nb: *w # d\nm:\n  arr:\n    - a # ca\n    - \"b\" # cb\n    - &n 'c' # cc\n"),
         (KEYS, "(.b | select(.z == 1) | .z) = 5", "a: &w {z: 5} # w\nb: *w # d\nm:\n  arr:\n    - a # ca\n    - \"b\" # cb\n    - &n 'c' # cc\n  s:\n    - p # cp\n    - 'r' # cr\n"),
+    ];
+    assert_rows(rows)
+}
+
+/// A condition behind a write reads what that write changed through an alias, and names nodes by it.
+#[test]
+fn a_condition_that_reads_through_an_alias_names_no_stale_node_5431() -> Result<()> {
+    #[rustfmt::skip]
+    let rows = &[
+        (SHARED, r#".a.k = 2 | (select(.b.k == 1) | .s) = {"n": 1}"#, "a: &x {k: 2} # a\nb: *x # b\ns: # cs\n  - !foo \"p\" # cp\n  - q # cq\nd:\n  - \"u\" # cu\n  - v # cv\n  - 'w' # cw\n"),
+        (SHARED, r#".a.k = 2 | (select(.b.k == 1) | .s[0]) = "z""#, "a: &x {k: 2} # a\nb: *x # b\ns: # cs\n  - !foo \"p\" # cp\n  - q # cq\nd:\n  - \"u\" # cu\n  - v # cv\n  - 'w' # cw\n"),
+        (SHARED, r#".a.k = 2 | (select(.b.k == 2) | .d) = "z""#, "a: &x {k: 2} # a\nb: *x # b\ns: # cs\n  - !foo \"p\" # cp\n  - q # cq\nd: z\n"),
+        (SHARED, r#".b.k = 2 | (select(.a.k == 1) | .s) = "z""#, "a: &x {k: 2} # a\nb: *x # b\ns: # cs\n  - !foo \"p\" # cp\n  - q # cq\nd:\n  - \"u\" # cu\n  - v # cv\n  - 'w' # cw\n"),
+        (SHARED, ".a.k = 2 | del(select(.b.k == 1) | .s)", "a: &x {k: 2} # a\nb: *x # b\ns: # cs\n  - !foo \"p\" # cp\n  - q # cq\nd:\n  - \"u\" # cu\n  - v # cv\n  - 'w' # cw\n"),
+        (SHARED, ".a.k = 2 | del(select(.b.k == 2) | .s)", "a: &x {k: 2} # a\nb: *x # b\nd:\n  - \"u\" # cu\n  - v # cv\n  - 'w' # cw\n"),
+        (SHARED, r#".a.k = 2 | del(.d[] | select(. == "u"))"#, "a: &x {k: 2} # a\nb: *x # b\ns: # cs\n  - !foo \"p\" # cp\n  - q # cq\nd:\n  - v # cv\n  - 'w' # cw\n"),
+        (SHARED, r#".z = 2 | (.d[] | select(. == "v")) = "z" | del(.d[0])"#, "a: &x {k: 1} # a\nb: *x # b\ns: # cs\n  - !foo \"p\" # cp\n  - q # cq\nd:\n  - z # cv\n  - 'w' # cw\nz: 2\n"),
+        (ITEMS, r#".[0].k = 2 | del(.[] | select(. == "u"))"#, "- &x {k: 2} # a\n- *x # b\n- v # cv\n- 'w' # cw\n"),
     ];
     assert_rows(rows)
 }
