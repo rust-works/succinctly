@@ -1841,6 +1841,39 @@ fn assign_reads_tree_by_shape_names_the_plain_copies_only_6880() {
     }
 }
 
+/// #10073: an update around its items is read as an assignment, for which the core takes a whole
+/// snapshot, only where the target holds a comment or tag that an assignment keeps.
+#[test]
+fn a_wrapping_update_is_lifted_only_over_a_comment_or_tag_10073() {
+    let lifts = |filter: &str, yaml: &[u8]| {
+        let expr = jq::parse_with_mode(filter, jq::ParserMode::Yq).unwrap();
+        let (value, tree) = pristine_pruned_of(yaml);
+        lift_leading_wrap(&expr, &value, &tree).is_some()
+    };
+    for filter in [".s |= to_entries", ".s |= map([.])", ".s |= {\"v\": .}"] {
+        for yaml in [
+            "s:\n  - a # c\n  - b\n",
+            "s:\n  - !t a\n",
+            "s:\n  # c\n  - a\n",
+        ] {
+            assert!(lifts(filter, yaml.as_bytes()), "{filter} over {yaml:?}");
+        }
+        for yaml in [
+            "s:\n  - a\n  - 'b'\nz: 1 # c\n",
+            "{\"s\": [\"a\", {\"k\": 1}]}\n",
+            "s:\n  - &x a # c\n",
+            "s: [] # c\n",
+        ] {
+            assert!(!lifts(filter, yaml.as_bytes()), "{filter} over {yaml:?}");
+        }
+    }
+    let yaml = b"s:\n  - a # c\nz: 1\n";
+    assert!(lifts(".s |= [.] | .z = 2", yaml));
+    for filter in [".s |= [.] | .s[0] = 2", ".s[] |= [.]", ".s |= map(.b)"] {
+        assert!(!lifts(filter, yaml), "{filter}");
+    }
+}
+
 /// #6880: a comment above an array element's dash lands on the first member of the mapping
 /// the element holds, which the tree has to line up with its value for, so a `- # note`
 /// element is never collapsed before it is attached.

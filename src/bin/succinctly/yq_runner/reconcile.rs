@@ -3875,7 +3875,7 @@ pub(super) fn uses_sparse_presentation(expr: &Expr) -> bool {
 
 /// Whether the closed literal `value` holds a `,` that may make it several values (`(1, 2)`,
 /// `{"a": (1, 2)}`), as one between an array's items (`["x", "y"]`) does not (#6955).
-fn holds_comma_outside_an_array(value: &Expr) -> bool {
+pub(super) fn holds_comma_outside_an_array(value: &Expr) -> bool {
     match strip_parens(value) {
         Expr::Array(_) => false,
         Expr::Object(entries) => entries.iter().any(|entry| {

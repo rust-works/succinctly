@@ -1907,6 +1907,22 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         None => None,
     };
 
+    // #10073: `P |= map([.])` over a node with a comment or tag is read as `P = (P | map([.]))`, which
+    // reads the tree by shape. Any other document keeps the pruned snapshot, a fraction of the size.
+    let presentation_sync_ctx = match presentation_sync_ctx {
+        Some((pristine, tree))
+            if pruned
+                && need_comments
+                && !succinctly::yaml::may_hold_merge_keys(cursor)
+                && lift_leading_wrap(expr, &pristine, &tree).is_some() =>
+        {
+            // Gone before the second walk, which succeeds as the first one did.
+            drop((pristine, tree));
+            to_owned_with_comments::<_, YqSemantics>(&cursor.value(), Some(&cursor)).ok()
+        }
+        snapshot => snapshot,
+    };
+
     // #6879: the snapshot's value is what a walk of the cursor builds, so whoever reads the document
     // takes a handle on it. Not a JSON-sourced one, whose numbers such a walk reads another way.
     let document_value = presentation_sync_ctx

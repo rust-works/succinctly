@@ -239,20 +239,162 @@ pub(super) fn lift_scoped_copies(expr: &Expr) -> Option<Expr> {
     }
 }
 
+/// Whether `steps` go down by plain keys and indexes, not by a key that yq may read as an index or a
+/// pattern.
+fn are_fixed_steps(steps: &[&Expr]) -> bool {
+    steps.iter().all(|step| match step {
+        Expr::Field(key) => {
+            !key.contains(['*', '?'])
+                && !key_reads_as_non_string(key)
+                && jq::yq_parse_int64(key).is_none()
+        }
+        Expr::Index { idx, key: None } => *idx >= 0,
+        _ => false,
+    })
+}
+
+/// Whether `filter`, the right side of an update, builds a new node around its input or around each
+/// item of it (`{"k": .}`, `[1, .]`, `map([.])`, `to_entries`), out of that and literals alone (#10073).
+///
+/// Not `[., .]`: yq adds the one node to the sequence once.
+fn wraps_its_node(filter: &Expr) -> bool {
+    fn builds(expr: &Expr) -> bool {
+        let closed = |e: &Expr| is_closed_literal(e) && !holds_comma_outside_an_array(e);
+        let input = |e: &Expr| matches!(strip_parens(e), Expr::Identity) || builds(e);
+        match strip_parens(expr) {
+            Expr::Array(items) => {
+                let mut open = comma_items(items).into_iter().filter(|item| !closed(item));
+                open.next().is_some_and(input) && open.next().is_none()
+            }
+            Expr::Object(entries) => {
+                entries.iter().any(|entry| !closed(&entry.value))
+                    && entries.iter().all(|entry| {
+                        matches!(entry.key, ObjectKey::Literal(_))
+                            && (closed(&entry.value) || input(&entry.value))
+                    })
+            }
+            _ => false,
+        }
+    }
+    match strip_parens(filter) {
+        Expr::Builtin(Builtin::ToEntries) => true,
+        Expr::Builtin(Builtin::Map(body)) => builds(body),
+        built => builds(built),
+    }
+}
+
+/// Whether a node or key in `tree` has a comment or an explicit tag, on it or on lines of its own.
+fn holds_a_comment_or_tag(tree: &CommentTree) -> bool {
+    let meta = tree.meta();
+    let lines = [
+        meta.head_comment(),
+        meta.foot_comment(),
+        meta.value_head(),
+        meta.value_foot(),
+    ];
+    meta.comment.is_some()
+        || meta.tag().is_some()
+        || lines.iter().any(|lines| !lines.is_empty())
+        || match tree {
+            CommentTree::Leaf(_) | CommentTree::Silent(_) => false,
+            CommentTree::Array(_, items) => items.iter().any(holds_a_comment_or_tag),
+            CommentTree::Object(_, fields, keys) => {
+                keys.iter()
+                    .any(|(key, _)| tree.key_comment(key).is_some() || tree.key_tag(key).is_some())
+                    || fields.values().any(holds_a_comment_or_tag)
+            }
+        }
+}
+
+/// `expr` with the update it starts with, where that [`wraps_its_node`], written as an assignment
+/// (#10073): `P |= {"k": .}` is `P = {"k": P}`, and `P |= map([.])` is `P = (P | map([.]))`.
+///
+/// The passes match the items of an update with the document's by position, and gave a scalar's tag
+/// and comment to the mapping or sequence around it. They follow what an assignment builds to its nodes.
+///
+/// `None` where no node of `P` has a comment or tag to misplace: following the nodes takes a snapshot of
+/// the whole document, several times the size of a pruned one. `tree` may be the pruned one.
+///
+/// `None` too where a later stage is anything but a write to a node apart from `P`, where `P` is not
+/// fixed steps down, and where an assignment does worse: over an anchor, which it drops, an empty
+/// collection, a mis-tagged scalar, or a flow mapping with a comment put after the first entry of another
+/// mapping.
+#[cold]
+#[inline(never)]
+pub(super) fn lift_leading_wrap(
+    expr: &Expr,
+    root: &OwnedValue,
+    tree: &CommentTree,
+) -> Option<Expr> {
+    let (path, filter) = match expr {
+        Expr::Update { path, filter } => (strip_parens(path), strip_parens(filter)),
+        Expr::Paren(inner) => return lift_leading_wrap(inner, root, tree).map(Expr::paren),
+        Expr::Pipe(stages) => {
+            let (first, later) = stages.split_first()?;
+            let target = meta_path_of(&static_nav_steps(written_path(first)?)?);
+            let stays_apart = |stage: &Expr| {
+                !may_move_items(stage)
+                    && written_path(stage)
+                        .and_then(static_nav_steps)
+                        .is_some_and(|steps| !meta_paths_overlap(&meta_path_of(&steps), &target))
+            };
+            if !later.iter().all(stays_apart) {
+                return None;
+            }
+            let mut lifted = vec![lift_leading_wrap(first, root, tree)?];
+            lifted.extend(later.iter().cloned());
+            return Some(Expr::pipe(lifted));
+        }
+        _ => return None,
+    };
+    let mut nav = Vec::new();
+    push_steps(path, &mut nav);
+    if nav.is_empty() || !are_fixed_steps(&nav) || !wraps_its_node(filter) {
+        return None;
+    }
+    let steps = static_nav_steps(path)?;
+    let node = comment_tree_at_path(tree, &steps).filter(|node| holds_a_comment_or_tag(node))?;
+    let is_empty = match owned_value_at(root, &meta_path_of(&steps)) {
+        Some(OwnedValue::Array(items)) => items.is_empty(),
+        Some(OwnedValue::Object(fields)) => fields.is_empty(),
+        _ => false,
+    };
+    let after_an_entry = jq::walk::any_subexpr(filter, &mut |e| {
+        matches!(e, Expr::Object(entries)
+            if entries.iter().skip(1).any(|entry| !is_closed_literal(&entry.value)))
+    });
+    let is_commented_flow = |node: &CommentTree| {
+        matches!(node, CommentTree::Object(meta, fields, _)
+            if meta.style == "flow" && meta.comment.is_some() && !fields.is_empty())
+    };
+    let loses_a_comment = after_an_entry
+        && (is_commented_flow(node)
+            || match node {
+                CommentTree::Array(_, items) => items.iter().any(is_commented_flow),
+                CommentTree::Object(_, fields, _) => fields.values().any(is_commented_flow),
+                _ => false,
+            });
+    if is_empty
+        || loses_a_comment
+        || tree_has_anchor_or_alias(node)
+        || tree_has_any_mistagged_spelling(tree)
+    {
+        return None;
+    }
+    let value = if matches!(filter, Expr::Builtin(_)) {
+        Expr::paren(Expr::pipe(vec![path.clone(), filter.clone()]))
+    } else {
+        let nav: Vec<Expr> = nav.into_iter().cloned().collect();
+        made_at(filter, &nav)?
+    };
+    Some(Expr::Assign {
+        path: Box::new(path.clone()),
+        value: Box::new(value),
+    })
+}
+
 /// [`lift_scoped_copies`] for the one update `path |= filter`.
 fn scoped_copies_as_writes(path: &Expr, filter: &Expr) -> Option<Expr> {
-    // Steps down by plain keys and indexes, not by a key that yq may read as an index or a pattern.
-    fn fixed(steps: &[&Expr]) -> bool {
-        steps.iter().all(|step| match step {
-            Expr::Field(key) => {
-                !key.contains(['*', '?'])
-                    && !key_reads_as_non_string(key)
-                    && jq::yq_parse_int64(key).is_none()
-            }
-            Expr::Index { idx, key: None } => *idx >= 0,
-            _ => false,
-        })
-    }
     let is_root = |e: &Expr| matches!(strip_parens(e), Expr::Identity);
     let binds = |e: &Expr| jq::walk::any_subexpr(e, &mut |e| matches!(e, Expr::Var(_)));
     let mut steps = Vec::new();
@@ -260,7 +402,7 @@ fn scoped_copies_as_writes(path: &Expr, filter: &Expr) -> Option<Expr> {
     if steps.is_empty() || binds(path) {
         return None;
     }
-    let one_node = fixed(&steps);
+    let one_node = are_fixed_steps(&steps);
     let nav: Vec<Expr> = steps.into_iter().cloned().collect();
     let mut parts = Vec::new();
     push_steps(filter, &mut parts);
@@ -304,7 +446,7 @@ fn scoped_copies_as_writes(path: &Expr, filter: &Expr) -> Option<Expr> {
     let below = |target: &Expr| {
         let mut steps = Vec::new();
         push_steps(target, &mut steps);
-        fixed(&steps).then(|| Box::new(join_path(path, target)))
+        are_fixed_steps(&steps).then(|| Box::new(join_path(path, target)))
     };
     let mut writes = Vec::with_capacity(parts.len());
     let mut copies = false;
