@@ -198,6 +198,158 @@ fn below(node: &Expr, part: &Expr) -> Option<Expr> {
     retarget_write(part, &mut |path| Some(join_path(node, path)))
 }
 
+/// `expr`, a pipe with `as` bindings, with each stage that `lift` rewrites. `None` where it does none.
+fn lift_stages(expr: &Expr, lift: &dyn Fn(&Expr) -> Option<Expr>) -> Option<Expr> {
+    match expr {
+        Expr::Paren(inner) => lift(inner).map(Expr::paren),
+        Expr::As { expr, var, body } => Some(Expr::As {
+            expr: expr.clone(),
+            var: var.clone(),
+            body: Box::new(lift(body)?),
+        }),
+        Expr::Pipe(stages) => {
+            let lifted: Vec<Option<Expr>> = stages.iter().map(lift).collect();
+            lifted.iter().any(Option::is_some).then(|| {
+                let written = lifted
+                    .into_iter()
+                    .zip(stages.iter())
+                    .map(|(lifted, stage)| lifted.unwrap_or_else(|| stage.clone()));
+                Expr::pipe(written.collect())
+            })
+        }
+        _ => None,
+    }
+}
+
+/// `expr` with each update that copies below its target written as writes from the document (#9967).
+///
+/// `with(P; .k = .j | .m = $x)` and `P |= (.k = .j | .m = $x)` are `P.k = P.j | P.m = $x`, and
+/// `with(P; . *= {"n": $x})` and `P |= . * {"n": $x}` are `P *= {"n": $x}`, in yq too. The copy
+/// passes find the nodes a write reads and writes only in a path from the document.
+///
+/// `None` where there is no such update, and for one that holds anything but copies, literals, and
+/// `del`s of a key, or has a `P` that is not fixed steps down. Over a `P` with several nodes only a
+/// merge that reads variables alone is written so: any other right side is read at each node.
+#[cold]
+#[inline(never)]
+pub(super) fn lift_scoped_copies(expr: &Expr) -> Option<Expr> {
+    match expr {
+        Expr::Update { path, filter } => scoped_copies_as_writes(path, filter),
+        _ => lift_stages(expr, &lift_scoped_copies),
+    }
+}
+
+/// [`lift_scoped_copies`] for the one update `path |= filter`.
+fn scoped_copies_as_writes(path: &Expr, filter: &Expr) -> Option<Expr> {
+    // Steps down by plain keys and indexes, not by a key that yq may read as an index or a pattern.
+    fn fixed(steps: &[&Expr]) -> bool {
+        steps.iter().all(|step| match step {
+            Expr::Field(key) => {
+                !key.contains(['*', '?'])
+                    && !key_reads_as_non_string(key)
+                    && jq::yq_parse_int64(key).is_none()
+            }
+            Expr::Index { idx, key: None } => *idx >= 0,
+            _ => false,
+        })
+    }
+    let is_root = |e: &Expr| matches!(strip_parens(e), Expr::Identity);
+    let binds = |e: &Expr| jq::walk::any_subexpr(e, &mut |e| matches!(e, Expr::Var(_)));
+    let mut steps = Vec::new();
+    push_steps(path, &mut steps);
+    if steps.is_empty() || binds(path) {
+        return None;
+    }
+    let one_node = fixed(&steps);
+    let nav: Vec<Expr> = steps.into_iter().cloned().collect();
+    let mut parts = Vec::new();
+    push_steps(filter, &mut parts);
+    if let [part] = parts.as_slice() {
+        let combined = match part {
+            Expr::Arithmetic {
+                op, left, right, ..
+            } if is_root(left) => match op {
+                ArithOp::Add => Some((AssignOp::Add, right)),
+                ArithOp::Mul(flags) => Some((AssignOp::Mul(*flags), right)),
+                _ => None,
+            },
+            Expr::CompoundAssign {
+                op: op @ AssignOp::Mul(_),
+                path,
+                value,
+            } if is_root(path) => Some((*op, value)),
+            _ => None,
+        };
+        if let Some((op, value)) = combined {
+            // The merge pass follows one that reads no variable as it is written.
+            let value = if !binds(value) {
+                return None;
+            } else if one_node {
+                made_at(value, &nav)?
+            } else if matches!(op, AssignOp::Mul(_)) && reads_variables_alone(value) {
+                (**value).clone()
+            } else {
+                return None;
+            };
+            return Some(Expr::CompoundAssign {
+                op,
+                path: Box::new(path.clone()),
+                value: Box::new(value),
+            });
+        }
+    }
+    if !one_node {
+        return None;
+    }
+    let below = |target: &Expr| {
+        let mut steps = Vec::new();
+        push_steps(target, &mut steps);
+        fixed(&steps).then(|| Box::new(join_path(path, target)))
+    };
+    let mut writes = Vec::with_capacity(parts.len());
+    let mut copies = false;
+    for part in parts {
+        writes.push(match part {
+            Expr::Assign { path, value } => {
+                copies |= !is_closed_literal(value);
+                Expr::Assign {
+                    path: below(path)?,
+                    value: Box::new(made_at(value, &nav)?),
+                }
+            }
+            Expr::CompoundAssign {
+                op: op @ (AssignOp::Add | AssignOp::Sub | AssignOp::Mul(_)),
+                path,
+                value,
+            } => {
+                copies |= !is_closed_literal(value);
+                Expr::CompoundAssign {
+                    op: *op,
+                    path: below(path)?,
+                    value: Box::new(made_at(value, &nav)?),
+                }
+            }
+            Expr::Builtin(Builtin::Del(target)) if !is_root(target) && !may_move_items(part) => {
+                Expr::Builtin(Builtin::Del(below(target)?))
+            }
+            _ => return None,
+        });
+    }
+    copies.then(|| Expr::pipe(writes))
+}
+
+/// Whether `expr`, the right side of a merge, reads no node but those of variables.
+fn reads_variables_alone(expr: &Expr) -> bool {
+    match strip_parens(expr) {
+        Expr::Array(inner) => reads_variables_alone(inner),
+        Expr::Comma(items) => items.iter().all(reads_variables_alone),
+        Expr::Object(entries) => entries.iter().all(|entry| {
+            matches!(entry.key, ObjectKey::Literal(_)) && reads_variables_alone(&entry.value)
+        }),
+        read => is_closed_literal(read) || is_variable_read(read),
+    }
+}
+
 /// `expr` with each update that deletes below its target written as writes from the document (#9215).
 ///
 /// `with(P; del(Q) | R = 1)` is `del(P | Q) | (P | R) = 1`, and so are `P |= del(Q)` and
@@ -211,25 +363,6 @@ fn below(node: &Expr, part: &Expr) -> Option<Expr> {
 #[inline(never)]
 pub(super) fn lift_scoped_dels(expr: &Expr, root: &OwnedValue) -> Option<Expr> {
     match expr {
-        Expr::Paren(inner) => Some(Expr::Paren(Box::new(lift_scoped_dels(inner, root)?))),
-        Expr::As { expr, var, body } => Some(Expr::As {
-            expr: expr.clone(),
-            var: var.clone(),
-            body: Box::new(lift_scoped_dels(body, root)?),
-        }),
-        Expr::Pipe(stages) => {
-            let lifted: Vec<Option<Expr>> = stages
-                .iter()
-                .map(|stage| lift_scoped_dels(stage, root))
-                .collect();
-            lifted.iter().any(Option::is_some).then(|| {
-                let written = lifted
-                    .into_iter()
-                    .zip(stages.iter())
-                    .map(|(lifted, stage)| lifted.unwrap_or_else(|| stage.clone()));
-                Expr::pipe(written.collect())
-            })
-        }
         Expr::Update { path, filter } if may_move_items(filter) => {
             if holds_write(path)
                 || [path, filter]
@@ -283,7 +416,7 @@ pub(super) fn lift_scoped_dels(expr: &Expr, root: &OwnedValue) -> Option<Expr> {
                 .collect();
             Some(Expr::pipe(writes?))
         }
-        _ => None,
+        _ => lift_stages(expr, &|stage| lift_scoped_dels(stage, root)),
     }
 }
 
