@@ -910,7 +910,7 @@ If round-tripping `-o=lua` output is ever wanted, a pure-Rust literal-table read
 ### `-p hcl` input format stays refused — rule 4(d) ([#7247](https://github.com/rust-works/succinctly/issues/7247))
 
 `succinctly yq` continues to refuse `-p hcl` (and `--input-format hcl`) at the CLI flag (`InputFormat` in [`src/bin/succinctly/main.rs`](../../../src/bin/succinctly/main.rs) omits `hcl`, and `detect_format_from_path` in [`src/bin/succinctly/yq_runner.rs`](../../../src/bin/succinctly/yq_runner.rs) does not dispatch `.hcl` or `.tf` files to an HCL decoder).
-This refusal is deliberate under [ADR-0018](../../adrs/adr-0018.md) rule 4(d) and will be revisited when `-o hcl` ([#7245](https://github.com/rust-works/succinctly/issues/7245)) unblocks.
+This refusal is deliberate under [ADR-0018](../../adrs/adr-0018.md) rule 4(d) and will be revisited as `-o hcl` ([#7245](https://github.com/rust-works/succinctly/issues/7245)) grows past its first slice.
 
 `yq` v4.53.3's HCL decoder (`pkg/yqlib/decoder_hcl.go`) walks `hclsyntax`'s AST, evaluates any constant expression with no variables and no functions using `cty`'s 512-bit big float, keeps the expression's source text where evaluation fails, and rebuilds templates as text.
 Captured live against `yq` v4.53.3:
@@ -938,14 +938,14 @@ An `f64` evaluator that refuses wherever `cty` would differ refuses ordinary ari
 A literal-only subset refuses constant expressions that `yq` evaluates (`1 + 2`, `[for v in [1,2] : v * 2]`, `true ? 1 : 2`).
 Keeping source text where `yq` evaluates would silently produce different values, which is worse than refusing `-p hcl` outright.
 
-A full port (`hclsyntax` grammar plus 512-bit big-float evaluation) is not justified now: it would be the first external parser crate in `cli`, against the 1% binary-size budget, and `-o hcl` ([#7245](https://github.com/rust-works/succinctly/issues/7245)) does not exist yet to round-trip against.
+A full port (`hclsyntax` grammar plus 512-bit big-float evaluation) is not justified now: it would be the first external parser crate in `cli`, against the 1% binary-size budget, and `-o hcl` ([#7245](https://github.com/rust-works/succinctly/issues/7245)) writes only part of what it would round-trip against.
 
 Candidates evaluated under ADR-0018 rule 4(d):
 
 | Candidate                        | Closes the gap? | Disposition and reason                                                                                                                                                                                                       |
 |----------------------------------|-----------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `hcl-edit` + `f64`               | No              | Rejected — precision failure against `cty`'s 512-bit big float (`0.1 + 0.2`, `10 / 3`, `9007199254740992 + 1`); refusing divergent cases rejects ordinary arithmetic, while emitting `f64` or source text diverges silently. |
-| `hcl-edit` + a big-float crate   | Yes             | Rejected — first external parser crate in `cli`, cost and 1% binary-size budget, and no `-o hcl` ([#7245](https://github.com/rust-works/succinctly/issues/7245)) yet to round-trip against.                                  |
+| `hcl-edit` + a big-float crate   | Yes             | Rejected — first external parser crate in `cli`, cost and 1% binary-size budget, and only a first slice of `-o hcl` ([#7245](https://github.com/rust-works/succinctly/issues/7245)) to round-trip against.                   |
 | Hand port of `hclsyntax` + `cty` | Yes             | Rejected — implementation and maintenance cost for a full expression parser and 512-bit decimal/float evaluator exceeds the value before [#7245](https://github.com/rust-works/succinctly/issues/7245) unblocks.             |
 
 **Note for a future port (rule 4(c)).**
@@ -9779,20 +9779,19 @@ So on a YAML input these still differ:
 ### `-o=hcl` — writes the document's own nodes and refuses the rest ([#7245](https://github.com/rust-works/succinctly/issues/7245))
 
 `-o=hcl` is a port of yq's HCL encoder, whose text depends on each node's style: a block-style mapping is a block and a flow one an attribute, and an unquoted string is an expression.
-Where it answers a mapping, the answer is yq v4.53.3's (except that an integer of a JSON document past 2^53 keeps its digits); a refusal exits 1 with a message.
-`-C` colours the output in yq and does nothing here.
+Where it answers a mapping, the answer is yq v4.53.3's (except that an integer of a JSON document past 2^53 keeps its digits); a refusal exits 1 with a message, and `-C`, which colours the output in yq, does nothing here.
 
 Not written yet, though yq writes it:
 
 - A result the filter built or wrote: the filter has to navigate (`.`, `.a`, `.[0]`, `.[]`), and `--eval-all`, `--slurp`, `--raw-input`, `--split-exp`, `--front-matter`, `-P`, `-S` and every input but YAML and JSON are refused.
-- An alias, a merge key, an explicit tag, a repeated key, a key that is not a string, and a comment above a key (other comments are dropped, as in yq).
+- An alias, a merge key, an explicit tag, a repeated key, a key that is not a string, and a comment above a key or the mapping itself (other comments, a file's header too, are dropped, as in yq).
 - A double-quoted string that holds `${`, which yq writes as a template, and a string with a character outside the common blocks that Unicode normalization leaves alone (yq normalizes to NFC).
 
 Refused because yq's own text is no HCL or holds another value (ADR-0018 rule 4):
 
 - An unquoted string that is not a name or a dotted path: `a: hello world` is `a = hello world` in yq, which `yq -p hcl` cannot read, and `b/c` becomes a division.
 - A key that is no HCL identifier (`x y: 1` is `x y = 1` in yq), and `for` as a key of an attribute's mapping.
-- `0x10` (`0` in yq), `1_000` (`1`), `010` (`10`), an integer past 64 bits, `True` (`false`), and a string holding two or more spaces before a `=` (yq leaves one).
+- `0x10` (`0` in yq), `1_000` (`1`), `010` (`10`), an integer past 64 bits, a JSON float past 2^53 (its exact digits; not written yet), `True` (`false`), and a string holding two or more spaces before a `=` (yq leaves one).
 - A block with two or more labels that holds only blocks: yq loses the last label.
 
 ### `-p base64|uri` — read as the string they decode to; invalid UTF-8 and `--front-matter` differ ([#6925](https://github.com/rust-works/succinctly/issues/6925))

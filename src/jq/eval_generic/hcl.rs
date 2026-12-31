@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use crate::jq::document::{DocumentCursor, DocumentElements, DocumentFields, DocumentValue};
 use crate::jq::eval::note_output_encoder_result;
 use crate::jq::go_print::is_print;
-use crate::jq::value::assert_value_tree_depth;
+use crate::jq::value::{assert_value_tree_depth, correct_shortest_decimal_tiebreak};
 
 use super::{yq_type_tag_read, EvalError, GenericResult, OwnedValue};
 
@@ -42,6 +42,7 @@ pub(super) fn encode<V: DocumentValue>(cursor: Option<V::Cursor>) -> GenericResu
     let text = cursor.map_or_else(
         || refuse("no document node"),
         |c| {
+            refuse_comment_above(&c)?;
             let mut writer = Writer::default();
             if let Node::Map(_, entries) = read_node(&c, c.document_has_comments(), 0)? {
                 writer.body(&entries)?;
@@ -57,6 +58,15 @@ pub(super) fn encode<V: DocumentValue>(cursor: Option<V::Cursor>) -> GenericResu
         }
         Err(e) => GenericResult::Error(e),
     }
+}
+
+/// yq puts a comment above every line that looks like its entry's, in no fixed order. A document's header
+/// is no node's, and yq drops it.
+fn refuse_comment_above<C: DocumentCursor>(node: &C) -> Result<(), EvalError> {
+    if node.head_comment_yq_raw().iter().any(|l| l.contains('#')) {
+        return refuse("a comment above a mapping or a key is not supported yet");
+    }
+    Ok(())
 }
 
 /// `comments` is whether yq reads the head comments here: in no sequence.
@@ -75,10 +85,8 @@ fn read_node<C: DocumentCursor>(
         let mut seen = BTreeSet::new();
         while let Some((key_cursor, value_cursor, rest)) = fields.uncons_cursors() {
             fields = rest;
-            // yq puts it above every line that looks like the entry's, in no fixed order.
-            let head = key_cursor.head_comment_yq_raw();
-            if comments && head.iter().any(|line| line.contains('#')) {
-                return refuse("a comment above a key is not supported yet");
+            if comments {
+                refuse_comment_above(&key_cursor)?;
             }
             let Node::Str(key, _) = read_node(&key_cursor, false, depth + 1)? else {
                 return refuse("a key that is not a string is not supported yet");
@@ -128,7 +136,7 @@ fn read_node<C: DocumentCursor>(
 }
 
 /// What yq makes of a number's text, or `None` where it reads another number (`0x10` is `0` to its
-/// `Sscanf`, `1_000` is `1`), an octal, or one past 64 bits.
+/// `Sscanf`, `1_000` is `1`), an octal, an integer past 64 bits, or a JSON float past 2^53.
 fn number(text: &str, json: bool) -> Option<String> {
     let digits = text.trim_start_matches(['+', '-']);
     if digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -140,9 +148,16 @@ fn number(text: &str, json: bool) -> Option<String> {
     if text.contains(|c: char| !c.is_ascii_digit() && !".eE+-".contains(c)) {
         return None;
     }
-    let f = text.parse::<f64>().ok().filter(|f| f.is_finite())?;
+    let limit = if json {
+        9_007_199_254_740_992.0
+    } else {
+        f64::MAX
+    };
+    let f = text.parse::<f64>().ok();
+    let f = f.filter(|f| (-limit..=limit).contains(f))?;
     // yq's JSON reader keeps no negative zero.
-    Some(if json { f + 0.0 } else { f }.to_string())
+    let f = if json { f + 0.0 } else { f };
+    Some(correct_shortest_decimal_tiebreak(f, f.to_string(), 0))
 }
 
 /// yq's `isValidHCLIdentifier`, which knows only ASCII.
@@ -151,11 +166,6 @@ fn is_identifier(text: &str) -> bool {
         && text
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-}
-
-/// `var.x`: an expression that is written as it stands and read back as itself.
-fn is_traversal(text: &str) -> bool {
-    text.split('.').all(is_identifier)
 }
 
 /// Whether `c` is surely what it was after the NFC normalization `cty` gives every string: the blocks
@@ -211,10 +221,7 @@ impl Writer {
         let mut chars = text.chars().peekable();
         while let Some(c) = chars.next() {
             match c {
-                '\n' => self.line.push_str("\\n"),
-                '\r' => self.line.push_str("\\r"),
-                '\t' => self.line.push_str("\\t"),
-                '"' | '\\' => self.line.extend(['\\', c]),
+                '\n' | '\r' | '\t' | '"' | '\\' => self.line.extend(c.escape_default()),
                 '$' | '%' if chars.peek() == Some(&'{') => self.line.extend([c, c]),
                 c if is_print(c) => self.line.push(c),
                 // None that is stable is past U+FFFF, where the escape is another.
@@ -229,8 +236,10 @@ impl Writer {
     fn attribute(&mut self, value: &Node) -> Result<(), EvalError> {
         match value {
             Node::Str(text, "" | "literal") => {
-                // A JSON string has no quotes either, and `"true"` would be read back as a boolean.
-                if !is_traversal(text) || matches!(text.as_str(), "true" | "false" | "null") {
+                // `var.x` is read back as itself. A JSON string `"true"` would be read back as a boolean.
+                if !text.split('.').all(is_identifier)
+                    || matches!(text.as_str(), "true" | "false" | "null")
+                {
                     let what = "an unquoted string is an expression in yq's HCL";
                     return refuse(&format!("{what}, and {text:?} is not a name; quote it"));
                 }
