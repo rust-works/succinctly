@@ -50405,6 +50405,9 @@ fn ireduce_node_reads<'a>(
             .zip(items.iter().skip(1))
             .filter_map(|(var, read)| match (var, read) {
                 (Pattern::Var(bound), Expr::Array(read)) => Some((bound.as_str(), &**read)),
+                (Pattern::Var(bound), text) if text.is_yq_node_text() => {
+                    Some((bound.as_str(), text))
+                }
                 _ => None, // patchcov: coverage tolerate-line reason="unreachable: each read is bound to a variable and collected as `[READ]` (#6088)"
             })
             .collect(),
@@ -50412,7 +50415,8 @@ fn ireduce_node_reads<'a>(
 }
 
 /// The UPDATE of an `ireduce` as written, before the parser bound each `$x | READ` to a variable of
-/// its own (#6088): every `$x\u{1}k | .[]` the rewrite made goes back to `$x | READ` (#9398).
+/// its own (#6088): every `$x\u{1}k | .[]` the rewrite made goes back to `$x | READ` (#9398), and
+/// every bare `$x\u{1}k`, the node's text, to `$x | to_yaml` (#10076).
 fn restore_ireduce_node_reads(
     update: &Expr,
     name: &str,
@@ -50423,6 +50427,14 @@ fn restore_ireduce_node_reads(
         return update.clone(); // patchcov: coverage tolerate-line reason="unreachable: ireduce_node_read_tuple answers the rewrite's array-of-comma tuple only (#6088)"
     };
     fn restore(expr: &Expr, name: &str, reads: &[(&str, &Expr)]) -> Expr {
+        if let Expr::Var(bound) = expr {
+            let text = reads
+                .iter()
+                .find(|(seen, read)| seen == bound && read.is_yq_node_text());
+            if let Some((_, text)) = text {
+                return Expr::pipe(vec![Expr::Var(name.to_string()), (*text).clone()]);
+            }
+        }
         if let Expr::Pipe(stages) = expr {
             if stages.len() > 1 {
                 let mut out: Vec<Expr> = vec_with_capacity(stages.len());
@@ -50430,7 +50442,11 @@ fn restore_ireduce_node_reads(
                 while i < stages.len() {
                     if let (Expr::Var(bound), Some(Expr::Iterate)) = (&stages[i], stages.get(i + 1))
                     {
-                        if let Some((_, read)) = reads.iter().find(|(seen, _)| seen == bound) {
+                        // The `.[]` after a node's text is the program's own (#10076).
+                        let collected = reads
+                            .iter()
+                            .find(|(seen, read)| seen == bound && !read.is_yq_node_text());
+                        if let Some((_, read)) = collected {
                             out.push(Expr::Var(name.to_string()));
                             out.push((*read).clone());
                             i += 2;
@@ -86583,9 +86599,14 @@ fn eval_yq_owned_identity_fold<V: DocumentValue>(
                     Ok(items) => items,
                     Err(control) => return Some((Vec::new(), Flow::Escaped(control))),
                 };
-                let arr = OwnedValue::array_from(read_items.into_iter().map(|(v, _)| v).collect());
+                let mut read_values = read_items.into_iter().map(|(v, _)| v);
+                let bound = if read_expr.is_yq_node_text() {
+                    read_values.next().unwrap_or(OwnedValue::Null)
+                } else {
+                    OwnedValue::array_from(read_values.collect())
+                };
                 step_body = substitute_bound_var_from::<YqSemantics>(
-                    read_expr, &step_body, bound_var, &arr, None,
+                    read_expr, &step_body, bound_var, &bound, None,
                 );
             }
         }

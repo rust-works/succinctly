@@ -431,6 +431,10 @@ fn eval_all_per_document_gate_admits_only_navigation_and_literal_writes_4380() {
         ".a |= . + 1",
         ".a |= .b",
         ".l |= . + [9]",
+        // #10076: `[]`, and a fold whose loop variable is read at its node.
+        ".l |= []",
+        ".a |= (. as $x ireduce ([]; . + [$x | to_yaml]))",
+        ".a |= (.[] as $x ireduce (\"\"; . + \"\\($x)\" + ($x | tag)))",
         ".a style = \"flow\"",
         ".a line_comment = \"hi\"",
         ".a line_comment |= . + \"-s\"",
@@ -451,6 +455,7 @@ fn eval_all_per_document_gate_admits_only_navigation_and_literal_writes_4380() {
         ".a |= debug",
         ".a |= eval(.e)",
         ".a |= (1, 2)",
+        ".a |= (.[] as $x ireduce ([]; . + [(1, 2), ($x | tag)]))",
         ".n += .m",
         ".a //= .b",
         "keys",
@@ -505,7 +510,8 @@ fn eval_all_single_doc_write_gate_4380() {
     let ok = [
         ".a = .l", ".b = .a", ".a = .l[0]", ".b.c = .a", ".c = .a | .d = .l",
         ".a = .l | del(.b)", "explode(.) | .a = .l", ".a = .l | .a",
-        ".a += .b", ".a //= .b", ".[0] |= . + 1",
+        ".a += .b", ".a //= .b", ".[0] |= . + 1", ".a = []",
+        ".a = (.b[] as $x ireduce (\"\"; . + ($x | tostring)))",
         ".a line_comment = .b", ".a style = .b", ".a = .l | .a line_comment = \"hi\"",
     ];
     #[rustfmt::skip]

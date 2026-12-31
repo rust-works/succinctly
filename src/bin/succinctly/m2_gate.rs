@@ -683,36 +683,40 @@ fn is_per_document_entries_expr(expr: &Expr) -> bool {
 
 /// Whether `expr` has no comma, metadata write, user-defined call, `$ENV`, `eval(...)`, or
 /// side-effect / external builtin that would act twice across the `--eval-all` dry run or differ
-/// from per-document evaluation (#4380).
+/// from per-document evaluation (#4380). The comma of the tuple the parser reads an `ireduce`'s loop
+/// variable through (`$x | tag`, `"\($x)"`) is none of the program's, and neither is the empty one
+/// that `[]` is parsed to (#10076).
 fn is_pure_per_doc_subexpr(expr: &Expr) -> bool {
     !succinctly::jq::walk::any_subexpr(expr, &mut |e| {
-        matches!(
-            e,
-            Expr::Comma(_)
-                | Expr::Env
-                | Expr::MetaAssign { .. }
-                | Expr::FuncCall { .. }
-                | Expr::Builtin(
-                    Builtin::Debug
-                        | Builtin::DebugMsg(_)
-                        | Builtin::Stderr
-                        | Builtin::System(..)
-                        | Builtin::EvalExpr(..)
-                        | Builtin::Halt
-                        | Builtin::HaltError
-                        | Builtin::HaltErrorCode(_)
-                        | Builtin::Input
-                        | Builtin::Inputs
-                        | Builtin::Load(..)
-                        | Builtin::Env
-                        | Builtin::EnvVar(_)
-                        | Builtin::EnvObject(_)
-                        | Builtin::StrEnv(_)
-                        | Builtin::Envsubst(_)
-                        | Builtin::Now
-                        | Builtin::Shuffle
-                )
-        )
+        !e.is_yq_ireduce_node_read_items()
+            && !matches!(e, Expr::Comma(items) if items.is_empty())
+            && matches!(
+                e,
+                Expr::Comma(_)
+                    | Expr::Env
+                    | Expr::MetaAssign { .. }
+                    | Expr::FuncCall { .. }
+                    | Expr::Builtin(
+                        Builtin::Debug
+                            | Builtin::DebugMsg(_)
+                            | Builtin::Stderr
+                            | Builtin::System(..)
+                            | Builtin::EvalExpr(..)
+                            | Builtin::Halt
+                            | Builtin::HaltError
+                            | Builtin::HaltErrorCode(_)
+                            | Builtin::Input
+                            | Builtin::Inputs
+                            | Builtin::Load(..)
+                            | Builtin::Env
+                            | Builtin::EnvVar(_)
+                            | Builtin::EnvObject(_)
+                            | Builtin::StrEnv(_)
+                            | Builtin::Envsubst(_)
+                            | Builtin::Now
+                            | Builtin::Shuffle
+                    )
+            )
     })
 }
 

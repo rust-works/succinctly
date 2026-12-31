@@ -1240,7 +1240,8 @@ fn fold_target_parts<'a>(
                 .zip(items.iter().skip(1))
                 .filter_map(|(var, read)| match (var, read) {
                     (Pattern::Var(bound), Expr::Array(read)) => Some((bound.as_str(), &**read)),
-                    _ => None, // patchcov: coverage tolerate-line reason="unreachable: each hoisted read is bound to a var as [READ]"
+                    // The node's text (`$x | to_yaml`), bound bare: a string, never a node (#10076).
+                    _ => None,
                 })
                 .collect();
             Some((source, name.as_str(), reads))
