@@ -1839,6 +1839,20 @@ pub(super) fn filters_items(filter: &Expr) -> bool {
     }
 }
 
+/// Whether `filter` only drops or reorders the items of the sequence it reads (#10079): a pipe of
+/// [`filters_items`] stages, `sort`, `sort_by(k)`, `unique` and `unique_by(k)`. Each keeps items of
+/// equal value in their order, so [`align_by_value`] finds the slot every item came from.
+#[cold]
+#[inline(never)]
+pub(super) fn drops_or_sorts_items(filter: &Expr) -> bool {
+    match strip_parens(filter) {
+        Expr::Pipe(stages) => stages.iter().all(drops_or_sorts_items),
+        Expr::Builtin(Builtin::Sort | Builtin::Unique) => true,
+        Expr::Builtin(Builtin::SortBy(key) | Builtin::UniqueBy(key)) => is_value_condition(key),
+        other => filters_items(other),
+    }
+}
+
 /// Pure scalar transform allow-list (#5431). `string_only` requires the result to be a string
 /// builtin (rejects containers on static `P |= f`); fan-out `Q[] |= f` also checks
 /// [`writes_scalars_in_place`].

@@ -609,6 +609,14 @@ impl<'e> WriteAnalysis<'e> {
                         int_keys_slice,
                     )
                 })
+                .or_else(|| {
+                    // #10079: a `select` on the way to a sequence whose items the update moves.
+                    if has_aliases || !merged_mappings.is_empty() {
+                        return None;
+                    }
+                    let target = selected_sequence_target(rewrites.analysed(), pristine)?;
+                    Some(vec![target])
+                })
             })
             .unwrap_or_default();
         // #5431: a pipe that stays clear of every alias is matched as in a document without any.
