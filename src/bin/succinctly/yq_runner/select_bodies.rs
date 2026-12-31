@@ -3,7 +3,8 @@
 //! The run goes by the program as parsed. One other reading (#7069) makes the writes of a `with` or
 //! `|=` body that writes metadata behind a `select` stages, as yq answers unless positions share a
 //! node: not over an alias or a merge key, written or read, or in `ea`. The other (#8132) renames a
-//! node's own key in a body that would drop the rename: not over a merge key, or in `ea`.
+//! node's own key in a body that would drop the rename: not over a merge key, or in `ea`, and only
+//! where every rename is a stage of the program ([`renames_in_stages`]).
 
 use super::*;
 use std::cell::RefCell;
@@ -11,7 +12,7 @@ use std::cell::RefCell;
 /// The run's program, and its other readings where they are other programs.
 struct Readings {
     program: Expr,
-    /// Metadata behind a `select` by stages, and own keys renamed.
+    /// Metadata behind a `select` by stages.
     by_stages: Option<Expr>,
     /// Own keys renamed.
     own_keys: Option<Expr>,
@@ -41,7 +42,7 @@ pub(super) fn set(filter: &str, extensions: bool, vars: &[(&str, &OwnedValue)], 
     let own_keys = (may_write_keys && !shares)
         .then(|| finish(jq::parse_yq_own_key_writes(filter, extensions)))
         .flatten()
-        .filter(|read| read != program)
+        .filter(|read| read != program && renames_in_stages(read))
         // A run that changed its program in any other way keeps it.
         .filter(|_| {
             let mode = jq::ParserMode::Yq;
@@ -57,6 +58,20 @@ pub(super) fn set(filter: &str, extensions: bool, vars: &[(&str, &OwnedValue)], 
             own_keys,
         }),
     );
+}
+
+/// Whether every key rename of `program` is a stage of it. One left in the body of another update
+/// (`.m[] |= with(.x; key = "q" | . = 3)`) runs once per node, and meets its own new name, or leaves
+/// the anchor behind, where two of the nodes are aliases of one.
+fn renames_in_stages(program: &Expr) -> bool {
+    fn is_rename(e: &Expr) -> bool {
+        matches!(e, Expr::MetaAssign { slot, .. } if *slot == MetaSlot::KeyName)
+    }
+    let mut stages = Vec::new();
+    flat_stages(program, &mut stages);
+    stages
+        .iter()
+        .all(|stage| is_rename(stage) || !jq::walk::any_subexpr(stage, &mut is_rename))
 }
 
 /// What `cursor`'s document is evaluated by in place of `expr`, if anything.

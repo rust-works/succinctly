@@ -20273,7 +20273,6 @@ pub fn parse_program_spelling_yq_tilde_keys(
 pub fn parse_yq_metadata_by_select(input: &str, extensions: bool) -> Result<Program, ParseError> {
     let mut parser = Parser::with_mode_and_extensions(input, ParserMode::Yq, extensions);
     parser.metadata_by_select = true;
-    parser.own_key_writes = true;
     finish_program(parser).map_err(first_error)
 }
 

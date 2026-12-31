@@ -7023,6 +7023,7 @@ ruled out), even though real yq supports every one of them:
   With any other path, name or stage (`with(.l[]; (.d | key) = .k)`, `with(.c; .k = .d | (.d | key) = "z")`) the key is renamed, but the nodes the path names lose their comments and styles, which yq keeps.
   A new name that the mapping already has is refused there too, where yq writes both keys.
   Those two readings, a `|=` that renames over a `.[]` and a rename of the body's own node before a literal, are for a document without a `<<`, and not for `--eval-all`: elsewhere the write is made and the rename dropped, since a key rename can lose a member that a `<<` merges.
+  They are also not for a body inside another update (`.c[] |= with(.d; key = "z" | . = 3)`), which would rename a mapping that two aliases share twice, nor for a new name read from the node (`with(.c.d; key = .e | .f = 3)`).
   Still dropped are a bare `key` target (`with(.c.d; key = "z")`) with such another path, name or stage, as in `.c[] |= (key += "x" | . = 3)`, and a rename that a `|=` body follows with a `select` that fails.
   Over a mapping that gets `d` from a `<<` merge, `with(.. | select(has("d")); (.d | key) = .k)` writes a key on that mapping, as the same body of a `|=` does, where yq leaves the mapping alone ([#4954](https://github.com/rust-works/succinctly/issues/4954), [#9250](https://github.com/rust-works/succinctly/issues/9250)).
   `(PATH | key) style = "x"` is refused in each spelling read as a key target, since a key has to be found as the node yq steps to, which the paths of a value do not say.

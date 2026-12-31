@@ -83,6 +83,33 @@ fn a_document_with_a_merge_key_keeps_its_keys_8132() -> Result<()> {
     Ok(())
 }
 
+/// Such a body inside another update runs once per node, and two aliases of one mapping are two nodes:
+/// the write is made and the rename dropped, as before. yq renames the keys.
+#[test]
+fn a_body_inside_another_update_keeps_the_key_8132() -> Result<()> {
+    for (input, filter, want) in [
+        (
+            "b: &q {x: 1, k: 2}\nm:\n  a: *q\n  b: *q\n",
+            r#".m[] |= with(.x; key = "q" | . = 3)"#,
+            "b: &q {x: 3, k: 2}\nm:\n  a: *q\n  b: *q\n",
+        ),
+        (
+            "b: &q {m: {x: 1}}\nl: [*q, *q]\n",
+            r#".l[] |= (.m.x |= (key = "q" | . = 3))"#,
+            "b: &q {m: {x: 3}}\nl: [*q, *q]\n",
+        ),
+        (
+            "m:\n  a: {x: 1}\n  b: {x: 2}\n",
+            r#".m[] |= with(.x; key = "q" | . = 3)"#,
+            "m:\n  a: {x: 3}\n  b: {x: 3}\n",
+        ),
+    ] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, input, &[])?;
+        assert_eq!((out.as_str(), code), (want, 0), "{filter}: {err}");
+    }
+    Ok(())
+}
+
 /// JSON output, and a program with more stages, go by the same reading (yq v4.53.3).
 #[test]
 fn the_own_key_is_renamed_in_json_and_between_stages_8132() -> Result<()> {
