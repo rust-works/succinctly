@@ -68,9 +68,21 @@ pub(super) fn encoder_route<W: AsRef<[u64]> + Clone>(
             sort_keys,
             CoreRoute::for_encoder(None),
         )?;
+        // #10034: a date the program did not write stays one. A write through an alias changes the
+        // anchor's node as well, so a file that holds an alias keeps every date quoted.
+        let written = (matches!(encoder, YqOutputEncoder::Toml(_))
+            && !cursor.index().has_aliases())
+        .then(|| written_paths(&inner))
+        .flatten();
         let mut encoded = Vec::with_capacity(results.len());
         for (value, tree) in results {
-            match jq::format_yq_encoder_from_tree(encoder, &value, &tree, Some(&cursor)) {
+            match jq::format_yq_encoder_from_tree(
+                encoder,
+                &value,
+                &tree,
+                Some(&cursor),
+                written.as_deref(),
+            ) {
                 Ok(text) => encoded.push((OwnedValue::String(text.into()), CommentTree::empty())),
                 // The results before the one the encoder refuses are printed (#6923).
                 Err(e) => {
@@ -204,6 +216,75 @@ pub(super) fn encoder_route<W: AsRef<[u64]> + Clone>(
     }
     Ok(EncoderRoute::Continue {
         allow_nav_meta_fallthrough,
+    })
+}
+
+/// The paths `program` may change in its input (#10034), or `None` when they cannot be read off it: it
+/// has to be writes and `del`s at static paths whose values only read. A `del` of an item moves the
+/// ones after it, so it is the whole sequence.
+fn written_paths(program: &Expr) -> Option<Vec<Vec<OwnedValue>>> {
+    fn push_targets(target: &Expr, deletes: bool, out: &mut Vec<Vec<OwnedValue>>) -> bool {
+        if let Expr::Comma(parts) = strip_parens(target) {
+            return parts.iter().all(|part| push_targets(part, deletes, out));
+        }
+        let Some(steps) = static_nav_steps(target) else {
+            return false;
+        };
+        let mut path = steps_to_owned_path(&steps);
+        if deletes && matches!(path.last(), Some(OwnedValue::Int(_))) {
+            path.pop();
+        }
+        out.push(path);
+        true
+    }
+    let mut stages = Vec::new();
+    flatten_plain_pipe(program, &mut stages);
+    let mut out = Vec::new();
+    for stage in stages {
+        let (target, deletes) = match strip_parens(stage) {
+            Expr::Identity => continue,
+            Expr::Assign { path, value }
+            | Expr::CompoundAssign { path, value, .. }
+            | Expr::Update {
+                path,
+                filter: value,
+            } if only_reads(value) => (path, false),
+            Expr::Builtin(Builtin::Del(path)) => (path, true),
+            _ => return None,
+        };
+        if !push_targets(target, deletes, &mut out) {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Whether `value` is made of nothing but literals, reads and operators, none of which changes the
+/// node it reads: yq evaluates a write on the right of another in the document itself.
+fn only_reads(value: &Expr) -> bool {
+    !jq::walk::any_subexpr(value, &mut |e| {
+        !matches!(
+            e,
+            Expr::Literal(_)
+                | Expr::Identity
+                | Expr::Field(_)
+                | Expr::Index { .. }
+                | Expr::IndexExpr { .. }
+                | Expr::Iterate
+                | Expr::Optional(_)
+                | Expr::Paren(_)
+                | Expr::Pipe(_)
+                | Expr::Comma(_)
+                | Expr::Array(_)
+                | Expr::Object(_)
+                | Expr::Negate(_)
+                | Expr::Arithmetic { .. }
+                | Expr::Compare { .. }
+                | Expr::Alternative(..)
+                | Expr::StringInterpolation(_)
+                | Expr::Var(_)
+                | Expr::Builtin(Builtin::EnvVar(_) | Builtin::EnvObject(_) | Builtin::StrEnv(_))
+        )
     })
 }
 

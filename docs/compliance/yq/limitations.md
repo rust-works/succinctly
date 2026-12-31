@@ -9807,7 +9807,10 @@ The encoder runs over the value model, which keeps no node style or source spell
 - A `!!binary` scalar, and a value under a custom tag that spells a date, is a quoted string, where yq writes the text bare.
 - A date or date-time is written bare by a read ([#10034](https://github.com/rust-works/succinctly/issues/10034)): a plain (or `!!timestamp`) scalar of the document, an alias of one included, as yq writes it.
   A quoted one stays a quoted string.
-  It is still quoted after a write (`.c = 1`), in a value the filter builds (`{"c": .a}`, and the results of an earlier computed stage), under `--eval-all`, and anywhere in or below a mapping that has a `<<` key, where yq writes it bare.
+  After writes and `del`s at static paths whose values only read (`.c = 1`, `del(.b)`), a date they did not touch is bare too.
+  A write followed by a navigation or read (`.z = 1 | .m`) and `--split-exp` still quote it.
+  It is still quoted where yq writes it bare: in a node a write stored or updated (`.c = .a`, `.a |= .`), in a sequence a `del` took an item from, under a key the mapping repeats, and in the whole document after any other write (`.[] |= .`, `.a style = "double"`) or any write to a file that has an alias.
+  So it is in a value the filter builds (`{"c": .a}`, and the results of an earlier computed stage), under `--eval-all`, and anywhere in or below a mapping that has a `<<` key.
   yq also writes bare the spellings go-yaml reads as a timestamp and TOML does not (`2020-1-2`, `2001-12-15T2:59:43Z`, a `,` before the fraction, an offset of `+24:60`) and any text under `!!timestamp` (`abc`), so its output cannot be read back; those are quoted here (ADR-0018).
 - yq's inline-table hint is set only by its TOML decoder, and `-p toml` writes the nodes as YAML text that is read back, so a TOML file written back as TOML (`*.toml` under `-o auto`, `-i`) writes an inline table as a table (see `-p toml` below).
   The comments of a TOML file are kept (#7170): yq's TOML decoder gives each one to a value node, and a run that writes TOML writes the YAML text with each head comment above the key it belongs to, an array's line comment after its key, and the root mapping's head comment ahead of an explicit `---`, so the encoder finds every comment where yq does.

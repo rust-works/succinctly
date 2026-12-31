@@ -126,7 +126,7 @@ fn split_encode(
             _ => {} // patchcov: coverage tolerate-line reason="unreachable: Expr::Format only returns Owned(String) or Error"
         }
     }
-    match jq::format_yq_encoder_from_tree(enc, val, tree, node.1.as_ref()) {
+    match jq::format_yq_encoder_from_tree(enc, val, tree, node.1.as_ref(), None) {
         Ok(text) => Some(OwnedValue::String(text.into())),
         Err(e) => {
             sink.report(DiagStyle::Yq, &e, &no_location());

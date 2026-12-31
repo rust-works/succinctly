@@ -3,6 +3,7 @@
 //! from the presentation tree a write comes with (`encoder_comments_of_tree`), and consumed by the encoders
 //! that write comments: `-o xml` (`yq_xml`), `-o lua` and the rest.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -86,6 +87,63 @@ pub(crate) fn overlay_date_marks(comments: &mut EncoderComments, marks: EncoderC
         (EncoderMembers::Seq(items), EncoderMembers::Seq(marked)) => {
             for (item, mark) in items.iter_mut().zip(marked) {
                 overlay_date_marks(item, mark);
+            }
+        }
+        (members @ EncoderMembers::None, EncoderMembers::BareTimestamp) => {
+            *members = EncoderMembers::BareTimestamp;
+        }
+        _ => {}
+    }
+}
+
+/// Drop the date marks of what a write to `path` may have changed (#10034): the node there, or the
+/// whole collection a step of `path` cannot name one member of (an index into a mapping, a key into a
+/// sequence, a `<<`, a yq wildcard).
+pub(crate) fn forget_date_marks(marks: &mut EncoderComments, path: &[OwnedValue]) {
+    let Some((step, rest)) = path.split_first() else {
+        marks.members = EncoderMembers::None;
+        return;
+    };
+    match (&mut marks.members, step) {
+        (EncoderMembers::Map(entries), OwnedValue::String(key))
+            if key.as_str() != "<<" && !key.as_str().contains(['*', '?']) =>
+        {
+            for entry in entries.iter_mut().filter(|e| e.key == key.as_str()) {
+                forget_date_marks(&mut entry.value, rest);
+            }
+        }
+        (EncoderMembers::Seq(items), OwnedValue::Int(index)) => {
+            // An index past the end pads the sequence and leaves its items alone.
+            if let Some(item) = usize::try_from(*index).ok().and_then(|i| items.get_mut(i)) {
+                forget_date_marks(item, rest);
+            }
+        }
+        (members, _) => *members = EncoderMembers::None,
+    }
+}
+
+/// Give the nodes of a written document the date marks left in `original`, the tree of the document it
+/// was made from (#10034). An entry is found by its key, which a `del` of another leaves alone; a key the
+/// document repeats marks nothing.
+pub(crate) fn carry_date_marks(comments: &mut EncoderComments, original: &EncoderComments) {
+    match (&mut comments.members, &original.members) {
+        (EncoderMembers::Map(entries), EncoderMembers::Map(originals)) => {
+            let mut by_key: BTreeMap<&str, Option<&EncoderComments>> = BTreeMap::new();
+            for entry in originals {
+                by_key
+                    .entry(entry.key.as_str())
+                    .and_modify(|found| *found = None)
+                    .or_insert(Some(&entry.value));
+            }
+            for entry in entries {
+                if let Some(Some(original)) = by_key.get(entry.key.as_str()) {
+                    carry_date_marks(&mut entry.value, original);
+                }
+            }
+        }
+        (EncoderMembers::Seq(items), EncoderMembers::Seq(originals)) => {
+            for (item, original) in items.iter_mut().zip(originals) {
+                carry_date_marks(item, original);
             }
         }
         (members @ EncoderMembers::None, EncoderMembers::BareTimestamp) => {
