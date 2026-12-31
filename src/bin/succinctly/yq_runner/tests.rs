@@ -111,6 +111,7 @@ fn test_split_exp_file_name_appends_the_formats_extension_7028() {
         (Kyaml, "x1.yml"),
         (Toml, "x1.yml"),
         (Ini, "x1.yml"),
+        (Hcl, "x1.yml"),
         (Base64, "x1.yml"),
         (Uri, "x1.yml"),
     ] {

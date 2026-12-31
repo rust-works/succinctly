@@ -821,6 +821,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         args.jq_extensions,
     )
     .map_err(|e| anyhow::anyhow!("parse error: {e}"))?;
+    if split_exp_format == OutputFormat::Hcl {
+        refuse_hcl_run(&args, string_format, &program.expr)?;
+    }
     if args.eval_all && jq::yq_binds_by_reference(&program.expr) {
         anyhow::bail!("`ref` is not supported with --eval-all (#7069)");
     }

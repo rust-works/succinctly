@@ -105,6 +105,7 @@ pub(super) fn output_encoder(
             globals: args.lua_globals,
         }))),
         OutputFormat::Ini => Some(YqOutputEncoder::Ini),
+        OutputFormat::Hcl => Some(YqOutputEncoder::Hcl),
         // A run that read TOML has its comments on the value nodes the encoder reads: the read wrote them there
         // (#7170), so they are the value nodes' own.
         OutputFormat::Toml => Some(YqOutputEncoder::Toml(

@@ -1289,6 +1289,9 @@ pub enum OutputFormat {
     /// INI, sections and their scalars (#6924)
     #[value(name = "ini", alias = "i")]
     Ini,
+    /// HCL attributes and blocks, of a mapping read from the document (#7245)
+    #[value(name = "hcl", alias = "h")]
+    Hcl,
     /// Base64 of a string, as `@base64` writes it, with no line break (#6850)
     #[value(name = "base64")]
     Base64,

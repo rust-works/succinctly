@@ -9687,7 +9687,8 @@ The `@props` / `to_props` and `@csv` / `to_csv` operators read the same flags, a
 `-o=toml` is read as well (#6924); where it differs from yq is in its own section below.
 `-o=kyaml` is read as well (#6924); where it differs from yq is in its own section below.
 `-o=xml` is read as well (#6924), with `--xml-attribute-prefix`, `--xml-content-name`, `--xml-proc-inst-prefix` and `--xml-directive-name`; where it differs from yq is in its own section below.
-The other formats yq lists (`hcl`; `-p hcl` is a recorded refusal under ADR-0018 rule 4(d) above, [#7247](https://github.com/rust-works/succinctly/issues/7247), to be revisited with `-o hcl` in [#7245](https://github.com/rust-works/succinctly/issues/7245)) and every input format but YAML, JSON, `kyaml`, `props`, `csv`, `tsv`, `ini`, `xml`, `toml`, `base64` and `uri` (see the `-p kyaml`, `-p base64|uri`, `-p props`, `-p csv|tsv`, `-p ini`, `-p xml` and `-p toml` sections) are still refused at the flag.
+`-o=hcl` is read as well (#7245), for the nodes of a document; what it refuses is in its own section below.
+`-p hcl` (a recorded refusal under ADR-0018 rule 4(d) above, [#7247](https://github.com/rust-works/succinctly/issues/7247)) and every input format but YAML, JSON, `kyaml`, `props`, `csv`, `tsv`, `ini`, `xml`, `toml`, `base64` and `uri` (see the `-p kyaml`, `-p base64|uri`, `-p props`, `-p csv|tsv`, `-p ini`, `-p xml` and `-p toml` sections) are still refused at the flag.
 Eight rows differ from yq v4.53.3, each pinned out of `tests/yq_cli/i6850.rs`:
 
 - `@props` and `to_props` write the comments of the nodes a copied or constructed value was made from (`{"z": .a} | @props`, `[.a] | to_props`), as yq does, except as follows (#6933).
@@ -9774,6 +9775,25 @@ So on a YAML input these still differ:
 - `-C` colours the output in yq (`-o=kyaml` and `-o=toml` have colour printers of their own) and does nothing here.
 - With `-0`, the separator between documents is `\n---` here and `---` in yq, the existing difference of the `-0` multi-document section above.
 - Under `-r`, a string that spells a `---` line followed by a line holding only `{`, `[`, `{}` or `[]` (comment lines between them or not) is taken for the encoder's own text, so no separator is written ahead of it, where yq writes one (#9248).
+
+### `-o=hcl` — writes the document's own nodes and refuses the rest ([#7245](https://github.com/rust-works/succinctly/issues/7245))
+
+`-o=hcl` is a port of yq's HCL encoder, whose text depends on each node's style: a block-style mapping is a block and a flow one an attribute, and an unquoted string is an expression.
+Where it answers a mapping, the answer is yq v4.53.3's (except that an integer of a JSON document past 2^53 keeps its digits); a refusal exits 1 with a message.
+`-C` colours the output in yq and does nothing here.
+
+Not written yet, though yq writes it:
+
+- A result the filter built or wrote: the filter has to navigate (`.`, `.a`, `.[0]`, `.[]`), and `--eval-all`, `--slurp`, `--raw-input`, `--split-exp`, `--front-matter`, `-P`, `-S` and every input but YAML and JSON are refused.
+- An alias, a merge key, an explicit tag, a repeated key, a key that is not a string, and a comment above a key (other comments are dropped, as in yq).
+- A double-quoted string that holds `${`, which yq writes as a template, and a string with a character outside the common blocks that Unicode normalization leaves alone (yq normalizes to NFC).
+
+Refused because yq's own text is no HCL or holds another value (ADR-0018 rule 4):
+
+- An unquoted string that is not a name or a dotted path: `a: hello world` is `a = hello world` in yq, which `yq -p hcl` cannot read, and `b/c` becomes a division.
+- A key that is no HCL identifier (`x y: 1` is `x y = 1` in yq), and `for` as a key of an attribute's mapping.
+- `0x10` (`0` in yq), `1_000` (`1`), `010` (`10`), an integer past 64 bits, `True` (`false`), and a string holding two or more spaces before a `=` (yq leaves one).
+- A block with two or more labels that holds only blocks: yq loses the last label.
 
 ### `-p base64|uri` — read as the string they decode to; invalid UTF-8 and `--front-matter` differ ([#6925](https://github.com/rust-works/succinctly/issues/6925))
 

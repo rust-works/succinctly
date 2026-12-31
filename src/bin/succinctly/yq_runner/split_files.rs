@@ -390,6 +390,7 @@ fn split_exp_extension(format: OutputFormat) -> &'static str {
         | OutputFormat::Kyaml
         | OutputFormat::Toml
         | OutputFormat::Ini
+        | OutputFormat::Hcl
         | OutputFormat::Base64
         | OutputFormat::Uri => "yml",
     }
