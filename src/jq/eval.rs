@@ -12614,6 +12614,38 @@ pub mod alias_identity {
         .unwrap_or(false)
     }
 
+    /// Whether the node at `target` is an alias, holds one, or merges a mapping (#10015).
+    pub(crate) fn holds_an_alias(target: &[OwnedValue]) -> bool {
+        with_table(|table| {
+            position_key(target).is_none_or(|key| table.affects_alias_or_merge_key(&key))
+        })
+        .unwrap_or(true)
+    }
+
+    /// The anchors in a list at or below `replaced`, as paths from `target` above it (#10015).
+    /// None where the document merges mappings.
+    pub(crate) fn anchors_in_lists(
+        target: &[OwnedValue],
+        replaced: &[OwnedValue],
+    ) -> Vec<Vec<OwnedValue>> {
+        let in_list = |anchor: &[OwnedValue]| {
+            anchor
+                .strip_prefix(replaced)
+                .is_some_and(|below| below.iter().any(|step| matches!(step, OwnedValue::Int(_))))
+        };
+        if merges_mappings() || !replaced.starts_with(target) {
+            return Vec::new();
+        }
+        with_table(|table| {
+            let anchors = table.groups.iter().map(|(anchor, _)| anchor);
+            anchors
+                .filter(|anchor| in_list(anchor))
+                .map(|anchor| anchor[target.len()..].to_vec())
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
     /// The positions at or above each list with a tracked position in it (#9969): an anchor, an
     /// alias, a mapping with a `<<` or a source of one.
     ///
@@ -16380,6 +16412,17 @@ pub mod alias_identity {
 
     pub(crate) fn merges_a_container(_doc: &OwnedValue) -> bool {
         false
+    }
+
+    pub(crate) fn holds_an_alias(_target: &[OwnedValue]) -> bool {
+        true
+    }
+
+    pub(crate) fn anchors_in_lists(
+        _target: &[OwnedValue],
+        _replaced: &[OwnedValue],
+    ) -> Vec<Vec<OwnedValue>> {
+        Vec::new()
     }
 
     pub(crate) fn above_tracked_items() -> alloc::collections::BTreeSet<Vec<u8>> {
@@ -71764,8 +71807,26 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // #9969: each run at one target copies and rebases the whole table, so only for a few of them.
     let few_targets = targeted.len() <= MAX_MERGED_BODY_COPIES;
     let shifts = lists_a_body_shifts(filter_expr, body_on_document && few_targets, &result);
-    if let Some(items) = items_above_tracked_lists(&targeted, &shifts, &result) {
-        targeted = items;
+    // #10015: and one that rebuilds a list, where that moves an anchor to another index. Not asked
+    // of `body_on_document`: `.jobs[]` names no one item yet, so a copy within each item
+    // (`.steps = .steps[1:]`) reads as one of `.jobs` into itself there.
+    let mut rebuilt = rebuilt_path(filter_expr, S::TAG == EvalTag::Yq && few_targets);
+    let moves_anchor = |target: &Expr, path: &Option<Expr>, doc: &OwnedValue| {
+        path.as_ref()
+            .is_some_and(|path| moves_an_anchor::<S>(target, path, filter_expr, doc))
+    };
+    if !shifts.is_empty() {
+        let wanted = |item: &Expr| shifts_a_tracked_item(item, &shifts, false, &result);
+        if let Some(items) = items_of_lone_target(&targeted, &wanted, &result) {
+            targeted = items;
+        }
+    } else if rebuilt.is_some() {
+        let wanted = |item: &Expr| moves_anchor(item, &rebuilt, &result);
+        if let Some(items) = items_of_lone_target(&targeted, &wanted, &result)
+            .filter(|items| rebuilds_apart(items, filter_expr, &result))
+        {
+            targeted = items;
+        }
     }
     let descends_at_alias = body_on_document
         && !merge_chain_on_doc
@@ -71817,7 +71878,17 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let shifts_items = targeted.iter().any(|(target, alias)| {
         shifts_a_tracked_item(target, &shifts, alias.is_some() && positioned, &result)
     });
-    let mut body_on_document = needs_document || rewrites_members || shifts_items;
+    let on_document = needs_document || rewrites_members || shifts_items;
+    let rebuilds = !on_document
+        && rebuilt.is_some()
+        && targeted
+            .iter()
+            .any(|(target, _)| moves_anchor(target, &rebuilt, &result))
+        && rebuilds_apart(&targeted, filter_expr, &result);
+    if !rebuilds {
+        rebuilt = None;
+    }
+    let mut body_on_document = on_document || rebuilds;
     // #6838: one pass over all the targets or, where that raises, the run over their copies.
     let one_pass_only =
         rewrites_members && !needs_document && targeted.len() > MAX_MERGED_BODY_COPIES;
@@ -72071,7 +72142,8 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             target_was_alias.contains(&true),
             &result,
         );
-    if body_on_document && !merge_chain_on_doc {
+    // Not a rebuild, which each target decides on its own.
+    if body_on_document && !merge_chain_on_doc && !rebuilds {
         match eval_update_body_for_all::<S>(&result, &paths, filter_expr, checks_alias) {
             Ok(Some(done)) => return QueryResult::Owned(done),
             Ok(None) => {}
@@ -72118,6 +72190,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     target_aliases[idx].is_some() && positioned,
                     &result,
                 )
+                || moves_anchor(&paths[idx], &rebuilt, &result)
                 || (replaces_members
                     && !is_root_path(&paths[idx])
                     && body_replaces_merged_members(&paths[idx], filter_expr, &result));
@@ -73994,21 +74067,108 @@ fn lists_a_body_shifts(body: &Expr, on_document: bool, doc: &OwnedValue) -> BTre
     }
 }
 
+/// The path below its target that `body` puts another value at (#10015), for a body that is one such
+/// write, after any `select`s, and reads neither a position nor a variable: `.main = [.main[] | ..]`,
+/// `.main |= map(..)`, `.main += [..]`. `None` for any other: a second write reads what the first
+/// left, and a variable may hold an alias, which the write to the document does not always keep.
+#[inline(never)]
+fn rebuilt_path(body: &Expr, few_yq_targets: bool) -> Option<Expr> {
+    fn lone_write(body: &Expr) -> Option<Expr> {
+        let mut writes = Vec::new();
+        if !push_body_writes(body, &mut Vec::new(), &mut writes) {
+            return None;
+        }
+        match writes[..] {
+            [Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. }] => {
+                (!matches!(unwrap_paren(value), Expr::Literal(_))).then(|| (**path).clone())
+            }
+            [Expr::Update { path, filter }] if body_runs_on_document(filter) => {
+                lone_write(filter).map(|below| path_below(path, &below))
+            }
+            [Expr::Update { path, filter }] => {
+                update_replaces_nodes(filter).then(|| (**path).clone())
+            }
+            _ => None,
+        }
+    }
+    if !few_yq_targets
+        || !alias_identity::active()
+        || !body_runs_on_document(body)
+        || needs_path_context(body)
+        || any_subexpr(body, &mut |e| {
+            matches!(
+                e,
+                Expr::Var(_) | Expr::TrackedVar(_) | Expr::Builtin(Builtin::Line | Builtin::Column)
+            )
+        })
+    {
+        return None;
+    }
+    lone_write(body)
+}
+
+/// Whether `body`, whose write puts another value at `path` ([`rebuilt_path`]), leaves something else
+/// where an anchor in a list there stood (#10015). The alias table kept the old index, so that the
+/// next write at that index changed the anchor's aliases. As a write to the document, the rebuild
+/// cuts their link, as `.steps.main = [..]` outside a body does. Where every anchor's value is still
+/// at its index, the run over the target's value keeps the anchor and its aliases as they are.
+#[inline(never)]
+fn moves_an_anchor<S: EvalSemantics>(
+    target: &Expr,
+    path: &Expr,
+    body: &Expr,
+    doc: &OwnedValue,
+) -> bool {
+    let replaced = alias_identity::concrete_steps(&path_below(target, path), doc);
+    let (Some(at), Some(replaced)) = (alias_identity::concrete_steps(target, doc), replaced) else {
+        return false;
+    };
+    let anchors = alias_identity::anchors_in_lists(&at, &replaced);
+    if at.is_empty() || anchors.is_empty() {
+        return false;
+    }
+    let Some(node) = get_value_at_path(doc, &at) else {
+        return false;
+    };
+    let _iso = alias_identity::isolate_subexpr::<S>();
+    let Ok(Some(new)) = eval_owned_multi_first::<S>(body, &node, Reentry::REBUILT) else {
+        return false;
+    };
+    anchors
+        .iter()
+        .any(|anchor| get_value_at_path(&node, anchor) != get_value_at_path(&new, anchor))
+}
+
+/// Whether no target is an alias or holds one, and `body` copies none into itself (#10015). A list
+/// that is rebuilt from an alias keeps naming the anchor's node in yq, a link that the write to the
+/// document can lose.
+#[inline(never)]
+fn rebuilds_apart(targeted: &[(Expr, Option<Expr>)], body: &Expr, doc: &OwnedValue) -> bool {
+    let no_alias = targeted.iter().all(|(target, alias)| {
+        alias.is_none()
+            && alias_identity::concrete_steps(target, doc)
+                .is_some_and(|steps| !alias_identity::holds_an_alias(&steps))
+    });
+    let targets: Vec<Expr> = targeted.iter().map(|(target, _)| target.clone()).collect();
+    no_alias && !body_copies_a_node_into_itself(&targets, body, doc)
+}
+
 /// The items that a lone target `.jobs[]` iterates over, each as a target of its own, where one of
-/// them is above a list in `shifts` ([`lists_a_body_shifts`]). The redirect only takes a `.[]` apart
+/// them is `wanted`: it is above a list in the `shifts` of a `del` body ([`lists_a_body_shifts`]), or
+/// has an anchor moved ([`moves_an_anchor`]). The redirect only takes a `.[]` apart
 /// over a container that holds an alias, and an anchor's aliases may all lie outside it (#9969).
 /// `None` for any other path, for one that meets an absent node or a scalar, and for more than
 /// [`MAX_MERGED_BODY_COPIES`] items.
 #[inline(never)]
-fn items_above_tracked_lists(
+fn items_of_lone_target(
     targeted: &[(Expr, Option<Expr>)],
-    shifts: &BTreeSet<Vec<u8>>,
+    wanted: &dyn Fn(&Expr) -> bool,
     doc: &OwnedValue,
 ) -> Option<Vec<(Expr, Option<Expr>)>> {
     let [(target, None)] = targeted else {
         return None;
     };
-    if shifts.is_empty() || alias_identity::merges_mappings() {
+    if alias_identity::merges_mappings() {
         return None;
     }
     let mut steps = Vec::new();
@@ -74049,10 +74209,7 @@ fn items_above_tracked_lists(
         .into_iter()
         .map(|(path, _)| (flatten_components(path), None))
         .collect();
-    items
-        .iter()
-        .any(|(item, _)| shifts_a_tracked_item(item, shifts, false, doc))
-        .then_some(items)
+    items.iter().any(|(item, _)| wanted(item)).then_some(items)
 }
 
 /// Whether the update body behind `shifts` ([`lists_a_body_shifts`]) has to run on the document at
