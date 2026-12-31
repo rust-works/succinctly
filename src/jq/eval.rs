@@ -13895,8 +13895,7 @@ pub mod alias_identity {
                 source_keys.push(slot_keys);
             }
             let winners = super::compute_merged_winners(mm, &mm.slots, &source_keys, doc, None);
-            // Nothing but deletions ran before (`MergedMapping::overridden`), so no value here is
-            // one that the filter wrote.
+            // Only deletions ran before (`MergedMapping::overridden`): no value here was written.
             let restore = mm
                 .overridden
                 .iter()
@@ -16015,11 +16014,8 @@ pub mod alias_identity {
         Vec::new()
     }
 
-    /// One restored member's path and what it held (`no_std` stand-in).
-    pub type RestoredMember = (Vec<OwnedValue>, super::OverriddenMember);
-
     /// Always empty without `std`.
-    pub fn restored_members() -> Vec<RestoredMember> {
+    pub fn restored_members() -> Vec<(Vec<OwnedValue>, super::OverriddenMember)> {
         Vec::new()
     }
 
@@ -150727,6 +150723,8 @@ fn delete_redirected_paths_recording(
             let mut builder = DeleteTrieBuilder::new(yq_mode);
             let mut merge_cleared: Vec<Vec<OwnedValue>> = Vec::new();
             let mut restores = Vec::new();
+            let mut given_back = alloc::collections::BTreeSet::new();
+            let mut kept = vec_with_capacity(paths.len());
             let mut merge_list_deletes: Vec<(Vec<OwnedValue>, usize)> = Vec::new();
             for path in &paths {
                 if yq_mode && alias_identity::active() {
@@ -150743,12 +150741,31 @@ fn delete_redirected_paths_recording(
                             for key in &drop_keys {
                                 builder.insert_expr(&container_key_expr(&container, key))?;
                             }
+                            for (key, _) in &restore {
+                                let mut member = container.clone();
+                                member.push(OwnedValue::string(key.as_str()));
+                                given_back.extend(alias_identity::position_key(&member));
+                            }
                             restores.push((container.clone(), restore));
                             merge_cleared.push(container);
                         }
                     }
                 }
-                builder.insert_expr(path)?;
+                kept.push(path);
+            }
+            for path in kept {
+                // yq resolved it to the merge source's node, not to the value given back (#9310).
+                let mut steps = Vec::new();
+                if !given_back.is_empty() {
+                    push_concrete_merge_steps(path, &mut steps);
+                }
+                let is_given_back = |n: usize| {
+                    alias_identity::position_key(&steps[..n])
+                        .is_some_and(|k| given_back.contains(&k))
+                };
+                if !(1..=steps.len()).any(is_given_back) {
+                    builder.insert_expr(path)?;
+                }
             }
             let trie = builder.finish();
             // An exhausted path deletes the whole document, as the trie arm of `del_on_owned` says.
@@ -155314,9 +155331,8 @@ fn yq_del_merged_keys_at(doc: &OwnedValue, path: &[YqDelPathStep]) -> Vec<String
             YqDelPathStep::Index(i) => OwnedValue::Int(*i as i64),
         })
         .collect();
-    alias_identity::merge_key_delete_targets(doc, &owned_path)
-        .map(|(drop_keys, _)| drop_keys)
-        .unwrap_or_default()
+    let deleted = alias_identity::merge_key_delete_targets(doc, &owned_path);
+    deleted.map_or_else(Vec::new, |(drop_keys, _)| drop_keys)
 }
 
 /// Preorder recursive descent (`..` and `...`) over live/detached `del()` walk nodes (#4476).

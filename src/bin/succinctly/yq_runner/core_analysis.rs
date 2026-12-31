@@ -12,6 +12,8 @@ pub(super) struct AliasContext {
     pub(super) groups: Vec<alias_identity::AliasGroup>,
     pub(super) merged: Vec<jq::MergedMember>,
     pub(super) merged_mappings: Vec<jq::MergedMapping>,
+    /// [`deletes_before_it_writes`], and nothing follows the last `del` (#9310).
+    pub(super) ends_in_del: bool,
 }
 
 impl AliasContext {
@@ -21,7 +23,8 @@ impl AliasContext {
         cursor: YamlCursor<'_, W>,
         expr: &Expr,
     ) -> Self {
-        let (merged, merged_mappings) = if deletes_before_it_writes(expr) {
+        let gives_back = deletes_before_it_writes(expr);
+        let (merged, merged_mappings) = if gives_back.is_some() {
             succinctly::yaml::collect_merge_info_with_overridden(cursor)
         } else {
             succinctly::yaml::collect_merge_info(cursor)
@@ -31,6 +34,7 @@ impl AliasContext {
             groups: collect_alias_groups(cursor),
             merged,
             merged_mappings,
+            ends_in_del: gives_back == Some(true),
         }
     }
 
@@ -44,11 +48,12 @@ impl AliasContext {
 }
 
 /// Whether every `del` of `expr` runs on the document as it was read, but for earlier deletions, so
-/// that a `del` of a `<<` can give back the values it overrode with no write undone (#9310).
+/// that a `del` of a `<<` can give back the values it overrode with no write undone (#9310), and if
+/// so whether the last `del` ends it.
 ///
-/// Lists what may run, so anything else answers `false`: up to the last `del`, navigation and
+/// Lists what may run, so anything else answers `None`: up to the last `del`, navigation and
 /// `select`; after it, writes of plain values that do not name a `<<`.
-fn deletes_before_it_writes(expr: &Expr) -> bool {
+fn deletes_before_it_writes(expr: &Expr) -> Option<bool> {
     use Expr::{Arithmetic, Assign, CompoundAssign, Field, MetaAssign, Update};
     let is_del = |e: &Expr| matches!(e, Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_)));
     let reads = |e: &Expr| {
@@ -63,7 +68,6 @@ fn deletes_before_it_writes(expr: &Expr) -> bool {
     };
     let deletes = |e: &Expr| match e {
         Expr::Builtin(builtin) => matches!(builtin, Builtin::Del(_) | Builtin::Select(_)),
-        // The inner update is asked about in its turn.
         Update { filter, .. } => {
             let filter = strip_parens(filter);
             is_del(filter) || matches!(filter, Update { .. })
@@ -86,12 +90,11 @@ fn deletes_before_it_writes(expr: &Expr) -> bool {
     };
     let holds =
         |stage: &Expr, pred: &dyn Fn(&Expr) -> bool| jq::walk::any_subexpr(stage, &mut |e| pred(e));
-    let Some(last) = stages.iter().rposition(|stage| holds(stage, &is_del)) else {
-        return false;
-    };
+    let last = stages.iter().rposition(|stage| holds(stage, &is_del))?;
     let (before, after) = stages.split_at(last + 1);
-    !before.iter().any(|stage| holds(stage, &|e| !deletes(e)))
-        && !after.iter().any(|stage| holds(stage, &|e| !writes(e)))
+    (!before.iter().any(|stage| holds(stage, &|e| !deletes(e)))
+        && !after.iter().any(|stage| holds(stage, &|e| !writes(e))))
+    .then_some(after.is_empty())
 }
 
 /// Whether `expr` contains a `*` merge that can reach aliases or `<<` merged members (#8193).

@@ -218,7 +218,7 @@ pub(super) fn clear_merge_records(
 }
 
 /// Give each own member that a deleted `<<` had overridden its own comments and style, and its
-/// key's, in place of the merge source's (#9310), unless a later write changed its value.
+/// key's, in place of the merge source's (#9310), unless a later `del` changed its value.
 #[cold]
 #[inline(never)]
 pub(super) fn carry_restored_members<W: AsRef<[u64]> + Clone>(

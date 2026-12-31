@@ -2753,9 +2753,8 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
 
     clear_merge_records(&mut docs, &alias_outcome.cleared_merges);
     trim_merge_lists(&mut docs, &alias_outcome.trimmed_merges);
-    // Only where the result is the document, and not after a comment or style write of the filter,
-    // which has put its own there.
-    if need_comments && alias_sync_ctx.is_some() && resolved_meta_writes.is_empty() {
+    // Only where the result is the document, and no later write can have put another node there.
+    if need_comments && alias_sync_ctx.is_some_and(|ctx| ctx.ends_in_del) {
         carry_restored_members(&mut docs, cursor, &alias_outcome.restored_members);
     }
 
