@@ -24,6 +24,8 @@ pub(crate) enum EncoderMembers {
     None,
     Map(Vec<EncoderEntry>),
     Seq(Vec<EncoderComments>),
+    /// A scalar that is a date or date-time in the source and that TOML can write bare (#10034).
+    BareTimestamp,
 }
 
 /// The comments of a node and of everything below it, in the shape of the value they came from.
@@ -69,6 +71,72 @@ impl EncoderComments {
             EncoderMembers::Seq(items) => items.get(index).unwrap_or(&NO_COMMENTS),
             _ => &NO_COMMENTS,
         }
+    }
+}
+
+/// Lay `marks`, the tree of the strings TOML writes bare (#10034), over the comments of the same node:
+/// both list its members by position.
+pub(crate) fn overlay_date_marks(comments: &mut EncoderComments, marks: EncoderComments) {
+    match (&mut comments.members, marks.members) {
+        (EncoderMembers::Map(entries), EncoderMembers::Map(marked)) => {
+            for (entry, mark) in entries.iter_mut().zip(marked) {
+                overlay_date_marks(&mut entry.value, mark.value);
+            }
+        }
+        (EncoderMembers::Seq(items), EncoderMembers::Seq(marked)) => {
+            for (item, mark) in items.iter_mut().zip(marked) {
+                overlay_date_marks(item, mark);
+            }
+        }
+        (members @ EncoderMembers::None, EncoderMembers::BareTimestamp) => {
+            *members = EncoderMembers::BareTimestamp;
+        }
+        _ => {}
+    }
+}
+
+/// Whether `text` is a TOML offset date-time, local date-time or local date (#10034).
+///
+/// yq writes any text go-yaml resolves to `!!timestamp` bare, which is not all TOML: `2020-1-2`,
+/// a one-digit hour, a `,` before the fraction and an offset of `+24:60` are quoted here (ADR-0018).
+/// The ranges of the date and time fields are go-yaml's to check; this checks the shape and the offset.
+pub(crate) fn is_toml_datetime(text: &str) -> bool {
+    /// `text` against `shape`, where `0` stands for a digit and any other byte for itself.
+    fn shaped(text: &[u8], shape: &[u8]) -> bool {
+        text.len() == shape.len()
+            && text.iter().zip(shape).all(|(&b, &s)| match s {
+                b'0' => b.is_ascii_digit(),
+                _ => b == s,
+            })
+    }
+    let Some((date, time)) = text.as_bytes().split_at_checked(10) else {
+        return false;
+    };
+    if !shaped(date, b"0000-00-00") {
+        return false;
+    }
+    let Some((&separator, time)) = time.split_first() else {
+        return true;
+    };
+    let Some((clock, mut rest)) = time.split_at_checked(8) else {
+        return false;
+    };
+    if !matches!(separator, b'T' | b't' | b' ') || !shaped(clock, b"00:00:00") {
+        return false;
+    }
+    if let Some(fraction) = rest.strip_prefix(b".") {
+        let digits = fraction.iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 {
+            return false;
+        }
+        rest = &fraction[digits..];
+    }
+    match rest {
+        [] | [b'Z' | b'z'] => true,
+        [b'+' | b'-', offset @ ..] => {
+            shaped(offset, b"00:00") && &offset[..2] <= b"23".as_slice() && offset[3] <= b'5'
+        }
+        _ => false,
     }
 }
 
@@ -142,6 +210,7 @@ pub(crate) fn toml_value_comments(comments: &EncoderComments) -> EncoderComments
             EncoderMembers::Seq(items.iter().map(toml_value_comments).collect())
         }
         EncoderMembers::None => EncoderMembers::None,
+        EncoderMembers::BareTimestamp => EncoderMembers::BareTimestamp,
     };
     EncoderComments {
         own: comments.own.clone(),
