@@ -62921,22 +62921,13 @@ pub(crate) fn yq_non_numeric_mapping_key_text<S: EvalSemantics>(
         OwnedValue::Bool(true) => Some("true"),
         OwnedValue::Bool(false) => Some("false"),
         OwnedValue::Null => Some("null"),
-        // ADR-0028: a spelled null keys a mapping by its own text (`~: 1`, `'': 1`).
-        OwnedValue::SpelledScalar(ScalarKind::Null, text) => Some(match &**text {
-            "~" => "~",
-            "Null" => "Null",
-            "NULL" => "NULL",
-            "" => "",
-            _ => "null",
-        }),
-        // Likewise a spelled boolean (`True: 1`).
-        OwnedValue::SpelledScalar(kind, text) => Some(match &**text {
-            "True" => "True",
-            "TRUE" => "TRUE",
-            "False" => "False",
-            "FALSE" => "FALSE",
-            _ => kind.canonical_text(),
-        }),
+        // ADR-0028: a spelled null or boolean keys a mapping by its own text (`~: 1`, `'': 1`,
+        // `True: 1`, and `yes: 1` from a `!!bool yes`, #6292). The bridge's table is the one list
+        // of those spellings.
+        OwnedValue::SpelledScalar(kind, text) => Some(
+            crate::json::validate::scalar_spelling(*kind, text)
+                .unwrap_or_else(|| kind.canonical_text()),
+        ),
         OwnedValue::Array(_) | OwnedValue::Object(_) => Some(""),
         _ => None,
     }

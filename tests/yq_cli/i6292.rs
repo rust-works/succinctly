@@ -9,6 +9,9 @@ use crate::run_yq_stdin;
 
 const DOC: &str = "k: !!bool yes\nn: 1\nl: [!!bool yes, true, 1]\no: {z: !!bool no}\n";
 
+#[rustfmt::skip]
+const KEYS_DOC: &str = "k: !!bool yes\nm: [{e: !!bool yes, n: 1}, {e: !!bool no, n: 2}, {e: !!bool yes, n: 3}]\nt: {\"yes\": 1, \"true\": 2}\nz: null\n";
+
 /// Every word yq reads as a boolean under the tag, in its usual cases: equal to itself only.
 #[rustfmt::skip]
 const WORDS: &[(&str, &str, &str)] = &[
@@ -101,6 +104,25 @@ const ALIAS_HAS: &[(&str, &str, &str)] = &[
     ("a: &x True\nb: *x\nTrue: 1\n", "has(.b)", "false\n"),
 ];
 
+/// A computed key is the text, in a mapping that exists and in one the write builds.
+#[rustfmt::skip]
+const KEYS: &[(&str, &str, &str)] = &[
+    (KEYS_DOC, ".m[] as $i ireduce({}; .r[$i.e] += 1)", "{\"r\":{\"yes\":2,\"no\":1}}\n"),
+    (KEYS_DOC, ".m[] as $i ireduce({}; .[$i.e] += 1)", "{\"yes\":2,\"no\":1}\n"),
+    (KEYS_DOC, ".m[] as $i ireduce({}; .r[$i.e] += [$i.n])", "{\"r\":{\"yes\":[1,3],\"no\":[2]}}\n"),
+    (KEYS_DOC, ".k as $k | .nn[$k] = 9 | .nn[$k]", "9\n"),
+    (KEYS_DOC, ".k as $k | .nn[$k] = 9 | .nn", "{\"yes\":9}\n"),
+    (KEYS_DOC, ".k as $k | .z[$k] |= 9 | .z", "{\"yes\":9}\n"),
+    (KEYS_DOC, ".k as $k | .z[$k]", "null\n"),
+    (KEYS_DOC, ".nn[.k] = 9 | .nn", "{\"yes\":9}\n"),
+    (KEYS_DOC, ".t[.k]", "1\n"),
+    (KEYS_DOC, ".k as $k | .t[$k] = 9 | .t", "{\"yes\":9,\"true\":2}\n"),
+    (KEYS_DOC, ".k as $k | del(.t[$k]) | .t", "{\"true\":2}\n"),
+    (KEYS_DOC, ".k as $k | .t[$k] | [key, path]", "[\"yes\",[\"t\",\"yes\"]]\n"),
+    (KEYS_DOC, ".k as $k | .nn[$k] = 2 | .nn[] | path", "[\"nn\",\"yes\"]\n"),
+    (KEYS_DOC, ".k as $k | .t | has($k)", "true\n"),
+];
+
 fn assert_rows(args: &[&str], rows: &[(&str, &str, &str)]) -> Result<()> {
     for &(input, filter, want) in rows {
         let (out, code) = run_yq_stdin(filter, input, args)?;
@@ -117,6 +139,11 @@ fn a_tagged_bool_equals_its_text_and_not_its_value_6292() -> Result<()> {
 #[test]
 fn a_tagged_bool_is_read_by_its_text_6292() -> Result<()> {
     assert_rows(&["-o=json", "-I=0"], READS)
+}
+
+#[test]
+fn a_tagged_bool_keys_a_mapping_by_its_text_6292() -> Result<()> {
+    assert_rows(&["-o=json", "-I=0"], KEYS)
 }
 
 #[test]

@@ -7369,7 +7369,10 @@ its text (`numeric_display_string`, so `==` and `tostring` agree about a compute
   A document boolean written `True`, `TRUE`, `False` or `FALSE` keeps that text since ADR-0028 P3, so `True == true` is `false` as in yq (`tests/yq_cli/i2802_bools.rs`).
   One comparison differs because of it.
   An alias beside the text of the scalar it names: yq compares the alias node's own text, the anchor's name, so over `s: &k True` / `r: *k` `.r == "True"` is `false` there and `true` here (`.r == .s` is `false` there and `true` here too, as before).
-  The same holds for `s: &k !!bool yes`.
+  The same holds for `s: &k !!bool yes`, and there it is new with [#6292](https://github.com/rust-works/succinctly/issues/6292).
+  `.r == "yes"` was `false` as in yq and is now `true`, `.r != "yes"` was `true` as in yq and is now `false`, and `.[] | select(. == "yes")` now yields `r` too, which yq leaves out.
+  `.r == true` went the other way: it was `true` and is now `false`, as in yq.
+  An operator that takes the alias's text gives `yes` where it gave `true` (`[.r, "a"] | join(",")` is `yes,a`, in yq `k,a`).
   `has(.r)` looks up the anchor's name as yq does, but not through a binding (`.r as $k | has($k)`).
   A null or bool that a tag forces (`!!bool maybe`, `!!null x`) prints its text there since [#8734](https://github.com/rust-works/succinctly/issues/8734).
   A document `null` written `~`, `Null`, `NULL` or as an empty value keeps that text since ADR-0028 P2 (`tostring`, interpolation, `@csv`, `@props`, an object key built from it, `unique`, `group_by(.)`, `min`, `max`, `to_entries` and YAML output agree with yq).
@@ -9749,7 +9752,8 @@ Eight rows differ from yq v4.53.3, each pinned out of `tests/yq_cli/i6850.rs`:
   A read through an alias or a merge key is spelled as its anchor's node is.
   A value a filter computes and a literal print canonically, as in yq; one copied from a document keeps its spelling through `tostring`, `join` and `--eval-all` (#2802).
   A document sweep of the four encoders over 2,500 real YAML files differs from yq on 448 file and format pairs before this and 28 after (comment placement, #7202, and files yq refuses or reads differently), and `-o=toml` writes `true` only for a `!!bool True` (since closed by #6292).
-  Every other encoder writes a null and a boolean in one spelling (`-o=csv`, `-o=tsv`, `-o=lua`, `-o=kyaml`, `-o=uri`, `-o=base64` agree with yq on every spelling probed) and `-o=json`, `-o=yaml` are unaffected.
+  Every other encoder writes a null and a boolean in one spelling (`-o=csv`, `-o=tsv`, `-o=lua`, `-o=kyaml`, `-o=uri`, `-o=base64` agree with yq on every untagged spelling probed) and `-o=json`, `-o=yaml` are unaffected.
+  Under an explicit `!!bool`, `-o=lua` and `-o=kyaml` write the boolean, where yq writes the word: `k: !!bool yes` is `k: true` here and `k: yes` in yq's KYAML, which reads back as a string, and `["k"] = true` here and `["k"] = yes` in yq's Lua, which is a variable.
 - An encoder that fails after earlier results printed still prints those results first, as yq does (#6923): `printf 'a: x\nb: [1]\nc: {d: e}\n' | yq -o=csv '.[]'` prints `x` and `1`, then the error, exit 1.
   A top-level comma (`.a, .b`) still prints nothing before the error, and the error line is written when it is raised, so the two streams can interleave differently on a terminal.
   The results are kept on the plain, `--eval-all` and `-n` routes; the other input routes were not checked.
