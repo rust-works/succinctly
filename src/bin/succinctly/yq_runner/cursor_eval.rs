@@ -2591,7 +2591,7 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         .map(|(pristine_value, pristine_tree)| WriteView {
             pristine_value,
             pristine_tree,
-            written: rewrites.written(),
+            written: rewrites.written_stages(),
             pass_expr: rewrites.pass_expr(),
             drop_expr: rewrites.drop_expr(),
             pristine_var_copies: rewrites.pristine_var_copies(),

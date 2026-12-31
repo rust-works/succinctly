@@ -84,6 +84,8 @@ fn the_same_beside_a_mis_tagged_scalar_5431() -> Result<()> {
     let rows = &[
         (TAGGED, ".d[] |= . | del(.d[.n])", "n: 0\nd: [null, !!null b, !!bool c]\nz: !!null z1\n"),
         (TAGGED, "(.n, .y) |= 0 | del(.d[.n])", "n: 0\nd: [null, !!null b, !!bool c]\nz: !!null z1\ny: 0\n"),
+        (TAGGED, "(.n, .y) = 1 | del(.d[.n])", "n: 1\nd: [!!null a, !!null b, !!bool c]\nz: !!null z1\ny: 1\n"),
+        (TAGGED, r#"(.d[1], .y) = "k" | del(.d[.n])"#, "n: 0\nd: [k, !!null b, !!bool c]\nz: !!null z1\ny: k\n"),
     ];
     assert_rows(rows)
 }
