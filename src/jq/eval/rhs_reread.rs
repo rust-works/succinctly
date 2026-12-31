@@ -500,6 +500,26 @@ impl<'r> RhsReread<'r> {
     }
 }
 
+/// Whether `value_expr` answers the same however often it is read while `paths` are written: it
+/// reads nothing, or nothing at, above or under one of them. `of_the_list`: `--eval-all` reads it
+/// over every document, so there only one that reads nothing does.
+pub(super) fn reads_beside(value_expr: &Expr, paths: &[Expr], of_the_list: bool) -> bool {
+    if super::input_free_operand(value_expr) {
+        return true;
+    }
+    if of_the_list
+        || super::super::eval_generic::expr_reads_any_node_metadata(value_expr)
+        || has_an_effect(value_expr)
+    {
+        return false;
+    }
+    let regions = regions(value_expr);
+    paths.iter().all(|path| {
+        let written = target_steps(path);
+        !regions.iter().any(|read| read.changed_by(&written))
+    })
+}
+
 /// Whether running `expr` again does more than read: the document's other inputs, a command, a
 /// message. A call is taken to.
 fn has_an_effect(expr: &Expr) -> bool {

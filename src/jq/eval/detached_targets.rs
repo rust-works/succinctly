@@ -20,6 +20,10 @@
 //! resolves, the outer path present in the input, each target named once); the caller adds the
 //! conditions on the path expression (`yq_detach_safe`). Every other set of paths, and every `|=`,
 //! keeps the write loop as it was.
+//!
+//! A `=` whose right side answers the same whatever its targets become needs no copy at all: a
+//! write to a detached node can neither raise nor be seen, so [`drop_lost`] takes such targets off
+//! the list, through any nesting and any path expression (#10068).
 
 use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -345,4 +349,107 @@ pub(super) fn has_deeper_later(paths: &[Expr], i: usize) -> bool {
     paths[i + 1..]
         .iter()
         .any(|path| component_count(path) > depth)
+}
+
+/// Takes out of `paths` every target that stands under one written before it (#10068). Only for a
+/// yq `=` in a document without aliases, where such a write reaches nothing.
+///
+/// Linear in the steps of `paths`: each is looked up from the root and no further than the written
+/// node above it, so `..` over a replaced root stops at the root.
+pub(super) fn drop_lost(paths: &mut Vec<Expr>) {
+    let mut lost = lost_targets(paths).into_iter();
+    paths.retain(|_| !lost.next().unwrap_or(false));
+}
+
+/// For each of `paths`, whether it stands under one written before it, as their spelling tells. A
+/// step that names no one child (`.[]`, a slice, a negative index, a pattern key) may end up under
+/// a written node, and is not followed as one.
+fn lost_targets(paths: &[Expr]) -> Vec<bool> {
+    /// The steps of `expr`, or `false` where one is no step down.
+    fn walk<'p>(expr: &'p Expr, out: &mut Vec<&'p Expr>) -> bool {
+        match expr {
+            Expr::Identity => true,
+            Expr::Pipe(stages) => stages.iter().all(|stage| walk(stage, out)),
+            Expr::Paren(inner) | Expr::Optional(inner) => walk(inner, out),
+            Expr::Field(_) | Expr::Index { .. } | Expr::Iterate | Expr::Slice { .. } => {
+                out.push(expr);
+                true
+            }
+            _ => false,
+        }
+    }
+    // Each place a target named, by the place above it and the child's name; the root is 0. An
+    // index is named by its text, as a mapping reads it (#4079).
+    let mut places: BTreeMap<(usize, Cow<'_, str>), usize> = BTreeMap::new();
+    let mut written = vec![false];
+    let mut steps = Vec::new();
+    paths
+        .iter()
+        .map(|path| {
+            steps.clear();
+            if !walk(path, &mut steps) {
+                return false;
+            }
+            let mut at = Some(0);
+            for step in &steps {
+                let Some(place) = at else {
+                    return false;
+                };
+                if written[place] {
+                    return true;
+                }
+                let name = match *step {
+                    Expr::Field(name) if !name.contains(['*', '?']) => {
+                        Some(Cow::Borrowed(name.as_str()))
+                    }
+                    Expr::Index { idx, key: None } if *idx >= 0 => {
+                        Some(Cow::Owned(idx.to_string()))
+                    }
+                    _ => None,
+                };
+                at = name.map(|name| {
+                    *places.entry((place, name)).or_insert_with(|| {
+                        written.push(false);
+                        written.len() - 1
+                    })
+                });
+            }
+            if let Some(place) = at {
+                written[place] = true;
+            }
+            false
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jq::{parse_with_mode, ParserMode};
+
+    #[test]
+    fn a_target_under_a_written_one_is_lost_10068() {
+        for (paths, expected) in [
+            (&[".", ".a", ".a.b"][..], &[false, true, true][..]),
+            (&[".a.b.c", ".a.b", ".a"], &[false, false, false]),
+            (&[".a.b", ".a", ".a.b.c"], &[false, false, true]),
+            (
+                &[".a", ".a[]", ".a[-1]", ".a[0:1]"],
+                &[false, true, true, true],
+            ),
+            (&[".a[0]", ".a[\"0\"].b", ".a[1].b"], &[false, true, false]),
+            (&[".a", ".a.b", ".a", ".ab"], &[false, true, false, false]),
+            // What names no one child is not taken for a node that was written.
+            (&[".a[]", ".a[0].b", ".a[-1]", ".a[-1].b"], &[false; 4]),
+            (&[".[\"a*\"]", ".[\"a*\"].b"], &[false; 2]),
+            // A step up leaves the path as it is.
+            (&[".a", ".a.b | parent"], &[false; 2]),
+        ] {
+            let parsed: Vec<Expr> = paths
+                .iter()
+                .map(|path| parse_with_mode(path, ParserMode::Yq).unwrap())
+                .collect();
+            assert_eq!(lost_targets(&parsed), expected, "{paths:?}");
+        }
+    }
 }

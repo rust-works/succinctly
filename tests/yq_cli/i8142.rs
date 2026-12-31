@@ -66,43 +66,33 @@ fn a_write_under_a_replaced_node_is_lost_8142() -> Result<()> {
     Ok(())
 }
 
-/// Recorded gaps (#8142's second review), pinned at main's answer so a change is deliberate: the
-/// detached-target route takes only `=` and `op=`, with one level of nesting between plain fields
-/// and non-negative indexes the input resolves, the outer target in the input, each target named
-/// once, no alias table and no `select` or descent in the path. Each row is followed by yq
-/// v4.53.3's answer.
+/// Nestings the detached-target route does not take. A `=` whose right side answers the same
+/// whatever its targets become follows yq there too (#10068). The `op=` rows are recorded gaps,
+/// pinned at main's answer so a change is deliberate, each after yq v4.53.3's answer.
 #[test]
-fn nestings_outside_the_route_keep_mains_answer_gap_8142() -> Result<()> {
+fn nestings_outside_the_route_8142() -> Result<()> {
     let d = "d: {b: {x: 1}}\n";
     for (filter, input, expected) in [
-        // yq: m {"1":5}.
-        ("(.m, .m[]) = .o", MIX, mix("{\"1\":{\"1\":5}}", D, "null", S)),
-        ("(.m, (.m[] | select(. == \"q\"))) = .o", MIX, mix("{\"1\":{\"1\":5}}", D, "null", S)),
-        // yq: m ["a","b"].
-        ("(.m, .m[-1]) = [\"a\",\"b\"]", MIX, mix("[\"a\",[\"a\",\"b\"]]", D, "null", S)),
-        // yq: m {"1":5}.
-        ("(.m, .m[5]) = .o", MIX, mix("{\"1\":5,\"5\":{\"1\":5}}", D, "null", S)),
-        // yq: zz {"1":5}.
+        ("(.m, .m[]) = .o", MIX, mix("{\"1\":5}", D, "null", S)),
+        ("(.m, (.m[] | select(. == \"q\"))) = .o", MIX, mix("{\"1\":5}", D, "null", S)),
+        ("(.m, .m[-1]) = [\"a\",\"b\"]", MIX, mix("[\"a\",\"b\"]", D, "null", S)),
+        ("(.m, .m[5]) = .o", MIX, mix("{\"1\":5}", D, "null", S)),
         (
             "(.zz, .zz.k) = .o",
             MIX,
-            "{\"m\":[\"p\",\"q\"],\"o\":{\"1\":5},\"d\":{\"b\":{\"x\":1}},\"n\":null,\"s\":\"str\",\"zz\":{\"1\":5,\"k\":{\"1\":5}}}\n".to_string(),
+            "{\"m\":[\"p\",\"q\"],\"o\":{\"1\":5},\"d\":{\"b\":{\"x\":1}},\"n\":null,\"s\":\"str\",\"zz\":{\"1\":5}}\n".to_string(),
         ),
-        // yq: d {"x":2}.
-        ("(.d.b, .d, .d.b.x) = {\"x\": 2}", MIX, mix(M, "{\"x\":2,\"b\":{\"x\":{\"x\":2}}}", "null", S)),
-        // yq: {"a":1,"zz":{"k":null,"c":1}}.
+        ("(.d.b, .d, .d.b.x) = {\"x\": 2}", MIX, mix(M, "{\"x\":2}", "null", S)),
+        ("(.d, .d.b, .d.b.x) = [1]", d, "{\"d\":[1]}\n".to_string()),
+        // Gap, yq: {"a":1,"zz":{"k":null,"c":1}}.
         ("(.zz, .zz.k) += {\"c\": 1}", "a: 1\n", "{\"a\":1,\"zz\":{\"k\":{\"c\":1},\"c\":1}}\n".to_string()),
     ] {
         assert_json(filter, input, &[], &expected)?;
     }
-    // yq: {"b":{"x":1},"z":1} and {"d":[1]}; main raises.
-    for (filter, input) in [
-        ("(.d, .d[]) += {\"z\": 1}", MIX),
-        ("(.d, .d.b, .d.b.x) = [1]", d),
-    ] {
-        let (_, _, code) = run_yq_stdin_with_stderr(filter, input, &["-o", "json", "-I0"])?;
-        assert_eq!(code, 1, "{filter}");
-    }
+    // Gap, yq: d {"b":{"x":1},"z":1}; main raises.
+    let filter = "(.d, .d[]) += {\"z\": 1}";
+    let (_, _, code) = run_yq_stdin_with_stderr(filter, MIX, &["-o", "json", "-I0"])?;
+    assert_eq!(code, 1, "{filter}");
     // #9014 closed the #8142 gap for an alias into the replaced node (live-verified yq v4.53.3).
     assert_json(
         "(.m, .m.a.v) = 5",
@@ -316,12 +306,11 @@ fn an_unchanged_value_detaches_the_write_below_it_8142() -> Result<()> {
 
 /// A target named twice keeps the write loop as it was (#8142's third review): taking the route,
 /// `(.m, ., .m) = (. + {})` dropped the last `.m` after writing `.` with the right side as it was
-/// first read, where yq reads it once per target. Pinned at main's answer; each row is followed
-/// by yq v4.53.3's answer.
+/// first read, where yq reads it once per target. One whose right side reads nothing the targets
+/// hold drops the lost write alone (#10068).
 #[test]
-fn a_target_named_twice_keeps_mains_answer_8142() -> Result<()> {
+fn a_target_named_twice_8142() -> Result<()> {
     for (filter, input, expected) in [
-        // yq agrees.
         (
             "(.m, ., .m) = (. + {})",
             "m: null\n",
@@ -329,19 +318,16 @@ fn a_target_named_twice_keeps_mains_answer_8142() -> Result<()> {
         ),
         // Gap, yq: {"m":{"m":{}}}.
         ("(.m, ., .m) = .", "m: 1\n", "{\"m\":{\"m\":1}}\n"),
-        // Gap, yq: {"m":1}.
-        ("(.m, ., .m) = {\"m\": 1}", "m: 1\n", "{\"m\":{\"m\":1}}\n"),
-        // Gap, yq: {"m":{"x":1}}.
+        ("(.m, ., .m) = {\"m\": 1}", "m: 1\n", "{\"m\":1}\n"),
         (
             "(.m.x, .m, .m.x) = {\"x\": 1}",
             "m: {x: 1}\n",
-            "{\"m\":{\"x\":{\"x\":1}}}\n",
+            "{\"m\":{\"x\":1}}\n",
         ),
-        // Gap, yq: {"m":[1,2]}.
         (
             "(.m[1], .m, .m[1]) = [1, 2]",
             "m: [1, 2]\n",
-            "{\"m\":[1,[1,2]]}\n",
+            "{\"m\":[1,2]}\n",
         ),
     ] {
         assert_json(filter, input, &[], expected)?;
