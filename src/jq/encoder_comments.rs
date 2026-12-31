@@ -74,6 +74,27 @@ impl EncoderComments {
     }
 }
 
+/// Lay `marks`, the tree of the strings TOML writes bare (#10034), over the comments of the same node:
+/// both list its members by position.
+pub(crate) fn overlay_date_marks(comments: &mut EncoderComments, marks: EncoderComments) {
+    match (&mut comments.members, marks.members) {
+        (EncoderMembers::Map(entries), EncoderMembers::Map(marked)) => {
+            for (entry, mark) in entries.iter_mut().zip(marked) {
+                overlay_date_marks(&mut entry.value, mark.value);
+            }
+        }
+        (EncoderMembers::Seq(items), EncoderMembers::Seq(marked)) => {
+            for (item, mark) in items.iter_mut().zip(marked) {
+                overlay_date_marks(item, mark);
+            }
+        }
+        (members @ EncoderMembers::None, EncoderMembers::BareTimestamp) => {
+            *members = EncoderMembers::BareTimestamp;
+        }
+        _ => {}
+    }
+}
+
 /// Whether `text` is a TOML offset date-time, local date-time or local date (#10034).
 ///
 /// yq writes any text go-yaml resolves to `!!timestamp` bare, which is not all TOML: `2020-1-2`,

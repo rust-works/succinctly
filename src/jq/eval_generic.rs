@@ -10841,6 +10841,72 @@ fn toml_writes_bare<C: DocumentCursor>(cursor: &C) -> bool {
     }
 }
 
+/// Which strings of the node at `cursor` `-o=toml` writes bare (#10034), as a tree in the shape of its
+/// value that holds no comment, or `None` when there is none, which a walk that allocates nothing says.
+///
+/// A mapping with a `<<` key answers `None`, whatever is below it: the value a merge leaves at a key
+/// can be another node's, a quoted string among them.
+fn collect_date_marks<C: DocumentCursor>(cursor: &C, depth: usize) -> Option<EncoderComments> {
+    super::value::assert_value_tree_depth(depth);
+    let value = cursor.value();
+    let members = if let Some(mut fields) = value.as_object() {
+        let mut entries: Vec<EncoderEntry> = Vec::new();
+        // The position among the string keys, as `collect_encoder_comments` counts them.
+        let mut index = 0;
+        while let Some((key_cursor, value_cursor, rest)) = fields.uncons_cursors() {
+            fields = rest;
+            let key_value = key_cursor.value();
+            let Some(key) = key_value.key_string() else {
+                continue;
+            };
+            if key == "<<" {
+                return None;
+            }
+            if let Some(marks) = collect_date_marks(&value_cursor, depth + 1) {
+                // The entries before it are found by position alone.
+                entries.resize_with(index, || EncoderEntry {
+                    key: String::new(),
+                    key_comments: EncoderNodeComments::default(),
+                    value: EncoderComments::default(),
+                });
+                entries.push(EncoderEntry {
+                    key: key.into_owned(),
+                    key_comments: EncoderNodeComments::default(),
+                    value: marks,
+                });
+            }
+            index += 1;
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        EncoderMembers::Map(entries)
+    } else if let Some(mut elements) = value.as_array() {
+        let mut items: Vec<EncoderComments> = Vec::new();
+        let mut index = 0;
+        while let Some((element, rest)) = elements.uncons_cursor() {
+            elements = rest;
+            if let Some(marks) = collect_date_marks(&element, depth + 1) {
+                items.resize_with(index, EncoderComments::default);
+                items.push(marks);
+            }
+            index += 1;
+        }
+        if items.is_empty() {
+            return None;
+        }
+        EncoderMembers::Seq(items)
+    } else if toml_writes_bare(cursor) {
+        EncoderMembers::BareTimestamp
+    } else {
+        return None;
+    };
+    Some(EncoderComments {
+        own: EncoderNodeComments::default(),
+        members,
+    })
+}
+
 /// The comments of the node at `cursor` and of everything below it, in the shape of its value, for
 /// the encoders that write comments (`format_yq_commented`): a mapping entry has its key's comments and
 /// its value's tree, a sequence item its own.
@@ -10869,8 +10935,6 @@ fn collect_encoder_comments<C: DocumentCursor>(cursor: &C, depth: usize) -> Enco
             items.push(collect_encoder_comments(&element, depth + 1));
         }
         EncoderMembers::Seq(items)
-    } else if toml_writes_bare(cursor) {
-        EncoderMembers::BareTimestamp
     } else {
         EncoderMembers::None
     };
@@ -32679,7 +32743,21 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
                     } else {
                         String::new()
                     };
-                    let mut comments = collect_encoder_comments(c, 0);
+                    // A document with no comment needs no tree of them, which TOML alone reaches here.
+                    let mut comments = if c.document_has_comments() {
+                        collect_encoder_comments(c, 0)
+                    } else {
+                        EncoderComments::default()
+                    };
+                    if matches!(encoder, YqOutputEncoder::Toml(_)) {
+                        if let Some(marks) = collect_date_marks(c, 0) {
+                            if c.document_has_comments() {
+                                super::encoder_comments::overlay_date_marks(&mut comments, marks);
+                            } else {
+                                comments = marks;
+                            }
+                        }
+                    }
                     // A TOML file's first entry has its head comment in the leading block; it goes back to it.
                     if matches!(encoder, YqOutputEncoder::Toml(TomlCommentSource::Toml)) {
                         let first_key =
