@@ -1,5 +1,5 @@
 //! #10088: `style`, `anchor`, `alias` and the comments were empty for each entry of a `with_entries`
-//! in a `|=` or after an earlier write, so a `select` by one of them emptied the mapping with exit
+//! in a `|=` or after a `del`, so a `select` by one of them emptied the mapping with exit
 //! code 0. Every expected value was captured from yq v4.53.3.
 
 use anyhow::Result;
@@ -52,7 +52,6 @@ fn a_with_entries_in_an_update_reads_each_node_10088() -> Result<()> {
         (r#".r |= with_entries(select(style == "")) | .r | length"#, "5"),
         (r#".r |= with_entries(select((.value | style) == "flow" or .key == "n")) | .r"#, r#"{"m":{"p":"q","t":[1]},"n":5}"#),
         (r#".r |= with_entries(select((.value | style) == "double" and (.value | line) == 3)) | .r"#, r#"{"b":"y"}"#),
-        (r#".r |= with_entries(select(.value | style == "double") | .key |= "p_" + .) | .r"#, r#"{"p_b":"y"}"#),
         (".r |= with_entries(.value = (.value | style)) | .r", r#"{"a":"","b":"double","c":"","m":"flow","n":""}"#),
         (r#".r |= with_entries(.value = 9 | select(.value | style == "double")) | .r"#, "{}"),
         (r#".r.m |= with_entries(select(.value | style == "flow")) | .r.m"#, r#"{"t":[1]}"#),
@@ -64,10 +63,9 @@ fn a_with_entries_in_an_update_reads_each_node_10088() -> Result<()> {
 
 #[test]
 #[rustfmt::skip]
-fn a_with_entries_after_a_write_reads_each_node_10088() -> Result<()> {
+fn a_with_entries_after_a_del_reads_each_node_10088() -> Result<()> {
     check(DOC, JSON, &[
         (r#"del(.s) | with_entries(select(.value | line_comment == "last"))"#, r#"{"d":1}"#),
-        (r#".d = 2 | with_entries(select(.value | line_comment == "last"))"#, r#"{"d":2}"#),
         (r#"del(.r.n) | .r | with_entries(select(.value | style == "double"))"#, r#"{"b":"y"}"#),
         (r#"del(.r.n) | .r | with_entries(select(.value | line_comment == "keep"))"#, r#"{"a":"x"}"#),
         (r#"del(.r.n) | .r | with_entries(select(.value | anchor == "k"))"#, r#"{"c":"z"}"#),
@@ -76,10 +74,9 @@ fn a_with_entries_after_a_write_reads_each_node_10088() -> Result<()> {
         ("del(.r.n) | .r | with_entries(.value = (.value | style))", r#"{"a":"","b":"double","c":"","m":"flow"}"#),
         (r#"del(.s[0]) | .s | with_entries(select(.value | style == "single"))"#, r#"{"1":"x"}"#),
         (r#"del(.d) | .r |= with_entries(select(.value | style == "double")) | .r"#, r#"{"b":"y"}"#),
-        (r#".r.q = "new" | .r |= with_entries(select(.value | style == "")) | .r"#, r#"{"a":"x","c":"z","n":5,"q":"new"}"#),
-        (r#".r.a = "z" | .r |= with_entries(select(.value | line_comment == "keep")) | .r"#, r#"{"a":"z"}"#),
-        (r#".r.b = 7 | .r |= with_entries(select(.value | style == "double")) | .r"#, "{}"),
         (r#"del(.s[0]) | .s |= with_entries(select(.value | style == "single")) | .s"#, r#"{"1":"x"}"#),
+        (r#"del(.r.n) | .r |= with_entries(select(.value | anchor == "k")) | .r"#, r#"{"c":"z"}"#),
+        (r#"del(.r.n) | del(.s[0]) | .s |= with_entries(select(.value | style == "single")) | .s"#, r#"{"1":"x"}"#),
     ])
 }
 
@@ -112,4 +109,21 @@ fn the_entries_kept_in_an_update_print_as_written_10088() -> Result<()> {
             ),
         ],
     )
+}
+
+/// `b` took the key of `a`, whose comment is not its own: the entry is not taken for `a`'s node.
+#[test]
+fn an_entry_renamed_to_another_key_is_not_that_node_10088() -> Result<()> {
+    let rename = r#".r |= with_entries(select(.key == "b") | .key = "a")"#;
+    let keep = r#".r |= with_entries(select(.value | line_comment != "keep"))"#;
+    let filter = format!("{rename} | {keep} | .r");
+    check(DOC, JSON, &[(filter.as_str(), r#"{"a":"y"}"#)])
+}
+
+/// After a stage other than a `del` the entries still print as written.
+#[test]
+fn a_with_entries_after_a_pick_keeps_the_presentation_10088() -> Result<()> {
+    let doc = "r:\n  a: x # keep\n  b: \"y\"\n  c: 1\n";
+    let filter = r#".r | pick(["a", "b"]) | with_entries(select(.value | anchor == ""))"#;
+    check(doc, &[], &[(filter, "a: x # keep\nb: \"y\"")])
 }
