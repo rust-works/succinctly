@@ -56,7 +56,7 @@ fn a_key_target_in_parts_is_refused_as_the_plain_one_is_7069() -> Result<()> {
         (r#".c |= ((.d | key) style = "")"#, slots),
         (r#"with(.c; (.d | key) tag = "!foo")"#, slots),
         (r#"(.c | (.d | key)) anchor = "x""#, slots),
-        (r#"(.c | (.d | key)) += "z""#, "can only be assigned with"),
+        (r#"(.c | (.d | key)) -= "z""#, "can only be assigned with"),
     ] {
         let (out, err, code) = run_yq_stdin_with_stderr(filter, DOC, &[])?;
         assert_eq!((out.as_str(), code), ("", 1), "{filter}: {err}");

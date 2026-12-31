@@ -399,12 +399,11 @@ fn test_key_assignment_refuses_what_it_cannot_write_6089() -> Result<()> {
     Ok(())
 }
 
-/// An operator assignment to a key target was a silent no-op; it is refused (yq supports `+=`
-/// there and errors for the others, which this does not model).
+/// An operator assignment to a key target was a silent no-op; it is refused (yq errors for these;
+/// `+=` of a literal renames the key, #8132, `i8132_key_plus_assign.rs`).
 #[test]
 fn test_key_operator_assignment_is_refused_6089() -> Result<()> {
     for filter in [
-        r#"(.a.x | key) += "z""#,
         r#"(.a.x | key) -= "z""#,
         r#"(.a.x | key) *= "z""#,
         r#"(.a.x | key) //= "z""#,

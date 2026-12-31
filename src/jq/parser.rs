@@ -1674,6 +1674,9 @@ fn yq_bare_first_after_operand(input: &str, owner: YqMinusOwner, position: usize
     yq_unary_minus(input, Some(owner), position)
 }
 
+/// The refusal of an operator assignment to a `(PATH | key)` target (#6089, #8132).
+const KEY_ASSIGN_OPERATORS: &str =
+    "(PATH | key) can only be assigned with = or |=, or += a string literal (#6089)";
 /// yq v4.53.3's error when `as` is evaluated outside a direct `|` or `ireduce` parent (#8003).
 const YQ_AS_NEEDS_PIPE_ERROR: &str = "must use variable with a pipe, e.g. `exp as $x | ...`";
 
@@ -17972,10 +17975,7 @@ impl<'a> Parser<'a> {
                     .is_some_and(|left| left.key_node_prefix().is_some())
             {
                 self.release_yq_minus_owner(claimed);
-                return Err(ParseError::new(
-                    "(PATH | key) can only be assigned with = or |= (#6089)",
-                    self.yq_op_at,
-                ));
+                return Err(ParseError::new(KEY_ASSIGN_OPERATORS, self.yq_op_at));
             }
             if links.is_empty() {
                 claimed = self.claim_yq_minus_owner(YqMinusOwner::Token(self.yq_op_at));
@@ -18524,7 +18524,8 @@ impl<'a> Parser<'a> {
     ///   are refused as a jq-only builtin is (#6981). `+=`, `-=`, `*=` and `|=` are yq's own.
     /// - An operator assignment (`+=`, `-=`, `*=`, `//=`, ...) to a `(PATH | key)` target is
     ///   refused out loud, as a silent no-op was the answer before key writes existed (#6089).
-    ///   `=` and `|=` rename the key ([`Self::assign_or_rename_key`]).
+    ///   `=` and `|=` rename the key ([`Self::assign_or_rename_key`]). `+=` is left to
+    ///   [`Self::finish_compound_assign`], which needs the right side (#8132).
     fn refuse_operator_assign(&self, left: &Expr) -> Result<(), ParseError> {
         let op = match (self.peek_str(3), self.peek_str(2)) {
             ("//=", _) => "//=",
@@ -18535,13 +18536,42 @@ impl<'a> Parser<'a> {
         if !op.is_empty() {
             self.reject_unless_jq_extensions_surface(op, self.pos, "operators")?;
         }
-        if self.mode == ParserMode::Yq && left.key_node_prefix().is_some() {
-            return Err(ParseError::new(
-                "(PATH | key) can only be assigned with = or |= (#6089)",
-                self.pos,
-            ));
+        if self.mode == ParserMode::Yq
+            && self.peek_str(2) != "+="
+            && left.key_node_prefix().is_some()
+        {
+            return Err(ParseError::new(KEY_ASSIGN_OPERATORS, self.pos));
         }
         Ok(())
+    }
+
+    /// The node of `left op= value`, out of line for the sake of the recursive frame. In yq mode
+    /// `(PATH | key) += "STR"` renames the key as `(PATH | key) |= . + "STR"` does (#8132); any
+    /// other right side is refused, a number among them since `|=` reads a `true` or float-summed
+    /// key otherwise than yq does.
+    #[inline(never)]
+    fn finish_compound_assign(
+        &self,
+        op: AssignOp,
+        left: Expr,
+        value: Expr,
+    ) -> Result<Expr, ParseError> {
+        if self.mode == ParserMode::Yq && op == AssignOp::Add && left.key_node_prefix().is_some() {
+            if !matches!(
+                super::eval::unwrap_paren(&value),
+                Expr::Literal(Literal::String(_))
+            ) {
+                return Err(ParseError::new(KEY_ASSIGN_OPERATORS, self.pos));
+            }
+            let filter = Expr::Arithmetic {
+                op: ArithOp::Add,
+                left: Box::new(Expr::Identity),
+                right: Box::new(value),
+                settle: ArithSettleMemo::default(),
+            };
+            return Ok(self.finish_update(left, filter));
+        }
+        Ok(self.shadowed_update_assignment(self.compound_assign(op, left, value)))
     }
 
     /// The `=` / `|=` node for `left`: in yq mode a target spelled `(PATH | key)` renames the key of
@@ -18761,7 +18791,7 @@ impl<'a> Parser<'a> {
                         self.yq_forty_saw_as = false;
                     }
                 }
-                return Ok(self.shadowed_update_assignment(self.compound_assign(op, left, value)));
+                return self.finish_compound_assign(op, left, value);
             }
         }
 
