@@ -10842,7 +10842,8 @@ fn encoder_node_comments<C: DocumentCursor>(node: &C) -> EncoderNodeComments {
 }
 
 /// Whether `-o=toml` writes the scalar at `cursor` bare, as the date or date-time it is (#10034): a
-/// plain timestamp or one tagged `!!timestamp`, spelled as TOML spells one. An alias is its target.
+/// plain timestamp or one tagged `!!timestamp`, spelled as TOML spells one. So is an infinity or a NaN
+/// tagged `!!float` (#10052), which is how a TOML file's is read. An alias is its target.
 fn toml_writes_bare<C: DocumentCursor>(cursor: &C) -> bool {
     let target = cursor.alias_target_cursor();
     let node = target.as_ref().unwrap_or(cursor);
@@ -10850,6 +10851,12 @@ fn toml_writes_bare<C: DocumentCursor>(cursor: &C) -> bool {
     let Some(text) = value.as_str() else {
         return false;
     };
+    if super::encoder_comments::is_toml_nonfinite(&text) {
+        return matches!(
+            node.explicit_tag(),
+            Some("!!float" | "!<tag:yaml.org,2002:float>")
+        );
+    }
     if !super::encoder_comments::is_toml_datetime(&text) {
         return false;
     }
@@ -10935,7 +10942,7 @@ fn collect_date_marks<C: DocumentCursor>(cursor: &C, depth: usize) -> Option<Enc
         }
         EncoderMembers::Seq(items)
     } else if toml_writes_bare(cursor) {
-        EncoderMembers::BareTimestamp
+        EncoderMembers::BareText
     } else {
         return None;
     };
@@ -32773,7 +32780,8 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         }
         // #7117, #7159: yq's XML and Lua encoders write each node's comments, read from the nodes the
         // value came from; the XML one also the first document's leading comments ahead of the first
-        // element. TOML also reads off the nodes which strings are dates (#10034), comments or not.
+        // element. TOML also reads off the nodes which strings are dates (#10034) or `!!float inf`
+        // (#10052), comments or not.
         Expr::Format(FormatType::YqOutput(encoder))
             if S::TAG == EvalTag::Yq
                 && yq_encoder_writes_comments(encoder)

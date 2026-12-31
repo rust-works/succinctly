@@ -107,10 +107,11 @@ fn toml_rows_match_yq_6924() -> Result<()> {
     Ok(())
 }
 
-/// A computed number is its own text (`+Inf`, `NaN`), as yq writes it (v4.53.3).
+/// A computed infinity or NaN is `inf` or `nan`: yq (v4.53.3) writes `+Inf` and `NaN`, which no
+/// TOML reader accepts, its own included (#10052, ADR-0018).
 #[test]
 fn toml_computed_non_finite_numbers_6924() -> Result<()> {
     let (stdout, status) = run_yq_stdin("{\"a\": 1 / 0, \"b\": [0 / 0]}", "a: 1\n", &["-o=toml"])?;
-    assert_eq!((stdout.as_str(), status), ("a = +Inf\nb = [NaN]\n", 0));
+    assert_eq!((stdout.as_str(), status), ("a = inf\nb = [nan]\n", 0));
     Ok(())
 }
