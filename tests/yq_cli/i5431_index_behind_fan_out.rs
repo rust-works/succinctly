@@ -10,6 +10,8 @@ const PLAIN: &str = "n: 0\nk: 1 # ck\ns: {i: 1}\nd:\n  # ha\n  - a # ca\n  - \"b
 const ALIAS: &str =
     "q: &q 1\nr: *q\nn: 0\nd:\n  # ha\n  - a # ca\n  - \"b\" # cb\n  # hc\n  - 'c' # cc\n";
 const TAGGED: &str = "n: 0\nd: [!!null a, null, !!null b, !!bool c]\nz: !!null z1\n";
+const LISTS: &str = "l:\n  - {a: [1, 2], i: 1}\n  - {a: [3, 4], i: 0}\nd:\n  - \"a\" # ca\n  - b # cb\n  - 'c' # cc\n";
+const NESTED: &str = "d:\n  - {l: [{a: [1, 2], i: 1}, {a: [3, 4], i: 0}], v: \"x\"} # c0\n  - {l: [{a: [1, 9], i: 1}, {a: [9, 9], i: 0}], v: 'y'} # c1\n  - {l: [{a: [3, 3], i: 1}, {a: [3, 3], i: 0}], v: z} # c2\n  - {l: [{a: [1, 9], i: 1}, {a: [9, 9], i: 0}], v: \"w\"} # c3\n";
 
 fn assert_rows(rows: &[(&str, &str, &str)]) -> Result<()> {
     let mut wrong = Vec::new();
@@ -94,6 +96,22 @@ fn pipes_with_no_item_to_look_up_are_left_as_they_were_5431() -> Result<()> {
         (PLAIN, r#".d[] |= . | .d[.n] |= "k""#, "n: 0\nk: 1 # ck\ns: {i: 1}\nd:\n  # ha\n  - k # ca\n  - \"b\" # cb\n  # hc\n  - 'c' # cc\n  - &x !foo {t: e} # ce\ne: [p, \"q\", 0x3] # ee\n"),
         (PLAIN, ".d[] |= . | del(.d[.zz])", "n: 0\nk: 1 # ck\ns: {i: 1}\nd: []\ne: [p, \"q\", 0x3] # ee\n"),
         (PLAIN, ".d[] |= . | del(.d[7 + .n])", "n: 0\nk: 1 # ck\ns: {i: 1}\nd:\n  # ha\n  - a # ca\n  - \"b\" # cb\n  # hc\n  - 'c' # cc\n  - &x !foo {t: e} # ce\n  - null\n  - null\n  - null\ne: [p, \"q\", 0x3] # ee\n"),
+    ];
+    assert_rows(rows)
+}
+
+/// A key inside a `select`, a collection or a `map` is read from the first node of its own traversal, not
+/// from the document that the stages leave.
+#[test]
+fn a_key_bound_inside_a_stage_keeps_its_own_first_node_5431() -> Result<()> {
+    #[rustfmt::skip]
+    let rows = &[
+        (LISTS, r#".z = [.l[].a[.i]] | del(.d[] | select(. == "a"))"#, "l:\n  - {a: [1, 2], i: 1}\n  - {a: [3, 4], i: 0}\nd:\n  - b # cb\n  - 'c' # cc\nz:\n  - 2\n  - 4\n"),
+        (LISTS, r#".d[] |= . | .z = [.l[].a[.i]] | del(.d[] | select(. == "a"))"#, "l:\n  - {a: [1, 2], i: 1}\n  - {a: [3, 4], i: 0}\nd:\n  - b # cb\n  - 'c' # cc\nz:\n  - 2\n  - 4\n"),
+        (LISTS, ".d[] |= . | .z = [.l[].a[.i]] | del(.d[.l[1].i])", "l:\n  - {a: [1, 2], i: 1}\n  - {a: [3, 4], i: 0}\nd:\n  - b # cb\n  - 'c' # cc\nz:\n  - 2\n  - 4\n"),
+        (NESTED, "del(.d[] | select(.l[].a[.i] == 4))", "d:\n  - {l: [{a: [1, 9], i: 1}, {a: [9, 9], i: 0}], v: 'y'} # c1\n  - {l: [{a: [3, 3], i: 1}, {a: [3, 3], i: 0}], v: z} # c2\n  - {l: [{a: [1, 9], i: 1}, {a: [9, 9], i: 0}], v: \"w\"} # c3\n"),
+        (NESTED, "del(.d[] | select(.l | map(.a[.i]) | .[1] == 4))", "d:\n  - {l: [{a: [1, 9], i: 1}, {a: [9, 9], i: 0}], v: 'y'} # c1\n  - {l: [{a: [3, 3], i: 1}, {a: [3, 3], i: 0}], v: z} # c2\n  - {l: [{a: [1, 9], i: 1}, {a: [9, 9], i: 0}], v: \"w\"} # c3\n"),
+        (NESTED, ".z = 1 | del(.d[] | select(.l[].a[.i] == 4))", "d:\n  - {l: [{a: [1, 9], i: 1}, {a: [9, 9], i: 0}], v: 'y'} # c1\n  - {l: [{a: [3, 3], i: 1}, {a: [3, 3], i: 0}], v: z} # c2\n  - {l: [{a: [1, 9], i: 1}, {a: [9, 9], i: 0}], v: \"w\"} # c3\nz: 1\n"),
     ];
     assert_rows(rows)
 }

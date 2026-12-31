@@ -318,22 +318,25 @@ fn bound_pipe(stages: &[BoundStage<'_, Expr>], tail: Option<Expr>) -> Expr {
     Expr::pipe(pipe)
 }
 
-/// Whether `e` is a variable that the parser binds to the node an index key is read from.
-fn reads_key_context(e: &Expr) -> bool {
-    matches!(e, Expr::Var(name) if jq::is_yq_key_context_var(name))
-}
-
 /// `path` with each index key that the parser reads from a binding of its own read in place again.
 ///
 /// Behind a stage that may give several nodes yq reads a key once, from the first of them, so the parser
 /// spells `.d[] |= . | del(.d[.n])` as `first(.d[] |= .) as $c | .d[] |= . | del(.d[$c | .n])`. Behind
 /// writes there is one node, the document they leave, which the key then reads itself (#5431).
-fn with_keys_in_place(path: &Expr) -> Expr {
+///
+/// `outer` names the bindings around the stages. One inside `path` (`select(.l[].a[.i] == 4)`) binds the
+/// first of several nodes, and stays.
+fn with_keys_in_place(path: &Expr, outer: &[&str]) -> Expr {
     match path {
-        Expr::Pipe(stages) if stages.first().is_some_and(reads_key_context) => {
-            Expr::pipe(stages[1..].iter().map(with_keys_in_place).collect())
+        Expr::Pipe(stages) if matches!(stages.first(), Some(Expr::Var(name)) if outer.contains(&name.as_str())) => {
+            Expr::pipe(
+                stages[1..]
+                    .iter()
+                    .map(|e| with_keys_in_place(e, outer))
+                    .collect(),
+            )
         }
-        other => jq::walk::map_subexprs(other, &mut with_keys_in_place),
+        other => jq::walk::map_subexprs(other, &mut |e| with_keys_in_place(e, outer)),
     }
 }
 
@@ -496,11 +499,18 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
                 }))
             })
     };
-    // Only the paths resolved below are read without that binding.
+    let key_contexts: Vec<&str> = stages
+        .iter()
+        .filter_map(|(var, _)| var.filter(|_| is_key_context(*var)))
+        .collect();
+    // Only the paths resolved below are read without those bindings.
     let reads_key_context_elsewhere = stages.iter().any(|(var, stage)| {
         !is_key_context(*var)
             && !(var.is_none() && matches!(data_stage(stage), Some(DataStage::Del(_))))
-            && jq::walk::any_subexpr(stage, &mut reads_key_context)
+            && jq::walk::any_subexpr(
+                stage,
+                &mut |e| matches!(e, Expr::Var(name) if key_contexts.contains(&name.as_str())),
+            )
     });
     // Asked again, a source has to give the value that the run binds.
     let binds_the_same = |var: Option<&str>, source: &Expr| {
@@ -577,7 +587,7 @@ pub(super) fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
             DataStage::Del(path) => (path, true),
             DataStage::Update(path, _) | DataStage::Assign(path, _) => (path, false),
         };
-        let path = &with_keys_in_place(path);
+        let path = &with_keys_in_place(path, &key_contexts);
         // Behind a write, a bracket is looked up in the document that the write leaves.
         // Not where it writes through an alias, which is not followed here.
         let left = if !first
