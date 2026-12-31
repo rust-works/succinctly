@@ -53131,14 +53131,28 @@ fn format_toml_commented(
     }
     fn scalar(value: &OwnedValue, comments: &EncoderComments) -> String {
         match value {
-            // A date in the source stays one (#10034).
+            // A date (#10034), an infinity or a NaN (#10052) in the source stays one.
             OwnedValue::String(s)
-                if matches!(comments.members, EncoderMembers::BareTimestamp)
-                    && super::encoder_comments::is_toml_datetime(s) =>
+                if matches!(comments.members, EncoderMembers::BareText)
+                    && (super::encoder_comments::is_toml_datetime(s)
+                        || super::encoder_comments::is_toml_nonfinite(s)) =>
             {
                 s.to_string()
             }
             OwnedValue::String(s) => go_quote(s),
+            // yq writes YAML's or Go's spelling (`.inf`, `+Inf`), which is not TOML (#10052, ADR-0018).
+            OwnedValue::Float(f) | OwnedValue::NumberLiteral(NumberRepr::Float(f), _)
+                if !f.is_finite() =>
+            {
+                let text = if f.is_nan() {
+                    "nan"
+                } else if f.is_sign_negative() {
+                    "-inf"
+                } else {
+                    "inf"
+                };
+                text.to_string()
+            }
             other if other.is_null() => "\"\"".to_string(),
             other => props_value_to_string(other, false),
         }

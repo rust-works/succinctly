@@ -25,8 +25,9 @@ pub(crate) enum EncoderMembers {
     None,
     Map(Vec<EncoderEntry>),
     Seq(Vec<EncoderComments>),
-    /// A scalar that is a date or date-time in the source and that TOML can write bare (#10034).
-    BareTimestamp,
+    /// A scalar held as a string that is a date, a date-time (#10034), an infinity or a NaN (#10052) in the
+    /// source and that TOML can write bare.
+    BareText,
 }
 
 /// The comments of a node and of everything below it, in the shape of the value they came from.
@@ -89,8 +90,8 @@ pub(crate) fn overlay_date_marks(comments: &mut EncoderComments, marks: EncoderC
                 overlay_date_marks(item, mark);
             }
         }
-        (members @ EncoderMembers::None, EncoderMembers::BareTimestamp) => {
-            *members = EncoderMembers::BareTimestamp;
+        (members @ EncoderMembers::None, EncoderMembers::BareText) => {
+            *members = EncoderMembers::BareText;
         }
         _ => {}
     }
@@ -146,11 +147,19 @@ pub(crate) fn carry_date_marks(comments: &mut EncoderComments, original: &Encode
                 carry_date_marks(item, original);
             }
         }
-        (members @ EncoderMembers::None, EncoderMembers::BareTimestamp) => {
-            *members = EncoderMembers::BareTimestamp;
+        (members @ EncoderMembers::None, EncoderMembers::BareText) => {
+            *members = EncoderMembers::BareText;
         }
         _ => {}
     }
+}
+
+/// Whether `text` is one of TOML's spellings of an infinity or a NaN (#10052).
+///
+/// yq writes any text under `!!float` bare, which is not all TOML: `Inf`, `infinity` and `NaN` are quoted
+/// here (ADR-0018).
+pub(crate) fn is_toml_nonfinite(text: &str) -> bool {
+    matches!(text, "inf" | "+inf" | "-inf" | "nan" | "+nan" | "-nan")
 }
 
 /// Whether `text` is a TOML offset date-time, local date-time or local date (#10034).
@@ -268,7 +277,7 @@ pub(crate) fn toml_value_comments(comments: &EncoderComments) -> EncoderComments
             EncoderMembers::Seq(items.iter().map(toml_value_comments).collect())
         }
         EncoderMembers::None => EncoderMembers::None,
-        EncoderMembers::BareTimestamp => EncoderMembers::BareTimestamp,
+        EncoderMembers::BareText => EncoderMembers::BareText,
     };
     EncoderComments {
         own: comments.own.clone(),
