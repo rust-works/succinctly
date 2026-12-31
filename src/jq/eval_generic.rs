@@ -33671,7 +33671,7 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         | Expr::CompoundAssign { .. }
         | Expr::AlternativeAssign { .. }
         | Expr::Update { .. }
-            if cursor.is_some() && positioned_stage_supported::<S>(expr) =>
+            if positioned_stage_supported::<S, _>(expr, cursor.as_ref()) =>
         {
             collect_each_generic::<S, V>(expr, value, optional, cursor)
         }
@@ -34232,13 +34232,41 @@ fn eval_positioned_stage_generic<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
-/// Whether `expr` should run on the positioned owned-identity route (#9494, #5828, ADR-0025).
+/// Whether `value`, the right side of a write to `path`, reads a `tag`, `kind` or `type` that the
+/// owned-identity route may answer from the document's nodes (#10085): off the value, an explicit
+/// tag and a timestamp are missed. The eager route keeps what this one would lose: a write inside
+/// `value`, and the text of a node that `to_yaml` or `tostring` encodes (`node_text`).
+#[cold]
 #[inline(never)]
-fn positioned_stage_supported<S: EvalSemantics>(expr: &Expr) -> bool {
+fn assign_reads_node_tags(path: &Expr, value: &Expr) -> bool {
+    if !expr_reads_any_yq_node_getter(value) || yq_writes(value) {
+        return false;
+    }
+    let maps = || crate::jq::walk::contains_builtin(value, |b| matches!(b, Builtin::Map(_)));
+    if node_text::expr_encodes(value) && (!node_text::Plan::of(value).is_empty() || maps()) {
+        return false;
+    }
+    super::eval::reads_the_document_once(value, path)
+}
+
+/// Whether `expr`, a stage standing on the node at `cursor`, should run on the positioned
+/// owned-identity route (#9494, #5828, ADR-0025). In a document with an alias the eager route reads
+/// the `tag` and `kind` of the alias itself, and what follows them (`alias_operand`, #8519), so it
+/// keeps an assignment that reads them.
+#[inline(never)]
+fn positioned_stage_supported<S: EvalSemantics, C: DocumentCursor>(
+    expr: &Expr,
+    cursor: Option<&C>,
+) -> bool {
+    let Some(cursor) = cursor else {
+        return false;
+    };
     let yq_meta = S::TAG == EvalTag::Yq
         && match expr {
             Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. } => {
-                (!expr_reads_any_node_metadata(path) && expr_reads_any_node_metadata(value))
+                (!expr_reads_any_node_metadata(path)
+                    && (expr_reads_any_node_metadata(value)
+                        || (!cursor.document_has_aliases() && assign_reads_node_tags(path, value))))
                     || (expr_reads_any_yq_node_getter(path)
                         && yq_has_detached_meta_reader_target(path))
             }
@@ -34487,7 +34515,7 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
         | Expr::CompoundAssign { .. }
         | Expr::AlternativeAssign { .. }
         | Expr::Update { .. }
-            if cursor.is_some() && positioned_stage_supported::<S>(expr) =>
+            if positioned_stage_supported::<S, _>(expr, cursor.as_ref()) =>
         {
             eval_positioned_stage_generic::<S, V>(expr, cursor.expect("guarded"), optional, sink)
         }

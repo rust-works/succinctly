@@ -218,9 +218,14 @@ fn reads_outside_its_input(expr: &Expr) -> bool {
 
 /// The positions `value_expr` reads, as [`Region`]s.
 fn regions(value_expr: &Expr) -> Vec<Region> {
+    regions_if(value_expr, reads_outside_its_input(value_expr))
+}
+
+/// [`regions`], given whether `value_expr` reads the document other than through its input.
+fn regions_if(value_expr: &Expr, outside: bool) -> Vec<Region> {
     let mut out = Vec::new();
     let root = Spot::Node(Vec::new());
-    if reads_outside_its_input(value_expr) {
+    if outside {
         root.consume(&mut out);
     } else {
         collect(value_expr, &root, &mut out).consume(&mut out);
@@ -520,6 +525,27 @@ pub(super) fn reads_beside(value_expr: &Expr, paths: &[Expr], of_the_list: bool)
     })
 }
 
+/// Whether `value_expr`, the right side of a write to `path`, may be read off the document's own
+/// nodes, once and before the write (#10085). `path` is plain navigation, and the right side reads
+/// nothing the write changes or creates, or `path` names one node and it reads only at or below it.
+pub(in crate::jq) fn reads_the_document_once(value_expr: &Expr, path: &Expr) -> bool {
+    let Some(target) = plain_path(path) else {
+        return false;
+    };
+    let one = !target.contains(&Step::Any);
+    // `tag` and `kind` read the node they are given, and no other.
+    let outside = crate::jq::walk::any_subexpr(value_expr, &mut |part| {
+        !matches!(
+            part,
+            Expr::DeferredVar(_) | Expr::Builtin(Builtin::Tag | Builtin::Kind)
+        ) && crate::jq::walk::node_escapes_own_input(part)
+    });
+    !has_an_effect(value_expr)
+        && regions_if(value_expr, outside)
+            .iter()
+            .all(|read| !read.changed_by(&target) || (one && read.steps.starts_with(&target)))
+}
+
 /// Whether running `expr` again does more than read: the document's other inputs, a command, a
 /// message. A call is taken to.
 fn has_an_effect(expr: &Expr) -> bool {
@@ -608,6 +634,33 @@ mod tests {
             (".a.b | \"q\"", ".a"),
         ] {
             assert!(changed(filter, path), "{filter} after {path}");
+        }
+    }
+
+    #[test]
+    fn a_right_side_beside_or_inside_its_one_target_reads_the_document_10085() {
+        for (path, filter, once) in [
+            (".k", ".l[0] | tag", true),
+            (".l", "[.l[] | select(tag == \"!A\")]", true),
+            (".l", ".l | unique_by(tag)", true),
+            (".", "[.[] | tag]", true),
+            (".l[]", ".m.p | tag", true),
+            // The first target's write changes what the second one reads.
+            (".l[]", ".l[0] | tag", false),
+            // The write creates `.k`, which the right side reads.
+            (".k", "[.[] | tag]", false),
+            (".k", "[.. | tag]", false),
+            (".m.p", "[.m[] | tag]", false),
+            (".k", ".l[0] | parent | tag", false),
+            ("(.m.p, .m.q)", ".l | tag", false),
+            ("(.l[] | select(. == 1)).k", ".m | tag", false),
+            (".k", "load(\"f\") | tag", false),
+        ] {
+            assert_eq!(
+                reads_the_document_once(&parsed(filter), &parsed(path)),
+                once,
+                "{path} = {filter}"
+            );
         }
     }
 }

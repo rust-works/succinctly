@@ -609,6 +609,7 @@ mod changed_ancestor;
 
 // #9395: the right side of a yq `=` or `op=`, read again where an earlier target changed it.
 mod rhs_reread;
+pub(in crate::jq) use rhs_reread::reads_the_document_once;
 
 mod alias_operand;
 #[cfg(feature = "std")]
