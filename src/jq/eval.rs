@@ -13544,6 +13544,29 @@ pub mod alias_identity {
         TABLE.with(|t| t.borrow().as_ref().is_some_and(|cur| cur.is_rebuilt(path)))
     }
 
+    /// Whether each list that `ops` take items out of got shorter by just those (#10033).
+    pub(crate) fn removals_fit(
+        pre: &OwnedValue,
+        post: &OwnedValue,
+        ops: &[super::RemovalOp],
+    ) -> bool {
+        let index = RemovalIndex::new(ops);
+        ops.iter().all(|op| {
+            let super::RemovalOp::ArrayIndices(list, gone) = op else {
+                return false;
+            };
+            // `None`: the list went with an item above it.
+            let Some(now) = rebase_path(list, &index) else {
+                return true;
+            };
+            matches!(
+                (get_value_at_path(pre, list), get_value_at_path(post, &now)),
+                (Some(OwnedValue::Array(was)), Some(OwnedValue::Array(is)))
+                    if was.len() == is.len() + gone.len()
+            )
+        })
+    }
+
     /// Carry a write that an update body made on a merging mapping over to the source's node
     /// (#6827).
     ///
@@ -13556,8 +13579,8 @@ pub mod alias_identity {
     /// moves its new value to that node; [`mirror_after_write`] then follows the source into the
     /// other mappings. A member the body deleted leaves the source too, which is why
     /// [`writes_only_below_target`] keeps out a body that replaces the mapping.
-    /// Where `body` put another node above a member, or another item at its index, the copy says
-    /// nothing about the source (#10033).
+    /// Where `body` put another node above a member, the copy says nothing about the source, and
+    /// where its `del` moved the member's item, `post` has the member at its new index (#10033).
     pub(crate) fn adopt_body_member_edits(
         pre: &OwnedValue,
         post: &mut OwnedValue,
@@ -13565,7 +13588,9 @@ pub mod alias_identity {
         body: &super::BodyShifts,
     ) -> Vec<RemovalOp> {
         let mut removals = Vec::new();
-        let list_removals = RemovalIndex::new(&body.list_removals);
+        let moves = RemovalIndex::new(if body.exact { &body.list_removals } else { &[] });
+        // Where `post` has the node that stood at a position in `pre`.
+        let now = |at: &[OwnedValue]| rebase_path(at, &moves);
         with_table(|table| {
             if table.merged.is_empty() {
                 return;
@@ -13586,7 +13611,7 @@ pub mod alias_identity {
             // source per mapping in yq's write order; after all deletions run, any mapping whose
             // member still has a surviving source restores its slot so the mirror and reorderer
             // place it from that source (#8482).
-            let mut deleted_slots: Vec<(&MergedMember, OwnedValue)> = Vec::new();
+            let mut deleted_slots: Vec<(&MergedMember, Vec<OwnedValue>, OwnedValue)> = Vec::new();
             for member in &table.merged {
                 if let Some((OwnedValue::String(last), container)) = member.member.split_last() {
                     if last.as_str() == "<<"
@@ -13615,15 +13640,15 @@ pub mod alias_identity {
                 let Some(slot_pre) = get_value_at_path(pre, &member.member) else {
                     continue;
                 };
-                let slot_post = get_value_at_path(post, &member.member);
+                let Some(slot) = now(&member.member) else {
+                    continue;
+                };
+                let slot_post = get_value_at_path(post, &slot);
                 // Nearly every member is untouched by the body: one comparison settles it.
                 if slot_post.as_ref().is_some_and(|v| v.identical(&slot_pre)) {
                     continue;
                 }
-                if rebase_path(&member.member, &list_removals).as_ref() != Some(&member.member)
-                    || (body.unnamed_removals
-                        && super::holds_a_moved_item(pre, post, &member.member))
-                    || body.replaces_only_above(&member.member[depth..])
+                if body.replaces_only_above(&member.member[depth..])
                     || (slot_post.is_none() && !body.deletes)
                 {
                     continue;
@@ -13639,8 +13664,7 @@ pub mod alias_identity {
                     continue;
                 }
                 let Some(slot_post) = slot_post else {
-                    let mapping_is_there = member
-                        .member
+                    let mapping_is_there = slot
                         .split_last()
                         .and_then(|(_, parent)| get_value_at_path(post, parent))
                         .is_some_and(|v| matches!(v, OwnedValue::Object(_)));
@@ -13653,7 +13677,9 @@ pub mod alias_identity {
                     let removed_home = if spec_mode {
                         core::iter::once(&member.render_home)
                             .chain(member.fallbacks.iter())
-                            .find(|home| remove_existing_at_path(post, home))
+                            .find(|home| {
+                                now(home).is_some_and(|at| remove_existing_at_path(post, &at))
+                            })
                     } else {
                         core::iter::once(&member.write_home)
                             .chain(
@@ -13667,7 +13693,9 @@ pub mod alias_identity {
                                 core::iter::once(&member.render_home)
                                     .filter(|rh| *rh != &member.write_home),
                             )
-                            .find(|home| remove_existing_at_path(post, home))
+                            .find(|home| {
+                                now(home).is_some_and(|at| remove_existing_at_path(post, &at))
+                            })
                     };
                     if let Some(home) = removed_home {
                         if let Some((OwnedValue::String(k), parent)) = home.split_last() {
@@ -13675,41 +13703,42 @@ pub mod alias_identity {
                                 .push(RemovalOp::ObjectKeys(parent.to_vec(), vec![k.to_string()]));
                         }
                     }
-                    deleted_slots.push((member, slot_pre));
+                    deleted_slots.push((member, slot, slot_pre));
+                    continue;
+                };
+                let (Some(write_home), Some(render_home)) =
+                    (now(&member.write_home), now(&member.render_home))
+                else {
                     continue;
                 };
                 let home_key = position_key(&member.write_home);
                 if home_key.as_ref().is_some_and(|k| written.contains(k)) {
                     // Another mapping's body got to the node first, so this one shows it.
                     if member.write_home == member.render_home {
-                        if let Some(shown) = get_value_at_path(post, &member.render_home) {
-                            replace_existing_at_path(post, &member.member, shown);
+                        if let Some(shown) = get_value_at_path(post, &render_home) {
+                            replace_existing_at_path(post, &slot, shown);
                         }
                     }
                     continue;
                 }
                 // A write that already reached the source's node was redirected there.
-                if !get_value_at_path(post, &member.write_home)
-                    .is_some_and(|v| v.identical(&home_pre))
-                {
+                if !get_value_at_path(post, &write_home).is_some_and(|v| v.identical(&home_pre)) {
                     continue;
                 }
-                if replace_existing_at_path(post, &member.write_home, slot_post) {
+                if replace_existing_at_path(post, &write_home, slot_post) {
                     written.extend(home_key);
                 }
                 // Several sources hold the key: the mapping keeps showing the first one's.
                 if member.write_home != member.render_home {
-                    replace_existing_at_path(post, &member.member, slot_pre);
+                    replace_existing_at_path(post, &slot, slot_pre);
                 }
             }
-            for (member, slot_pre) in deleted_slots {
-                if get_value_at_path(post, &member.render_home).is_some()
-                    || member
-                        .fallbacks
-                        .iter()
-                        .any(|fb| get_value_at_path(post, fb).is_some())
-                {
-                    if let Some((OwnedValue::String(key), parent)) = member.member.split_last() {
+            for (member, slot, slot_pre) in deleted_slots {
+                let holds_it = |home: &Vec<OwnedValue>| {
+                    now(home).is_some_and(|at| get_value_at_path(post, &at).is_some())
+                };
+                if holds_it(&member.render_home) || member.fallbacks.iter().any(holds_it) {
+                    if let Some((OwnedValue::String(key), parent)) = slot.split_last() {
                         if let Some(OwnedValue::Object(entries)) = existing_slot_mut(post, parent) {
                             entries.insert(key.to_string(), slot_pre);
                         }
@@ -16593,6 +16622,14 @@ pub mod alias_identity {
 
     pub(crate) fn enter_update_body_for(_: &Expr, _: &OwnedValue, _: &Expr, _: bool) -> BodyGuard {
         BodyGuard
+    }
+
+    pub(crate) fn removals_fit(
+        _pre: &OwnedValue,
+        _post: &OwnedValue,
+        _ops: &[super::RemovalOp],
+    ) -> bool {
+        false
     }
 
     pub(crate) fn adopt_body_member_edits(
@@ -73032,8 +73069,9 @@ fn yq_path_targets_alias(doc: &OwnedValue, path: &Expr) -> bool {
 pub(crate) struct BodyShifts {
     /// The items that the body's `del` took out of lists.
     list_removals: Vec<RemovalOp>,
-    /// Whether it may have taken out more: behind a `select` or a computed key, or in a nested body.
-    unnamed_removals: bool,
+    /// Whether `list_removals` are all of them, so that they say where every other item is now. Not
+    /// behind a `.[]`, a `select`, a slice or a computed key.
+    exact: bool,
     /// Whether the body may delete a key at all. Without a `del`, a member that is gone was in a
     /// node that the body replaced, which takes nothing from its source.
     deletes: bool,
@@ -73043,8 +73081,7 @@ pub(crate) struct BodyShifts {
 }
 
 impl BodyShifts {
-    fn new(body: &Expr, targets: &[Expr], pre: &OwnedValue) -> Self {
-        let mut list_removals = Vec::new();
+    fn new(body: &Expr, targets: &[Expr], pre: &OwnedValue, post: &OwnedValue) -> Self {
         let deletes = any_subexpr(body, &mut |e| {
             matches!(
                 e,
@@ -73053,39 +73090,83 @@ impl BodyShifts {
                     | Expr::DefCall { .. }
             )
         });
-        let mut unnamed_removals = deletes;
-        if contains_del(body) {
-            unnamed_removals = targets.iter().any(is_root_path);
-            let mut del_paths = Vec::new();
+        let merges = alias_identity::merges_mappings();
+        let mut list_removals = Vec::new();
+        let mut exact = false;
+        let named = contains_del(body);
+        if named || (merges && Self::ends_in_del(body)) {
+            exact = true;
             // #9969: a body at the root ran with the table, which its own `del` has rebased.
             for target in targets.iter().filter(|target| !is_root_path(target)) {
+                let mut del_paths = Vec::new();
                 collect_below_target_del_paths(body, target, &mut del_paths);
+                exact &= !del_paths.is_empty() && del_paths.iter().all(Self::is_plain_path);
+                let mut ops = Vec::new();
+                for del_path in &del_paths {
+                    collect_single_del_removals(pre, del_path, &mut ops);
+                }
+                Self::push_list_removals(ops, &mut list_removals);
             }
-            for del_path in &del_paths {
-                collect_single_del_removals(pre, del_path, &mut list_removals);
-                let mut steps = Vec::new();
-                push_path_components(&mut steps, del_path);
-                unnamed_removals |= !steps.iter().all(|step| {
-                    matches!(
-                        unwrap_path_component(step).0,
-                        Expr::Field(_) | Expr::Index { key: None, .. }
-                    )
-                });
+            exact = exact
+                && !targets.iter().any(is_root_path)
+                && alias_identity::removals_fit(pre, post, &list_removals);
+            if !named && !exact {
+                list_removals.clear();
             }
-            list_removals.retain(|op| matches!(op, RemovalOp::ArrayIndices(..)));
         }
         let mut replaced = Vec::new();
-        if deletes
-            || !alias_identity::merges_mappings()
-            || !Self::replaced_paths(body, &mut replaced)
-        {
+        if deletes || !merges || !Self::replaced_paths(body, &mut replaced) {
             replaced.clear();
         }
         Self {
             list_removals,
-            unnamed_removals,
+            exact,
             deletes,
             replaced,
+        }
+    }
+
+    /// Whether `body` is one `del`, also in nested bodies (`.main |= del(.[0])`).
+    fn ends_in_del(body: &Expr) -> bool {
+        match body {
+            Expr::Builtin(Builtin::Del(_)) => true,
+            Expr::Paren(inner) | Expr::Optional(inner) => Self::ends_in_del(inner),
+            Expr::Update { filter, .. } => Self::ends_in_del(filter),
+            _ => false,
+        }
+    }
+
+    /// Whether `path` is nothing but plain keys and indices.
+    fn is_plain_path(path: &Expr) -> bool {
+        let mut steps = Vec::new();
+        push_path_components(&mut steps, path);
+        steps.iter().all(|step| {
+            matches!(
+                unwrap_path_component(step).0,
+                Expr::Field(_) | Expr::Index { key: None, .. }
+            )
+        })
+    }
+
+    /// Adds what the `ops` of one `del` take out of lists to `out`, with one op a list: a position
+    /// is moved by the last op of its list alone.
+    fn push_list_removals(ops: Vec<RemovalOp>, out: &mut Vec<RemovalOp>) {
+        let start = out.len();
+        for op in ops {
+            let RemovalOp::ArrayIndices(list, gone) = op else {
+                continue;
+            };
+            let known = out[start..].iter_mut().find_map(|op| match op {
+                RemovalOp::ArrayIndices(at, known) if *at == list => Some(known),
+                _ => None,
+            });
+            if let Some(known) = known {
+                known.extend(gone);
+                known.sort_unstable();
+                known.dedup();
+            } else {
+                out.push(RemovalOp::ArrayIndices(list, gone));
+            }
         }
     }
 
@@ -73171,7 +73252,7 @@ fn flush_alias_update_range(
     // #6827: a body that writes below the target (`|= (.x = 7)`) wrote a merged member's copy.
     let mut list_removals = Vec::new();
     let mut body_removals = if !targets.is_empty() && below {
-        let body = BodyShifts::new(filter_expr, targets, pre);
+        let body = BodyShifts::new(filter_expr, targets, pre, post);
         let removals = alias_identity::adopt_body_member_edits(pre, post, targets, &body);
         list_removals = body.list_removals;
         removals

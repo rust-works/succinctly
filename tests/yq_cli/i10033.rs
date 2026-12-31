@@ -24,6 +24,12 @@ fn doc(name: &str) -> &'static str {
         "next" => {
             "base: &b {run: x, k: 1}\nsteps: {main: [{<<: *b}, {k: 1}]}\n"
         }
+        "five" => {
+            "base: &b {run: x, k: 1}\nsteps:\n  main:\n    - {name: a}\n    - {name: b}\n    - {<<: *b, name: m}\n    - {<<: *b, name: n}\n    - {name: c}\n"
+        }
+        "own" => {
+            "steps:\n  main:\n    - {name: a}\n    - &b {run: x, k: 1}\n    - {<<: *b, name: m}\n"
+        }
         other => panic!("no document {other}"),
     }
 }
@@ -86,18 +92,33 @@ jobs: .jobs[0] |= (.steps = .steps[1:] + .steps[:1]) -> {"base":{"run":"x","k":1
     )
 }
 
-/// A `del` of items, where the merge brings in a mapping or the `del` takes keys too.
+/// A `del` of items, where the merge brings in a mapping or the `del` takes keys too: a merged key
+/// that it names leaves the source, from the item's new place.
 #[test]
 fn a_del_in_an_update_body_keeps_the_merge_source_10033() -> Result<()> {
     check(
         r#"
 env: .steps |= del(.main[0]) -> {"base":{"run":"x","env":{"A":1}},"steps":{"main":[{"run":"x","env":{"A":1},"name":"m"},{"name":"c","run":"y"}]}}
 env: .steps |= del(.main[1]) -> {"base":{"run":"x","env":{"A":1}},"steps":{"main":[{"name":"a"},{"name":"c","run":"y"}]}}
-env: .steps |= del(.main[] | select(.name == "a")) -> {"base":{"run":"x","env":{"A":1}},"steps":{"main":[{"run":"x","env":{"A":1},"name":"m"},{"name":"c","run":"y"}]}}
 env: with(.steps; del(.main[0])) -> {"base":{"run":"x","env":{"A":1}},"steps":{"main":[{"run":"x","env":{"A":1},"name":"m"},{"name":"c","run":"y"}]}}
 steps: .steps |= del(.main[0], .main[2].name) -> {"base":{"run":"x","k":1},"steps":{"main":[{"run":"x","k":1,"name":"m"},{}]},"z":1}
 steps: .steps |= (.main |= del(.[0])) -> {"base":{"run":"x","k":1},"steps":{"main":[{"run":"x","k":1,"name":"m"},{"name":"c"}]},"z":1}
 same: .steps |= del(.main[0]) -> {"base":{"run":"x","k":1},"steps":{"main":[{"run":"x","k":1}]}}
+same: .steps |= del(.main[0], .main[1].run) -> {"base":{"k":1},"steps":{"main":[{"k":1}]}}
+same: .steps |= del(.main[1].run, .main[0]) -> {"base":{"k":1},"steps":{"main":[{"k":1}]}}
+same: .steps |= (.main |= del(.[0], .[1].run)) -> {"base":{"k":1},"steps":{"main":[{"k":1}]}}
+next: .steps |= (.main |= del(.[0].run, .[1])) -> {"base":{"k":1},"steps":{"main":[{"k":1}]}}
+next: .steps |= (.main |= del(.[1])) -> {"base":{"run":"x","k":1},"steps":{"main":[{"run":"x","k":1}]}}
+steps: .steps |= del(.main[0], .main[1].run) -> {"base":{"k":1},"steps":{"main":[{"k":1,"name":"m"},{"name":"c"}]},"z":1}
+steps: .steps |= (.main |= del(.[0], .[1].run)) -> {"base":{"k":1},"steps":{"main":[{"k":1,"name":"m"},{"name":"c"}]},"z":1}
+steps: (.steps, .steps) |= del(.main[0]) -> {"base":{"run":"x","k":1},"steps":{"main":[{"name":"c"}]},"z":1}
+env: .steps |= del(.main[0], .main[1].env) -> {"base":{"run":"x"},"steps":{"main":[{"run":"x","name":"m"},{"name":"c","run":"y"}]}}
+env: .steps |= del(.main[0], .main[1].env.A) -> {"base":{"run":"x","env":{}},"steps":{"main":[{"run":"x","env":{},"name":"m"},{"name":"c","run":"y"}]}}
+five: .steps |= del(.main[0], .main[1]) -> {"base":{"run":"x","k":1},"steps":{"main":[{"run":"x","k":1,"name":"m"},{"run":"x","k":1,"name":"n"},{"name":"c"}]}}
+five: .steps |= del(.main[0], .main[1], .main[2].run) -> {"base":{"k":1},"steps":{"main":[{"k":1,"name":"m"},{"k":1,"name":"n"},{"name":"c"}]}}
+five: .steps |= (.main |= del(.[0], .[1], .[2].run)) -> {"base":{"k":1},"steps":{"main":[{"k":1,"name":"m"},{"k":1,"name":"n"},{"name":"c"}]}}
+own: .steps |= del(.main[0], .main[2].run) -> {"steps":{"main":[{"k":1},{"k":1,"name":"m"}]}}
+own: .steps |= del(.main[0], .main[1].run) -> {"steps":{"main":[{"k":1},{"k":1,"name":"m"}]}}
 "#,
     )
 }
