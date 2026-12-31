@@ -7000,6 +7000,7 @@ ruled out), even though real yq supports every one of them:
   An operator assignment to one (`+=`), and a write to its `style`, `tag` or `anchor`, were dropped too and are refused now, as to `(.c.d | key)`, though yq writes them.
   A rename in a `with` or `|=` body, `with(.c; (.d | key) = "z")` or `.c |= ((.d | key) = "z")`, is the plain `(.c.d | key) = "z"`, and keeps the key's quotes and the comments ([#8132](https://github.com/rust-works/succinctly/issues/8132), `tests/yq_cli/i8132_with_key_rename.rs`).
   That covers a path of fields and indexes, and in a `with` also `.[]` and a `select` of field comparisons or `has("k")` behind a `.[]` or `..`; a `|=` over several nodes keeps its own route.
+  In such a body `key += "x"` of a string literal is `key |= . + "x"`, so `with(.c.d; key += "x")` and `.c.d |= (key += "x")` rename `d`; with any other right side (`with(.c.d; key += 1)`) the write is dropped, where yq renames the key.
   A mapping that several aliases share is renamed once by `with(.c[]; (.[] | key) |= "x_" + .)`, where yq renames it once for each alias.
   The new name there is a literal, a `|=` that reads the key alone, or, below fixed steps, a path from the node.
   Below fixed steps the body may also write literals and `del`.

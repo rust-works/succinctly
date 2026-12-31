@@ -2751,17 +2751,17 @@ fn with_key_rename_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Exp
                 return None;
             }
             target.push(Expr::Builtin(Builtin::Key));
-            let value = if matches!(super::eval::unwrap_paren(value), Expr::Literal(_))
-                || (is_update && !reads_where_it_is(value))
+            let value = if matches!(super::eval::unwrap_paren(&value), Expr::Literal(_))
+                || (is_update && !reads_where_it_is(&value))
             {
-                value.clone()
+                value
             } else if !is_update
                 && one_node
-                && is_single_static_path(value)
+                && is_single_static_path(&value)
                 // A `.[]` over a missing node makes it a `[]`, which the path cannot be read from.
                 && !target.contains(&Expr::Iterate)
             {
-                *written(value)?
+                *written(&value)?
             } else {
                 return None;
             };
@@ -2797,7 +2797,8 @@ fn with_key_rename_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Exp
 
 /// The path of the member whose key `stage` renames, the new name, and whether that is a `|=`. The
 /// key of the node itself may be written bare in the body of a `with` (`with(.m.old; key = "new")`).
-fn renamed_key(stage: &Expr) -> Option<(Expr, &Expr, bool)> {
+/// There `key += "x"` is `key |= . + "x"`, as [`Parser::finish_compound_assign`] reads `(PATH | key)`.
+fn renamed_key(stage: &Expr) -> Option<(Expr, Expr, bool)> {
     let of_node = |target: &Expr| {
         matches!(
             super::eval::unwrap_paren(target),
@@ -2810,10 +2811,38 @@ fn renamed_key(stage: &Expr) -> Option<(Expr, &Expr, bool)> {
             slot: MetaSlot::KeyName,
             value,
             is_update,
-        } => Some((target.key_node_prefix()?, value, *is_update)),
-        Expr::Assign { path, value } if of_node(path) => Some((Expr::Identity, value, false)),
-        Expr::Update { path, filter } if of_node(path) => Some((Expr::Identity, filter, true)),
+        } => Some((target.key_node_prefix()?, (**value).clone(), *is_update)),
+        Expr::Assign { path, value } if of_node(path) => {
+            Some((Expr::Identity, (**value).clone(), false))
+        }
+        Expr::Update { path, filter } if of_node(path) => {
+            Some((Expr::Identity, (**filter).clone(), true))
+        }
+        Expr::CompoundAssign {
+            op: AssignOp::Add,
+            path,
+            value,
+        } if of_node(path) && is_string_literal(value) => {
+            Some((Expr::Identity, plus_operand((**value).clone()), true))
+        }
         _ => None,
+    }
+}
+
+fn is_string_literal(expr: &Expr) -> bool {
+    matches!(
+        super::eval::unwrap_paren(expr),
+        Expr::Literal(Literal::String(_))
+    )
+}
+
+/// `. + value`, the filter that `+= value` updates a key with.
+fn plus_operand(value: Expr) -> Expr {
+    Expr::Arithmetic {
+        op: ArithOp::Add,
+        left: Box::new(Expr::Identity),
+        right: Box::new(value),
+        settle: ArithSettleMemo::default(),
     }
 }
 
@@ -18557,19 +18586,10 @@ impl<'a> Parser<'a> {
         value: Expr,
     ) -> Result<Expr, ParseError> {
         if self.mode == ParserMode::Yq && op == AssignOp::Add && left.key_node_prefix().is_some() {
-            if !matches!(
-                super::eval::unwrap_paren(&value),
-                Expr::Literal(Literal::String(_))
-            ) {
+            if !is_string_literal(&value) {
                 return Err(ParseError::new(KEY_ASSIGN_OPERATORS, self.pos));
             }
-            let filter = Expr::Arithmetic {
-                op: ArithOp::Add,
-                left: Box::new(Expr::Identity),
-                right: Box::new(value),
-                settle: ArithSettleMemo::default(),
-            };
-            return Ok(self.finish_update(left, filter));
+            return Ok(self.finish_update(left, plus_operand(value)));
         }
         Ok(self.shadowed_update_assignment(self.compound_assign(op, left, value)))
     }
