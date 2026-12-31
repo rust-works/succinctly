@@ -10864,11 +10864,13 @@ fn collect_date_marks<C: DocumentCursor>(cursor: &C, depth: usize) -> Option<Enc
             }
             if let Some(marks) = collect_date_marks(&value_cursor, depth + 1) {
                 // The entries before it are found by position alone.
-                entries.resize_with(index, || EncoderEntry {
-                    key: String::new(),
-                    key_comments: EncoderNodeComments::default(),
-                    value: EncoderComments::default(),
-                });
+                while entries.len() < index {
+                    entries.push(EncoderEntry {
+                        key: String::new(),
+                        key_comments: EncoderNodeComments::default(),
+                        value: EncoderComments::default(),
+                    });
+                }
                 entries.push(EncoderEntry {
                     key: key.into_owned(),
                     key_comments: EncoderNodeComments::default(),
@@ -10887,7 +10889,9 @@ fn collect_date_marks<C: DocumentCursor>(cursor: &C, depth: usize) -> Option<Enc
         while let Some((element, rest)) = elements.uncons_cursor() {
             elements = rest;
             if let Some(marks) = collect_date_marks(&element, depth + 1) {
-                items.resize_with(index, EncoderComments::default);
+                while items.len() < index {
+                    items.push(EncoderComments::default());
+                }
                 items.push(marks);
             }
             index += 1;
