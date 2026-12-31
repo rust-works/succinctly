@@ -520,19 +520,26 @@ pub(super) fn follows_lifted_dels(expr: &Expr) -> bool {
 /// Whether `part`, one part of the filter that updates a node, may delete that node or a slice of it
 /// (`del(.)`, `del(select(..))`, `del(..)`): a path that does not start with a step down.
 fn deletes_its_node(part: &Expr) -> bool {
-    let Expr::Builtin(Builtin::Del(path)) = part else {
-        return is_self_deleting_update_filter(part);
-    };
-    let mut branches = Vec::new();
-    push_branches(path, &mut branches);
-    branches.iter().any(|branch| {
-        let mut steps = Vec::new();
-        push_steps(branch, &mut steps);
-        !matches!(
-            steps.first(),
-            Some(Expr::Field(_) | Expr::Index { .. } | Expr::IndexExpr { .. } | Expr::Iterate)
-        )
-    })
+    // `(.a, .b)[0]` starts with the steps of each branch.
+    fn may_stay_at_its_node(path: &Expr) -> bool {
+        let mut branches = Vec::new();
+        push_branches(path, &mut branches);
+        branches.iter().any(|branch| {
+            let mut steps = Vec::new();
+            push_steps(branch, &mut steps);
+            match steps.first().copied() {
+                Some(
+                    Expr::Field(_) | Expr::Index { .. } | Expr::IndexExpr { .. } | Expr::Iterate,
+                ) => false,
+                Some(union @ Expr::Comma(_)) => may_stay_at_its_node(union),
+                _ => true,
+            }
+        })
+    }
+    match part {
+        Expr::Builtin(Builtin::Del(path)) => may_stay_at_its_node(path),
+        _ => is_self_deleting_update_filter(part),
+    }
 }
 
 /// Whether writes to `targets`, all static, do the same one after the other as they do at once.
