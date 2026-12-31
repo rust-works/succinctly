@@ -380,9 +380,9 @@ pub(super) fn propagate_assign_copied_presentation(
             // Each read in turn, skipping one the document lacks, as yq writes each result of the
             // right side over the last (`.c = (.a, .nope)` is `.a`'s node).
             // Read before any target is written, as `(.c, .d) = .c` must copy what `.c` held going
-            // in. At stage 0 of a multi-stage chain, if the finished source no longer matches any
-            // target (e.g. a later stage rewrote or deleted it: `.c += .b | .b = 9`), fall back to
-            // the pristine node it read.
+            // in. If the finished source no longer matches any target, because a later stage rewrote
+            // or deleted it (`.c += .b | .b = 9`) or a target replaced the node it was in
+            // (`.a = .a.x`, `. = .a`, #10081), stage 0 falls back to the pristine node it read.
             let mut sources: Option<Vec<(CommentTree, &OwnedValue)>> = reads
                 .iter()
                 .filter_map(|steps| {
@@ -400,8 +400,15 @@ pub(super) fn propagate_assign_copied_presentation(
                         .any(|steps| owned_value_at(value, &meta_path_of(steps)) == Some(*read))
                 })
             };
+            let replaces_source = || {
+                raw_targets.iter().any(|target| {
+                    reads
+                        .iter()
+                        .any(|read| read.len() > target.len() && read.starts_with(target))
+                })
+            };
             if stage == 0
-                && (!lone || raw_targets.iter().any(Vec::is_empty) || self_mutated)
+                && (!lone || self_mutated || replaces_source())
                 && !sources.as_deref().is_some_and(has_matching_target)
             {
                 sources = reads
