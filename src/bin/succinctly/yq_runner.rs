@@ -1083,6 +1083,12 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
             program.expr = Expr::Pipe(vec![program.expr, encode].into());
         }
     }
+    if split_exp_format == OutputFormat::Hcl {
+        // #7245: a nested pipe with one computed result (a missing `.b`) hands on copies, which have no style.
+        let mut stages = Vec::new();
+        flat_stages(&program.expr, &mut stages);
+        program.expr = pipe_of(&stages);
+    }
     let split_for_enc = split_encoder
         .as_ref()
         .is_some_and(|e| jq::yq_encoder_writes_comments(e) || jq::yq_encoder_reads_spelling(e));
