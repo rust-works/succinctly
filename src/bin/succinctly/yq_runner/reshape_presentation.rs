@@ -24,8 +24,8 @@ use succinctly::jq::eval_generic::{
     KEY_STYLE_PLAIN_MERGE, KEY_STYLE_STRING,
 };
 use succinctly::jq::{
-    yq_array_sub_indices, yq_lower_omit_keys_meta, yq_omit_sequence_index, EvalSemantics,
-    YqScalarNode, YqSemantics,
+    yq_array_sub_indices, yq_cursor_json_int_error_msg_at_depth, yq_lower_omit_keys_meta,
+    yq_omit_sequence_index, EvalSemantics, YqScalarNode, YqSemantics,
 };
 use succinctly::jq::{
     ArithOp, AssignOp, Builtin, EvalError, KeyNote, KeyNotes, Literal, LoadKind, MergeFlags,
@@ -2208,24 +2208,34 @@ fn node_pair_with<C: DocumentCursor>(
     Ok((value, tree))
 }
 
-/// The presentation of a `keys` result (#5469): one leaf per key, each the key node's own, so
-/// `&k key`, `!!str t`, a quoted `"1"` and an alias key `*a` print as yq prints them. A plain
-/// `<<` takes the `!!merge` tag yq gives a merge key. `None` if a key fails to convert; the
-/// caller then prints the keys bare, as it did before.
-pub(super) fn key_nodes<F: DocumentFields>(fields: &F, collapse: bool) -> Option<CommentTree> {
-    let (_, trees) = key_list(fields, collapse)?;
-    Some(CommentTree::array(NodeMeta::empty(), trees))
-}
-
-/// A `keys` result built from the mapping's key nodes, value and presentation: what
-/// [`key_nodes`] gives the result, with each key's value alongside it. `None` if a key node
-/// fails to convert (the plain route decides those).
-fn keys_pair<F: DocumentFields>(fields: &F, collapse: bool) -> Option<ResultWithComments> {
+/// A `keys` result (#5469) built from the mapping's key nodes: each key's value, typed as its node
+/// is (#10064), and one leaf per key with the key node's own presentation, so `&k key`, `!!str t`,
+/// a quoted `"1"` and an alias key `*a` print as yq prints them. A plain `<<` takes the `!!merge`
+/// tag yq gives a merge key. `None` if a key node fails to convert (the plain route decides those).
+pub(super) fn keys_pair<F: DocumentFields>(
+    fields: &F,
+    collapse: bool,
+) -> Option<ResultWithComments> {
     let (values, trees) = key_list(fields, collapse)?;
     Some((
         OwnedValue::Array(values.into_iter().collect()),
         CommentTree::array(NodeMeta::empty(), trees),
     ))
+}
+
+/// The error yq's JSON encoder raises on a `keys` result that lists a number it cannot parse
+/// (`12345678901234567890: a`), as its text is already lost in the listed value (#7141, #10064).
+#[cold]
+pub(super) fn keys_json_int_error<F: DocumentFields>(
+    fields: &F,
+    collapse: bool,
+) -> Option<EvalError> {
+    fn of_key<C: DocumentCursor>(key: &C) -> Option<String> {
+        yq_cursor_json_int_error_msg_at_depth::<C::Value>(key, 2)
+    }
+    DistinctKeyCursors::new(fields, collapse)
+        .find_map(|(_, key)| of_key(&key))
+        .map(EvalError::decode_failure)
 }
 
 /// `keys` of a document node: a mapping's key nodes ([`keys_pair`]), or a sequence's indices,
