@@ -44444,7 +44444,7 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // Map & Iteration (#8495: child-evaluating builtins step below the document root)
         Builtin::Map(f) => yq_in_child::<S, _>(|| builtin_map::<W, S>(f, value, optional)),
         // #7171: the array it stands for, run for this one context node.
-        Builtin::Filter(array) => eval_single::<W, S>(array, value, optional),
+        Builtin::Filter(array) => builtin_filter::<W, S>(array, value, optional),
         Builtin::MapValues(f) => {
             yq_in_child::<S, _>(|| builtin_map_values::<W, S>(f, value, optional))
         }
@@ -45774,6 +45774,27 @@ fn bridged_map_meta<W: Clone + AsRef<[u64]>>(
         .map_or((0, None), |(src, shared)| {
             super::eval_generic::seq_map_meta_from_bridged(src, shared.as_ref())
         })
+}
+
+/// `filter(f)` as the array it stands for. Over a bridged document yq gives that array the flow
+/// style and tag of the node it filters, as [`builtin_map`] does (#9967).
+#[inline(never)]
+fn builtin_filter<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    array: &Expr,
+    value: StandardJson<'a, W>,
+    optional: bool,
+) -> QueryResult<'a, W> {
+    let meta = if S::TAG == EvalTag::Yq && super::presentation_bridge::active() {
+        bridged_map_meta(&value)
+    } else {
+        (0, None)
+    };
+    match eval_single::<W, S>(array, value, optional) {
+        QueryResult::Owned(v) if meta != (0, None) => QueryResult::Owned(
+            super::eval_generic::with_elem_sources_and_flow(v, Vec::new(), meta),
+        ),
+        other => other,
+    }
 }
 
 fn builtin_map<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
