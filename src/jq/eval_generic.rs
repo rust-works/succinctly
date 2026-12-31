@@ -19647,15 +19647,15 @@ mod update_pos {
         };
         let new = || PosNode::new(new_pos, new_children.clone());
         let entry = |key_pos: (usize, usize), mut child: PosNode| {
-            // Its key is now `value`, which is on no line.
-            child.meta.2 = None;
+            let mut key = PosNode::new(key_pos, PosChildren::None);
+            key.meta.0 = tok;
+            // The key node stands at `key` with its style and comments (#10088). The key of the
+            // child is now `value`, which is on no line.
+            let key_node = child.meta.2.take();
+            key.meta.1 = key_node.map(|id| (id, super::META_ALL | POS_NODE_EXACT));
             let mut entry = blank(tok);
             entry.children = PosChildren::Map(alloc::vec![
-                (
-                    "key".to_string(),
-                    (0, 0),
-                    PosNode::new(key_pos, PosChildren::None)
-                ),
+                ("key".to_string(), (0, 0), key),
                 ("value".to_string(), (0, 0), child),
             ]);
             entry
@@ -88610,9 +88610,10 @@ fn eval_map_family_positioned<S: EvalSemantics, V: DocumentValue>(
 
 /// `id`, where `value` stands, for the entries that a `with_entries(body)` makes of it, and the
 /// position tree of each entry, so that `.value | line` and `.key | line` answer after an earlier
-/// write and in the body of a `|=`, where they were `0` (#9854). `None` where `body` reads no
-/// position, or reads a `parent`, whose other members that tree does not hold, and where `value` is
-/// an alias or has nodes of its own to ask.
+/// write and in the body of a `|=`, where they were `0` (#9854), and `style`, `anchor`, `alias` and
+/// the comments, where they were empty (#10088). `None` where `body` reads none of them, or reads a
+/// `parent`, whose other members that tree does not hold, and where `value` is an alias or has nodes
+/// of its own to ask.
 #[cold]
 #[inline(never)]
 fn yq_entries_pos_identity<V: DocumentValue>(
@@ -88623,7 +88624,7 @@ fn yq_entries_pos_identity<V: DocumentValue>(
     if !id.has_yq_pos_children()
         || id.has_yq_exact_cursor_node()
         || id.alias_home.is_some()
-        || !crate::jq::walk::uses_position_builtins(body)
+        || !expr_reads_any_node_metadata(body)
         || any_subexpr(body, &mut |e| {
             matches!(e, Expr::Builtin(Builtin::Parent | Builtin::ParentN(_)))
         })
