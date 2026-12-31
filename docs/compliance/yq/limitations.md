@@ -3169,6 +3169,24 @@ yq writes each output in turn, so an output that names the target reads what the
 A right side that copies the targets themselves (`.l[] = [.l[]]`, `.l[] = ([.l[]] | join("-"))`) doubles at every target, and yq runs out of memory on a few dozen.
 Here it is refused once it holds more than about four million nodes and bytes (`the right side of the assignment reads what the assignment writes, and has grown to ... nodes and bytes`), and the document is not written ([ADR-0018](../../adrs/adr-0018.md)).
 
+### `tag`, `type` and `kind` in the right side of `=` and `op=` (#10085)
+
+Since [#10085](https://github.com/rust-works/succinctly/issues/10085) the right side of `=` and `op=` reads `tag`, `type` and `kind` from the document's nodes: `.l = [.l[] | select(tag == "!Sub")]` over `l: [!Sub a, b]` keeps `!Sub a`, where it wrote `l: []`.
+They are still read from the value, which has the plain value's own tag for a custom tag or a timestamp, in these right sides:
+
+- one that reads what the write changes or creates, other than at or below a single target: `.l[] = (.l[0] | tag)`, `.k = [.[] | tag]`, `.k = [.. | select(tag == "!Sub")]`, `.l[0] = (.l | map(tag))`;
+- one of a target that is more than fields, indexes and `.[]`: `(.a, .b) = (.m.p | tag)`, `(.l[] | select(. == "b")) = (.m.p | tag)`, `.[.n] = (.m.p | tag)`;
+- one that writes, has an effect or reads another file: `.k = (.a | .t = 5 | .t | tag)`;
+- one behind an earlier write of the same pipe: `.z = 1 | .k = (.l[0] | tag)`;
+- one that also encodes a node, or that encodes and calls `map`: `.k = (.l[] | select(tag == "!Sub") | to_yaml)`;
+- one that calls `map_values`: `.k = (.m | map_values(tag))`;
+- one that is itself `map`, `filter`, `sort_by`, `group_by`, `unique_by` or `with_entries` of the node the write stands on: `. = map(select(tag == "!Sub"))` writes `[]`, where `. = [.[] | select(tag == "!Sub")]` keeps the items;
+- any in a document that holds equal values under different tags, which could not be told apart once written: `.l = [.l[] | select(tag != "!Sub")]` over `l: [!Sub a, !Ref a]` keeps both, and `select(tag == "!Sub")` writes `l: []`.
+  Such a pair anywhere below the node the write stands on counts, `1` and `1.0` as well as `!Ref a` and a plain `a`;
+- any in a document with an alias, where the `tag`, `type` and `kind` of the alias itself are read as in yq ([#8519](https://github.com/rust-works/succinctly/issues/8519)).
+
+A node selected by its tag and written to another place may lose its tag, comment and quoting there: `.k = (.l[] | select(tag == "!Ref"))` writes `k: c` for yq's `k: !Ref c`.
+
 ### `=` and `op=` resolve every target before they write (#8142)
 
 yq collects the target nodes of `=`, `|=` and `op=` first and then updates each node in place, replacing its children with copies of the new value's.
