@@ -136,7 +136,8 @@ fn read_node<C: DocumentCursor>(
 }
 
 /// What yq makes of a number's text, or `None` where it reads another number (`0x10` is `0` to its
-/// `Sscanf`, `1_000` is `1`), an octal, an integer past 64 bits, or a JSON float past 2^53.
+/// `Sscanf`, `1_000` is `1`), an octal, or an integer past 64 bits. A JSON document's
+/// whole float is an integer already.
 fn number(text: &str, json: bool) -> Option<String> {
     let digits = text.trim_start_matches(['+', '-']);
     if digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -148,13 +149,7 @@ fn number(text: &str, json: bool) -> Option<String> {
     if text.contains(|c: char| !c.is_ascii_digit() && !".eE+-".contains(c)) {
         return None;
     }
-    let limit = if json {
-        9_007_199_254_740_992.0
-    } else {
-        f64::MAX
-    };
-    let f = text.parse::<f64>().ok();
-    let f = f.filter(|f| (-limit..=limit).contains(f))?;
+    let f = text.parse::<f64>().ok().filter(|f| f.is_finite())?;
     // yq's JSON reader keeps no negative zero.
     let f = if json { f + 0.0 } else { f };
     Some(correct_shortest_decimal_tiebreak(f, f.to_string(), 0))
@@ -171,7 +166,7 @@ fn is_identifier(text: &str) -> bool {
 /// Whether `c` is surely what it was after the NFC normalization `cty` gives every string: the blocks
 /// in common use that hold no combining mark and no character that decomposes to another.
 fn is_nfc_stable(c: char) -> bool {
-    matches!(u32::from(c), 0..=0x2ff | 0x400..=0x482 | 0x2010..=0x2027 | 0x3041..=0x3096
+    matches!(u32::from(c), 0..=0x2ff | 0x400..=0x482 | 0x2002..=0x2027 | 0x3041..=0x3096
         | 0x4e00..=0x9fff | 0xac00..=0xd7a3 | 0x1f300..=0x1f64f)
 }
 

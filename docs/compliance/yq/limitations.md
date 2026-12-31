@@ -9779,7 +9779,7 @@ So on a YAML input these still differ:
 ### `-o=hcl` — writes the document's own nodes and refuses the rest ([#7245](https://github.com/rust-works/succinctly/issues/7245))
 
 `-o=hcl` is a port of yq's HCL encoder, whose text depends on each node's style: a block-style mapping is a block and a flow one an attribute, and an unquoted string is an expression.
-Where it answers a mapping, the answer is yq v4.53.3's (except that an integer of a JSON document past 2^53 keeps its digits); a refusal exits 1 with a message, and `-C`, which colours the output in yq, does nothing here.
+Where it answers a mapping, the answer is yq v4.53.3's (except that an integer of a JSON document past 2^53 keeps its digits, as does a float that is a power of two such as 2^64, whose last digit yq gets wrong); a refusal exits 1 with a message, and `-C`, which colours the output in yq, does nothing here.
 
 Not written yet, though yq writes it:
 
@@ -9791,7 +9791,7 @@ Refused because yq's own text is no HCL or holds another value (ADR-0018 rule 4)
 
 - An unquoted string that is not a name or a dotted path: `a: hello world` is `a = hello world` in yq, which `yq -p hcl` cannot read, and `b/c` becomes a division.
 - A key that is no HCL identifier (`x y: 1` is `x y = 1` in yq), and `for` as a key of an attribute's mapping.
-- `0x10` (`0` in yq), `1_000` (`1`), `010` (`10`), an integer past 64 bits, a JSON float past 2^53 (its exact digits; not written yet), `True` (`false`), and a string holding two or more spaces before a `=` (yq leaves one).
+- `0x10` (`0` in yq), `1_000` (`1`), `010` (`10`), an integer past 64 bits, `True` (`false`), and a string holding two or more spaces before a `=` (yq leaves one).
 - A block with two or more labels that holds only blocks: yq loses the last label.
 
 ### `-p base64|uri` — read as the string they decode to; invalid UTF-8 and `--front-matter` differ ([#6925](https://github.com/rust-works/succinctly/issues/6925))

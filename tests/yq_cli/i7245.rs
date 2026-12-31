@@ -34,8 +34,8 @@ fn hcl_output_matches_yq_7245() -> Result<()> {
         assert_eq!(got, (want.to_string(), code), "{filter} over {input:?}");
     }
     // yq's JSON decoder gives its nodes no style: strings are expressions and `{}` is a block.
-    let input = r#"{"a":"x","b":{"c":{"d":1.50}},"e":[1.0,"q r"],"f":{},"g":-0.0,"h":1e3,"i":{"j":1,"k":{}}}"#;
-    let want = "a = x\nb \"c\" {\n  d = 1.5\n}\ne = [1, \"q r\"]\nf {\n}\ng = 0\nh = 1000\ni {\n  j = 1\n  k {\n  }\n}\n";
+    let input = r#"{"a":"x","b":{"c":{"d":1.50}},"e":[1.0,"q r"],"f":{},"g":-0.0,"h":1e3,"i":{"j":1,"k":{}},"l":4611686018427387904.0}"#;
+    let want = "a = x\nb \"c\" {\n  d = 1.5\n}\ne = [1, \"q r\"]\nf {\n}\ng = 0\nh = 1000\ni {\n  j = 1\n  k {\n  }\n}\nl = 4611686018427387904\n";
     let got = run_yq_stdin(".", input, &["-e", "-p", "json", "-o", "h"])?;
     assert_eq!(got, (want.to_string(), 0));
     Ok(())
@@ -49,7 +49,6 @@ fn hcl_output_refuses_what_it_does_not_write_7245() -> Result<()> {
         (".b", "a: &x {c: 1}\nb: *x", none),
         (".x[]", "x:\n  # one\n  - a: 1\n  # two\n  - b: 2", none),
         (".", r#"{"a":"true"}"#, &["-p", "json"][..]),
-        (".", r#"{"a":4611686018427387904.0}"#, &["-p", "json"][..]),
     ];
     for (filter, input, args) in nodes.chain(more) {
         let args = [&["-o", "hcl"][..], args].concat();
