@@ -1429,7 +1429,7 @@ pub(super) fn is_single_doc_map_write(expr: &Expr) -> bool {
 /// Whether `expr` is a pure entry-list, key-list, or `pick` expression (optionally wrapped in
 /// `[...]` or `{...}`) whose presentation [`trace`] can replay as the right side of an
 /// assignment (`.r = (to_entries | reverse)`, `.r = [to_entries]`, `.r = {"k": to_entries}`,
-/// `.c = pick(["a"])`, #9258, #5003).
+/// `.c = pick(["a"])`, #9258, #5003), or a `[NAV | .[] | key]` listing (`.k = [.m[] | key]`, #9967).
 pub(super) fn assign_entries_rhs_supported(expr: &Expr) -> bool {
     fn shape_ok(expr: &Expr) -> bool {
         match super::strip_parens(expr) {
@@ -1440,16 +1440,17 @@ pub(super) fn assign_entries_rhs_supported(expr: &Expr) -> bool {
             other => pure_tail_stage(other) && !expr_mutates(other) && omit_is_rooted(other),
         }
     }
-    succinctly::jq::walk::contains_builtin(expr, |b| {
-        matches!(
-            b,
-            Builtin::ToEntries
-                | Builtin::Keys
-                | Builtin::KeysUnsorted
-                | Builtin::Pick(_)
-                | Builtin::Map(_)
-        )
-    }) && shape_ok(expr)
+    key_array_nav_parts(expr).is_some()
+        || succinctly::jq::walk::contains_builtin(expr, |b| {
+            matches!(
+                b,
+                Builtin::ToEntries
+                    | Builtin::Keys
+                    | Builtin::KeysUnsorted
+                    | Builtin::Pick(_)
+                    | Builtin::Map(_)
+            )
+        }) && shape_ok(expr)
 }
 
 /// Index `k` where a pipe `parts` splits into a `keys`-bearing navigation construction
