@@ -143,6 +143,10 @@ pub(super) fn gather_and_evaluate(
             let (all_docs, presented_indexes, alias_tables) =
                 eval_all_documents_keeping(&gathered.0, args.document, &presented_sources, true)?;
             run.document_count = Some(all_docs.len());
+            // #10100: whether a document read has an alias or a merge key. The list route answers a
+            // write whose right side reads the document without these tables, so the aliases of a
+            // node it writes keep their old value, in every output format.
+            let shares_nodes = !alias_tables.is_empty();
             let resolved_expr = resolve_eval_all_fold_write_targets(&all_docs, expr);
             let expr = resolved_expr.as_ref().unwrap_or(expr);
             let filter_expr = match resolved_expr.as_ref() {
@@ -178,7 +182,7 @@ pub(super) fn gather_and_evaluate(
                     || (single_doc_write
                         && all_docs.len() == 1
                         && args.document.is_none()
-                        && presents_or_tag)
+                        && (presents_or_tag || shares_nodes))
                     || (nav_meta_write
                         && !all_docs.is_empty()
                         && presents_or_tag
