@@ -2,8 +2,8 @@
 //! element, a sequence repeats it, `+@name` keys are attributes, `+content` the text, `+p_target` a
 //! processing instruction, `+directive` a directive, `-I` spaces of indent. Every answer was captured from
 //! yq v4.53.3; a row is kept only when both agree on stdout and the exit status. Left out because they
-//! still differ (see `docs/compliance/yq/limitations.md`): a comment, a null written `~`, a boolean written
-//! `True` and an empty document.
+//! still differ (see `docs/compliance/yq/limitations.md`): a comment, a null written `~` and a boolean written
+//! `True`.
 
 use anyhow::Result;
 

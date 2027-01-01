@@ -9196,11 +9196,11 @@ Still diverging: `..` over an owned value produced by a transform that drops mem
 An input with no bytes at all reads no document in yq, and a run that read none evaluates once against one
 empty document (`printf '' | yq '.a'` is `null`, `.a = 1` is `a: 1`; `yq '.a' empty.yaml one.yaml` prints
 `1`; `yq '.a' e1.yaml e2.yaml`, both empty, prints `null` once with `file_index` 0). `succinctly yq` reads that
-document as an input of one line break, so it answers like yq wherever a line-break document
-does, and differs where one does not: `-o=kyaml` prints a blank line ahead of the `null` yq prints.
+document as an input of one line break, so it answers like yq wherever a line-break document does.
+That line break is no blank line of an input, so `-o=xml` writes nothing for the document and `-o=kyaml` a bare `null`, as yq does, where a file of one line break prints `<!--` / `-->` and a blank line ahead of the `null` ([#10194](https://github.com/rust-works/succinctly/issues/10194), `tests/yq_cli/i10194.rs`).
 `line` and `column` are `0`, as in yq (#7052).
 `filename` is empty over it, as in yq ([#5721](https://github.com/rust-works/succinctly/issues/5721)).
-`-n` is this document too (#7052): `yq -n .` prints a blank line, and every row above differs under `-n` as it does for an empty input.
+`-n` is this document too (#7052): `yq -n .` prints a blank line, and every row above is the same under `-n`.
 An assignment to a literal target (`1 = 5`, `"a" |= 5`, `(1, 2) = 5`) selects no node and returns its context, so `yq -n '1 = 5'` is a blank line as in yq ([#5828](https://github.com/rust-works/succinctly/issues/5828)).
 The update filter or right-hand side still runs on literal, metadata-getter, and other untracked no-path targets (including `style()`, `tag()`, `anchor()`, `alias()`, `line_comment()`, `head_comment()`, `foot_comment()`, `line`, `column`, `select`-filtered literals, `//`, builtins such as `has`/`join`/`to_json`, and under `--eval-all`), propagating errors while leaving the document unchanged on success.
 Detached cursor-metadata targets whose navigation prefix exists in the document resolve their live YAML metadata (`line`, `column`, `style()`, `tag()`, `kind`, `anchor()`, `alias()`, and `*_comment()`) before running the filter or assignment, so `line |= (1 % .)` on `a: 1` returns `a: 1` as in yq; nested updates inside `with(.a; line |= ...)` still evaluate without a cursor.
@@ -9217,7 +9217,6 @@ A tag is set after the writes, so `.a tag = "!!str", .a -= 1` over `a: 1` writes
 `line` and `column` read `0` after a metadata write, so `.a style = "double", .b = line` writes `b: 0`, where yq writes the line.
 Any other comma still writes to a copy per branch: `.a = 5, .b = 6, .c = 7` prints three documents with one write each, where yq prints the finished document twice, `.a = 5, .a` prints the old `.a` second, `{"k": (.a = 5, .b = 6)}` makes two objects where yq makes one, and `[.a = 5, .b = 6] | length` is `2` where yq answers `1`.
 A write of the document into itself (`.b = .`, `.b = (1 = 5)`) stores the document as it was, with `b: null` in it, where yq links the node to itself and prints `b: !!null {}` or a truncated cycle.
-`-n -o=xml .` prints nothing in yq and `<!--` / `-->` / `null` here.
 A result that is a document with no content (`# c`, an empty input) is written once, with no blank line after it, by `select`, `(.)` and `..` as by `.`.
 Under `-0` the NUL replaces the line break the header ends in (`# c<NUL>`, and a lone NUL over an empty input), as in yq; with `--colors` a comment's span keeps its break, as yq's does.
 `--eval-all` over an empty input prints it as yq does too ([#5721](https://github.com/rust-works/succinctly/issues/5721)): `[.]` is `-`, `{"a": .}` is `a:`, `select(true)` is a blank line or the comment-only file's comments, and `.a, filename` writes no `---` between its results.
@@ -10225,7 +10224,7 @@ These rows differ:
   The comments before the first element are that first key's head comment, as yq's decoder gave them (#7202), so a first line's trailing blank survives (`<!-- ` and a line break stays `<!-- `).
   Every other comment of a run that read one XML file is on the node yq's decoder gave it as well, entry by entry, matched by key ([#7212](https://github.com/rust-works/succinctly/issues/7212)), so a comment after a closing tag stays after it.
   A run that read several XML files, an entry a write added or renamed, a result that is not the whole document (`.r`, `{"r": .r.y}`) and a sequence a write reordered or resized have those comments attributed by the YAML reader, as the first bullet above says.
-- **Some runs read no document from an empty, blank or comment-only file among several** ([#8162](https://github.com/rust-works/succinctly/issues/8162)), and read a single one as the empty document of a run that read none (`filename` is empty over it, and `-o=xml` writes `<!--` / `-->` without `--eval-all`).
+- **Some runs read no document from an empty, blank or comment-only file among several** ([#8162](https://github.com/rust-works/succinctly/issues/8162)), and read a single one as the empty document of a run that read none (`filename` is empty over it).
   These are `-i`, with and without `--eval-all`; `--split-exp`; `--doc`; and, without `--eval-all`, a `del()` of the root spelled with parentheses or a pipe (`del((.))`, `del(.|.)`).
   `-e` under an `-o=<format>` encoder reads it, and counts it as no match, as yq does ([#8177](https://github.com/rust-works/succinctly/issues/8177)).
   So `ea -i 'del(.)'` over three files and an empty fourth writes the first two to the first file, where yq writes three, and over one file and an empty one empties it, where yq keeps it.
@@ -10323,7 +10322,7 @@ These rows differ:
 - `--front-matter` with an explicit `-p toml` is refused (`--front-matter and --input-format toml are incompatible`), as `-p json` is, where yq decodes the front matter as TOML.
 - **Speed.** A run of `[[array]]` tables is written in place here, so 20,000 of them read in half a second; yq copies the array once per table and takes minutes (500 tables take 0.4 s there, 2,000 take 11 s).
 
-### `-o=xml` — a rebuilt value loses its comments, and a source spelling and an empty document are not read (#6924, #7117, #7156)
+### `-o=xml` — a rebuilt value loses its comments (#6924, #7117, #7156)
 
 `-o=xml` is a port of yq's XML encoder over Go's `encoding/xml` printer (its indentation state, its text and attribute escapes, the refusals of a start tag with no name, of an attribute that is not a scalar, of a processing instruction with a bad target or a `?>` and of a malformed directive) and agrees with yq v4.53.3 on 5,000 random JSON documents.
 A node's head, line and foot comments are written as yq's encoder writes them (#7117): above its element, inside it after its text, after its end tag, and the first document's leading comment block ahead of the first element, with yq's own text for a `---` line in it (`$yqDocSeparator$`).
@@ -10338,7 +10337,6 @@ So these still differ on a YAML input:
 - A comment block that a blank line splits (`# f`, a blank line, `# g` under a key) is one comment here, where yq makes the first the key's foot comment and the second the next key's head comment or the mapping's foot comment, so it writes two XML comments and this writes one (`<!-- f --><!-- g -->` against `<!-- f`, an empty line, `g -->`).
   The attribution is the one `head_comment` and `foot_comment` report (`.a | key | foot_comment`), so it is not special to XML.
 - A foot comment in a file with CRLF line ends keeps its line break in yq (`<!-- f`, a line break, `-->`), where it has none here.
-- An empty document, which yq prints as nothing, is `null` here (#5721).
 - A processing-instruction target is checked with an approximation of Go's XML name tables (Unicode letters, digits, `-`, `.`, the middle dot and the common combining marks), so a character the tables treat differently is accepted or refused here and not in yq.
 - The `--xml-keep-namespace`, `--xml-raw-token`, `--xml-skip-directives`, `--xml-skip-proc-inst` and `--xml-strict-mode` flags are read by `-p xml` (see `-p xml` below); `-o xml` has no use for them.
 
