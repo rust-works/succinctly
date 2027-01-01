@@ -3896,7 +3896,10 @@ fn has_reshape(expr: &Expr) -> bool {
 /// Skip ordinary navigation and writes, whose existing paths already carry
 /// metadata. A supported full expression must contain an actual reshape.
 pub(super) fn needed(expr: &Expr) -> bool {
-    supported(expr) && omit_is_rooted(expr) && env_replayable(expr) && has_reshape(expr)
+    supported(expr)
+        && omit_is_rooted(expr)
+        && env_replayable(expr)
+        && (has_reshape(expr) || writes_loaded_nodes(expr))
 }
 
 /// Like [`needed`] for JSON output when a document may hold `<<` keys (#8740): `-o=json`
@@ -3923,6 +3926,192 @@ fn is_load(expr: &Expr) -> bool {
         Expr::Paren(inner) => is_load(inner),
         other => is_from_yaml(other),
     }
+}
+
+/// The file and the steps of a static read into a loaded document (`load("f.yaml").a[0]`, #10138).
+/// `None` for the whole document and for a file name that is no literal.
+fn loaded_navigation(expr: &Expr) -> Option<(&str, Vec<&Expr>)> {
+    let mut stages = Vec::new();
+    flatten_pipe(expr, &mut stages);
+    let (&file, steps) = stages.split_first()?;
+    let name = literal_load_document_name(file)?;
+    let steps: Vec<&Expr> = steps
+        .iter()
+        .copied()
+        .filter(|step| !matches!(step, Expr::Identity))
+        .collect();
+    (!steps.is_empty() && steps.iter().all(|step| static_path(step))).then_some((name, steps))
+}
+
+/// Whether `expr` is a `PATH = load("f.yaml").a` ([`loaded_navigation`]) or a pipe of nothing else.
+/// Beside another stage such a write alone does not ask for the replay: the plain route carries
+/// more of what the other stage copies (`.z = .w | .x = load("f.yaml").a`).
+fn writes_loaded_nodes(expr: &Expr) -> bool {
+    match expr {
+        Expr::Assign { value, .. } => loaded_navigation(value).is_some(),
+        Expr::Pipe(parts) => !parts.is_empty() && parts.iter().all(writes_loaded_nodes),
+        _ => false,
+    }
+}
+
+/// Replay a program that [`writes_loaded_nodes`]. `None`, the plain route, where any of its writes
+/// is not followed.
+#[cold]
+#[inline(never)]
+fn trace_loaded_writes(expr: &Expr, input: &ResultWithComments) -> Option<ResultWithComments> {
+    match expr {
+        Expr::Pipe(parts) => parts
+            .iter()
+            .try_fold(input.clone(), |at, part| trace_loaded_writes(part, &at)),
+        _ => trace_navigated_write(expr, input, 0),
+    }
+}
+
+/// The node a [`loaded_navigation`] reads, as it stands in the file but for what is said of its key:
+/// the comments above and below the entry (yq keeps those on the key node, which is not read).
+/// `None` for an absent node, for a sequence item with comments around it, which yq prints
+/// elsewhere, and for a block collection with a line comment.
+fn navigated_node(read: &Expr, depth: usize) -> Option<ResultWithComments> {
+    let (name, steps) = loaded_navigation(read)?;
+    let (&last, before) = steps.split_last()?;
+    let mut at = super::load_document_pair(name)?;
+    for step in before {
+        at = trace_at_depth(step, &at, &[], depth + 1)?;
+    }
+    let (value, node) = if let Expr::Field(key) = last {
+        let OwnedValue::Object(fields) = &at.0 else {
+            return None;
+        };
+        let value = fields.get(key.as_str())?.clone();
+        let mut node = at.1.field(key).clone();
+        *node.meta_mut() = node.meta().with_head_foot(Vec::new(), Vec::new());
+        (value, node)
+    } else {
+        let (value, node) = trace_at_depth(last, &at, &[], depth + 1)?;
+        let meta = node.meta();
+        let around = [
+            meta.head_comment(),
+            meta.foot_comment(),
+            meta.value_head(),
+            meta.value_foot(),
+        ];
+        if value.is_null() || around.iter().any(|lines| !lines.is_empty()) {
+            return None;
+        }
+        (value, node)
+    };
+    let in_block =
+        matches!(value, OwnedValue::Object(_) | OwnedValue::Array(_)) && node.style() != "flow";
+    (!in_block || node.meta().comment.is_none()).then_some((value, node))
+}
+
+/// Replay `PATH = load("f.yaml").a` (#10138): the node read keeps its presentation where it is
+/// written. `None` for any other write, and where [`navigated_written`] does not follow yq. Nor is a
+/// document with a merge key followed, or a path below its root in one with an alias: the write may
+/// reach a node that `PATH` does not name.
+fn trace_navigated_write(
+    expr: &Expr,
+    input: &ResultWithComments,
+    depth: usize,
+) -> Option<ResultWithComments> {
+    let Expr::Assign { path, value: read } = expr else {
+        return None;
+    };
+    loaded_navigation(read)?;
+    let names = field_chain(path)?;
+    let (value, tree) = input;
+    if super::holds_merge_record(tree) || (names.len() > 1 && super::holds_alias_mark(tree)) {
+        return None;
+    }
+    let (loaded_value, loaded) = navigated_node(read, depth)?;
+    let result = evaluated(expr, value)?;
+    // The node written is the one the replay read: not a file that changed between the reads.
+    let written = names.iter().try_fold(&result, |at, name| match at {
+        OwnedValue::Object(fields) => fields.get(name.as_str()),
+        _ => None,
+    })?;
+    if *written != loaded_value {
+        return None;
+    }
+    let old = names
+        .iter()
+        .try_fold((value, tree), |(at, at_tree), name| match at {
+            OwnedValue::Object(fields) => fields
+                .get(name.as_str())
+                .map(|child| (child, at_tree.field(name))),
+            _ => None,
+        });
+    let loaded = navigated_written(old, &loaded_value, loaded)?;
+    let base = if value.is_null() {
+        // A null input has no mapping to write into: the write makes one.
+        empty_object()
+    } else {
+        let targets = collect_write_targets(expr, Some(value))?;
+        reconcile_presentation(value, tree, &result, &targets)
+    };
+    Some((result, with_node_at(&base, &names, loaded)?))
+}
+
+/// `node`, which reads as `new`, as `=` writes it over `old`. yq's write leaves the comments around
+/// the old entry, and the old line comment where `node` has none (a block collection hands it on to a
+/// later line, see `defer_held_line_comments`), and drops the anchor of `node`.
+///
+/// `None`, the plain route, for an alias and where yq keeps more of the old node than that: its
+/// anchor, its tag, the comments inside it, or its style, which stays when the two nodes are of one
+/// kind and type and the old one is not an empty collection.
+fn navigated_written(
+    old: Option<(&OwnedValue, &CommentTree)>,
+    new: &OwnedValue,
+    mut node: CommentTree,
+) -> Option<CommentTree> {
+    /// The type of a scalar read from a file: a plain date is a `!!timestamp`.
+    fn scalar_type(value: &OwnedValue, style: &str) -> &'static str {
+        match value {
+            OwnedValue::String(text) if style.is_empty() => go_yaml_resolved_tag(text),
+            _ => core_tag_of(value),
+        }
+    }
+    if node.alias_name().is_some() {
+        return None;
+    }
+    node.meta_mut().anchor = None;
+    let Some((old_value, old_tree)) = old else {
+        return Some(node);
+    };
+    let own = old_tree.meta();
+    if own.anchor.is_some()
+        || own.tag().is_some()
+        || !own.value_head().is_empty()
+        || !own.value_foot().is_empty()
+    {
+        return None;
+    }
+    let style = node.style();
+    if !own.style.is_empty() && own.style != style {
+        let keeps_own = match (old_value, new) {
+            (OwnedValue::Object(fields), OwnedValue::Object(_)) => !fields.is_empty(),
+            (OwnedValue::Array(items), OwnedValue::Array(_)) => !items.is_empty(),
+            (OwnedValue::Object(_) | OwnedValue::Array(_), _)
+            | (_, OwnedValue::Object(_) | OwnedValue::Array(_)) => false,
+            _ => {
+                node.meta().tag().is_some()
+                    || scalar_type(old_value, own.style) == scalar_type(new, style)
+            }
+        };
+        if keeps_own {
+            return None;
+        }
+    }
+    let mut meta = node.meta().with_head_foot_of(
+        own.head_comment().to_vec(),
+        own.foot_comment().to_vec(),
+        own,
+    );
+    if meta.comment.is_none() {
+        meta.comment.clone_from(&own.comment);
+    }
+    *node.meta_mut() = meta;
+    Some(node)
 }
 
 /// Whether `expr` is an `env(NAME)` (in parentheses or not), which reads nothing of its input (#8009).
@@ -4329,16 +4518,19 @@ fn file_index_test(condition: &Expr) -> Option<usize> {
 }
 
 pub(super) fn trace(expr: &Expr, input: &ResultWithComments) -> Option<ResultWithComments> {
-    trace_with_aliases(expr, input, &[])
+    trace_at_depth(expr, input, &[], 0)
 }
 
-/// [`trace`] with the outer document's alias groups, so key renames and writes through aliases or
-/// slice aliases keep comments, quoting, and alias marks (#8139).
+/// [`trace`] of a whole program with the outer document's alias groups, so key renames and writes
+/// through aliases or slice aliases keep comments, quoting, and alias marks (#8139).
 pub(super) fn trace_with_aliases(
     expr: &Expr,
     input: &ResultWithComments,
     groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
 ) -> Option<ResultWithComments> {
+    if writes_loaded_nodes(expr) {
+        return trace_loaded_writes(expr, input);
+    }
     trace_at_depth(expr, input, groups, 0)
 }
 
@@ -5686,9 +5878,9 @@ fn trace_at_depth(
                 }
             })
         }
-        Expr::Assign { .. } | Expr::Update { .. } => {
-            reconcile_write_pair(expr, input, active_groups)
-        }
+        // #10138: beside a stage that is replayed anyway, `.x = load("f.yaml").a` is followed here.
+        Expr::Assign { .. } | Expr::Update { .. } => trace_navigated_write(expr, input, depth)
+            .or_else(|| reconcile_write_pair(expr, input, active_groups)),
         // #6089: a renamed key keeps its node: its quoting, anchor and comments move to the new name,
         // and the value under it is untouched.
         Expr::MetaAssign {
