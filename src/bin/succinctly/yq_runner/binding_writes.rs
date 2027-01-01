@@ -23,7 +23,7 @@ struct Turn<'a> {
 /// One write of a turn.
 struct Write {
     target: Vec<MetaPathStep>,
-    write: Expr,
+    made: Expr,
     deletes: bool,
     /// The write replaces the node by a construction.
     rebuilds: bool,
@@ -192,7 +192,7 @@ fn in_turn<W: AsRef<[u64]> + Clone>(
         if !answer_is_there {
             return None;
         }
-        chain.extend(made.into_iter().map(|write| write.write));
+        chain.extend(made.into_iter().map(|write| write.made));
     }
     chain.extend(nav_expr_of(&answers));
     let chain = Expr::pipe(chain);
@@ -282,7 +282,7 @@ impl Turn<'_> {
         }
         Some(Write {
             target,
-            write: made,
+            made,
             deletes: value.is_none(),
             rebuilds: value.is_some_and(|value| {
                 matches!(strip_parens(value), Expr::Array(_) | Expr::Object(_))
@@ -297,6 +297,7 @@ impl Turn<'_> {
     /// is bound to there. A node around the target or below it is not read, since the write changes it
     /// under the copy. An update's (`target` is `None`) is read from the node it updates, where the
     /// variable can only be its text.
+    #[allow(clippy::suspicious_operation_groupings)] // Either path may stand under the other.
     fn read(&self, expr: &Expr, target: Option<&[MetaPathStep]>) -> Option<Expr> {
         let read = |expr: &Expr| self.read(expr, target);
         if let Some(below) = self.below(expr) {
