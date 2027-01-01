@@ -950,8 +950,9 @@ mod imp {
         });
     }
 
-    /// Records that the filter under the open gate encodes YAML and that its document may hold a
-    /// plain scalar yq reads as no string and the value keeps as one (`2024-01-02`, `0b11`), so
+    /// Records that a plain number or date is to be stamped.
+    ///
+    /// The filter under the open gate encodes YAML and its document may hold a plain scalar yq reads as no string and the value keeps as one (`2024-01-02`, `0b11`), so
     /// that such a node is stamped though its lines hold no other presentation (#10184).
     pub fn mark_bare_text() {
         OPEN.with(|open| {

@@ -9809,10 +9809,10 @@ fn stamp_cursor_with<C: DocumentCursor>(cursor: &C, known_present: bool) -> Opti
             return Some(src);
         }
     }
-    if !known_present
-        && !cursor.may_hold_presentation()
-        && !cursor.document_may_hold_bad_int()
-        && !(crate::jq::presentation_src::stamps_bare_text() && may_print_bare(cursor))
+    if !(known_present
+        || cursor.may_hold_presentation()
+        || cursor.document_may_hold_bad_int()
+        || crate::jq::presentation_src::stamps_bare_text() && may_print_bare(cursor))
     {
         return None;
     }
