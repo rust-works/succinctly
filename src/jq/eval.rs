@@ -168964,6 +168964,62 @@ fn peel_yq_dotless_stage(expr: &Expr) -> (&Expr, bool) {
     }
 }
 
+/// Whether `expr` yields at most one key, so that [`eval_yq_match_node_with`], which stops at the
+/// first output, reads all of it (#10188). An allowlist: what it does not know is evaluated as a
+/// stream, which keeps every output. A wildcard, `.["a", "b"]`, `..` and `.[]` are such streams.
+#[cold]
+#[inline(never)]
+fn yq_match_at_most_one(expr: &Expr) -> bool {
+    match peel_yq_dotless_stage(expr).0 {
+        // Each collects whatever its operand yields into one value, or reads one value as another.
+        Expr::Array(_)
+        | Expr::DeferredVar(_)
+        | Expr::Builtin(
+            Builtin::FromYaml
+            | Builtin::FromJson
+            | Builtin::Sort
+            | Builtin::Reverse
+            | Builtin::Unique
+            | Builtin::Flatten
+            | Builtin::ToEntries
+            | Builtin::Map(_),
+        ) => true,
+        // A filter has no node of its own to read: the stream evaluates it once.
+        Expr::Builtin(Builtin::Select(_)) => false,
+        Expr::Pipe(stages) => stages.iter().all(yq_match_at_most_one),
+        Expr::Arithmetic { left, right, .. } => {
+            yq_match_at_most_one(left) && yq_match_at_most_one(right)
+        }
+        Expr::IndexExpr { target, key } => {
+            yq_match_at_most_one(target) && yields_at_most_one_value(key)
+        }
+        Expr::SliceExpr { target, start, end } => {
+            yq_match_at_most_one(target)
+                && start.as_deref().is_none_or(yields_at_most_one_value)
+                && end.as_deref().is_none_or(yields_at_most_one_value)
+        }
+        Expr::Object(entries) => entries.iter().all(|entry| {
+            yq_match_at_most_one(&entry.value)
+                && match &entry.key {
+                    ObjectKey::Literal(_) => true,
+                    ObjectKey::Expr(key) => yq_match_at_most_one(key),
+                    ObjectKey::Bare => false,
+                }
+        }),
+        other => yields_at_most_one_value(other),
+    }
+}
+
+/// Whether a key or slice bound in a later stage of a pipe reads nothing of that stage's input:
+/// [`eval_yq_match_pipe_with`] evaluates it over the input of the whole pipe (#10188).
+fn yq_match_step_is_constant(key: &Expr) -> bool {
+    match unwrap_paren(key) {
+        Expr::Literal(_) | Expr::Var(_) | Expr::TrackedVar(_) | Expr::DeferredVar(_) => true,
+        Expr::Negate(inner) => yq_match_step_is_constant(inner),
+        _ => false,
+    }
+}
+
 /// Evaluate an `omit`/`pick` key expression into a [`YqMatchNode`] via a non-generic
 /// [`YqMatchEvalCtx`] (#8262).
 ///
@@ -169099,7 +169155,8 @@ fn eval_yq_match_stream_with(
             if tail.iter().all(|st| {
                 matches!(unwrap_paren(st), Expr::Builtin(Builtin::Select(_)))
                     && !needs_path_context(st)
-            }) {
+            }) && yq_match_at_most_one(prefix_expr.as_ref())
+            {
                 if let Some(YqMatchNode::Seq(items)) =
                     eval_yq_match_node_with(ctx, prefix_expr.as_ref(), optional, depth + 1)?
                 {
@@ -169152,16 +169209,6 @@ fn eval_yq_match_stream_with(
             }
         }
     }
-    fn is_single_pipe(stages: &[Expr]) -> bool {
-        !stages.iter().any(|st| {
-            let (peeled, _) = peel_yq_dotless_stage(st);
-            match peeled {
-                Expr::Iterate | Expr::Comma(_) | Expr::Builtin(Builtin::Select(_)) => true,
-                Expr::Pipe(inner) => !is_single_pipe(inner),
-                _ => false,
-            }
-        })
-    }
     match ctx.try_resolve_special(branch, optional)? {
         YqMatchSpecial::Node(n) => {
             out.push(n);
@@ -169170,19 +169217,21 @@ fn eval_yq_match_stream_with(
         YqMatchSpecial::Empty => return Ok(()),
         YqMatchSpecial::Unhandled => {}
     }
-    if match unwrap_paren(branch) {
+    if matches!(
+        unwrap_paren(branch),
         Expr::TrackedVar(_)
-        | Expr::Array(_)
-        | Expr::Object(_)
-        | Expr::SliceExpr { .. }
-        | Expr::IndexExpr { .. }
-        | Expr::Arithmetic {
-            op: ArithOp::Add, ..
-        }
-        | Expr::Builtin(Builtin::Keys | Builtin::KeysUnsorted) => true,
-        Expr::Pipe(stages) => is_single_pipe(stages),
-        _ => false,
-    } {
+            | Expr::Array(_)
+            | Expr::Object(_)
+            | Expr::SliceExpr { .. }
+            | Expr::IndexExpr { .. }
+            | Expr::Arithmetic {
+                op: ArithOp::Add,
+                ..
+            }
+            | Expr::Builtin(Builtin::Keys | Builtin::KeysUnsorted)
+            | Expr::Pipe(_)
+    ) && yq_match_at_most_one(branch)
+    {
         if let Some(node) = eval_yq_match_node_with(ctx, branch, optional, depth + 1)? {
             out.push(node);
         }
@@ -169217,7 +169266,9 @@ fn eval_yq_match_pipe_with(
                 cur = YqMatchNode::Seq(items[a..b].to_vec());
             }
             Expr::SliceExpr { target, start, end }
-                if matches!(unwrap_paren(target), Expr::Identity) =>
+                if matches!(unwrap_paren(target), Expr::Identity)
+                    && start.as_deref().is_none_or(yq_match_step_is_constant)
+                    && end.as_deref().is_none_or(yq_match_step_is_constant) =>
             {
                 let YqMatchNode::Seq(items) = cur else {
                     return fallback();
@@ -169233,7 +169284,10 @@ fn eval_yq_match_pipe_with(
             Expr::Field(name) => {
                 cur = yq_match_node_step(cur, &OwnedValue::String(name.clone().into()));
             }
-            Expr::IndexExpr { target, key } if matches!(unwrap_paren(target), Expr::Identity) => {
+            Expr::IndexExpr { target, key }
+                if matches!(unwrap_paren(target), Expr::Identity)
+                    && yq_match_step_is_constant(key) =>
+            {
                 if let Some(step) = ctx.eval_first_owned(key, stage_opt)? {
                     cur = yq_match_node_step(cur, &step);
                 } else {
@@ -169300,6 +169354,17 @@ pub(crate) fn eval_yq_key_nodes_with(
     match eval_yq_match_node_with(ctx, keys_expr, optional, 0)? {
         Some(node) => Ok(yq_match_node_to_arg_list(node)),
         None => Ok(Vec::new()),
+    }
+}
+
+/// How a key list ends when a stream raises after its first outputs: with what it raised, unless a
+/// `?` suppresses it, and never with the outputs before it alone (#10188).
+#[cold]
+#[inline(never)]
+pub(crate) fn yq_match_stream_cut(control: Control, optional: bool) -> Result<(), YqMatchStop> {
+    match control {
+        Control::Error(e) if suppresses(&e, optional) => Ok(()),
+        other => Err(YqMatchStop::Escape(other.into())),
     }
 }
 
@@ -169393,10 +169458,16 @@ impl<W: Clone + AsRef<[u64]>> YqMatchEvalCtx for OwnedYqMatchCtx<'_, '_, W> {
                 }
             },
             QueryResult::Owned(o) => push_owned(&o, out),
-            QueryResult::ManyOwned(vs) | QueryResult::Partial(vs, _) => {
+            QueryResult::ManyOwned(vs) => {
                 for o in &vs {
                     push_owned(o, out);
                 }
+            }
+            QueryResult::Partial(vs, control) => {
+                for o in &vs {
+                    push_owned(o, out);
+                }
+                return yq_match_stream_cut(control, optional);
             }
             QueryResult::Many(vs) => {
                 for v in &vs {
