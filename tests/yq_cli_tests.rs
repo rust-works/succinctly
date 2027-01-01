@@ -17243,9 +17243,10 @@ fn test_computed_whole_float_json_output_keeps_decimal_point_949() -> Result<()>
     Ok(())
 }
 
-/// JSON-sourced input never preserves the decimal point at all (#978,
-/// already fixed on `main`) -- confirmed unaffected by this fix in either
-/// output format.
+/// A JSON document's `1.0` is the integer `1` (#978, #3577), so `. + 1` on it
+/// is integer arithmetic and has no decimal point in either output format. A
+/// float the filter computes over JSON input keeps its own (#10169,
+/// `yq_cli/i10169.rs`).
 #[test]
 fn test_computed_whole_float_json_sourced_input_unaffected_by_949() -> Result<()> {
     for extra_args in [

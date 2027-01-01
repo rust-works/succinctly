@@ -921,6 +921,25 @@ write that leaves the integer alone (`.[3] = 0`). Pinned, with the `2^53`, `2^62
 boundaries, those routes and the YAML control, in
 `test_json_integer_past_2_pow_53_keeps_its_exact_digits_3605`.
 
+### A float literal of the filter loses its spelling over JSON input ([#10169](https://github.com/rust-works/succinctly/issues/10169))
+
+A whole float the filter *computes* over `-p json` keeps its `.0` in JSON output since #10169, as in yq: over `{"a":4}`, `.a *= 1.5` is `{"a":6.0}`.
+A whole float the document holds (`4.0`, `1e3`) is an integer to yq's JSON decoder and prints without one in both.
+What remains is a float *literal*, which yq echoes as it was written and succinctly prints from its value when the input is JSON, in JSON and YAML output alike (with YAML input it matches yq).
+This is a gap, not a chosen divergence.
+Against yq v4.53.3 on `{"a":4}` with `-p json -o json -I0`:
+
+| filter                      | yq                | succinctly yq   |
+|-----------------------------|-------------------|-----------------|
+| `.a = 2.0`                  | `{"a":2.0}`       | `{"a":2}`       |
+| `[1e3]`                     | `[1e3]`           | `[1000]`        |
+| `[1.50]`                    | `[1.50]`          | `[1.5]`         |
+| `["4.0" \| to_number]`      | `[4.0]`           | `[4]`           |
+| `.q = ("3.0" \| from_json)` | `{"a":4,"q":3.0}` | `{"a":4,"q":3}` |
+
+An integer given a float tag (`.a tag = "!!float"`) is `{"a":4.0}` in yq and `{"a":4}` here, whichever the input format.
+The computed and document values are pinned by `tests/yq_cli/i10169.rs`; the gap is not.
+
 ### `-p lua` input format — refused under rules 4(c) and 4(d) ([#7246](https://github.com/rust-works/succinctly/issues/7246))
 
 `succinctly yq` supports `-o=lua` output (see below), but refuses `-p lua` at the CLI flag (`InputFormat` has no `lua` variant).
