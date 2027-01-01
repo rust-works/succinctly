@@ -917,7 +917,7 @@ fn program_for_document<W: AsRef<[u64]> + Clone>(
         if let Some(resolved) = resolve_metadata_write_targets(document, &program) {
             program = resolved; // patchcov: coverage tolerate-line reason="unreachable today: only a program split_leading_filtering_nav takes gets here, and the resolution rewrites a write that is the program or its first stage, never one behind a leading navigation; kept so the run judges what each document runs if that changes"
         } else if let Some(resolved) = resolve_fold_write_targets(document, &program) {
-            program = resolved; // patchcov: coverage tolerate-line reason="unreachable today: only a program split_leading_filtering_nav takes gets here, and the resolution rewrites a write that is the program or its first stage, never one behind a leading navigation; kept so the run judges what each document runs if that changes"
+            program = resolved;
         } else if let Some(written) = need_comments
             .then(|| reorder_read_as_write(document, &program))
             .flatten()

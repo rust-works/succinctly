@@ -864,7 +864,8 @@ pub(super) fn resolve_fold_write_targets<W: AsRef<[u64]> + Clone>(
             )
         })
     };
-    let src = FoldSource::Cursor(cursor.is_container(), &eval, &exists);
+    let merges = || succinctly::yaml::may_hold_merge_keys(cursor);
+    let src = FoldSource::Cursor(cursor.is_container(), &eval, &exists, &merges);
     resolve_fold_write_targets_in(&src, expr)
 }
 
@@ -894,14 +895,36 @@ enum FoldSource<'a> {
         bool,
         &'a dyn Fn(&Expr) -> Option<Vec<OwnedValue>>,
         &'a dyn Fn(&[OwnedValue]) -> bool,
+        &'a dyn Fn() -> bool,
     ),
+    /// What the stages `prefix` leave of `src` (#10078): the one `value` they answer, whose path
+    /// in `src` is `base`.
+    Later {
+        src: &'a Self,
+        prefix: &'a [Expr],
+        base: &'a [OwnedValue],
+        value: &'a OwnedValue,
+    },
 }
 
 impl FoldSource<'_> {
+    fn may_hold_merge_keys(&self) -> bool {
+        match self {
+            Self::Cursor(.., merges) => merges(),
+            Self::Later { src, .. } => src.may_hold_merge_keys(),
+            Self::Owned(_) | Self::EvalAll(_) => false,
+        }
+    }
+
     fn eval(&self, q: &Expr) -> Option<Vec<OwnedValue>> {
         match self {
             Self::Owned(v) => evaluate_input_quiet(v, q),
-            Self::Cursor(_, eval, _) => eval(q),
+            Self::Cursor(_, eval, ..) => eval(q),
+            Self::Later { src, prefix, .. } => {
+                let mut stages = prefix.to_vec();
+                stages.push(q.clone());
+                src.eval(&Expr::Pipe(stages.into()))
+            }
             Self::EvalAll(docs) => {
                 let mut s = ErrorSink::silent();
                 let out = jq::with_stderr_muted(|| {
@@ -938,11 +961,21 @@ fn resolve_fold_write_targets_in(cursor: &FoldSource<'_>, expr: &Expr) -> Option
                     .map(|rest| Expr::Pipe(vec![Expr::Identity, rest].into()))
             }
             _ => {
-                let first = stages.first()?;
-                let first = resolve_fold_write_targets_in(cursor, first)?;
-                let mut stages: Vec<Expr> = stages.iter().cloned().collect();
-                stages[0] = first;
-                Some(Expr::Pipe(stages.into()))
+                let first = resolve_fold_write_targets_in(cursor, stages.first()?);
+                let later = !matches!(cursor, FoldSource::EvalAll(_))
+                    && stages.iter().skip(1).any(writes_through_fold);
+                if first.is_none() && !later {
+                    return None;
+                }
+                let mut stages = stages.to_vec();
+                let mut changed = first.is_some();
+                if let Some(first) = first {
+                    stages[0] = first;
+                }
+                if later {
+                    changed |= resolve_later_fold_writes(cursor, &mut stages);
+                }
+                changed.then(|| Expr::Pipe(stages.into()))
             }
         },
         write => {
@@ -968,6 +1001,166 @@ fn resolve_fold_write_targets_in(cursor: &FoldSource<'_>, expr: &Expr) -> Option
     }
 }
 
+/// Whether `stage` holds a write or a `del()` whose target holds an `ireduce` (#10078).
+fn writes_through_fold(stage: &Expr) -> bool {
+    jq::walk::any_subexpr(stage, &mut |e| {
+        let target = match e {
+            Expr::Assign { path: target, .. }
+            | Expr::Update { path: target, .. }
+            | Expr::CompoundAssign { path: target, .. }
+            | Expr::AlternativeAssign { path: target, .. }
+            | Expr::MetaAssign { target, .. }
+            | Expr::Builtin(Builtin::Del(target)) => target,
+            _ => return false,
+        };
+        jq::walk::any_subexpr(target, &mut |e| matches!(e, Expr::Reduce { .. }))
+    })
+}
+
+/// Resolve the fold targets of the stages after the first (#10078), each on what the stages before
+/// it leave. Returns whether any changed.
+///
+/// Ends at the first stage left with a fold target. The evaluator drops or refuses that write, and
+/// each stage after it would pay for one more run of the ones before.
+fn resolve_later_fold_writes(cursor: &FoldSource<'_>, stages: &mut [Expr]) -> bool {
+    let mut changed = false;
+    while let Some(at) = stages.iter().position(writes_through_fold) {
+        let (prefix, rest) = stages.split_at_mut(at);
+        let Some(resolved) = resolve_later_fold_write(cursor, prefix, &rest[0]) else {
+            break;
+        };
+        rest[0] = resolved;
+        changed = true;
+    }
+    changed
+}
+
+/// `stage` with its fold targets resolved on what `prefix` answers (#10078).
+///
+/// `None`, to run as written, unless each stage of `prefix` leaves the nodes below its answer their
+/// places ([`keeps_places`]), and `prefix` can be run once more and answers exactly one node: yq
+/// folds the whole list of nodes at once, which one path per node does not say. Nor on a document
+/// that may hold a merge key: the path of a merged member names a key that may be another node's.
+fn resolve_later_fold_write(
+    cursor: &FoldSource<'_>,
+    prefix: &[Expr],
+    stage: &Expr,
+) -> Option<Expr> {
+    let repeats = |stage: &Expr| {
+        !condition_has_effect(stage)
+            && !jq::walk::contains_builtin(stage, |b| matches!(b, Builtin::Now | Builtin::Shuffle))
+    };
+    if prefix.is_empty()
+        || !prefix
+            .iter()
+            .all(|stage| keeps_places(stage) && repeats(stage))
+        || cursor.may_hold_merge_keys()
+    {
+        return None;
+    }
+    let mut probe = prefix.to_vec();
+    probe.push(Expr::Comma(vec![
+        Expr::Builtin(Builtin::PathNoArg),
+        Expr::Identity,
+    ]));
+    let answers = cursor.eval(&Expr::Pipe(probe.into()))?;
+    let [OwnedValue::Array(base), value] = answers.as_slice() else {
+        return None;
+    };
+    let later = FoldSource::Later {
+        src: cursor,
+        prefix,
+        base,
+        value,
+    };
+    resolve_fold_write_targets_in(&later, stage)
+}
+
+/// Whether the nodes below what `stage` answers still have their places (#10078): a navigation, or
+/// a write of a plain value below its input.
+///
+/// Nothing else is listed. Below a built node (`{..}`, `keys`, `with_entries`) the place of a fold's
+/// result is lost and reads as the root, which a write would then replace.
+fn keeps_places(stage: &Expr) -> bool {
+    fn is_below(target: &Expr) -> bool {
+        match strip_parens(target) {
+            Expr::Pipe(steps) => steps.iter().all(is_below),
+            step => is_key_or_index(step),
+        }
+    }
+    fn is_plain(value: &Expr) -> bool {
+        match strip_parens(value) {
+            Expr::Literal(_) => true,
+            Expr::Arithmetic { left, right, .. } => is_plain(left) && is_plain(right),
+            value => is_below(value),
+        }
+    }
+    fn is_plain_update(filter: &Expr) -> bool {
+        match strip_parens(filter) {
+            Expr::Identity => true,
+            Expr::Arithmetic { left, right, .. } => is_plain_update(left) && is_plain_update(right),
+            filter => is_plain(filter),
+        }
+    }
+    match strip_parens(stage) {
+        Expr::Identity | Expr::Iterate => true,
+        Expr::Builtin(Builtin::Select(condition)) => !holds_write(condition),
+        Expr::Pipe(stages) => stages.iter().all(keeps_places),
+        Expr::Assign { path, value }
+        | Expr::CompoundAssign { path, value, .. }
+        | Expr::MetaAssign {
+            target: path,
+            value,
+            ..
+        } => is_below(path) && is_plain(value),
+        Expr::Update { path, filter } => is_below(path) && is_plain_update(filter),
+        Expr::Builtin(Builtin::Del(path)) => is_below(path),
+        step => is_key_or_index(step),
+    }
+}
+
+/// Whether `target` holds what a [`FoldSource::Later`] does not answer (#10078): a read of more of a
+/// node than its value and its place, which a stage before the write may have changed and a probe
+/// runs without, or a `..`, which goes into an alias here and not in yq.
+fn is_open_later(target: &Expr) -> bool {
+    jq::walk::any_subexpr(target, &mut |e| {
+        matches!(e, Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys)
+    }) || jq::walk::contains_builtin(target, |b| {
+        is_node_context_read(b)
+            && !matches!(
+                b,
+                Builtin::Key
+                    | Builtin::IsKey
+                    | Builtin::PathNoArg
+                    | Builtin::Parent
+                    | Builtin::ParentN(_)
+            )
+    })
+}
+
+/// `path`, which a [`FoldSource::Later`] fold answers from the document's root, from `base` on.
+///
+/// `None` for a node outside `base`, for a key that a write would read as a glob, and for an integer
+/// that is no key of its mapping in `value`, the node at `base`: a path writes the key `0x1F` as
+/// `31`, and a write there would add that key.
+fn path_below(base: &[OwnedValue], value: &OwnedValue, path: &OwnedValue) -> Option<OwnedValue> {
+    let OwnedValue::Array(steps) = path else {
+        return None; // patchcov: coverage tolerate-line reason="unreachable: `path` answers an array"
+    };
+    let below = steps.strip_prefix(base)?;
+    let mut at = Some(value);
+    let named = below.iter().all(|step| {
+        let node = at;
+        at = node.and_then(|node| step_on_owned(node, step));
+        match (node, step) {
+            (_, OwnedValue::String(key)) => !key.contains(['*', '?']),
+            (Some(OwnedValue::Object(_)), _) => at.is_some(),
+            _ => true,
+        }
+    });
+    named.then(|| OwnedValue::Array(below.to_vec().into()))
+}
+
 /// Resolve a write/`del()` target (or comma members) containing a document-node `ireduce` fold to
 /// plain (or `--eval-all` origin-scoped) path navigation(s), or `empty` when no node matches
 /// (#8057). `role`: 1 = `=`, 2 = `del`, 0 = other. Returned bool marks yq's missing-key `= null`.
@@ -981,15 +1174,22 @@ fn resolve_fold_target(
 ) -> Option<(Expr, bool)> {
     if let Expr::Comma(members) = strip_parens(target) {
         let mut changed = false;
+        let later = matches!(cursor, FoldSource::Later { .. });
+        let holds_fold =
+            |e: &Expr| jq::walk::any_subexpr(e, &mut |e| matches!(e, Expr::Reduce { .. }));
+        let mut as_written = false;
         let members = members
             .iter()
             .map(|member| {
                 let resolved = resolve_fold_target(cursor, member, role, true);
+                as_written |= later && resolved.is_none() && holds_fold(member);
                 changed |= resolved.is_some();
                 resolved.map_or_else(|| member.clone(), |(e, _)| e)
             })
             .collect();
-        return changed.then(|| (Expr::Paren(Box::new(Expr::Comma(members))), false));
+        // A write to some of its members would be neither yq's nor the one it was (#10078).
+        return (changed && !as_written)
+            .then(|| (Expr::Paren(Box::new(Expr::Comma(members))), false));
     }
     let fold = strip_parens(target);
     let Expr::Reduce {
@@ -1003,7 +1203,9 @@ fn resolve_fold_target(
     };
     let ok_container = match cursor {
         FoldSource::Cursor(c, ..) => *c,
-        FoldSource::Owned(v) => matches!(v, OwnedValue::Object(_) | OwnedValue::Array(_)),
+        FoldSource::Owned(v) | FoldSource::Later { value: v, .. } => {
+            matches!(v, OwnedValue::Object(_) | OwnedValue::Array(_))
+        }
         FoldSource::EvalAll(_) => true,
     };
     if (role == 1 && !ok_container)
@@ -1013,6 +1215,7 @@ fn resolve_fold_target(
         || jq::walk::any_subexpr(target, &mut |e| {
             matches!(e, Expr::Break(_) | Expr::Label { .. } | Expr::Error(_))
         })
+        || (matches!(cursor, FoldSource::Later { .. }) && is_open_later(target))
     {
         return None;
     }
@@ -1026,8 +1229,29 @@ fn resolve_fold_target(
         return None;
     }
     let (source, var, _) = fold_target_parts(input, patterns)?;
+    // A later fold that reaches no node writes nothing already, and its `del` keeps its error.
+    let no_node = || {
+        (!matches!(cursor, FoldSource::Later { .. }))
+            .then_some((Expr::Builtin(Builtin::Empty), false))
+    };
     if matches!(strip_parens(effective_init), Expr::Literal(_)) && cursor.eval(source)?.is_empty() {
-        return Some((Expr::Builtin(Builtin::Empty), false));
+        return no_node();
+    }
+    // So does a `del` whose source reads a key that is not there, or that climbs with `parent`.
+    if let (2, FoldSource::Later { value, .. }) = (role, cursor) {
+        if jq::walk::contains_builtin(target, |b| {
+            matches!(b, Builtin::Parent | Builtin::ParentN(_))
+        }) {
+            return None;
+        }
+        let read = probe_fold_targets(cursor, source)?;
+        let is_there = |(_, path): &ProbedTarget| {
+            path.as_array()
+                .is_some_and(|s| steps_exist_on_owned(value, s))
+        };
+        if read.len() != cursor.eval(source)?.len() || !read.iter().all(is_there) {
+            return None;
+        }
     }
     let rewritten_fold = resolved_init.map(|init| Expr::Reduce {
         input: input.clone(),
@@ -1037,7 +1261,7 @@ fn resolve_fold_target(
     });
     let probed = probe_fold_targets(cursor, rewritten_fold.as_ref().unwrap_or(fold))?;
     if probed.is_empty() {
-        return Some((Expr::Builtin(Builtin::Empty), false));
+        return no_node();
     }
     let passthrough = matches!(strip_parens(update), Expr::Identity | Expr::Var(_));
     let uses_var = !passthrough
@@ -1050,8 +1274,10 @@ fn resolve_fold_target(
             return None; // patchcov: coverage tolerate-line reason="unreachable: navigation_for matched Array"
         };
         let missing = match cursor {
-            FoldSource::Cursor(_, _, exists) => first_missing(&steps, *exists),
-            FoldSource::Owned(d) => first_missing(&steps, &|s| steps_exist_on_owned(d, s)),
+            FoldSource::Cursor(_, _, exists, _) => first_missing(&steps, *exists),
+            FoldSource::Owned(d) | FoldSource::Later { value: d, .. } => {
+                first_missing(&steps, &|s| steps_exist_on_owned(d, s))
+            }
             FoldSource::EvalAll(docs) => {
                 let (fi, di) = origin?;
                 let doc = &docs.iter().find(|(_, f, d, _)| *f == fi && *d == di)?.0;
@@ -1062,6 +1288,9 @@ fn resolve_fold_target(
             }
         };
         if let Some(first_missing) = missing {
+            if role == 2 && matches!(cursor, FoldSource::Later { .. }) {
+                return None;
+            }
             if role != 2 && uses_var {
                 return None;
             }
@@ -1117,6 +1346,10 @@ fn probe_fold_targets(src: &FoldSource<'_>, fold: &Expr) -> Option<Vec<ProbedTar
     let path = Expr::Builtin(PathNoArg);
     if !matches!(src, FoldSource::EvalAll(_)) {
         let ps = src.eval(&Expr::pipe(vec![fold.clone(), path]))?;
+        if let FoldSource::Later { base, value, .. } = src {
+            let below = |path: &OwnedValue| Some((None, path_below(base, value, path)?));
+            return ps.iter().map(below).collect();
+        }
         return Some(ps.into_iter().map(|v| (None, v)).collect());
     }
     let cond = Expr::pipe(vec![path.clone(), Expr::Literal(Literal::Bool(true))]);
@@ -1159,16 +1392,17 @@ fn origin_scoped_nav((fi, di): (usize, usize), nav: Expr) -> Expr {
     }
 }
 
+fn step_on_owned<'v>(node: &'v OwnedValue, step: &OwnedValue) -> Option<&'v OwnedValue> {
+    match (node, step) {
+        (OwnedValue::Object(m), OwnedValue::String(k)) => m.get(k.as_str()),
+        (OwnedValue::Object(m), OwnedValue::Int(i)) => m.get(&i.to_string()),
+        (OwnedValue::Array(a), OwnedValue::Int(i)) => a.get(usize::try_from(*i).ok()?),
+        _ => None,
+    }
+}
+
 fn steps_exist_on_owned(val: &OwnedValue, steps: &[OwnedValue]) -> bool {
-    steps
-        .iter()
-        .try_fold(val, |cur, step| match (cur, step) {
-            (OwnedValue::Object(m), OwnedValue::String(k)) => m.get(k.as_str()),
-            (OwnedValue::Object(m), OwnedValue::Int(i)) => m.get(&i.to_string()),
-            (OwnedValue::Array(a), OwnedValue::Int(i)) => a.get(usize::try_from(*i).ok()?),
-            _ => None,
-        })
-        .is_some()
+    steps.iter().try_fold(val, step_on_owned).is_some()
 }
 
 fn first_missing(steps: &[OwnedValue], exists: &dyn Fn(&[OwnedValue]) -> bool) -> Option<usize> {
