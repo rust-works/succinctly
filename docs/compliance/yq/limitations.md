@@ -502,6 +502,8 @@ Since [#5257](https://github.com/rust-works/succinctly/issues/5257) the source s
 The source's style and tag are taken when the target is new, is not a scalar, is empty, is plain with no tag, or changes type (`str` to `int`), and the target keeps its own otherwise (`.c = .b` over `c: "old"` stays double-quoted whatever `b` was, over `c: old` it becomes `b`'s `'q'`).
 A custom tag already on the target stays (`c: !foo old` takes `b: x` as `!foo x`), and a custom tag on the source is copied whatever the quoting does.
 In a filter that is one copy or one `*` merge and nothing else (`.a = .b`, `.a = env(D)`, `.a *= .b`, `.a * .b`, the `ea` merges of documents), a plain source has the type its text reads as, so a plain date or `0b11` over a quoted string is written plain, as in yq ([#10051](https://github.com/rust-works/succinctly/issues/10051)).
+The targets of such an `=` from a read may iterate or `select` (`.c[].v = .t`, `(.c[] | select(.v == "x") | .v) = .t`), and its right side may be a `//` of reads and literals (`.a = (.zz // .b)`).
+A target named another way (`.c[-1] = .t`, `.c[.i] = .t`, `(.. | select(. == "x")) = .t`) still takes the quotes.
 With any other stage or operand (`.a = .b | .c = 1`, `.a * .b * .c`, `.a * .b | .x`, `. * load("f.yaml")`) the date still takes the target's quotes and so becomes a string, because nothing would tell it from a date-shaped string that a stage writes (`.a = .b | .a = "2025-01-01"`).
 So it does under `*=c`, and for an `env(NAME)` over a tagged or commented node or in a merge (`.p *= {"a": env(D)}`).
 A tag names a container's type, so a `!foo` mapping over a flow `{y: 2}` is a change of type and takes the source's block style, and a flow `[1]` over a block `c: !!seq` keeps the block layout.
