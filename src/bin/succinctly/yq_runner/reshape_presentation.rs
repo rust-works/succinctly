@@ -31,6 +31,7 @@ use succinctly::jq::{
     ArithOp, AssignOp, Builtin, EvalError, KeyNote, KeyNotes, Literal, LoadKind, MergeFlags,
     MetaSlot, ObjectEntry, ObjectKey, StringPart, MAX_VALUE_TREE_DEPTH,
 };
+use succinctly::yaml::{is_non_specific_tag, reported_tag};
 
 /// Whether yq's key listing folds a repeated key into one (it does not: both are listed).
 const COLLAPSE: bool = YqSemantics::COLLAPSE_DUPLICATE_KEYS;
@@ -815,7 +816,8 @@ fn select_prefix_before(
         return None;
     };
     let (first, rest) = parts.split_first()?;
-    let cond = select_condition(first)?;
+    // A condition that reads a type keeps entries as they are; a build from them is not followed.
+    let cond = select_condition(first).filter(|cond| !reads_type(cond))?;
     (!rest.is_empty() && rest.iter().all(stage_ok)).then(|| {
         let tail = match rest {
             [single] => single.clone(),
@@ -830,10 +832,197 @@ fn select_prefix_before(
 /// as it is, so its comments, spelling and style come with it; the condition only decides which.
 fn select_condition(f: &Expr) -> Option<&Expr> {
     match f {
-        Expr::Builtin(Builtin::Select(cond)) if pure_select_condition(cond) => Some(cond),
+        Expr::Builtin(Builtin::Select(cond))
+            if pure_select_condition(cond) || pure_type_condition(cond) =>
+        {
+            Some(cond)
+        }
         Expr::Paren(inner) => select_condition(inner),
         _ => None,
     }
+}
+
+/// Whether `expr` reads a node's `tag`, `type` or `kind`.
+fn reads_type(expr: &Expr) -> bool {
+    succinctly::jq::walk::contains_builtin(expr, |b| {
+        matches!(b, Builtin::Tag | Builtin::Type | Builtin::Kind)
+    })
+}
+
+/// Whether a `select` somewhere in `expr` reads a type.
+fn selects_by_type(expr: &Expr) -> bool {
+    succinctly::jq::walk::contains_builtin(
+        expr,
+        |b| matches!(b, Builtin::Select(cond) if reads_type(cond)),
+    )
+}
+
+/// Whether every `select` of `expr` that reads a type runs on the entries of a mapping or sequence
+/// of the document, in a `with_entries` or in a `map` after `to_entries` (#10166). Nothing but
+/// navigation and such filters may stand before it, so that each entry's value still is the node it
+/// was in the document, whose type its comment tree tells.
+fn types_read_off_the_document(expr: &Expr) -> bool {
+    let mut stages = Vec::new();
+    flatten_pipe(expr, &mut stages);
+    let Some(last) = stages.iter().rposition(|stage| selects_by_type(stage)) else {
+        return true;
+    };
+    let mut listed = false;
+    stages[..=last].iter().all(|stage| {
+        let entries = listed;
+        match stage {
+            Expr::Builtin(Builtin::ToEntries) => {
+                listed = true;
+                !entries
+            }
+            Expr::Builtin(Builtin::FromEntries) => {
+                listed = false;
+                entries
+            }
+            Expr::Builtin(Builtin::Map(f)) => entries && select_condition(f).is_some(),
+            Expr::Builtin(Builtin::WithEntries(f)) => !entries && select_condition(f).is_some(),
+            _ => !entries && static_path(stage),
+        }
+    })
+}
+
+/// Where the reads of a condition over an entry have got to (#10166).
+#[derive(Clone, Copy)]
+enum Place<'a> {
+    /// The `{key, value}` entry, or `None` where only the condition's shape is asked about.
+    Entry(Option<(&'a OwnedValue, &'a CommentTree)>),
+    /// A node of the document.
+    Node(&'a OwnedValue, &'a CommentTree),
+    /// A field that is not there: yq's `tag`, `type` and `kind` answer nothing for it.
+    Absent,
+    /// A node of the document, where only the condition's shape is asked about.
+    Any,
+}
+
+impl<'a> Place<'a> {
+    /// Where the static read `stage` leads; `None` for any other stage, for the entry's `key` and
+    /// for what an alias or a merge brings in.
+    fn step(self, stage: &Expr) -> Option<Self> {
+        let key = match stage {
+            Expr::Identity => return Some(self),
+            Expr::Paren(inner) => return self.step(inner),
+            Expr::Pipe(stages) => {
+                return stages.iter().try_fold(self, |at, stage| at.step(stage));
+            }
+            Expr::Field(key) => key.as_str(),
+            _ => return None,
+        };
+        match self {
+            Self::Entry(None) => (key == "value").then_some(Self::Any),
+            Self::Entry(Some((OwnedValue::Object(entry), tree))) if key == "value" => {
+                Some(Self::Node(entry.get(key)?, tree.field(key)))
+            }
+            Self::Entry(_) => None,
+            Self::Any | Self::Absent => Some(self),
+            Self::Node(_, tree) if tree.alias_name().is_some() => None,
+            Self::Node(OwnedValue::Object(fields), tree) => {
+                if fields.has_copied_merge()
+                    || fields.has_shadows()
+                    || fields.contains_key("<<")
+                    || tree.meta().has_validated_merge()
+                {
+                    return None;
+                }
+                Some(
+                    fields
+                        .get(key)
+                        .map_or(Self::Absent, |value| Self::Node(value, tree.field(key))),
+                )
+            }
+            Self::Node(value, _) => is_scalar(value).then_some(Self::Absent),
+        }
+    }
+
+    /// What `getter` (`tag`, `type` or `kind`) answers here, as the evaluator reads it off the
+    /// node: `""` and `alias` for an alias, an explicit tag as yq reports it, and the type of the
+    /// text for a plain scalar (`2024-01-01` is a `!!timestamp`). `None` where the value the
+    /// evaluator holds has another type than its text.
+    fn answer(self, getter: &Builtin) -> Option<String> {
+        let kind = matches!(getter, Builtin::Kind);
+        let (value, tree) = match self {
+            Self::Entry(_) | Self::Any => {
+                return Some(if kind { "map" } else { "!!map" }.to_string());
+            }
+            Self::Absent => return None, // patchcov: coverage tolerate-line reason="unreachable: a pipe that reads a type of an absent field is answered as empty (#10166)"
+            Self::Node(value, tree) => (value, tree),
+        };
+        if tree.alias_name().is_some() {
+            return Some(if kind { "alias" } else { "" }.to_string());
+        }
+        if kind {
+            let name = match value {
+                OwnedValue::Array(_) => "seq",
+                OwnedValue::Object(_) => "map",
+                _ => "scalar",
+            };
+            return Some(name.to_string());
+        }
+        let meta = tree.meta();
+        if let Some(tag) = meta.tag().filter(|tag| !is_non_specific_tag(tag)) {
+            return Some(reported_tag(tag));
+        }
+        let core = core_tag_of(value);
+        if !is_scalar(value) || (core == "!!str" && !meta.style.is_empty()) {
+            return Some(core.to_string());
+        }
+        let read = match meta.spelling() {
+            Some(text) => go_yaml_resolved_tag(text),
+            None => go_yaml_resolved_tag(&succinctly::jq::yq_node_scalar_text(value)),
+        };
+        (read == core || (core == "!!str" && read == "!!timestamp")).then(|| read.to_string())
+    }
+}
+
+/// `cond` read at `at`, with each `tag`, `type` and `kind` replaced by its answer there (#10166):
+/// the replay runs a condition on a copy of the item, which has no tags and no aliases. `None`
+/// where a getter reads something [`Place`] does not follow.
+#[cold]
+#[inline(never)]
+fn with_types_answered(cond: &Expr, at: Option<Place<'_>>) -> Option<Expr> {
+    if !reads_type(cond) {
+        return Some(cond.clone());
+    }
+    let side = |e: &Expr| with_types_answered(e, at).map(Box::new);
+    Some(match cond {
+        Expr::Builtin(getter @ (Builtin::Tag | Builtin::Type | Builtin::Kind)) => {
+            Expr::Literal(Literal::String(at?.answer(getter)?.into()))
+        }
+        Expr::Builtin(Builtin::Select(inner)) => Expr::Builtin(Builtin::Select(side(inner)?)),
+        Expr::Paren(inner) => Expr::Paren(side(inner)?),
+        Expr::And(l, r) => Expr::And(side(l)?, side(r)?),
+        Expr::Or(l, r) => Expr::Or(side(l)?, side(r)?),
+        Expr::Compare { op, left, right } => Expr::Compare {
+            op: *op,
+            left: side(left)?,
+            right: side(right)?,
+        },
+        Expr::Pipe(stages) => {
+            let mut at = at;
+            let mut answered = Vec::with_capacity(stages.len());
+            for stage in stages.iter() {
+                if matches!(at, Some(Place::Absent)) && reads_type(stage) {
+                    return Some(Expr::Builtin(Builtin::Empty));
+                }
+                answered.push(with_types_answered(stage, at)?);
+                at = at.and_then(|at| at.step(stage));
+            }
+            Expr::pipe(answered)
+        }
+        _ => return None,
+    })
+}
+
+/// Whether `cond` is a [`pure_select_condition`] of an entry but for the `tag`, `type` and `kind`
+/// it reads of the entry, its value or a field below that (#10166).
+fn pure_type_condition(cond: &Expr) -> bool {
+    reads_type(cond)
+        && with_types_answered(cond, Some(Place::Entry(None)))
+            .is_some_and(|cond| pure_select_condition(&cond))
 }
 
 /// Pure item predicates replayed by `map(select(c))` and `with_entries(select(c))` (#6674):
@@ -1454,6 +1643,7 @@ fn node_entries_pair<C: DocumentCursor>(
 /// `[.c | keys] | .[0] | map(.)`, #5469).
 pub(super) fn pure_tail_stage(expr: &Expr) -> bool {
     supported(expr)
+        && !selects_by_type(expr)
         && !mentions_env(expr)
         && !succinctly::jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::Load(..)))
 }
@@ -3918,6 +4108,7 @@ fn has_reshape(expr: &Expr) -> bool {
 /// metadata. A supported full expression must contain an actual reshape.
 pub(super) fn needed(expr: &Expr) -> bool {
     supported(expr)
+        && types_read_off_the_document(expr)
         && omit_is_rooted(expr)
         && env_replayable(expr)
         && (has_reshape(expr) || writes_loaded_nodes(expr))
@@ -3927,7 +4118,7 @@ pub(super) fn needed(expr: &Expr) -> bool {
 /// prints no YAML comments, so unrooted `omit` (`.n | omit(["c"])`, #8262) can replay safely
 /// to keep alias marks on quoted `"<<"` entries.
 pub(super) fn needed_for_merge_tree(expr: &Expr) -> bool {
-    supported(expr) && env_replayable(expr) && has_reshape(expr)
+    supported(expr) && !selects_by_type(expr) && env_replayable(expr) && has_reshape(expr)
 }
 
 /// Whether `expr` ends in `from_yaml` (e.g. `"\"z\"" | from_yaml`) (#9297).
@@ -5125,6 +5316,16 @@ fn select_keeps(select_expr: &Expr, item: &OwnedValue) -> Option<bool> {
     }
 }
 
+/// [`select_keeps`] of an entry with the presentation `tree`, which answers the types that
+/// `select_expr` reads (#10166).
+fn select_keeps_entry(select_expr: &Expr, item: &OwnedValue, tree: &CommentTree) -> Option<bool> {
+    if !reads_type(select_expr) {
+        return select_keeps(select_expr, item);
+    }
+    let entry = Place::Entry(Some((item, tree)));
+    select_keeps(&with_types_answered(select_expr, Some(entry))?, item)
+}
+
 /// Replays `map(f)` (and sequence `map_values(f)`, keeping its own tag/comment/anchor) (#7018).
 fn trace_map_seq(
     f: &Expr,
@@ -5164,7 +5365,7 @@ fn trace_map_seq(
         OwnedValue::Array(items) => {
             for (i, item) in items.iter().enumerate() {
                 if let Some((sel, tail)) = &select {
-                    if !select_keeps(sel, item)? {
+                    if !select_keeps_entry(sel, item, tree.at_index(i))? {
                         first_dropped |= i == 0;
                         continue;
                     }
@@ -5185,7 +5386,7 @@ fn trace_map_seq(
         OwnedValue::Object(fields) if is_map && !fields.is_empty() => {
             for (i, (key, item)) in fields.iter().enumerate() {
                 let (v, t) = match &select {
-                    Some((sel, _)) if !select_keeps(sel, item)? => {
+                    Some((sel, _)) if !select_keeps_entry(sel, item, tree.field(key))? => {
                         first_dropped |= i == 0;
                         continue;
                     }
