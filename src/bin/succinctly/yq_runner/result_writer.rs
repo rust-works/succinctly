@@ -487,9 +487,9 @@ pub(super) fn write_result<W: Write>(
     // formatter with yq's control-char escaping so the two agree byte-for-byte
     // on control characters — `\u0008`/`\u000c` (not jq's `\b`/`\f`) and raw
     // DEL/C1 controls — matching `mikefarah/yq` and the M2 streaming fast path
-    // (#262). `convention: Preserve` below takes `format_float_yq` (or
-    // `json_sourced_float_display`) for floats regardless of compact/pretty:
-    // a computed whole float prints `1.0` under both `-o json` and
+    // (#262). `convention: Preserve` below takes `format_float_yq` for
+    // computed floats regardless of compact/pretty and of the input format
+    // (#10169): a computed whole float prints `1.0` under both `-o json` and
     // `-o json -I0`, and real yq v4.53.3 agrees on both, which is the
     // behaviour that actually matters. `JsonFormatOpts::json_sourced`'s own
     // doc comment records that yq's compact and pretty JSON agree on float

@@ -845,11 +845,12 @@ pub struct JsonFormatOpts<'a> {
     /// precisely a two-variant check silently missing a new case).
     pub convention: JsonConvention,
     /// Whether the source document was JSON (only meaningful alongside
-    /// `convention: Preserve` — see the `Float` arm's own `json_sourced`
-    /// branch below). A JSON-sourced float never keeps a decimal point in
-    /// output, computed or not, compact or pretty (#978, #1398) — yq's own
-    /// compact/pretty JSON output always agree with each other on float
-    /// formatting regardless (see [`format_float_yq`]'s doc comment).
+    /// `convention: Preserve` — see the `NumberLiteral` arm's own
+    /// `json_sourced` branch below). A float literal is then printed from its
+    /// value, not its spelling (#978, #1498); a computed float prints the same
+    /// for every input format (#10169). yq's own compact/pretty JSON output
+    /// always agree with each other on float formatting regardless (see
+    /// [`format_float_yq`]'s doc comment).
     ///
     /// Stays a separate field rather than folding into `convention`: it is a
     /// yq-only *sub*-axis of `Preserve` (which of real yq's two float
@@ -1020,16 +1021,13 @@ fn write_json_body_into(out: &mut String, s: &str, opts: &JsonFormatOpts) {
     };
 }
 
-/// A JSON-sourced float's yq-mode display: `format_float_yq` -- shortest digits,
-/// scientific notation past yq's magnitude threshold (`1e+20`, `-1e-07`,
-/// #3576). A whole float within `i64` is an integer for JSON input (#978/#1398,
-/// `whole_float_as_int`), so none reaches here, and the forced decimal point
-/// that formatter adds to a computed whole float never applies.
-/// Named and shared rather than a hand-copied `f.to_string()` at each call
-/// site, matching `jq_bare_float_display`'s own precedent for the
-/// identical class of problem (CLAUDE.md's #106 lesson) -- `format_json_impl`'s
-/// `Float` arm and its `NumberLiteral` arm (#1498, the same rule reached
-/// through a reconstructed literal) both need this exact formatter.
+/// The yq-mode display of a float *literal* in a JSON-sourced run: `format_float_yq` --
+/// shortest digits, scientific notation past yq's magnitude threshold (`1e+20`, `-1e-07`,
+/// #3576) -- except that a whole one within `i64` prints as the integer yq's JSON decoder
+/// reads it as (#978/#1398, `whole_float_as_int`).
+/// A computed float never takes this: it is an `OwnedValue::Float`, which prints its `.0`
+/// (#10169). Shared by the `NumberLiteral` arms of the JSON writer (#1498) and of the YAML
+/// one (`emit_yaml.rs`), so the two cannot disagree (CLAUDE.md's #106 lesson).
 pub(crate) fn json_sourced_float_display(f: f64) -> String {
     // A whole float inside `i64` is an integer to yq's JSON decoder
     // (`whole_float_as_int`), whatever route handed it here as a float.
@@ -1175,9 +1173,10 @@ fn push_scalar_json_text(out: &mut String, value: &OwnedValue, opts: &JsonFormat
                         if f.is_infinite() {
                             note_non_finite_json_write();
                             out.push_str("null");
-                        } else if opts.json_sourced {
-                            out.push_str(&json_sourced_float_display(*f));
                         } else {
+                            // Whatever the input format (#10169): a whole float a JSON
+                            // document holds is an `Int` already (#3577), so a whole one
+                            // here was computed, and yq writes that `6.0`.
                             out.push_str(&format_float_yq(*f));
                         }
                     }

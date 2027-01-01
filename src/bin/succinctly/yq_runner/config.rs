@@ -155,11 +155,13 @@ pub(super) struct OutputConfig {
     /// (#7025).
     pub(super) compact_seq_indent: bool,
     pub(super) use_color: bool,
-    /// A JSON-sourced float never keeps a decimal point in output,
-    /// computed or not, `-o=json` or `-o=yaml`, compact or pretty (#978,
-    /// confirmed live against yq v4.53.3: `-p json '. + 1'` on `1.0` gives
-    /// `2` in every output mode, where the same computation on genuine
-    /// YAML input keeps `2.0` under pretty `-o=json`). The cursor-native
+    /// A JSON-sourced whole float literal never keeps a decimal point in
+    /// output, `-o=json` or `-o=yaml`, compact or pretty (#978, confirmed
+    /// live against yq v4.53.3: `1.0` is the integer `1` to its JSON decoder,
+    /// so `-p json '. + 1'` on it gives `2` in every output mode, where the
+    /// same computation on genuine YAML input gives `2.0` under `-o=json`).
+    /// A float the filter computes keeps it: `. * 1.5` on `4` is `6.0` under
+    /// `-o=json` for either input (#10169). The cursor-native
     /// evaluator (#1398) no longer routes JSON input through a text
     /// round-trip that happened to erase the decimal point as a side
     /// effect (`evaluate_input`'s reindex bridge), so this flag makes the
