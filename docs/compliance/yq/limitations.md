@@ -6838,6 +6838,10 @@ Such a write is followed where it sets static paths to a scalar literal or to `.
 A write that adds a key (`.k = (.m | .new = 1)`) adds it to the copy here and nowhere in yq.
 A `with_entries` body that is not followed where the filter is the `with_entries` alone (`.key |= upcase`, `.value style = "single"`), or that reads a file or the environment, still leaves a plain mapping.
 The source has to be read by a static path below the root, and the target must lie outside it (`.m.k = (.m | omit(["x"]))` is plain, while `.m = (.m | omit(["x"]))` keeps its nodes as any write in place does).
+Keys renamed in place by a `with_entries` (`.m |= with_entries(.key |= "x" + .)`, `.m = (.m | with_entries(.key |= "x" + .))`) keep the nodes of their entries since [#10162](https://github.com/rust-works/succinctly/issues/10162), where such a body is followed and no other stage writes at, above or below the mapping.
+The renamed entries are still plain, or have the comments of another entry whose key they took, for a body with a string function (`.key |= sub("a"; "b")`, `.key |= upcase`), for the document itself (`. |= with_entries(..)`), for a path that iterates, selects or names several nodes (`.m[]`, `(.m, .n)`), for a mapping that repeats a key, and in any document with an anchor, an alias or a `<<` merge.
+So are they where the mapping ends in an empty value with a comment under it.
+A mapping with a tag of its own keeps its flow style and its comment there, where yq prints it as a block and moves or drops the comment.
 It is still plain when the source is a scalar, is read through an alias, repeats a key or holds a mis-tagged scalar, when the `del` path is not static (`.k = (.m | del(.[] | select(. == 1)))`), and after an earlier `|=` other than `|= .`.
 After such a copy made by `del`, by a write, or by a `with_entries` whose body writes, a later stage of the same pipe that writes another rebuilt node is plain too (`.k = (.m | del(.x)) | .n = (.a | sort)`).
 A member that is an alias or declares an anchor prints its value alone, and a merged mapping prints its merged members.

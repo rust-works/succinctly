@@ -292,6 +292,7 @@ pub(super) fn propagate_assign_copied_presentation(
     let mut cur_value: Option<OwnedValue> = track_values.then(|| pristine_value.clone());
     let mut cur_tree: Option<CommentTree> = (!lone && has_merge_stage).then(|| pristine.clone());
     for (stage, item) in stages.iter().enumerate() {
+        propagate_renamed_entries(&stages, stage, value, (pristine_value, pristine), tree);
         let (compound_op, path_expr, value_expr) = match item {
             CopyStage::Assign(path_expr, value_expr) => (None, *path_expr, *value_expr),
             CopyStage::AddSub(op, path_expr, value_expr) => (Some(*op), *path_expr, *value_expr),
@@ -1517,8 +1518,9 @@ impl<'e> RebuiltCopy<'e> {
 /// Write the nodes of a mapping or sequence rebuilt from another one (`.k = (.d | sort)`,
 /// `.k = .d[1:]`, `.k = .d - [5]`, `.k = (.m | omit(["x"]))`, #6933) onto each target that holds it,
 /// and answer its value unless the document changed elsewhere too. A target the read overlaps
-/// (`.d = (.d | sort)`) is the reconcile's, which keeps the anchors below it. One that a stage of
-/// `later` deletes or builds anew from literals has lost these nodes, even where the values are equal.
+/// (`.d = (.d | sort)`) is the reconcile's, which keeps the anchors below it, or
+/// [`propagate_renamed_entries`]'s. One that a stage of `later` deletes or builds anew from
+/// literals has lost these nodes, even where the values are equal.
 #[cold]
 #[inline(never)]
 fn propagate_rebuilt_copy(
@@ -1552,6 +1554,118 @@ fn propagate_rebuilt_copy(
         } // patchcov: coverage tolerate-line reason="unreachable: the value at the target exists (checked above), and the tree stops short of it only at a leaf, which the lookup grows (#6933)"
     }
     (!copy.writes_source()).then_some(built)
+}
+
+/// Give the entries that `PATH |= with_entries(f)` or `PATH = (PATH | with_entries(f))` makes of a
+/// mapping their own nodes where `f` writes a `.key` (#10162). The reconcile matches entries by key:
+/// it finds no node for a renamed one, or that of another entry whose key it took. The mapping keeps
+/// its own comments, tag and style.
+///
+/// Only for a fixed `PATH` below the root that no other stage writes at, above or below, and in a
+/// document without an anchor, an alias or a `<<`, through which a node is in several places.
+#[cold]
+#[inline(never)]
+fn propagate_renamed_entries(
+    stages: &[CopyStage<'_>],
+    at: usize,
+    value: &OwnedValue,
+    (pristine_value, pristine): (&OwnedValue, &CommentTree),
+    tree: &mut CommentTree,
+) {
+    let (path, rename, read) = match &stages[at] {
+        CopyStage::Update(path, filter) => (*path, strip_parens(filter), None),
+        CopyStage::Assign(path, rhs) if matches!(strip_parens(rhs), Expr::Pipe(_)) => {
+            match classify_member_copy(rhs) {
+                Some((read, parts)) if parts.len() == 1 => {
+                    (*path, parts[0], Some(meta_path_of(&read)))
+                }
+                _ => return,
+            }
+        }
+        _ => return,
+    };
+    if !renames_entries(rename)
+        || tree_has_anchor_or_alias(pristine)
+        || holds_alias_mark(pristine)
+        || holds_merge_record(pristine)
+    {
+        return;
+    }
+    let resolved = resolve_static_steps(path, pristine_value, true);
+    let Some(steps) = static_nav_steps(resolved.as_ref().unwrap_or(path)) else {
+        return;
+    };
+    let target = meta_path_of(&steps);
+    let Some(held @ OwnedValue::Object(_)) = owned_value_at(pristine_value, &target) else {
+        return;
+    };
+    let alone = [steps.clone()];
+    if steps.is_empty()
+        || read.is_some_and(|read| read != target)
+        || !written_apart(&stages[..at], &alone)
+        || !written_apart(&stages[at + 1..], &alone)
+        || comment_tree_at_path(pristine, &steps).is_none_or(|node| ends_in_empty_foot(held, node))
+    {
+        return;
+    }
+    let copy = (steps, vec![rename]);
+    let Some((built, mut renamed)) = members_copy(&copy, pristine_value, pristine) else {
+        return;
+    };
+    if !matches!(&built, OwnedValue::Object(entries) if !entries.is_empty())
+        || !owned_value_at(value, &target).is_some_and(|now| values_align_eq(now, &built))
+    {
+        return;
+    }
+    if let Some(node) = comment_tree_at_path_mut(tree, &copy.0) {
+        *renamed.meta_mut() = node.meta().clone();
+        *node = renamed;
+    }
+}
+
+/// Whether `filter` is a `with_entries` that writes a `.key` and that [`members_copy`] may replay.
+fn renames_entries(filter: &Expr) -> bool {
+    let Expr::Builtin(Builtin::WithEntries(body)) = filter else {
+        return false;
+    };
+    let writes_key = jq::walk::any_subexpr(body, &mut |e| {
+        let (Expr::Assign { path, .. }
+        | Expr::Update { path, .. }
+        | Expr::CompoundAssign { path, .. }) = e
+        else {
+            return false;
+        };
+        matches!(
+            static_nav_steps(path).as_deref(),
+            Some([TreeStep::Key("key")])
+        )
+    });
+    writes_key && reshape_presentation::pure_tail_stage(filter)
+}
+
+/// Whether the last node in `value` is a null written as nothing with a comment under it, which
+/// [`with_deleted_trailing_empty_foot`] gives to the document once the key above it is gone.
+fn ends_in_empty_foot(mut value: &OwnedValue, mut tree: &CommentTree) -> bool {
+    loop {
+        let last = match value {
+            OwnedValue::Object(entries) => {
+                let last = entries.iter().last();
+                last.map(|(key, item)| (item, tree.field(key)))
+            }
+            OwnedValue::Array(items) => items
+                .last()
+                .map(|item| (item, tree.at_index(items.len() - 1))),
+            _ => {
+                return value.is_null()
+                    && tree.meta().spelling() == Some("")
+                    && !tree.meta().foot_comment().is_empty();
+            }
+        };
+        let Some(last) = last else {
+            return false;
+        };
+        (value, tree) = last;
+    }
 }
 
 /// Whether one of the stages `later` deletes the node at `at` or one around it, or writes a value
