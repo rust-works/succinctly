@@ -1093,8 +1093,10 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
             )
         );
     // #10100: asked before the encoder is piped on, whose stage the gate does not admit. Of every
-    // encoder, where `encoder_piped` names three: it reroutes only a run over one document.
+    // encoder, where `encoder_piped` names three: it reroutes only a run over one document. Not
+    // under `-i`, where the list route refuses an input the document route would write over.
     let encoded_doc_write = args.eval_all
+        && !args.inplace
         && args.split_exp.is_none()
         && output_encoder.is_some()
         && eval_all_single_doc_write_per_document(&program.expr);
@@ -1246,9 +1248,8 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     let _tostring_style_run =
         (args.eval_all || args.slurp || args.raw_input).then(jq::tostring_style::enter);
     // The filter as written: an `-o` encoder piped on above is yq's printer, which takes no part
-    // in how the filter runs over the documents (#9259). Not under `-i`, where that changes what is
-    // written over the input files, and is left to #4380: only `encoded_doc_write` reroutes an
-    // encoded run there.
+    // in how the filter runs over the documents (#9259). Not under `-i`, which stays on the list
+    // route: that changes what is written over the input files, and is left to #4380.
     let filter_expr = match &program.expr {
         Expr::Pipe(stages) if encoder_piped && !args.inplace => &stages[0],
         expr => expr,

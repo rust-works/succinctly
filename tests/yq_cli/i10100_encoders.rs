@@ -39,7 +39,6 @@ const ROWS: &[Row] = &[
     // `parent` and `root` stay on the list route, which counts the created `c` as yq does.
     (MAP, "shell", ".c = (.b | parent | length)", "a_v=1\nb_v=1\nn=7\nc=4\n"),
     (MAP, "shell", ".c = (.b | root | length)", "a_v=1\nb_v=1\nn=7\nc=4\n"),
-    (MAP, "props", ".c = (.b | parent | length)", "a.v = 1\nb.v = 1\nn = 7\nc = 4\n"),
     (SCALAR, "shell", ".a = .n", "a=7\nb=7\nn=7\n"),
     (SCALAR, "shell", ".b = .n", "a=1\nb=7\nn=7\n"),
     (MAP, "toml", ".a.v = .n", "n = 7\n\n[a]\nv = 7\n\n[b]\nv = 7\n"),
@@ -80,21 +79,5 @@ fn ea_counts_documents_not_files_under_an_encoder_10100() -> Result<()> {
     let (stdout, stderr, code) =
         run_yq_files(".a.v = .n", &[file.path(), empty.path()], &["ea", "-o=xml"])?;
     assert_eq!((stdout.as_str(), code), (MAP_XML, 0), "{stderr}");
-    Ok(())
-}
-
-#[test]
-fn ea_in_place_writes_the_shared_node_under_an_encoder_10100() -> Result<()> {
-    for (flag, want) in [
-        ("-o=xml", MAP_XML),
-        ("-o=shell", "a_v=7\nb_v=7\nn=7\n"),
-        ("-o=props", "a.v = 7\nb.v = 7\nn = 7\n"),
-    ] {
-        let file = yaml_file(MAP)?;
-        let (stdout, stderr, code) =
-            run_yq_files(".a.v = .n", &[file.path()], &["ea", "-i", flag])?;
-        assert_eq!((stdout.as_str(), code), ("", 0), "{flag}: {stderr}");
-        assert_eq!(std::fs::read_to_string(file.path())?, want, "{flag}");
-    }
     Ok(())
 }

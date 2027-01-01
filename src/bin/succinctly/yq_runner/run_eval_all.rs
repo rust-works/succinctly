@@ -67,7 +67,7 @@ pub(super) struct EvalAllRun {
 ///
 /// `filter_expr` is the filter as written, without the `-o` encoder where that encoder's route
 /// follows the filter (#9259). `encoded_doc_write` is set when an `-o` encoder, whichever it is,
-/// prints a filter that [`eval_all_single_doc_write_per_document`] admits (#10100).
+/// prints a filter that [`eval_all_single_doc_write_per_document`] admits, without `-i` (#10100).
 /// `split_for_enc` is set when `--split-exp` encodes to a format that writes comments or reads a
 /// scalar's spelling.
 pub(super) fn gather_and_evaluate(
@@ -117,7 +117,6 @@ pub(super) fn gather_and_evaluate(
     let one_file_rewrite = input_files.len() == 1
         && is_yaml
         && (by_per_doc
-            || encoded_doc_write
             || jq::walk::any_subexpr(filter_expr, &mut |e| matches!(e, Expr::Reduce { .. })));
     let mut run = EvalAllRun {
         reports_before: sink.report_count(),
