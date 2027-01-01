@@ -346,6 +346,62 @@ fn split_static_nav_explode(expr: &Expr) -> Option<(Expr, &Expr)> {
     .then(|| (pipe_of(&nav), last))
 }
 
+/// `NAV | explode(PATH)`, and a static navigation after it, with the `explode` made on the document
+/// (`explode(NAV | PATH) | NAV`), where an alias below `NAV` finds its anchor (#10142).
+///
+/// `None` unless `NAV` leads to one node of the document and each of the three is a static path
+/// (`PATH` may be `.`). One with a `<<` step is left alone: the document `explode` leaves no longer
+/// has that key to navigate to.
+pub(super) fn explode_before_navigation<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    expr: &Expr,
+) -> Option<Expr> {
+    let mut stages = Vec::new();
+    flatten_plain_pipe(expr, &mut stages);
+    let (at, target, value) =
+        stages
+            .iter()
+            .enumerate()
+            .find_map(|(at, stage)| match strip_parens(stage) {
+                Expr::MetaAssign {
+                    slot: MetaSlot::Explode,
+                    target,
+                    value,
+                    ..
+                } => Some((at, target, value)),
+                _ => None,
+            })?;
+    // The parser writes the target as `PATH | ..`, and as `..` alone for `.`.
+    let mut selected = Vec::new();
+    flatten_plain_pipe(target, &mut selected);
+    let (descent, path) = selected.split_last()?;
+    let (nav, tail) = (&stages[..at], &stages[at + 1..]);
+    let through_merge_key = jq::walk::any_subexpr(
+        expr,
+        &mut |e| matches!(e, Expr::Field(name) if name == "<<"),
+    );
+    if nav.is_empty()
+        || through_merge_key
+        || ![nav, path, tail].into_iter().all(all_static_nav)
+        || !aliases_expand_within_bounds(&cursor)
+        || !matches!(
+            eval_with_cursor_using::<YqSemantics, _>(&pipe_of(nav), cursor),
+            GenericResult::OneCursor(_)
+        )
+    {
+        return None;
+    }
+    let target = Expr::pipe(vec![pipe_of(&[nav, path].concat()), (*descent).clone()]);
+    let explode = Expr::MetaAssign {
+        slot: MetaSlot::Explode,
+        target: Box::new(Expr::Paren(Box::new(target))),
+        value: value.clone(),
+        is_update: false,
+    };
+    let after = nav.iter().chain(tail).map(|stage| (*stage).clone());
+    Some(Expr::Pipe(std::iter::once(explode).chain(after).collect()))
+}
+
 /// The `evaluate_yaml_cursor_in_document` expression to run for the prefix `inner` of a YAML
 /// encoder when it needs the document's presentation tree (#6933).
 fn yaml_encoder_doc_expr<W: AsRef<[u64]> + Clone>(
