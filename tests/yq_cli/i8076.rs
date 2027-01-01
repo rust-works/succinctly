@@ -76,8 +76,8 @@ const ROWS: &[(&str, &str)] = &[
     ),
     // A once-stage in a branch is built once over the list.
     (
-        "[.x[] | with_dtf(\"2006\"; now, now) | format_datetime(\"2006\")]",
-        "[2026,2026]\n",
+        "[.x[] | with_dtf(\"2006\"; now, now) | format_datetime(\"2006\") | length]",
+        "[4,4]\n",
     ),
     (
         "[.x[] | with_dtf(\"Jan 2006\"; now, now) | tostring | length]",
