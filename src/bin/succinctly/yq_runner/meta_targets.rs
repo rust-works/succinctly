@@ -40,6 +40,9 @@ pub(super) enum MetaEffect {
     /// A [`Self::Tag`] whose node a later stage gave a new value (#2796, `untag_replaced_values`):
     /// the node has no written tag, neither that one nor the document's, and keeps its value.
     Untag,
+    /// The core tag a [`Self::Tag`] left on a node whose value no later stage replaces (#10097):
+    /// outside YAML the node is the type its tag says, see [`type_by_tag`].
+    TypedBy(String),
     /// `None` clears the anchor (live-verified: `.a anchor = ""` on
     /// `a: &z 1` => `a: 1`).
     Anchor(Option<String>),
@@ -84,6 +87,17 @@ pub(super) enum MetaEffect {
         foot: Option<Vec<String>>,
         line: Option<String>,
     },
+}
+
+/// How what prints a result reads a tag a write gave a scalar (#10097).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TagReader {
+    /// YAML prints the tag, or a later stage reads the result: the value stays as it is.
+    Keeps,
+    /// `-o json` types the text by the tag, and refuses one that is no number of its type.
+    Json,
+    /// `-o toml` prints the text bare under any tag but `!!str`, and no entry for a `!!null`.
+    Toml,
 }
 
 /// One resolved metadata write: which node, and what to do to it.

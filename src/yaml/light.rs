@@ -6759,7 +6759,7 @@ fn reject_tagged_invalid_int(text: &str) -> Result<(), StreamFailure> {
 /// Called only for the explicit `!!float` tag, so a scalar of any other kind pays nothing.
 #[cold]
 #[inline(never)]
-fn tagged_float_failure(text: &str) -> Option<String> {
+pub(crate) fn tagged_float_failure(text: &str) -> Option<String> {
     // Go's `%q`: a line break or a control character is escaped.
     let quoted = crate::jq::go_quote_bytes(text.as_bytes());
     let syntax = || alloc::format!("{PARSE_FLOAT_FAILURE}{quoted}: invalid syntax");

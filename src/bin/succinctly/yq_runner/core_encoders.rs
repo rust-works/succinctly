@@ -66,7 +66,10 @@ pub(super) fn encoder_route<W: AsRef<[u64]> + Clone>(
             true,
             strip_style,
             sort_keys,
-            CoreRoute::for_encoder(None),
+            CoreRoute {
+                writes_toml: matches!(encoder, YqOutputEncoder::Toml(_)),
+                ..CoreRoute::for_encoder(None)
+            },
         )?;
         // #10034: a date the program did not write stays one. A write through an alias changes the
         // anchor's node as well, so a file that holds an alias keeps every date quoted.

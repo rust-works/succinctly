@@ -4761,6 +4761,38 @@ pub fn yq_comment_tree_json_int_error(
     None
 }
 
+/// The value yq's JSON encoder reads `text` as under the core tag `tag` a write gave its node
+/// (#10097), or the failure it raises for text that is no number of that type, wrapped `depth`
+/// times. Under any other tag the text is a string.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn yq_tagged_json_scalar(text: &str, tag: &str, depth: usize) -> Result<OwnedValue, EvalError> {
+    use crate::yaml::{self as y, ResolvedScalar as Rs};
+    let resolved = match (tag, text) {
+        // `-0` is the integer 0 to the core schema, and a negative zero as a float.
+        ("!!float", "-0") => y::resolve_plain_yq(text),
+        // `0x-10`, which yq reads and the core schema does not.
+        ("!!int", _) => y::spelled_int_value(text)
+            .map(Rs::Int)
+            .or_else(|| y::resolve_tagged(text, tag))
+            .unwrap_or(Rs::Str),
+        _ => y::resolve_tagged(text, tag).unwrap_or(Rs::Str),
+    };
+    let failure = match tag {
+        "!!int" if matches!(resolved, Rs::Str) => Some(y::tagged_int_failure(text)),
+        "!!float" => y::tagged_float_failure(text),
+        _ => None,
+    };
+    match failure {
+        Some(msg) => Err(EvalError::decode_failure(format!(
+            "{}{msg}",
+            YQ_MARSHAL_JSON_WRAP.repeat(depth)
+        ))),
+        None => Ok(resolved.to_owned_value(Cow::Borrowed(text))),
+    }
+}
+
 fn yq_lazy_elem_json_int_error<V: DocumentValue>(elem: &LazyElem<V>) -> Option<EvalError> {
     match elem {
         LazyElem::Cursor(c) => yq_cursor_json_int_error_at_depth::<V>(c, 2),

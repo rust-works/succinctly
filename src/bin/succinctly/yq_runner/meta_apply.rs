@@ -762,7 +762,8 @@ pub(super) fn comment_tree_at_path_or_create_mut<'t>(
 /// A path that doesn't exist in this result (a later `del` in the pipe, or
 /// a candidate the reconciled tree has no node for) is skipped.
 ///
-/// `printed` says the result is printed as it stands, not read by a later stage of the pipe.
+/// `printed` says the result is printed as it stands, not read by a later stage of the pipe, and
+/// `reader` how its tags are read then.
 pub(super) fn apply_meta_assign_writes(
     writes: &[ResolvedMetaWrite],
     value: &mut OwnedValue,
@@ -770,6 +771,7 @@ pub(super) fn apply_meta_assign_writes(
     expand_default_merges: bool,
     printed: bool,
     strip_style: bool,
+    reader: TagReader,
 ) -> Result<(), EvalError> {
     // Paths a container head was written to earlier in this pipe: that head lives on the
     // container's first entry, which a clear of the container's own slot does not reach.
@@ -1030,6 +1032,11 @@ pub(super) fn apply_meta_assign_writes(
                 apply_tag(tag, node_value, node);
             }
             MetaEffect::Tag(_) => {}
+            MetaEffect::TypedBy(tag) => {
+                if node.alias_name().is_none() {
+                    type_by_tag(tag, node_value, node, &write.path, reader)?;
+                }
+            }
             MetaEffect::Untag => {
                 let untagged = node.meta().with_tag(None);
                 *node.meta_mut() = untagged;
@@ -1425,6 +1432,58 @@ pub(super) fn apply_tag(tag: &str, value: &mut OwnedValue, node: &mut CommentTre
     };
     let explicit = (source_tagged || tag != natural).then(|| explicit_text(tag));
     *node.meta_mut() = current.with_tag(explicit);
+}
+
+/// Give the scalar at `path` the type of `tag`, the core tag a write left on it, as `reader` has it
+/// (#10097): over `a: "1"`, `.a tag = "!!int"` is the number `1` in yq's JSON and TOML, where YAML
+/// keeps the quotes. An `Err` is a text yq's JSON encoder does not read as that type.
+///
+/// yq's TOML prints any text bare, which is no TOML for `zz`: only a number, `true` or `false` is
+/// here, and another text stays a quoted string.
+#[cold]
+#[inline(never)]
+fn type_by_tag(
+    tag: &str,
+    value: &mut OwnedValue,
+    node: &mut CommentTree,
+    path: &[MetaPathStep],
+    reader: TagReader,
+) -> Result<(), EvalError> {
+    if matches!(&*value, OwnedValue::Object(_) | OwnedValue::Array(_)) {
+        return Ok(());
+    }
+    let typed = match (reader, &*value) {
+        (TagReader::Keeps, _) => None,
+        // `-r` prints a scalar result's own text, whatever its tag: `0x1F`, and no error for `zz`.
+        (TagReader::Json, _)
+            if path.is_empty() && RAW_SCALARS.load(std::sync::atomic::Ordering::SeqCst) =>
+        {
+            None
+        }
+        (TagReader::Json, scalar) => {
+            let text = match scalar {
+                OwnedValue::String(text) => Some(text.to_string()),
+                other => typed_scalar_text(node.meta(), other),
+            };
+            text.map(|text| jq::yq_tagged_json_scalar(&text, tag, path.len() + 1))
+                .transpose()?
+        }
+        // The encoder leaves a null out of a table, and writes one in an array as `""`.
+        (TagReader::Toml, _) if tag == "!!null" => {
+            matches!(path.last(), Some(MetaPathStep::Key(_))).then_some(OwnedValue::Null)
+        }
+        (TagReader::Toml, OwnedValue::String(text)) => match retype_from_text(text) {
+            Some((OwnedValue::Null, _) | (_, Some(_))) | None => None,
+            Some((typed, None)) => Some(typed),
+        },
+        (TagReader::Toml, _) => None,
+    };
+    if let Some(typed) = typed {
+        *value = typed;
+        let meta = node.meta().with_spelling(None);
+        *node.meta_mut() = meta;
+    }
+    Ok(())
 }
 
 /// Refuse a foot written to a collection whose place in yq's output the emitter does not model
