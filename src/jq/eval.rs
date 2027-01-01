@@ -8833,7 +8833,9 @@ pub mod alias_identity {
             link => active().then(|| bound_aliases_of_link(link)).flatten()?,
         };
         for (rel, orig, m) in bound.iter() {
-            if path_starts_with(rel, steps) {
+            // A merged member itself is a plain node, as where `.w.i` is bound: its entry names the
+            // source that holds it, and without the key would be read as that source (#10158).
+            if path_starts_with(rel, steps) && (rel.len() > steps.len() || !*m) {
                 push_uniq(&mut out, (rel[steps.len()..].to_vec(), orig.clone(), *m));
             }
         }
@@ -9133,7 +9135,11 @@ pub mod alias_identity {
                         if !*is_m {
                             seen.extend(position_key(rel));
                         }
-                    } else if *is_m {
+                    } else if *is_m
+                        && matches!(get_value_at_path(doc, base), Some(OwnedValue::Object(_)))
+                    {
+                        // Gone from a source that is there. `doc` is `null` for an expression that
+                        // does not read `.` (`.j.k = $w.i`), which says nothing of it (#10158).
                         remove_existing_at_path(&mut out, rel);
                     }
                 }
