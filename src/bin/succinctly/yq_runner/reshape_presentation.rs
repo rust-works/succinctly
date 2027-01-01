@@ -4058,7 +4058,8 @@ fn trace_navigated_write(
 ///
 /// `None`, the plain route, for an alias and where yq keeps more of the old node than that: its
 /// anchor, its tag, the comments inside it, or its style, which stays when the two nodes are of one
-/// kind and type and the old one is not an empty collection.
+/// kind and type and the old one is not an empty collection. yq then also drops a core tag of `node`
+/// (`!!map {a: 1}` over `{b: 1}` is `{a: 1}`), so that is the plain route's even for equal styles.
 fn navigated_written(
     old: Option<(&OwnedValue, &CommentTree)>,
     new: &OwnedValue,
@@ -4087,7 +4088,8 @@ fn navigated_written(
         return None;
     }
     let style = node.style();
-    if !own.style.is_empty() && own.style != style {
+    let core_tagged = node.meta().tag().is_some_and(|tag| !is_custom_tag(tag));
+    if !own.style.is_empty() && (own.style != style || core_tagged) {
         let keeps_own = match (old_value, new) {
             (OwnedValue::Object(fields), OwnedValue::Object(_)) => !fields.is_empty(),
             (OwnedValue::Array(items), OwnedValue::Array(_)) => !items.is_empty(),

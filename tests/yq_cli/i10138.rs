@@ -49,6 +49,12 @@ const ROWS: &[Row] = &[
     (".a = load(\"f.yaml\").p | .b = load(\"f.yaml\").q", "p:\n  k: 'v' # c\nq: \"w\" # d\n", Some("# t\na: 1 # one\nb: 2 # two\nz: 3\n"), "# t\na:\n  k: 'v' # c\nb: \"w\" # d\nz: 3 # one\n"),
     (".x = load(\"f.yaml\").y | .w = load(\"f.yaml\")", "y: 'v' # c\n", Some("x: old\n"), "x: 'v' # c\nw:\n  y: 'v' # c\n"),
     (".z = .w | .x = load(\"f.yaml\").y", "y: v\n", Some("x: old\nw: 'v' # w\n"), "x: v\nw: 'v' # w\nz: 'v' # w\n"),
+    (".x = load(\"f.yaml\").y", "y: !!map {a: 1}\n", Some("x: {b: 1}\n"), "x: {a: 1}\n"),
+    (".x = load(\"f.yaml\").y", "y: !!seq [1]\n", Some("x: [2]\n"), "x: [1]\n"),
+    (".x = load(\"f.yaml\").y", "y: !!str 'a'\n", Some("x: 'o'\n"), "x: 'a'\n"),
+    (".x = load(\"f.yaml\").y", "y: !!map {a: 1}\n", Some("x: {}\n"), "x: !!map {a: 1}\n"),
+    (".x = load(\"f.yaml\").y", "y: !t {a: 1}\n", Some("x: {b: 1}\n"), "x: !t {a: 1}\n"),
+    (".x = load(\"f.yaml\").y", "y: !t 'a'\n", Some("x: 'o'\n"), "x: !t 'a'\n"),
 ];
 
 fn check((filter, loaded, input, expected): Row) -> Result<()> {
