@@ -219,6 +219,9 @@ use map_meta::*;
 mod meta_resolve;
 use meta_resolve::*;
 
+mod meta_rhs_read;
+use meta_rhs_read::*;
+
 mod meta_apply;
 use meta_apply::*;
 
