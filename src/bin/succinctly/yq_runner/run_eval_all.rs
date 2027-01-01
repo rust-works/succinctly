@@ -150,8 +150,14 @@ pub(super) fn gather_and_evaluate(
             run.document_count = Some(all_docs.len());
             // #10100: whether a document read has an alias or a merge key. The list route answers a
             // write whose right side reads the document without these tables, so the aliases of a
-            // node it writes keep their old value, in every output format.
-            let shares_nodes = !alias_tables.is_empty();
+            // node it writes keep their old value, in every output format. Not where the right side
+            // climbs (`parent`, and `root`, which is `parent(-1)`): yq counts the key the write
+            // creates in the parent of an alias, as the list route does and the document route
+            // does not.
+            let shares_nodes = !alias_tables.is_empty()
+                && !jq::walk::contains_builtin(filter_expr, |b| {
+                    matches!(b, Builtin::Parent | Builtin::ParentN(_))
+                });
             let encoded_doc_write = encoded_doc_write
                 && is_yaml
                 && shares_nodes

@@ -307,6 +307,8 @@ For an output other than YAML, a single-document write whose right side reads th
 Such a write still leaves those aliases stale over several documents, and where the gate does not admit the filter: a target that is a union or has a `select` (`(.a, .n).v = .n`, `(.a | select(.v == 1)).v = .n`), or a later stage that is neither navigation nor a write (`.a.v = .n | to_entries`).
 In XML and TOML output that write keeps the document's comments as the plain route does, where the list route drops them all.
 A comment the write carries from its right side (`.a.v = .n` over `n: 7 # c`) is then printed at the written position only, where yq prints it at each alias of the node too.
+Outside YAML output a right side that reads `parent` or `root` stays on the list route, which counts the key the write creates as yq does (`.c = (.b | parent | length)` is 4 over `a: &x {v: 1}` / `b: *x` / `n: 7`, and 3 on the plain route); there `.a.v = (.b | parent | length)` still leaves `b` with its old value.
+On the plain route, `tag` and `type` in the right side are read from the value in a document with an alias (#10085), so an integer in [2^63, 2^64) may read as `!!float` where yq has `!!int` (`.c = (.m | tag)` over `m: 18446744073709551615`).
 The gate claims no worse than the owned-value route, not a byte-for-byte match: real `ea`
 repeats the results of an index step (`.[0]`, `.a[0]`, `.["a"]`) over several documents, which neither route reproduces.
 A rerouted run writes `---` as yq's printer does, between the results of a later file too ([#9066](https://github.com/rust-works/succinctly/issues/9066)).

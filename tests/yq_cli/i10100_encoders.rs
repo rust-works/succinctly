@@ -36,6 +36,10 @@ const ROWS: &[Row] = &[
     (MAP, "shell", ".a.v = .n | explode(.)", "a_v=7\nb_v=7\nn=7\n"),
     (MAP, "shell", ".a.v = .n | .b.v", "value=7\n"),
     (MERGE, "shell", ".a.v = .n", "a_v=7\na_w=2\nb_v=7\nb_w=3\nn=7\n"),
+    // `parent` and `root` stay on the list route, which counts the created `c` as yq does.
+    (MAP, "shell", ".c = (.b | parent | length)", "a_v=1\nb_v=1\nn=7\nc=4\n"),
+    (MAP, "shell", ".c = (.b | root | length)", "a_v=1\nb_v=1\nn=7\nc=4\n"),
+    (MAP, "props", ".c = (.b | parent | length)", "a.v = 1\nb.v = 1\nn = 7\nc = 4\n"),
     (SCALAR, "shell", ".a = .n", "a=7\nb=7\nn=7\n"),
     (SCALAR, "shell", ".b = .n", "a=1\nb=7\nn=7\n"),
     (MAP, "toml", ".a.v = .n", "n = 7\n\n[a]\nv = 7\n\n[b]\nv = 7\n"),

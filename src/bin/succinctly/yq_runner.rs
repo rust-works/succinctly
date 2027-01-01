@@ -1080,8 +1080,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // #7036: `--split-exp` encodes each result after naming it, in `write_split_result`.
     let mut split_encoder: Option<YqOutputEncoder> = None;
     // #9259: the `-o` encoders whose route under `--eval-all` follows the filter as written, so that
-    // it keeps comments. `xml` and `toml` write comments too but keep the list route: the document
-    // route prints a marker line's comment for them where yq prints none.
+    // it keeps comments. `xml` and `toml` write comments too but are not named: the document route
+    // prints a marker line's comment for them where yq prints none. Under every encoder,
+    // `encoded_doc_write` below reroutes one shape, whose list answer leaves an alias stale.
     let encoder_piped = args.split_exp.is_none()
         && matches!(
             output_encoder,
@@ -1245,8 +1246,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     let _tostring_style_run =
         (args.eval_all || args.slurp || args.raw_input).then(jq::tostring_style::enter);
     // The filter as written: an `-o` encoder piped on above is yq's printer, which takes no part
-    // in how the filter runs over the documents (#9259). Not under `-i`, which stays on the list
-    // route: that changes what is written over the input files, and is left to #4380.
+    // in how the filter runs over the documents (#9259). Not under `-i`, where that changes what is
+    // written over the input files, and is left to #4380: only `encoded_doc_write` reroutes an
+    // encoded run there.
     let filter_expr = match &program.expr {
         Expr::Pipe(stages) if encoder_piped && !args.inplace => &stages[0],
         expr => expr,
