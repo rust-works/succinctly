@@ -366,7 +366,7 @@ pub use eval_generic::{
     eval_yaml_documents_together, yq_bad_int_spelling, yq_comment_tree_json_int_error,
     yq_cursor_json_int_error, yq_cursor_json_int_error_msg_at_depth, yq_elems_json_int_error,
     yq_lazy_object_json_int_error, yq_materialize_lazy_seq_checked, yq_owned_json_int_error_msg,
-    yq_owned_json_int_error_msg_with,
+    yq_owned_json_int_error_msg_with, yq_tagged_json_scalar,
 };
 #[doc(hidden)]
 pub use glob::yq_match_key;

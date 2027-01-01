@@ -6977,14 +6977,19 @@ ruled out), even though real yq supports every one of them:
   `!` is `!<tag>`, a node that already has a source tag prints the new one even where it is its own
   (`!!str 1` with `!!int` is `!!int 1`), and `""` clears it. 180 text/tag pairs over 15 scalar spellings
   and 120 more over source-tagged scalars, containers, sequence items, several targets, `-o json` and
-  `|=` match yq v4.53.3 byte for byte. Still different: `-o json` does not type a value by a
-  non-`!!str` tag (`!!float` on `1` is `1.0` in yq, and `!!int` on `x` is an error there), the
+  `|=` match yq v4.53.3 byte for byte. Still different: the
   `tag = ""` of a source-tagged `!!float`/`!!int` scalar keeps its tag/quoting where yq prints the
   plain text, a tag on a key node (`(.a | key) tag = ...`) and on `...` is refused, a tag written through an alias
   position reaches the alias copy (yq leaves the alias and changes the anchor's node), and the
   write is not visible to a later stage of the same pipe (`.a tag = "!!str" | .a | type`).
   Of several `tag =` writes to one node in a pipe the last one counts in YAML output, and a literal written to the node after a core tag (`.a tag = "!!str" | .a = 2`, or `|=`) takes the tag off again, both as in yq (`tests/yq_cli/i2796_tag_compose.rs`).
-  In other output, and with `-P`, the tags are still applied one after the other: over `a: 1`, `.a tag = "!!str" | .a tag = "!!int"` is `"1"` under `-o json`, where yq writes `1`.
+  In other output, and with `-P`, the tags are still applied one after the other.
+  Under `-o json` and `-o toml` a scalar has the type of the last `!!int`, `!!float`, `!!bool` or `!!null` written to it since [#10097](https://github.com/rust-works/succinctly/issues/10097) (`tests/yq_cli/i10097.rs`): over `a: "1"`, `.a tag = "!!int"` is `{"a": 1}` and `a = 1`, and under `-o json` a text that is no number of the type (`!!int` on `zz`) is yq's error.
+  That holds for a `tag =` that is a stage of the pipe, with only metadata writes and writes of a literal or a node elsewhere after it.
+  With another stage after it (`.a tag = "!!int" | sort_keys(.)`), or behind an `as` binding, the string stays a string.
+  Under `-o toml` a text that is not a number, `true` or `false` stays a quoted string, where yq writes it bare (`a = zz`, which is not TOML), and `!!null` on an array item leaves the item, where yq writes `""`.
+  `-o lua`, `-o kyaml` and YAML under `-P` still write the quoted string for `!!int` on `a: "1"`, where yq writes `1`, and `!foo` on it is `"1"` under `-o json` and `-o toml`, where yq writes `1`.
+  `!!float` on `0x1p4` is the string under `-o json`, and `16.0` in yq.
   After `tag = ""` on a node tagged in the source the literal is always written without a tag, where yq writes the tag of a literal of the type the old text has: over `a: !foo 1`, `.a tag = "" | .a = 2` is `a: 2`, and `a: !!int 2` in yq.
   Still applied as if it came last is a tag written before any other value write: one that computes (`.a += 1`, which yq computes with the new tag), copies another node over it (`.a = .b`), writes a literal bound with `as` (`2 as $v | .a = $v`) or from inside a `with` (`with(.a; . = 2)`), has several targets (`.[] = 2`), goes through an alias (`.b.p = 2`) or replaces the mapping or sequence around the node.
   A node copied to another path by a later stage takes the `tag =` and `style =` writes made at and under it, as in yq: over `r: 3`, `.r tag = "!!str" | .copy = .r` is `copy: "3"` ([#10093](https://github.com/rust-works/succinctly/issues/10093), `tests/yq_cli/i10093.rs`).

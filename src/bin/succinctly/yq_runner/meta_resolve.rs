@@ -694,6 +694,51 @@ fn keep_last_tags(writes: &mut Vec<ResolvedMetaWrite>) {
     writes.retain(|_| kept.pop() == Some(true));
 }
 
+/// For the output formats other than YAML, add the type each node is left with by the last `tag =` on
+/// it (#10097), where that is a core tag and every stage after the write keeps the node's value
+/// ([`keeps_values_at`]): yq gives a node written later the tag of what is written.
+///
+/// Only for the writes of `stages` themselves, not those in a binding's body. `starts` is the length
+/// of `out` before each stage; it is short where a stage failed to evaluate.
+fn type_by_last_tags(stages: &[&Expr], starts: &[usize], out: &mut Vec<ResolvedMetaWrite>) {
+    if YAML_OUTPUT.load(std::sync::atomic::Ordering::SeqCst) || starts.len() != stages.len() {
+        return;
+    }
+    let mut last = BTreeMap::new();
+    for (i, write) in out.iter().enumerate() {
+        if matches!(write.effect, MetaEffect::Tag(_)) && !write.on_key {
+            last.insert(write.path.as_slice(), i);
+        }
+    }
+    let mut typed = Vec::new();
+    for (i, write) in out.iter().enumerate() {
+        let MetaEffect::Tag(tag) = &write.effect else {
+            continue;
+        };
+        if last.get(write.path.as_slice()) != Some(&i)
+            || !matches!(tag.as_str(), "!!int" | "!!float" | "!!bool" | "!!null")
+        {
+            continue;
+        }
+        let after = starts.partition_point(|start| *start <= i);
+        if matches!(
+            stages[after - 1],
+            Expr::MetaAssign { .. } | Expr::Assign { .. }
+        ) && stages[after..]
+            .iter()
+            .all(|stage| keeps_values_at(stage, &write.path))
+        {
+            typed.push(ResolvedMetaWrite {
+                batch: out.len(),
+                path: write.path.clone(),
+                on_key: false,
+                effect: MetaEffect::TypedBy(tag.clone()),
+            });
+        }
+    }
+    out.append(&mut typed);
+}
+
 /// Where `stage` is `PATH = LITERAL` or `PATH |= LITERAL`, untag the node at `PATH` if an earlier
 /// stage wrote its tag (#2796). yq gives the node the literal's tag with its value, so
 /// `.a tag = "!!str" | .a = 2` is `a: 2`, where a tag applied to the finished document would quote
@@ -1047,6 +1092,9 @@ fn resolve_pipeline_writes(
         if carries && exact {
             carry_writes_to_copy(stages, i, &starts, &current, source, out);
         }
+    }
+    if top {
+        type_by_last_tags(stages, &starts, out);
     }
     true
 }

@@ -453,6 +453,7 @@ pub(super) fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
                 keep_merge_tree,
                 true,
                 strip_style,
+                TagReader::Keeps,
             ) {
                 sink.report(DiagStyle::Yq, &refusal, &no_location());
                 return Ok(Vec::new());
@@ -1726,6 +1727,8 @@ pub(super) struct CoreRoute {
     /// (for example `-o=kyaml` printing `# h` on `to_entries | .[0].key`, #9489) instead of skipping
     /// the replay or unwrapping the tree as YAML bare scalars do.
     pub(super) keeps_scalar_tree: bool,
+    /// That encoder is `-o toml`'s, which prints a scalar by the tag a write gave it (#10097).
+    pub(super) writes_toml: bool,
 }
 
 impl CoreRoute {
@@ -1735,6 +1738,7 @@ impl CoreRoute {
             pristine_override,
             places_held_comments: true,
             keeps_scalar_tree: false,
+            writes_toml: false,
         }
     }
 
@@ -1744,6 +1748,7 @@ impl CoreRoute {
             pristine_override,
             places_held_comments: false,
             keeps_scalar_tree: false,
+            writes_toml: false,
         }
     }
 
@@ -1753,6 +1758,7 @@ impl CoreRoute {
             pristine_override,
             places_held_comments: false,
             keeps_scalar_tree: true,
+            writes_toml: false,
         }
     }
 }
@@ -1783,8 +1789,17 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         pristine_override,
         mut places_held_comments,
         mut keeps_scalar_tree,
+        writes_toml,
     } = route;
     let check_json_ints = places_held_comments && JSON_OUTPUT_MODE.with(core::cell::Cell::get);
+    // JSON output reads no comments, so a result made with them is for a later stage or `to_yaml`.
+    let tag_reader = if writes_toml {
+        TagReader::Toml
+    } else if check_json_ints && !need_comments {
+        TagReader::Json
+    } else {
+        TagReader::Keeps
+    };
     if places_held_comments && SPLIT_NODES.with(|s| s.borrow().as_ref().is_some_and(|(_, e, _)| *e))
     {
         places_held_comments = false;
@@ -2730,6 +2745,7 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 keep_merge_tree,
                 places_held_comments,
                 strip_style,
+                tag_reader,
             ) {
                 // A write the comment tree cannot place exactly (#2796): no document is
                 // printed, as for any other metadata write that fails.
