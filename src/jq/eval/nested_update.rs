@@ -8,19 +8,20 @@
 //!
 //! The loop of `eval_update_impl` writes by path, first to last, so an outer target that moved its
 //! items left the later ones naming other nodes. This module runs such an update in yq's order, and
-//! keeps the document from before a container was replaced for the members updated after it.
+//! keeps a replaced container's old value for the members updated after it.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use super::super::eval_generic::update_order_is_seen;
 use super::{
     alias_identity, any_subexpr, concrete_update_paths, counts_from_the_end, detached_targets,
-    get_value_at_path, is_root_path, may_be_a_with_body, push_path_components, static_path_expr,
-    unwrap_path_component, update_path, yq_ordered_update_paths_on_docs, yq_owned_at_doc_root,
-    yq_path_targets_orderable, yq_targets_in_path_order, yq_update_replay_off,
-    yq_update_rhs_replayable, ArithOp, Builtin, EvalEscape, Expr, OwnedValue, ScalarNoop,
-    YqSemantics,
+    flatten_components, get_value_at_path, is_root_path, may_be_a_with_body, push_path_components,
+    static_path_expr, unwrap_path_component, update_path, yq_ordered_update_paths_on_docs,
+    yq_owned_at_doc_root, yq_path_targets_orderable, yq_targets_in_path_order,
+    yq_update_replay_off, yq_update_rhs_replayable, yq_update_target_is_alias, ArithOp, Builtin,
+    EvalEscape, Expr, OwnedValue, ScalarNoop, YqSemantics,
 };
 
 /// A target: the path to it, the same path as the steps the document spells, and their key.
@@ -40,6 +41,7 @@ pub(super) fn run_last_to_first(
         || yq_update_replay_off::active()
         || !detached_targets::may_nest(paths)
         || !runs_on_its_target_alone(filter)
+        || update_order_is_seen(path_expr)
         || !leading_steps_may_nest(paths)
     {
         return Ok(None);
@@ -70,22 +72,28 @@ pub(super) fn run_last_to_first(
     if !nested || (!replaced_first.is_empty() && !answers_another_node(filter)) {
         return Ok(None);
     }
-    // Per replaced target, the document its old children are still in.
-    let mut detached: BTreeMap<Vec<u8>, OwnedValue> = BTreeMap::new();
+    // Per replaced target, its value before that, which its old children are still in.
+    let mut detached: BTreeMap<Vec<u8>, (OwnedValue, usize)> = BTreeMap::new();
     for (path, steps, key) in targets.iter().rev() {
         // The nearest one above: its old children hold this target, whatever became of the others.
         let home = keys_above(steps).find(|above| detached.contains_key(above));
         // A second update of the same target leaves the first one's children detached.
         let detaches = replaced_first.contains(key) && !detached.contains_key(key);
-        let into = match &home {
-            Some(above) => detached.get_mut(above).unwrap_or(&mut doc),
-            None => &mut doc,
+        let (into, depth) = match home.and_then(|above| detached.get_mut(&above)) {
+            Some((old, depth)) => (old, *depth),
+            None => (&mut doc, 0),
         };
-        let before = detaches.then(|| into.clone());
+        let mut parts = Vec::new();
+        push_path_components(&mut parts, path);
+        let below = flatten_components(parts.split_off(depth));
+        let before = detaches
+            .then(|| get_value_at_path(into, &steps[depth..]))
+            .flatten();
         let _not_root = (!steps.is_empty()).then(|| yq_owned_at_doc_root::enter(false));
-        let wrote = update_path::<YqSemantics>(into, path, filter, false, scalar_noop, None)?;
+        let _not_alias = (!steps.is_empty()).then(|| yq_update_target_is_alias::enter(false));
+        let wrote = update_path::<YqSemantics>(into, &below, filter, false, scalar_noop, None)?;
         if let Some(before) = before.filter(|_| wrote) {
-            detached.insert(key.clone(), before);
+            detached.insert(key.clone(), (before, steps.len()));
         }
     }
     Ok(Some(doc))

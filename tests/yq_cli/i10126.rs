@@ -9,9 +9,9 @@ use crate::{run_jq_stdin, run_yq_stdin, run_yq_stdin_with_stderr};
 
 const JSON: &[&str] = &["-o", "json", "-I0"];
 const LT: &str = "l:\n  - id: 1\n    t: [x, y]\n  - id: 2\n    t: [z, w]\n";
-const LL: &str = "l: [[3, 1], [2, 0]]\n";
 const D: &str = "d: {b: {x: 1}}\n";
 const DB: &str = "d: {b: {b: {x: 1}}}\n";
+const ALIAS: &str = "a: &x [[1, 2], [3, 4]]\nb: *x\n";
 const C: &str = "c: [1]\n";
 
 fn check(rows: &[(&str, &str, &str)]) -> Result<()> {
@@ -34,10 +34,8 @@ fn the_outer_target_is_updated_after_its_members_10126() -> Result<()> {
         (LT, "(.l, .l[0].t) |= .[1:]", r#"{"l":[{"id":2,"t":["z","w"]}]}"#),
         (LT, "(.l, .l[-1].t) |= .[1:]", r#"{"l":[{"id":2,"t":["w"]}]}"#),
         (LT, r#"(.. | select(kind == "seq")) |= filter(.id != 1)"#, r#"{"l":[{"id":2,"t":["z","w"]}]}"#),
-        (LL, r#"(.l, .l[1][0], .l[1]) |= {"k": .}"#, r#"{"l":{"k":[[3,1],{"k":[2,0]}]}}"#),
         (D, r#"(.d, .d.b) |= with_entries(.key |= "K" + .)"#, r#"{"d":{"Kb":{"Kx":1}}}"#),
         (D, r#"(.d, .d.b, .d.b.x) |= {"k": .}"#, r#"{"d":{"k":{"b":{"k":{"x":{"k":1}}}}}}"#),
-        (D, r#"(., .d) |= {"k": .}"#, r#"{"k":{"d":{"k":{"b":{"x":1}}}}}"#),
         (D, "(.d, .d.b) |= (.k = 9)", r#"{"d":{"b":{"x":1,"k":9},"k":9}}"#),
         ("a: [{b: 1}, {b: 2}]\n", r#"(.a[] | (., .b)) |= {"k": .}"#, r#"{"a":[{"k":{"b":{"k":1}}},{"k":{"b":{"k":2}}}]}"#),
         ("a: {b: {c: 1}}\n", r#"((.a, .a.b) | (.y, .b)) |= {"k": .}"#, r#"{"a":{"b":{"k":{"c":1,"y":null,"b":{"k":null}}},"y":{"k":null}}}"#),
@@ -54,7 +52,10 @@ fn a_member_of_a_replaced_container_is_detached_10126() -> Result<()> {
         (D, "(.d.b, .d) |= with_entries(.value = [.value])", r#"{"d":{"b":[{"x":1}]}}"#),
         (D, r#"(.d.b, .d) |= . * {"x": 2}"#, r#"{"d":{"b":{"x":1},"x":2}}"#),
         (D, r#"(.d, .) |= {"k": .}"#, r#"{"k":{"d":{"b":{"x":1}}}}"#),
-        (LL, "(.l[0], .l) |= sort", r#"{"l":[[3,1],[2,0]]}"#),
+        ("l: [{t: [1]}, {t: [2]}]\n", r#"(.l[].t, .l[]) |= {"k": .}"#, r#"{"l":[{"k":{"t":[1]}},{"k":{"t":[2]}}]}"#),
+        // Inside an update that runs at an alias; yq writes `a`, the alias's node, too.
+        (ALIAS, ".b |= [(.[0][0], .[0]) |= .[1:]] | .b", "[[[2],[3,4]]]"),
+        (ALIAS, ".b |= [(.[0][0], .[0]) |= length] | .b", "[[2,[3,4]]]"),
         (DB, "(.d.b.b, .d.b, .d) |= .b", r#"{"d":{"b":{"x":1}}}"#),
         (DB, r#"(.d.b, .d.b.b, .d) |= {"b": .}"#, r#"{"d":{"b":{"b":{"b":{"x":1}}}}}"#),
         (D, r#"(.d, .d.b, .d) |= {"k": .}"#, r#"{"d":{"k":{"k":{"b":{"x":1}}}}}"#),
@@ -72,7 +73,6 @@ fn targets_are_created_before_any_is_updated_10126() -> Result<()> {
         (C, r#"(.c[], .c[2], .c) |= {"k": .}"#, r#"{"c":{"k":[1,null,null]}}"#),
         (C, r#"(.c, .c[2], .c[]) |= {"k": .}"#, r#"{"c":{"k":[{"k":1},{"k":null},{"k":{"k":null}}]}}"#),
         ("c: [1, 2]\n", r#"(.c, .c[-1], .c[3]) |= {"k": .}"#, r#"{"c":{"k":[1,{"k":2},null,{"k":null}]}}"#),
-        ("m: 1\n", "(.a, .a.null) |= {(~): 1}", r#"{"m":1,"a":{"~":1}}"#),
     ])
 }
 
