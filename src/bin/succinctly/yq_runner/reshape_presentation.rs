@@ -140,7 +140,9 @@ fn new_name_supported(expr: &Expr) -> bool {
         Expr::Arithmetic {
             op, left, right, ..
         } => plain_op(op) && new_name_supported(left) && new_name_supported(right),
-        Expr::Builtin(Builtin::Upcase | Builtin::Downcase) | Expr::Format(_) => true,
+        // `ToString` is what yq's `\(..)` slot ends in (#6092).
+        Expr::Builtin(Builtin::Upcase | Builtin::Downcase | Builtin::ToString)
+        | Expr::Format(_) => true,
         Expr::Builtin(Builtin::Split(sep) | Builtin::Join(sep)) => is_closed_literal(sep),
         Expr::Builtin(Builtin::Sub(re, replacement)) => {
             is_closed_literal(re) && new_name_supported(replacement)
