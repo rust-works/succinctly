@@ -360,9 +360,8 @@ pub(super) fn yaml_reads_no_document(text: &[u8]) -> bool {
 /// byte-order mark, goes to its YAML decoder as it is, which finds no document in a file of only
 /// comments. Under `--header-preprocess=false` yq makes a document of any file that holds a byte.
 ///
-/// For CSV and TSV, whose `bytes` are the YAML text of the decoded input: yq's decoder reads no
-/// document from a file with no record, first or not, which is the one input the transcode writes
-/// `null` for (a header alone is `[]`).
+/// For CSV and TSV, [`empty_input_reads_as`] has already read a file with no record as one with no
+/// document, except under `--front-matter`, which leaves its `null` here.
 pub(super) fn eval_all_reads_no_document(
     bytes: &[u8],
     format: InputFormat,
@@ -404,8 +403,10 @@ pub(super) fn build_yq_source_with_controls(
     controls_no_head: bool,
 ) -> Result<YamlIndex<Vec<u64>>, succinctly::yaml::YamlError> {
     // #8162: yq's `null` from an empty XML input has no header either (`-o=xml` writes nothing for
-    // it, where it writes `<!--` / `-->` for the header of an empty YAML input).
-    let no_head = had_bom || is_xml_null_document(bytes);
+    // it, where it writes `<!--` / `-->` for the header of an empty YAML input). Nor has the empty
+    // document of a CSV or TSV run that read no record (#10170): a line break is a text their
+    // transcode never writes.
+    let no_head = had_bom || is_xml_null_document(bytes) || (reads_a_table() && bytes == b"\n");
     let check_controls_no_head = no_head
         || controls_no_head
         || !HEADER_PREPROCESS.load(std::sync::atomic::Ordering::Relaxed)
@@ -592,7 +593,10 @@ pub(super) fn empty_input_reads_as(
             bytes.clear();
         }
     }
-    if !holds_no_document(&bytes, format) || front_matter {
+    // #10170: yq's CSV and TSV decoder reads no document from a text with no record, which is the
+    // one input the transcode writes `null` for (a header alone is `[]`).
+    let no_record = reads_a_table() && bytes == b"null\n";
+    if !(holds_no_document(&bytes, format) || no_record) || front_matter {
         // Under `--front-matter` the extraction reads the input first, and a BOM there was not
         // captured: it keeps the header model it had.
         // #8154: such a file's lone `---` document goes to yq's decoder, which prints it as the
@@ -680,13 +684,50 @@ pub(super) fn output_basis_format(
     }
 }
 
+/// Whether the run reads `-p csv` or `-p tsv`.
+fn reads_a_table() -> bool {
+    matches!(
+        transcoded_input(),
+        Some(TranscodedInput::Csv | TranscodedInput::Tsv)
+    )
+}
+
+/// Whether the CSV or TSV text `reader` yields has no record (#10170): nothing but, at most, a
+/// byte-order mark and the empty lines Go's `csv.Reader` skips (a last one may be a lone `\r`).
+/// Reads no further than the first record.
+fn holds_no_record(mut reader: impl std::io::BufRead) -> bool {
+    let mut line = Vec::new();
+    let mut first = true;
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+        let mut text = line.as_slice();
+        if core::mem::take(&mut first) {
+            text = text.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(text);
+        }
+        if !matches!(text, b"" | b"\n" | b"\r\n" | b"\r") {
+            return false;
+        }
+    }
+}
+
 /// Whether `file` is a regular file with no document in it as `format` reads it (#5478): for JSON
 /// that is nothing but whitespace (scanned until the first byte that is not, so a large file is
 /// not read whole); otherwise nothing in it but, at most, a byte-order mark (#5356), which is not
 /// data, so a file of only that is as empty as a zero-byte one.
 fn input_file_holds_no_document_bytes(file: &str, format: InputFormat) -> bool {
-    // An empty input decodes to the empty string, which is a document; a props file is decoded
-    // whole, so only an empty one holds no document, a byte-order mark being a key (#6925).
+    // A CSV or TSV file holds no document where it has no record (#10170). Else an empty input
+    // decodes to the empty string, which is a document; a props file is decoded whole, so only an
+    // empty one holds no document, a byte-order mark being a key (#6925).
+    if reads_a_table() {
+        return std::fs::metadata(file).is_ok_and(|m| m.is_file())
+            && std::fs::File::open(file)
+                .is_ok_and(|f| holds_no_record(std::io::BufReader::new(f)));
+    }
     if let Some(format) = transcoded_input() {
         return !format.empty_is_document()
             && std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.len() == 0);
