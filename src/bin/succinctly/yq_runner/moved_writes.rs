@@ -229,7 +229,8 @@ fn lift_stages(expr: &Expr, lift: &dyn Fn(&Expr) -> Option<Expr>) -> Option<Expr
 ///
 /// `None` where there is no such update, and for one that holds anything but copies, literals, and
 /// `del`s of a key, or has a `P` that is not fixed steps down. Over a `P` with several nodes only a
-/// merge that reads variables alone is written so: any other right side is read at each node.
+/// merge that reads variables alone, or one `=` of a variable (#10149), is written so: any other right
+/// side is read at each node.
 ///
 /// `P |= .x` is `P = P.x` in the same way ([`own_member_as_write`]). `root` is the document.
 #[cold]
@@ -281,14 +282,15 @@ fn own_member_as_write(path: &Expr, filter: &Expr, root: &OwnedValue) -> Option<
 /// pattern.
 fn are_fixed_steps(steps: &[&Expr]) -> bool {
     steps.iter().all(|step| match step {
-        Expr::Field(key) => {
-            !key.contains(['*', '?'])
-                && !key_reads_as_non_string(key)
-                && jq::yq_parse_int64(key).is_none()
-        }
+        Expr::Field(key) => is_plain_key(key),
         Expr::Index { idx, key: None } => *idx >= 0,
         _ => false,
     })
+}
+
+/// Whether `.key` names the one key `key`, not an index or a pattern.
+pub(super) fn is_plain_key(key: &str) -> bool {
+    !key.contains(['*', '?']) && !key_reads_as_non_string(key) && jq::yq_parse_int64(key).is_none()
 }
 
 /// Whether `filter`, the right side of an update, builds a new node around its input or around each
@@ -478,14 +480,34 @@ fn scoped_copies_as_writes(path: &Expr, filter: &Expr) -> Option<Expr> {
             });
         }
     }
-    if !one_node {
-        return None;
-    }
     let below = |target: &Expr| {
         let mut steps = Vec::new();
         push_steps(target, &mut steps);
         are_fixed_steps(&steps).then(|| Box::new(join_path(path, target)))
     };
+    if !one_node {
+        // Not with a second write: a `select` in `path` may name other nodes after the first.
+        let [Expr::Assign { path, value }] = parts.as_slice() else {
+            return None;
+        };
+        let names_nodes = nav.iter().all(|step| {
+            matches!(
+                step,
+                Expr::Field(_)
+                    | Expr::Index { .. }
+                    | Expr::Iterate
+                    | Expr::Comma(_)
+                    | Expr::Builtin(Builtin::Select(_))
+            )
+        });
+        return (names_nodes && is_variable_read(value))
+            .then(|| below(path))
+            .flatten()
+            .map(|path| Expr::Assign {
+                path,
+                value: value.clone(),
+            });
+    }
     let mut writes = Vec::with_capacity(parts.len());
     let mut copies = false;
     for part in parts {

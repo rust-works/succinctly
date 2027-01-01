@@ -1131,6 +1131,10 @@ pub(super) struct UnbindState<'a, 'e> {
     /// Whether a stage wrote below an alias in `pristine_copies`, which the evaluator does to its
     /// anchor: `cur_doc` and `mutated_paths` say nothing of that, so the chain is given up (#9135).
     pub(super) wrote_through_copy: bool,
+    /// Whether a stage was followed by [`Self::resolve_iterated_target`]. The chain is then given up,
+    /// as it was before #10149, where a deferred copy has a target written before it: that copy does
+    /// not know what the target was, and would take its tag, quoting and block style away.
+    pub(super) names_iterated: bool,
 }
 
 impl<'e> UnbindState<'_, 'e> {
@@ -1938,6 +1942,74 @@ impl<'e> UnbindState<'_, 'e> {
         Some((path.clone(), targets))
     }
 
+    /// The nodes a plain `=` of `value` writes through `[]`, a `select` or a computed index, each
+    /// named by its own path (`.p[].y = $d` is `(.p[0].y, .p[1].y) = $d`, #10149), so that the
+    /// presentation passes follow it as they follow a fixed one.
+    ///
+    /// `None` in a document with an alias or an integer key, where `value` is computed, reads the
+    /// whole document or an absent node, or reads a node that a target is, holds or lies in (yq
+    /// reads it again for each target), and where a target's path would not say the same spelled out.
+    #[cold]
+    #[inline(never)]
+    fn resolve_iterated_target(
+        &self,
+        path: &Expr,
+        value: &Expr,
+    ) -> Option<(Expr, Vec<Vec<MetaPathStep>>)> {
+        /// Each target is compared with every other one and with those of the other stages.
+        const MOST_TARGETS: usize = 1000;
+        if !has_dynamic_target(path)
+            || self.bail_on_mutation
+            || !self.document_groups.is_empty()
+            || !self.live_int_keys.is_empty()
+        {
+            return None;
+        }
+        let value = strip_parens(value);
+        let source = if is_closed_literal(value) {
+            None
+        } else if let Some(read) = self.resolve_var_nav(value) {
+            let VarNav::Node(source, ..) = read else {
+                return None;
+            };
+            Some(source)
+        } else if let Expr::Var(name) = value {
+            // A variable with a node that is not read above holds the whole document.
+            if self.lookup(name)?.node_path.is_some() {
+                return None;
+            }
+            None
+        } else {
+            let (source, _) = self.resolve_static_nav_in_cur(value)?;
+            owned_value_at(&self.cur_doc, &source)?;
+            Some(source)
+        };
+        let targets = expand_iterated_targets(path, &self.cur_doc, Some(self.tree), true)?
+            .iter()
+            .map(|steps| meta_path_of_path_steps(steps))
+            .collect::<Option<Vec<_>>>()?;
+        let depth = targets.first()?.len();
+        let followed = |target: &Vec<MetaPathStep>| {
+            target.len() == depth
+                && target.iter().all(|step| match step {
+                    MetaPathStep::Key(key) => is_plain_key(key),
+                    MetaPathStep::Index(_) => true,
+                })
+                && source
+                    .as_ref()
+                    .is_none_or(|source| !meta_paths_overlap(source, target))
+        };
+        if targets.len() > MOST_TARGETS || !targets.iter().all(followed) {
+            return None;
+        }
+        let named = targets
+            .iter()
+            .map(|target| nav_expr_of(target))
+            .collect::<Option<Vec<_>>>()
+            .map(Expr::comma)?;
+        Some((named, targets))
+    }
+
     fn resolve_comma_rhs(&self, items: &[Expr]) -> Option<ResolvedRhs> {
         let mut resolved = Vec::with_capacity(items.len());
         for item in items {
@@ -2212,6 +2284,25 @@ impl<'e> UnbindState<'_, 'e> {
         Some(())
     }
 
+    /// [`Self::advance_stage`] for a stage of [`Self::walk_assign`]. One whose targets were named from
+    /// the path `iterated` runs as written: `[]` turns a `null` into a list, which no target shows.
+    fn advance_assign(
+        &mut self,
+        iterated: Option<&Expr>,
+        stage_expr: &Expr,
+        compound_op: Option<AssignOp>,
+        target_meta_paths: &[Vec<MetaPathStep>],
+    ) -> Option<()> {
+        let (Some(path), Expr::Assign { value, .. }) = (iterated, stage_expr) else {
+            return self.advance_stage(stage_expr, compound_op, target_meta_paths);
+        };
+        let as_written = Expr::Assign {
+            path: Box::new(path.clone()),
+            value: value.clone(),
+        };
+        self.advance_stage(&as_written, None, &[])
+    }
+
     fn advance_int_keys_for_set(&mut self, target_meta_paths: &[Vec<MetaPathStep>]) {
         if self.live_int_keys.is_empty() {
             return;
@@ -2304,10 +2395,17 @@ impl<'e> UnbindState<'_, 'e> {
             return self.walk_closed_assign(compound_op, path_expr, value_expr);
         }
         let merges = matches!(compound_op, Some(AssignOp::Mul(_)));
+        let mut iterated = None;
         let (mut resolved_path, mut target_meta_paths) = if merges {
             self.resolve_merge_target(path_expr)?
+        } else if let Some(fixed) = self.resolve_target_path(path_expr) {
+            fixed
+        } else if compound_op.is_none() {
+            iterated = Some(path_expr);
+            self.names_iterated = true;
+            self.resolve_iterated_target(path_expr, value_expr)?
         } else {
-            self.resolve_target_path(path_expr)?
+            return None;
         };
         if target_meta_paths.is_empty() {
             return Some(());
@@ -2403,7 +2501,7 @@ impl<'e> UnbindState<'_, 'e> {
                 };
                 let pending_copies = copies_of(pending_source);
                 let alias_copies = copies_of(copied_alias);
-                self.advance_stage(&stage_expr, compound_op, &target_meta_paths)?;
+                self.advance_assign(iterated, &stage_expr, compound_op, &target_meta_paths)?;
                 if compound_op.is_none() {
                     self.advance_int_keys_for_set(&target_meta_paths);
                 }
@@ -2448,7 +2546,7 @@ impl<'e> UnbindState<'_, 'e> {
                         || owned_value_at(&self.cur_doc, &copy.target)
                             .is_none_or(OwnedValue::is_null)
                 });
-                self.advance_stage(&stage_expr, compound_op, &target_meta_paths)?;
+                self.advance_assign(iterated, &stage_expr, compound_op, &target_meta_paths)?;
                 if compound_op.is_none() {
                     self.advance_int_keys_for_set(&target_meta_paths);
                 }
@@ -2688,6 +2786,7 @@ fn unbound_assign_chain(
         pending_unlinked_copies: Vec::new(),
         alias_copies: Vec::new(),
         wrote_through_copy: false,
+        names_iterated: false,
     };
     state.walk(expr)?;
     if state.wrote_through_copy {
@@ -2703,6 +2802,10 @@ fn unbound_assign_chain(
         if wrote_below_linked || !state.is_pristine(&copy.source) {
             state.pristine_copies.push(copy);
         }
+    }
+    let written_before = |copy: &PristineVarCopy| !copy.old_from_pristine;
+    if state.names_iterated && state.pristine_copies.iter().any(written_before) {
+        return None;
     }
     let out_expr = match state.out_stages.len() {
         0 => Expr::Identity,
