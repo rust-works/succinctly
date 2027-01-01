@@ -998,6 +998,17 @@ fn resolve_pipeline_writes(
     // #10093: an alias, a source tag or a merge key has a copy take more than the writes.
     let carries = top && !nodes.shared;
     let source = nodes.aliases;
+    // #10179: a `del` that counts from the end needs the document it runs on.
+    let slots = if carries && exact {
+        slot_stages(stages)
+    } else {
+        Vec::new()
+    };
+    let walk_to = slots
+        .iter()
+        .rposition(SlotStage::counts_from_the_end)
+        .map_or(last_meta, |del| del.max(last_meta));
+    let mut scalars = Vec::new();
     let mut starts = Vec::new();
     for (i, stage) in stages.iter().enumerate() {
         starts.push(out.len());
@@ -1019,6 +1030,10 @@ fn resolve_pipeline_writes(
                 };
                 if !resolve_one_meta_assign(target, *slot, value, form, &current, sink, out) {
                     return false;
+                }
+                if !slots.is_empty() {
+                    let new = out[scalars.len()..].iter();
+                    scalars.extend(new.map(|write| scalar_at(&current, &write.path)));
                 }
             }
             Expr::As { expr, var, body } if reachable_meta_assigns(&[*stage]) > 0 => {
@@ -1059,10 +1074,11 @@ fn resolve_pipeline_writes(
                 untag_replaced_values(stage, out);
                 if carries && exact {
                     carry_writes_to_copy(stages, i, &starts, &current, source, out);
+                    slide_past_del(&slots, i, &starts, &current, &scalars, out);
                 }
             }
         }
-        if i >= last_meta {
+        if i >= walk_to {
             break;
         }
         if !is_value_identity_stage(stage) {
@@ -1107,11 +1123,16 @@ fn resolve_pipeline_writes(
     }
     // No metadata write is left to resolve, but a value written now can still replace a tag or
     // copy a node that has one.
-    for (i, stage) in stages.iter().enumerate().skip(last_meta + 1) {
+    let walked = starts.len();
+    for (i, stage) in stages.iter().enumerate().skip(walked.max(last_meta + 1)) {
         starts.push(out.len());
         untag_replaced_values(stage, out);
         if carries && exact {
             carry_writes_to_copy(stages, i, &starts, &current, source, out);
+            // A stage that failed to evaluate left `current` behind.
+            if walked > walk_to {
+                slide_past_del(&slots, i, &starts, &current, &scalars, out);
+            }
         }
     }
     if top {

@@ -191,6 +191,9 @@ use split_files::*;
 mod anchor_soundness;
 use anchor_soundness::*;
 
+mod meta_slots;
+use meta_slots::*;
+
 mod alias_marks;
 use alias_marks::*;
 
