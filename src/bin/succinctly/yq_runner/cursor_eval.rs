@@ -950,8 +950,8 @@ fn program_for_document<W: AsRef<[u64]> + Clone>(
 /// The rest of `expr` after its iterating or selecting navigation, and the nodes that navigation
 /// answers on `cursor`, when the node-by-node route of #8244 answers this document: the shape
 /// [`split_leading_filtering_nav`] takes, on a document with no alias, with every node
-/// [`navigated_nodes`] accepts, and with no right side that reads the node it writes into
-/// ([`writes_only_closed_values`]).
+/// [`navigated_nodes`] accepts, and with no right side but a literal or one computed from the node
+/// ([`writes_only_node_values`]).
 pub(super) fn filtering_nav_route<'a, W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'a, W>,
     expr: &Expr,
@@ -960,7 +960,7 @@ pub(super) fn filtering_nav_route<'a, W: AsRef<[u64]> + Clone>(
         return None;
     }
     let FilteringNavSplit { binds, nav, rest } = split_leading_filtering_nav(expr)?;
-    if !writes_only_closed_values(&rest) {
+    if !writes_only_node_values(&rest) {
         return None;
     }
     let nodes = navigated_nodes(&nav, cursor)?;
@@ -969,10 +969,8 @@ pub(super) fn filtering_nav_route<'a, W: AsRef<[u64]> + Clone>(
 }
 
 /// Whether every value `rest` assigns is a closed literal (`.x = 1`, `.y += 2`, `.x |= 3`,
-/// `.c line_comment = "n"`): a right side such as `.` reads the node the write goes into, which yq
-/// has already changed in place when it reads it (`.w = .` nests the written node in itself), and
-/// a computed one (`|= tostring`) prints its answer as the whole-document route does, so both are
-/// left to that route. So is a `del` whose target is not a static path (`del(.[] | select(..))`).
+/// `.c line_comment = "n"`). A `del` whose target is not a static path (`del(.[] | select(..))`) is
+/// not one.
 ///
 /// Nor a write that the whole-document route answers differently from a write on the node alone:
 /// one that replaces the node itself (`. = 5`, `. |= ...`, `del(.)`), whose new node would keep
@@ -980,17 +978,39 @@ pub(super) fn filtering_nav_route<'a, W: AsRef<[u64]> + Clone>(
 /// `comments` write; and a `tag` write beside a value write (`.x = "1" | .x tag = "!!int"`), which
 /// yq applies to the value written. Those keep their earlier answer or refusal.
 pub(super) fn writes_only_closed_values(rest: &Expr) -> bool {
+    writes_only(rest, false)
+}
+
+/// [`writes_only_closed_values`], where a `|=` or a `=` may also write what it computes from the
+/// node alone ([`computed_from_node`]): `.x |= . + 1`, `.x = .y` (#10159). Not a `+=`, whose right
+/// side yq reads over every node of the navigation, and not for `ea`, which evaluates the right
+/// side of a `=` over every document.
+fn writes_only_node_values(rest: &Expr) -> bool {
+    writes_only(rest, true)
+}
+
+fn writes_only(rest: &Expr, computed: bool) -> bool {
     let mut value_writes = false;
     let declined = jq::walk::any_subexpr(rest, &mut |e| match e {
-        Expr::Assign { path, value }
-        | Expr::CompoundAssign { path, value, .. }
-        | Expr::AlternativeAssign { path, value } => {
+        Expr::Assign { path, value } => {
+            value_writes = true;
+            let from_node = || {
+                static_nav_steps(path)
+                    .is_some_and(|target| computed_from_node(value, Some(target.as_slice())))
+            };
+            let allowed = is_closed_literal(value) || (computed && from_node());
+            !allowed || is_the_node(path)
+        }
+        Expr::CompoundAssign { path, value, .. } | Expr::AlternativeAssign { path, value } => {
             value_writes = true;
             !is_closed_literal(value) || is_the_node(path)
         }
         Expr::Update { path, filter } => {
             value_writes = true;
-            !is_closed_literal(filter) || is_the_node(path)
+            let from_node =
+                || names_members(path) && !is_the_node(filter) && computed_from_node(filter, None);
+            let allowed = is_closed_literal(filter) || (computed && from_node());
+            !allowed || is_the_node(path)
         }
         Expr::Builtin(Builtin::Del(path)) => {
             value_writes = true;
@@ -1004,6 +1024,73 @@ pub(super) fn writes_only_closed_values(rest: &Expr) -> bool {
         || writes_alias(rest)
         || writes_head_foot_or_comments(rest)
         || (value_writes && writes_tag(rest)))
+}
+
+/// Whether `value`, the right side of a write, is computed from literals and the node alone:
+/// arithmetic, an interpolation, `tostring`, `length` and the fields and indexes below the node
+/// (#10159). `target` is where a `=` writes, `None` for a `|=`, whose `.` is the written value.
+///
+/// A `=` may not read the node it writes into: yq has already changed it in place when it reads it
+/// (`.w = .` and `.a.w = .a` nest the written node in itself). `upcase`, `downcase`, `trim` and
+/// `sub` are taken of the written value only, as of another node (`.a = (.b | upcase)`) yq also
+/// copies that node's tag and comment. A variable, an array or object around a read, and a read of
+/// the node's place in the document are none of these.
+fn computed_from_node(value: &Expr, target: Option<&[TreeStep<'_>]>) -> bool {
+    if is_closed_literal(value) {
+        return true;
+    }
+    if let Some(read) = static_nav_steps(value) {
+        return target.is_none_or(|to| to.len() <= read.len() || !to.starts_with(&read));
+    }
+    match value {
+        Expr::Identity => target.is_none(),
+        Expr::Paren(inner) => computed_from_node(inner, target),
+        Expr::Arithmetic { left, right, .. } => {
+            computed_from_node(left, target) && computed_from_node(right, target)
+        }
+        Expr::StringInterpolation(parts) => parts.iter().all(|part| match part {
+            jq::StringPart::Literal(_) => true,
+            jq::StringPart::Expr(slot) => computed_from_node(slot, target),
+        }),
+        Expr::Builtin(
+            Builtin::ToString
+            | Builtin::Length
+            | Builtin::Upcase
+            | Builtin::Downcase
+            | Builtin::Trim,
+        ) => target.is_none(),
+        Expr::Builtin(Builtin::Sub(pattern, with)) => {
+            target.is_none() && is_closed_literal(pattern) && is_closed_literal(with)
+        }
+        Expr::Pipe(stages) => stages.split_first().is_some_and(|(first, rest)| {
+            let of_written = stages
+                .iter()
+                .all(|stage| matches!(stage, Expr::Identity | Expr::Builtin(_)));
+            computed_from_node(first, target)
+                && rest.iter().all(|stage| match stage {
+                    Expr::Builtin(Builtin::ToString | Builtin::Length) => true,
+                    Expr::Builtin(_) => of_written && computed_from_node(stage, None),
+                    _ => static_nav_steps(stage).is_some(),
+                })
+        }),
+        _ => false,
+    }
+}
+
+/// Whether `path` names members of the node it runs on, no two of them the same or one inside
+/// another: fields, indexes and `.[]`, with or without a `select` of what they name.
+fn names_members(path: &Expr) -> bool {
+    match strip_parens(path) {
+        Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
+        Expr::Pipe(stages) => stages.split_first().is_some_and(|(first, rest)| {
+            names_members(first)
+                && rest.iter().all(|stage| {
+                    names_members(stage)
+                        || matches!(strip_parens(stage), Expr::Builtin(Builtin::Select(_)))
+                })
+        }),
+        _ => false,
+    }
 }
 
 /// Whether a write's target is the node it runs on (`.`, `(.)`, `.?`).
