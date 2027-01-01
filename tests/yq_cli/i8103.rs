@@ -114,6 +114,7 @@ const TIMESTAMPS: &[(&str, &str, &str)] = &[
     ("[del(.x[] | select(tag == \"!!str\"))]", "x: [2001-12-14, s]\n", "[{\"x\":[\"2001-12-14\"]}]\n"),
     (".x[] |= del(.[] | select(tag == \"!!str\"))", "x: {p: [2001-12-14, s], q: null}\n", "{\"x\":{\"p\":[\"2001-12-14\"],\"q\":[]}}\n"),
     ("(.zz[] | select(tag == \"!!str\")) = 1", "x: [2001-12-14]\n", "{\"x\":[\"2001-12-14\"],\"zz\":[]}\n"),
+    ("del(.x[] | select(tag == \"!!str\"))", "x: {a: 2001-12-14, b: s}\ny: &y 1\nz: *y\n", "{\"x\":{\"a\":\"2001-12-14\"},\"y\":1,\"z\":1}\n"),
     ("(.x, (.x[] | select(tag == \"!!timestamp\"))) |= null", "x: {a: 2001-12-14, b: s}\ny: 1\n", "{\"x\":null,\"y\":1}\n"),
 ];
 
@@ -122,13 +123,11 @@ fn a_tag_selection_keeps_the_timestamps_yq_keeps_8103() -> Result<()> {
     check(JSON, TIMESTAMPS)
 }
 
-/// A path through a `null`, which yq turns into `[]`, a document with an alias and an update of a
-/// node and its contents still run as written. yq answers `"p":["2001-12-14"]`,
-/// `"a":"2001-12-14"` and `"a":"2001-12-14"`.
+/// A path through a `null`, which yq turns into `[]`, and an update of a node and its contents
+/// still run as written. yq answers `"p":["2001-12-14"]` and `"a":"2001-12-14"`.
 #[rustfmt::skip]
 const TIMESTAMPS_AS_WRITTEN: &[(&str, &str, &str)] = &[
     ("del(.x[] | .[] | select(tag == \"!!str\"))", "x: {p: [2001-12-14, s], q: null}\n", "{\"x\":{\"p\":[],\"q\":[]}}\n"),
-    ("del(.x[] | select(tag == \"!!str\"))", "x: {a: 2001-12-14, b: s}\ny: &y 1\nz: *y\n", "{\"x\":{},\"y\":1,\"z\":1}\n"),
     ("(.. | select(tag != \"!!timestamp\")) |= {\"v\": .}", "x: {a: 2001-12-14, b: s}\ny: 1\n", "{\"v\":{\"x\":{\"v\":{\"a\":{\"v\":\"2001-12-14\"},\"b\":{\"v\":\"s\"}}},\"y\":{\"v\":1}}}\n"),
 ];
 

@@ -559,6 +559,46 @@ fn holds_timestamp<W: AsRef<[u64]> + Clone>(cursor: YamlCursor<'_, W>) -> bool {
     })
 }
 
+/// Whether every `select` of `stages` compares tags and reads nothing else of its node (#10116). In a
+/// document with an alias the cursor answers such a condition as yq does; one that compares the
+/// node's value (`. == "v"`) reads through an alias there, where yq compares the alias itself.
+fn selects_compare_tags_only(stages: &[&Expr]) -> bool {
+    !stages.iter().any(|stage| {
+        jq::walk::any_subexpr(stage, &mut |e| match e {
+            Expr::Builtin(Builtin::Select(cond)) => !compares_tags_only(cond),
+            Expr::If { .. } => true,
+            _ => false,
+        })
+    })
+}
+
+/// Whether one of the nodes `prefix` answers is an alias, or cannot be told not to be one.
+fn names_an_alias<W: AsRef<[u64]> + Clone>(cursor: YamlCursor<'_, W>, prefix: &[&Expr]) -> bool {
+    cursor_answers(cursor, prefix, Builtin::Kind).is_none_or(|kinds| {
+        kinds
+            .iter()
+            .any(|kind| matches!(kind, OwnedValue::String(kind) if kind == "alias"))
+    })
+}
+
+/// Whether the navigation `updated` stands on an alias anywhere on its way (#10116), so that two of
+/// the paths it answers can name one node.
+fn passes_an_alias<W: AsRef<[u64]> + Clone>(cursor: YamlCursor<'_, W>, updated: &Expr) -> bool {
+    comma_alternatives(&[updated]).is_none_or(|ways| {
+        ways.iter()
+            .any(|way| (1..=way.len()).any(|len| names_an_alias(cursor, &way[..len])))
+    })
+}
+
+/// Whether `write` computes what it writes from the node it writes to (`+=`, `|= upcase`).
+fn calculates_from_its_node(write: &Expr) -> bool {
+    match strip_parens(write) {
+        Expr::Update { filter, .. } => !is_closed_literal(filter),
+        Expr::CompoundAssign { .. } | Expr::AlternativeAssign { .. } => true,
+        _ => false,
+    }
+}
+
 /// Whether a write's left side reads `tag` only to compare it with the tag of a node that holds no
 /// nodes (#6895): the node's own tag (`!Ref`) is what yq compares, and the owned document answers the
 /// core tag of its value (`!!str`), which selects a custom-tagged scalar wrongly. Resolving on the
@@ -769,9 +809,11 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
                 Expr::MetaAssign { slot, .. } => Some(*slot),
                 _ => None,
             };
+            let calculates = calculates_from_its_node(write);
             retarget_write(write, &mut |target| {
-                let resolved =
-                    cursor_metadata_target(cursor, target, defs, deleting, meta_slot, None);
+                let resolved = cursor_metadata_target(
+                    cursor, target, defs, deleting, meta_slot, calculates, None,
+                );
                 if resolved.is_none() && deleting {
                     return picked_item_target(cursor, target);
                 }
@@ -1638,7 +1680,7 @@ fn resolve_select_body<W: AsRef<[u64]> + Clone>(
     selection.extend(selects.iter().map(|stage| (*stage).clone()));
     let selection = Expr::pipe(selection);
     // A refusal is an `error(...)`, which the write as it stands does not raise.
-    let target = cursor_metadata_target(cursor, &selection, defs, false, None, None)
+    let target = cursor_metadata_target(cursor, &selection, defs, false, None, true, None)
         .filter(|target| !jq::walk::any_subexpr(target, &mut |e| matches!(e, Expr::Error(_))))?;
     let named = comma_alternatives(&[path])?
         .iter()
@@ -2177,12 +2219,14 @@ fn resolve_update_map_metadata<W: AsRef<[u64]> + Clone>(
         }
     }
     let (updated, selection, transform, is_map) = extract_update_map_metadata(write)?;
-    let needs_cursor = selects_by_node_metadata(&selection)
+    let has_aliases = cursor.index().has_aliases();
+    let more_than_a_timestamp = selects_by_node_metadata(&selection)
+        || (selects_by_tag(&selection) && cursor.index().has_explicit_tags());
+    let needs_cursor = more_than_a_timestamp
         || (selects_by_tag(&selection)
-            && (cursor.index().has_explicit_tags()
-                || (!cursor.index().has_aliases()
-                    && compares_a_timestamp_tag(&selection)
-                    && holds_timestamp(cursor))));
+            && compares_a_timestamp_tag(&selection)
+            && (!has_aliases || selects_compare_tags_only(&[&selection]))
+            && holds_timestamp(cursor));
     let shape = jq::yq_owned_document::current();
     let needs = jq::yq_condition_shape_needs(&selection);
     if !needs_cursor
@@ -2219,6 +2263,14 @@ fn resolve_update_map_metadata<W: AsRef<[u64]> + Clone>(
         || (has_dup && transform.is_some())
     {
         return None;
+    }
+    // Each node is rewritten in turn: one reached again through an alias, or an item whose
+    // condition reads below it, would be asked about after an earlier rewrite (#10116).
+    if !more_than_a_timestamp && has_aliases && paths.len() > 1 {
+        let reads_below = jq::walk::any_subexpr(&selection, &mut |e| matches!(e, Expr::Field(_)));
+        if reads_below || passes_an_alias(cursor, &updated) {
+            return None;
+        }
     }
     seen.clear();
     let mut out = Vec::new();
@@ -2260,8 +2312,7 @@ fn resolve_update_map_metadata<W: AsRef<[u64]> + Clone>(
                 }
             }
         };
-        if let Some(len) = seq_len.filter(|_| transform.is_none() && !cursor.index().has_aliases())
-        {
+        if let Some(len) = seq_len.filter(|_| transform.is_none() && !has_aliases) {
             let kept: BTreeSet<i64> = selected
                 .iter()
                 .map(|s| s.as_array()?.last()?.as_i64())
@@ -2337,6 +2388,7 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     defs: &[&Expr],
     deleting: bool,
     meta_slot: Option<MetaSlot>,
+    calculates: bool,
     comma: Option<&Expr>,
 ) -> Option<Expr> {
     let is_meta_assign = meta_slot.is_some();
@@ -2360,6 +2412,7 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
                     defs,
                     deleting,
                     meta_slot,
+                    calculates,
                     comma.or(Some(target)),
                 );
                 changed |= resolved.is_some();
@@ -2494,19 +2547,21 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     let mut inexact = false;
     let shape = jq::yq_owned_document::current();
     let has_merge_keys = succinctly::yaml::may_hold_merge_keys(cursor);
-    // Asked once, and only by a target that compares with a tag a timestamp changes. An alias or a
-    // merge key keeps the owned route: the cursor reads through them.
+    let has_aliases = cursor.index().has_aliases();
+    // Asked once, and only by a target that compares with a tag a timestamp changes. A merge key
+    // keeps the owned route, and so does an alias where a condition reads more than tags (#10116):
+    // the cursor reads through them.
     let mut timestamps = None;
     let mut reads_timestamp = |stage: &Expr| {
         compares_a_timestamp_tag(stage)
             && !has_merge_keys
-            && !cursor.index().has_aliases()
+            && (!has_aliases || selects_compare_tags_only(navigation))
             && *timestamps.get_or_insert_with(|| holds_timestamp(cursor))
     };
     // Owned `bind_select_alias` resolves `tag` and `type` on untouched alias nodes directly
     // without merge keys or a reader tail (#8718), so only merge-key documents or reader-tailed
     // targets still need the cursor `alias_tag` route (#8480).
-    let aliases = deleting && cursor.index().has_aliases() && (has_merge_keys || !tail.is_empty());
+    let aliases = deleting && has_aliases && (has_merge_keys || !tail.is_empty());
     let mut alias_tag = false;
     let mut filters = false;
     // Whether something other than a timestamp tag asks for the cursor.
@@ -2622,8 +2677,10 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     // Where only a timestamp asks for the cursor, a target that passes a `null` or missing node
     // runs as written: yq's traversal creates it, as the owned route does and the paths do not.
     // So does an update that selects a node and its contents (`..`): once the outer one is
-    // rewritten, the inner paths name something else.
-    if filters && !more_than_a_timestamp {
+    // rewritten, the inner paths name something else. And so does one that computes from the alias
+    // it selects, whose anchor's value is not the alias node's own (#10116).
+    let only_a_timestamp = filters && !more_than_a_timestamp;
+    if only_a_timestamp {
         // #9330: a wildcard key steps into each member, as `.[]` does.
         let stepped: Vec<_> = navigation
             .iter()
@@ -2643,7 +2700,9 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
             };
             paths.is_none_or(|paths| holds_one_another(&paths))
         };
-        if !reaches || moves_paths || wildcard_unwritable {
+        let computes_from_an_alias =
+            calculates && has_aliases && names_an_alias(cursor, navigation);
+        if !reaches || moves_paths || wildcard_unwritable || computes_from_an_alias {
             return None;
         }
     }
@@ -2685,7 +2744,7 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
         && tail.is_empty()
         && !has_merge_keys
         && !non_alias_inexact
-        && cursor.index().has_aliases();
+        && has_aliases;
     if owned_handles_alias_kind {
         return None;
     }
@@ -2814,6 +2873,12 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
         member.extend(appended.iter().map(|stage| (*stage).clone()));
         member.extend(tail.iter().map(|stage| (*stage).clone()));
         matched.push(Expr::pipe(member));
+    }
+    // A key rename takes one target. Over several it is refused, and in a document with an alias
+    // it runs as written, as it did before the cursor answered there (#10116).
+    let writes_values = !deleting && !is_meta_assign;
+    if only_a_timestamp && has_aliases && writes_values && !tail.is_empty() && matched.len() > 1 {
+        return None;
     }
     if matched.is_empty()
         && !deleting
