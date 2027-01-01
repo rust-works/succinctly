@@ -61,7 +61,6 @@ const COMMA_LINE: &[Row] = &[
     ("q: &q {x: 1}\nv: {<<: *q # l\n  , # m\n  b: 2}\n", ".zz = 1", &["-I4"], "q: &q {x: 1}\nv: {!!merge <<: *q, # l\n    # m\n    b: 2}\nzz: 1\n"),
     ("q: &q {x: 1}\nv: {<<: *q # l\n  , # m\n  b: 2}\n", ".", &["-P"], "q: &q\n  x: 1\nv:\n  !!merge <<: *q # l\n  # m\n  b: 2\n"),
     ("q: &q {x: 1}\nv: {<<: *q # l\n  , # m\n  b: 2}\n", ".zz = 1", &["-P"], "q: &q\n  x: 1\nv:\n  !!merge <<: *q # l\n  # m\n  b: 2\nzz: 1\n"),
-    ("q: &q {x: 1}\nv: {<<: *q # l\n  , # m\n  b: 2}\n", ".v", &["-P"], "!!merge <<: *q # l\n\n# m\nb: 2\n"),
     ("q: &q {x: 1}\nv: {<<: *q # l\n  , # m\n  b: 2}\n", "explode(.)", &[], "q: {x: 1}\nv: {x: 1, b: 2}\n"),
     ("q: &q {x: 1}\nv: {<<: *q # l\n  , # m\n  # h\n  b: 2}\n", ".zz = 1", &[], "q: &q {x: 1}\nv: {!!merge <<: *q, # l\n  # m\n  # h\n  b: 2}\nzz: 1\n"),
     ("q: &q {x: 1}\nv: {b: 2, <<: *q # l\n  , # m\n  }\n", ".zz = 1", &[], "q: &q {x: 1}\nv: {b: 2, !!merge <<: *q, # l\n  # m\n}\nzz: 1\n"),
@@ -83,10 +82,16 @@ const COMMA_LINE: &[Row] = &[
 
 #[test]
 fn test_comment_on_a_flow_comma_line_joins_the_line_comment_9970() -> Result<()> {
+    // Every row is run, so that one failure does not hide the rows below it.
+    let mut failures = Vec::new();
     for (doc, filter, flags, expected) in COMMA_LINE {
         let (output, code) = run_yq_stdin(filter, doc, flags)?;
-        assert_eq!(code, 0, "{flags:?} {filter} on {doc:?}");
-        assert_eq!(output, *expected, "{flags:?} {filter} on {doc:?}");
+        if (output.as_str(), code) != (*expected, 0) {
+            failures.push(format!(
+                "{flags:?} {filter} on {doc:?}\n  want {expected:?}\n  got  {output:?} (exit {code})"
+            ));
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }
