@@ -51,6 +51,19 @@ fn a_construction_keeps_each_node_it_reads_10147() -> Result<()> {
     ])
 }
 
+/// A flow mapping after the first entry is written as a block, but not in a document in flow style.
+#[test]
+#[rustfmt::skip]
+fn a_flow_document_keeps_its_entries_in_flow_10147() -> Result<()> {
+    let flow = "{a: {x: 1} # c\n, b: {y: 1} # d\n}\n";
+    check(&[
+        (flow, ". = {\"a\": .a, \"b\": .b}", flow),
+        (flow, ". |= {\"a\": .a, \"b\": .b}", flow),
+        ("[{x: 1}, {y: 1}]\n", ". = [{\"a\": .[0], \"b\": .[1]}]", "[{a: {x: 1}, b: {y: 1}}]\n"),
+        ("a: {x: 1} # c\nb: {y: 1} # d\n", ". = {\"a\": .a, \"b\": .b}", "a: {x: 1} # c\nb:\n  y: 1\n"),
+    ])
+}
+
 /// The new members of a name the document had before take nothing from the old ones.
 #[test]
 #[rustfmt::skip]

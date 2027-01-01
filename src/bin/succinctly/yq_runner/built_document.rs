@@ -22,11 +22,13 @@ fn node_read_at(nodes: &CommentTree, steps: &[TreeStep<'_>]) -> CommentTree {
 /// What `expr` builds from the document `doc` and its tree `nodes`, each node it reads with its
 /// presentation, anchors and aliases included: no result for a read of an absent node, which yq
 /// leaves out of the collection around it. `None` unless `expr` is made of literals, static reads
-/// and constructions of those, each key a literal one that is not repeated.
+/// and constructions of those, each key a literal one that is not repeated. `in_flow` says that the
+/// document stays a flow collection, in which yq writes no entry as a block.
 fn built_node(
     expr: &Expr,
     doc: &OwnedValue,
     nodes: &CommentTree,
+    in_flow: bool,
 ) -> Option<Vec<ResultWithComments>> {
     let built = match strip_parens(expr) {
         literal if is_closed_literal(literal) => {
@@ -36,7 +38,7 @@ fn built_node(
         Expr::Array(items) => {
             let (mut values, mut trees) = (Vec::new(), Vec::new());
             for item in comma_items(items) {
-                if let Some((value, node)) = built_node(item, doc, nodes)?.pop() {
+                if let Some((value, node)) = built_node(item, doc, nodes, in_flow)?.pop() {
                     values.push(value);
                     trees.push(node);
                 }
@@ -54,10 +56,13 @@ fn built_node(
                 if key == "<<" || values.contains_key(key.as_str()) {
                     return None;
                 }
-                let Some((value, mut node)) = built_node(&entry.value, doc, nodes)?.pop() else {
+                let Some((value, mut node)) = built_node(&entry.value, doc, nodes, in_flow)?.pop()
+                else {
                     continue;
                 };
-                reshape_presentation::as_mapping_entry(values.len(), &value, &mut node);
+                // A flow mapping after the first entry is written as a block, except within a flow one.
+                let position = if in_flow { 0 } else { values.len() };
+                reshape_presentation::as_mapping_entry(position, &value, &mut node);
                 if let Some(meta) = KeyMeta::new(None, false, KEY_STYLE_STRING) {
                     keys.insert(key.clone(), meta);
                 }
@@ -119,8 +124,9 @@ pub(super) fn propagate_built_document(
     {
         return false;
     }
+    let in_flow = tree.meta().style == "flow" && is_non_empty_collection(pristine_value);
     let Some((made, mut node)) =
-        built_node(built, pristine_value, pristine).and_then(|mut built| built.pop())
+        built_node(built, pristine_value, pristine, in_flow).and_then(|mut built| built.pop())
     else {
         return false;
     };
