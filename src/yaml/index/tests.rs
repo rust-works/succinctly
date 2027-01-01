@@ -2018,3 +2018,18 @@ fn test_may_have_merge_keys_4102() {
         );
     }
 }
+
+#[test]
+fn may_hold_bare_text_finds_each_spelling_10184() {
+    for (text, want) in [
+        ("a: 2024-01-02\n", true),
+        ("a: 0b11\n", true),
+        ("a: 0B11\n", true),
+        ("a: -0x1F\n", true),
+        ("a: +0o7\n", true),
+        ("a: 12\nb:\n  - x\n  - 0x1F\n", false),
+    ] {
+        let index = YamlIndex::build(text.as_bytes()).expect("should parse");
+        assert_eq!(index.may_hold_bare_text(text.as_bytes()), want, "{text:?}");
+    }
+}

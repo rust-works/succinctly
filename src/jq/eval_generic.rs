@@ -9789,7 +9789,9 @@ const PER_NODE_PRESENTATION_MAX: usize = 64;
 fn plain_document<C: DocumentCursor>(len: usize, first: Option<&C>) -> bool {
     len > PER_NODE_PRESENTATION_MAX
         && first.is_some_and(|cursor| {
-            !cursor.document_may_hold_presentation() && !cursor.document_may_hold_bad_int()
+            !cursor.document_may_hold_presentation()
+                && !cursor.document_may_hold_bad_int()
+                && !crate::jq::presentation_src::stamps_bare_text()
         })
 }
 
@@ -9807,10 +9809,29 @@ fn stamp_cursor_with<C: DocumentCursor>(cursor: &C, known_present: bool) -> Opti
             return Some(src);
         }
     }
-    if !known_present && !cursor.may_hold_presentation() && !cursor.document_may_hold_bad_int() {
+    if !known_present
+        && !cursor.may_hold_presentation()
+        && !cursor.document_may_hold_bad_int()
+        && !(crate::jq::presentation_src::stamps_bare_text() && may_print_bare(cursor))
+    {
         return None;
     }
     crate::jq::presentation_src::stamp(cursor.document_token(), cursor.node_id())
+}
+
+/// Whether the node at `cursor` is a plain scalar read as a string that yq resolves to another
+/// type (`2024-01-02` is a `!!timestamp`, `0b11` an `!!int`), or a container that may hold one
+/// (#10184). Its value alone is encoded as a string, in quotes, where yq writes the node's text.
+#[cold]
+#[inline(never)]
+fn may_print_bare<C: DocumentCursor>(cursor: &C) -> bool {
+    let value = cursor.value();
+    match value.as_str() {
+        Some(text) => {
+            cursor.style().is_empty() && crate::jq::presentation_src::reads_as_number_or_date(&text)
+        }
+        None => cursor.is_container(),
+    }
 }
 
 /// [`stamp_cursor`] when `cursor` already passed [`DocumentCursor::may_hold_presentation`]
@@ -10299,6 +10320,7 @@ fn stamp_construction<C: DocumentCursor>(cursor: &C) -> bool {
     if crate::jq::presentation_src::count_construction_stamp() <= PER_NODE_PRESENTATION_MAX
         || cursor.document_may_hold_presentation()
         || cursor.document_may_hold_bad_int()
+        || crate::jq::presentation_src::stamps_bare_text()
     {
         return true;
     }
@@ -12617,7 +12639,9 @@ fn stamp_owned_tree_for_bridge<C: DocumentCursor>(
     depth: usize,
 ) {
     if depth >= super::value::MAX_VALUE_TREE_DEPTH
-        || (cursor.kind().is_some() && !cursor.may_hold_presentation())
+        || (cursor.kind().is_some()
+            && !cursor.may_hold_presentation()
+            && !crate::jq::presentation_src::stamps_bare_text())
         || matches!(value, OwnedValue::Object(m) if m.has_shadows())
     {
         return;
@@ -53088,7 +53112,9 @@ fn attach_mapping_cursor_sources<V: DocumentValue>(
         || map.has_shadows()
         || map.has_copied_merge()
         || plain_document(map.len(), Some(cursor))
-        || (!cursor.may_hold_presentation() && !cursor.document_may_hold_bad_int())
+        || (!cursor.may_hold_presentation()
+            && !cursor.document_may_hold_bad_int()
+            && !crate::jq::presentation_src::stamps_bare_text())
     {
         return;
     }

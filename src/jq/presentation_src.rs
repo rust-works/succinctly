@@ -577,6 +577,9 @@ mod imp {
         /// Scalar arithmetic presentation state for this single-document gate: `0` unknown,
         /// `1` plain document, `2` document may hold presentation (#8992).
         plain_document: u8,
+        /// The filter encodes YAML and the document may hold a plain scalar the value keeps as a
+        /// string and yq does not ([`mark_bare_text`], #10184).
+        bare_text: bool,
         /// How many documents an `--eval-all` gate ([`enter_documents`]) was opened for, whose
         /// slots run from `slot`; `0` for the gate of one document.
         documents: u32,
@@ -768,6 +771,7 @@ mod imp {
                 token,
                 plain_constructions: false,
                 plain_document: 0,
+                bare_text: false,
                 documents: 0,
             }))
         });
@@ -809,6 +813,7 @@ mod imp {
                 token: 0,
                 plain_constructions: false,
                 plain_document: 0,
+                bare_text: false,
                 documents: count,
             }))
         });
@@ -943,6 +948,24 @@ mod imp {
                 }
             }
         });
+    }
+
+    /// Records that the filter under the open gate encodes YAML and that its document may hold a
+    /// plain scalar yq reads as no string and the value keeps as one (`2024-01-02`, `0b11`), so
+    /// that such a node is stamped though its lines hold no other presentation (#10184).
+    pub fn mark_bare_text() {
+        OPEN.with(|open| {
+            if let Some(mut gate) = open.get() {
+                gate.bare_text = true;
+                open.set(Some(gate));
+            }
+        });
+    }
+
+    /// Whether [`mark_bare_text`] was called under the open gate.
+    #[inline]
+    pub fn stamps_bare_text() -> bool {
+        OPEN.with(|open| open.get().is_some_and(|open| open.bare_text))
     }
 
     /// The handle of the node at `node_id` of the document with `token`, or `None` where the gate
@@ -1099,6 +1122,13 @@ mod imp {
     #[inline]
     pub fn set_document_plain_state(_token: usize, _plain: bool) {}
 
+    pub fn mark_bare_text() {}
+
+    #[inline]
+    pub fn stamps_bare_text() -> bool {
+        false
+    }
+
     pub fn resolve(_src: SrcRef, _token: usize) -> Option<usize> {
         None
     }
@@ -1182,6 +1212,14 @@ pub fn expr_encodes_yaml(expr: &super::Expr) -> bool {
     })
 }
 
+/// Whether go-yaml resolves a plain scalar spelled `text` to a number or a date, so that a string
+/// of that text is written in quotes (#10184).
+#[must_use]
+pub fn reads_as_number_or_date(text: &str) -> bool {
+    text.starts_with(|first: char| first.is_ascii_digit() || matches!(first, '+' | '-' | '.'))
+        && crate::yaml::go_yaml_resolved_tag(text) != "!!str"
+}
+
 /// The indent width `tostring` uses for containers, matching the run's `-I` (#9029, #6933).
 pub fn tostring_indent() -> usize {
     super::eval::yq_tostring_indent()
@@ -1195,9 +1233,10 @@ pub use imp::{with_yaml_formatter, SourceFormat};
 
 pub use imp::{
     count_construction_stamp, count_scalar_presentation_check, enter, enter_documents, has_flow,
-    is_open, is_open_for_constructions, is_open_for_documents, mark_constructions_plain, mark_flow,
-    mark_stamped, register_document, resolve, resolve_document, resolve_merged, scalar_plain_state,
-    set_document_plain_state, stamp, stamp_merged, stamped, Guard,
+    is_open, is_open_for_constructions, is_open_for_documents, mark_bare_text,
+    mark_constructions_plain, mark_flow, mark_stamped, register_document, resolve,
+    resolve_document, resolve_merged, scalar_plain_state, set_document_plain_state, stamp,
+    stamp_merged, stamped, stamps_bare_text, Guard,
 };
 
 #[cfg(all(test, feature = "std"))]

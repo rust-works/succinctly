@@ -189,6 +189,8 @@ pub struct YamlIndex<W = Vec<u64>> {
     may_have_long_key: OnceCell<bool>,
     /// Memo for [`Self::may_hold_bad_int`].
     may_hold_bad_int: OnceCell<bool>,
+    /// Memo for [`Self::may_hold_bare_text`].
+    may_hold_bare_text: OnceCell<bool>,
     /// The BP position of every document's content node, in document order, measured once on
     /// first use (#4871); see [`Self::document_starts`].
     document_starts: OnceCell<Vec<usize>>,
@@ -606,6 +608,7 @@ impl YamlIndex<Vec<u64>> {
             may_have_merge_keys: OnceCell::new(),
             may_have_long_key: OnceCell::new(),
             may_hold_bad_int: OnceCell::new(),
+            may_hold_bare_text: OnceCell::new(),
             document_starts: OnceCell::new(),
             yq_preamble: OnceCell::new(),
             unicode_break_ends: OnceCell::new(),
@@ -700,6 +703,7 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
             may_have_merge_keys: OnceCell::new(),
             may_have_long_key: OnceCell::new(),
             may_hold_bad_int: OnceCell::new(),
+            may_hold_bare_text: OnceCell::new(),
             document_starts: OnceCell::new(),
             yq_preamble: OnceCell::new(),
             unicode_break_ends: OnceCell::new(),
@@ -1899,6 +1903,23 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
                     b.iter()
                         .all(|c| c.is_ascii_hexdigit() || matches!(c, b'x' | b'X' | b'o' | b'O'))
                 })
+        })
+    }
+
+    /// Whether `text`, this index's own, may hold a plain scalar that is read as a string and that
+    /// yq resolves to another type: a date (`2024-01-02`), a binary integer (`0b11`), or a signed
+    /// one with a base (`-0x1F`) (#10184). `false` is a proof that it holds none and `true` only
+    /// that it might: each spells a digit before a `-` or a `b`, or a sign before a `0`. Measured
+    /// once per index.
+    #[must_use]
+    pub fn may_hold_bare_text(&self, text: &[u8]) -> bool {
+        *self.may_hold_bare_text.get_or_init(|| {
+            text.windows(2).any(|pair| {
+                matches!(
+                    pair,
+                    [b'0'..=b'9', b'-' | b'b' | b'B'] | [b'+' | b'-', b'0']
+                )
+            })
         })
     }
 
