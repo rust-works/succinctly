@@ -2221,10 +2221,12 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                 // does not collide with the last child's line. Without a comment of its own, it
                 // falls back to the target's line comment as before (#8521).
                 if self_.style() == "flow" {
-                    write_line_comment(out, Some(alias_comment))?;
+                    write_node_line_comments(out, "", &orig_self)?;
                 } else {
                     out.write_char('\n')?;
                     out.write_str(alias_comment)?;
+                    let further = orig_self.line_comments_raw().skip(1);
+                    write_extra_line_comments(out, "", further, false)?;
                 }
             } else {
                 write_node_line_comments(out, "", &self_)?;
@@ -4197,11 +4199,12 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
     /// [`Self::line_comment_checked`] (strict: invalid bytes surface as an
     /// error, issue #797).
     ///
-    /// "First" only differs from "only" at a mapping key that has both a
-    /// floated anchor comment and its own genuine comment (#1085) — see
-    /// [`Self::line_comments_raw`] for the full, possibly-multi-entry form.
-    /// Every other node kind still ever has at most one entry, so this
-    /// keeps its pre-#1085 meaning for every other caller.
+    /// "First" differs from "only" at a mapping key that has both a floated
+    /// anchor comment and its own genuine comment (#1085), and at a flow
+    /// collection or any node inside one, which also takes comments deferred
+    /// past an empty value (#6334) and the one on the line of a comma below it
+    /// (#9970). A caller that writes or copies the comment of such a node needs
+    /// every entry: [`Self::line_comments_raw`].
     /// See [`Self::anchor`]'s doc comment: deliberately does not resolve a
     /// bare `-` sequence-item wrapper itself, for the same hot-path
     /// performance reason.
@@ -4520,7 +4523,8 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
     /// entry, like [`Self::line_comment_raw`]; a mapping key can hold two —
     /// a comment floated onto it from an earlier anchor's deferred value,
     /// then its own genuine same-line comment, in that order (matching the
-    /// oracle: `.a.b | key | line_comment` joins them `"floated\nown"`).
+    /// oracle: `.a.b | key | line_comment` joins them `"floated\nown"`) — and a
+    /// node of a flow collection any number (see `line_comment_raw_checked`).
     ///
     /// A line whose bytes aren't valid UTF-8 is skipped, matching
     /// [`Self::line_comment_raw`]'s tolerance: these getters serve output
@@ -12197,7 +12201,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
         let value = value.strip_prefix(' ').unwrap_or(&value);
         head.push_str(value);
         if !comment_placed && !value.is_empty() {
-            write_line_comment(&mut head, node.line_comment_raw()).ok()?;
+            write_node_line_comments(&mut head, "", &node).ok()?;
         }
         Some(head)
     }
@@ -12498,8 +12502,8 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
                 } else {
                     (Vec::new(), Vec::new())
                 };
-                let line_comment =
-                    YamlCursor::line_comment_raw(&val_cursor).map(ToString::to_string);
+                // Every line of it: a later comma's comment is one (#9970).
+                let line_comment = DocumentCursor::joined_line_comments_raw(&val_cursor);
                 let key_comment = {
                     let mut comments = YamlCursor::line_comments_raw(&raw_field.key_cursor);
                     comments.next().map(|first| {
