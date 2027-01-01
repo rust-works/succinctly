@@ -3793,7 +3793,7 @@ A plain timestamp is `!!timestamp` to yq and `!!str` on the owned value, so a wr
 It runs as written, and can delete or overwrite a timestamp yq keeps, on a document with a merge key, and where the path passes a `null` or missing node (`del(.x[] | .[] | select(tag == "!!str"))` with a `null` in `x`), which yq creates.
 So does an update that selects a node and its contents (`(.. | select(tag != "!!timestamp")) |= {"v": .}`).
 In a document with an alias the selection is resolved too where its conditions compare only tags ([#10116](https://github.com/rust-works/succinctly/issues/10116), `tests/yq_cli/i10116.rs`).
-There a condition that reads anything else (`select(tag == "!!str" and . != "v")`), an update that computes from an alias node it selects (`(.[] | select(tag != "!!str")) += "k"`), a rename of several keys, and a `|= map(select(...))` over several nodes of which one is reached through an alias, or whose condition reads below its node, still run as written.
+There a condition that reads anything else (`select(tag == "!!str" and . != "v")`), an update that computes from an alias node it selects (`(.[] | select(tag != "!!str")) += "k"`), a rename of several keys, and a `|= map(select(...))` over several nodes of which one is reached through an alias, or keeps an item that is or holds an alias, or whose condition reads below its node, still run as written.
 The update body `PATH |= (select(tag == "!!str") | f)` also still runs as written there.
 A `null` iterated inside the `select` condition itself is not seen: yq turns it into `[]`, and the resolved write leaves it `null`.
 `key` straight after `key` answers nothing in yq (a key node has no key), so `del(.b | key | key)` deletes nothing, while `del(.b | key | line | key)` deletes `.b`.

@@ -2265,10 +2265,18 @@ fn resolve_update_map_metadata<W: AsRef<[u64]> + Clone>(
         return None;
     }
     // Each node is rewritten in turn: one reached again through an alias, or an item whose
-    // condition reads below it, would be asked about after an earlier rewrite (#10116).
+    // condition reads below it, would be asked about after an earlier rewrite (#10116). And an
+    // alias an item is or holds would be written out, as its anchor can be in another of them.
     if !more_than_a_timestamp && has_aliases && paths.len() > 1 {
         let reads_below = jq::walk::any_subexpr(&selection, &mut |e| matches!(e, Expr::Field(_)));
-        if reads_below || passes_an_alias(cursor, &updated) {
+        let within_items = [
+            &updated,
+            &Expr::Iterate,
+            &selection,
+            &Expr::RecursiveDescent,
+        ];
+        if reads_below || passes_an_alias(cursor, &updated) || names_an_alias(cursor, &within_items)
+        {
             return None;
         }
     }

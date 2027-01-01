@@ -44,8 +44,8 @@ const ROWS: &[(&str, &str, &str)] = &[
 ];
 
 /// Rows the cursor does not answer, which run as written and match yq there: an update computed
-/// from an alias node, a rename of several keys, a list rewritten through its alias, a condition on
-/// the node's value, and a document with no timestamp.
+/// from an alias node, a rename of several keys, a list rewritten through its alias or
+/// beside one that keeps an alias, a condition on the node's value, and a document with no timestamp.
 #[rustfmt::skip]
 const AS_WRITTEN: &[(&str, &str, &str)] = &[
     ("(.l[] | select(.t | tag == \"!!timestamp\")) |= . + \"k\"", COMMENTED, "x: &x\n  t: 2020-01-02 # when\n  s: v # what\ny: *x\nl:\n  - *x\n  - s\n  - 2021-01-01\n"),
@@ -53,6 +53,8 @@ const AS_WRITTEN: &[(&str, &str, &str)] = &[
     ("(.y, .x) |= map(select(.s | tag == \"!!str\"))", COMMENTED, "x: &x []\ny: *x\nl:\n  - *x\n  - s\n  - 2021-01-01\n"),
     ("del(.[][] | select(tag == \"!!str\" and . == \"v\"))", "x: &x {s: v, d: 2020-01-02}\ny: *x\n", "x: &x {d: 2020-01-02}\ny: *x\n"),
     ("(.. | select(tag == \"!!str\")) = \"Z\"", "x: &x {a: s}\ny: *x\n", "x: &x {a: Z}\ny: *x\n"),
+    ("(.x, .z) |= map(select(tag != \"!!str\"))", "x: &x [s, 3]\nz: [*x, w, 4]\nd: 2020-01-02\n", "x: &x [3]\nz: [*x, 4]\nd: 2020-01-02\n"),
+    ("(.x, .z) |= map(select(tag != \"!!str\"))", "x: &x [s, 3]\nz: [{p: *x}, w, 4]\nd: 2020-01-02\n", "x: &x [3]\nz: [{p: *x}, 4]\nd: 2020-01-02\n"),
 ];
 
 fn check(rows: &[(&str, &str, &str)]) -> Result<()> {
