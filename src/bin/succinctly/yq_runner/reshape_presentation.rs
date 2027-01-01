@@ -849,15 +849,17 @@ fn reads_type(expr: &Expr) -> bool {
     })
 }
 
-/// Whether a `select` somewhere in `expr` reads a type.
+/// Whether a `map` or a `with_entries` somewhere in `expr` is a `select` that reads a type. One in the
+/// target of a key rename (`(.m[] | select(type == "!!int") | key) = "n"`, #8132) is not: the
+/// replay reads what the rename changed and never runs it.
 fn selects_by_type(expr: &Expr) -> bool {
-    succinctly::jq::walk::contains_builtin(
-        expr,
-        |b| matches!(b, Builtin::Select(cond) if reads_type(cond)),
-    )
+    succinctly::jq::walk::contains_builtin(expr, |b| {
+        matches!(b, Builtin::Map(f) | Builtin::WithEntries(f)
+            if select_condition(f).is_some_and(reads_type))
+    })
 }
 
-/// Whether every `select` of `expr` that reads a type runs on the entries of a mapping or sequence
+/// Whether every filter of `expr` that [`selects_by_type`] runs on the entries of a mapping or sequence
 /// of the document, in a `with_entries` or in a `map` after `to_entries` (#10166). Nothing but
 /// navigation and such filters may stand before it, so that each entry's value still is the node it
 /// was in the document, whose type its comment tree tells.
