@@ -1868,13 +1868,16 @@ A path refusal that a later INIT output raises here, where yq's INIT yields a va
 An INIT that reads its position (`parent`, `key`, `path`) and yields nothing as a path here is not taken for an empty one, so its fold answers as before: `del(.a as $x ireduce ((.a.b | parent); error("u")))` over `{"a": {"b": 1}}` is `Error: u` in yq and leaves the document unchanged here.
 Since [#8057](https://github.com/rust-works/succinctly/issues/8057), a YAML or `-p=json` fold target (including `--eval-all` and `-i`) whose provenance stays on document nodes resolves up front to plain or origin-scoped path navigations before write and presentation passes run, so over `[1, 2]` `del(.[] as $x ireduce (0; $x))` and `del(.[] as $x ireduce (select(false); $x))` are `[1]` as in yq, and `=`, `|=`, `+=`, missing-key `=` inside UPDATE, and metadata writes match yq v4.53.3.
 Computed values (`. + 1`, literals, `[.]`), array-index or multi-item `$x` missing-node side effects inside UPDATE, and folds carrying `error`/`break`/`def` calls remain outside that rewrite.
-Since [#10078](https://github.com/rust-works/succinctly/issues/10078) a fold target behind other stages of its pipe is resolved too, on the one node those stages answer: `.z = 1 | (.a as $x ireduce (.; .k)) = 5` writes `k`, as in yq, where the write was dropped and a `del` failed with `Invalid path expression`.
+Since [#10078](https://github.com/rust-works/succinctly/issues/10078) a fold target behind other stages of its pipe is resolved too, on the one node those stages answer, when each of them is a navigation (`.k`, `.[]`, `select(..)`) or a write or `del` at a plain path below its input, of a literal, a path or arithmetic over them: `.z = 1 | (.a as $x ireduce (.; .k)) = 5` writes `k`, as in yq, where the write was dropped and a `del` failed with `Invalid path expression`.
 Such a target still runs as written, so its write is dropped and its `del` fails, in these cases:
 
+- an earlier stage is anything else, such as a construction (`{"a": .k}`, `.m = {"c": .k}`), `keys`, `sort`, `map(..)`, `with_entries(..)`, `. + {..}` or a write to `.` itself, since the place of a node below a built one is not kept;
 - several nodes reach the write (`.l[] | (..) = 5`), or the run is `--eval-all`;
 - the write stands in a `with` body or another nested filter (`.z = 1 | with(.; (..) = 5)`);
 - an earlier stage holds `now`, `shuffle`, `system`, `debug` or another effect, which a second run would repeat;
-- the target reads the style, tag, comment, anchor or line of a node;
+- the target reads the style, tag, comment, anchor or line of a node, or holds `..`;
+- a member of a comma target is one of these, which keeps the whole target as written;
+- a `del` whose fold reaches no node, or whose source reads a key that is not there (`.z = 1 | del((.a as $x ireduce (.; .new)))`), where yq deletes nothing or the nodes that are there;
 - the fold leaves the node the earlier stages answer, through `parent` or through an alias that is that node (`.k | (.p as $x ireduce (.; .p)) = 5` over `k: *p`);
 - the node's key holds `*` or `?`, or is an integer spelled another way (`0x1F`) below a navigation.
 

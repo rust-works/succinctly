@@ -1,6 +1,6 @@
 //! #10078: a write through an `ireduce` path was dropped, and a `del` of one refused, when it was
 //! not the first stage of its pipe. Every expected value was captured from yq v4.53.3, but for those
-//! of `still_runs_as_written_10078`.
+//! of the two last tests, which pin what the writes still left as written do.
 
 use crate::{run_yq_file, run_yq_stdin_with_stderr};
 use anyhow::Result;
@@ -62,20 +62,6 @@ fn after_a_navigation_10078() -> Result<()> {
 
 #[test]
 #[rustfmt::skip]
-fn after_a_reorder_or_a_construction_10078() -> Result<()> {
-    check(&[], &[
-        ("l:\n  - 3\n  - 1\n  - 2\n", ".l | sort | (.[0] as $x ireduce (.; .[0])) = 5", "- 5\n- 2\n- 3"),
-        ("l:\n  - 3\n  - 1\n  - 2\n", ".l | sort | del((.[0] as $x ireduce (.; .[0])))", "- 2\n- 3"),
-        ("l:\n  - 3\n  - 1\n  - 2\n", ".l | map(. + 1) | (.[0] as $x ireduce (.; .[0])) = 5", "- 5\n- 2\n- 3"),
-        ("l:\n  - 3\n  - 1\n  - 2\n", ".l | map(. + 1) | del((.[0] as $x ireduce (.; .[0])))", "- 2\n- 3"),
-        ("l:\n  - 3\n  - 1\n  - 2\n", ".l | del(.[0]) | (.[0] as $x ireduce (.; .[0])) = 5", "- 5\n- 2"),
-        ("l:\n  - 3\n  - 1\n  - 2\n", ".l | del(.[0]) | del((.[0] as $x ireduce (.; .[0])))", "- 2"),
-        ("a: x\nk: 0\n", r#"{"a": .k, "b": 1} | (.a as $x ireduce (.; .b)) = 5"#, "a: 0\nb: 5"),
-    ])
-}
-
-#[test]
-#[rustfmt::skip]
 fn which_node_10078() -> Result<()> {
     check(&[], &[
         ("a: x\nk: 0\n", ".z = 1 | (.[] as $x ireduce (.a; $x)) = 5", "a: x\nk: 0\nz: 5"),
@@ -112,11 +98,15 @@ fn json_input_and_in_place_10078() -> Result<()> {
     write(path, "a: x # c\nk: 0\n")?;
     assert_eq!(run_yq_file(filter, path, &["-i"])?.1, 0);
     assert_eq!(read_to_string(path)?, "a: x # c\nk: 5\nz: 1\n");
+    let built = r#"{"a": .a, "k": .k} | (.[] as $x ireduce (0; $x)) = 9"#;
+    write(path, "a: x\nk: 0\n")?;
+    assert_eq!(run_yq_file(built, path, &["-i"])?.1, 0);
+    assert_eq!(read_to_string(path)?, "a: x\nk: 0\n");
     Ok(())
 }
 
-/// The writes that are still dropped, which yq makes: none of them may go to another node, or add
-/// the key `31` beside `0x1F`. In the last two yq changes nothing that is printed either.
+/// Writes that stay dropped, most of which yq makes: none of them may go to another node, such as
+/// the root behind a built node, or add the key `31` beside `0x1F`.
 #[test]
 #[rustfmt::skip]
 fn still_runs_as_written_10078() -> Result<()> {
@@ -127,5 +117,39 @@ fn still_runs_as_written_10078() -> Result<()> {
         ("a: x\nk: 0\n", ".z = now | (.a as $x ireduce (.; .k)) = 5 | .k", "0"),
         ("k:\n  a: 1\n  b: 2\nz: 0\n", ".k | (.a as $x ireduce (.; parent | .z)) = 5", "a: 1\nb: 2"),
         ("a: x\nk: 0\n", ".z = 1 | (.[] as $x ireduce (.a; $x | select(line == 2))) = 5", "a: x\nk: 0\nz: 1"),
+        ("k: 1\nl:\n  - 3\n  - 1\nm:\n  c: 1\n  b: 2\n", r#"{"a": .k, "b": .l} | (.[] as $x ireduce (0; $x)) = 5"#, "a: 1\nb:\n  - 3\n  - 1"),
+        ("k: 1\nl:\n  - 3\n  - 1\nm:\n  c: 1\n  b: 2\n", r#"{"a": .k, "b": .l} | (.[] as $x ireduce (0; $x)) |= "q""#, "a: 1\nb:\n  - 3\n  - 1"),
+        ("k: 1\nl:\n  - 3\n  - 1\nm:\n  c: 1\n  b: 2\n", r#".m | keys | (.[] as $x ireduce (0; $x)) |= "q""#, "- c\n- b"),
+        ("k: 1\nl:\n  - 3\n  - 1\nm:\n  c: 1\n  b: 2\n", r#".m | keys | (.[0] as $x ireduce (.; .[0])) |= "q""#, "- c\n- b"),
+        ("k: 1\nl:\n  - 3\n  - 1\nm:\n  c: 1\n  b: 2\n", ".m | with_entries(.) | (.[] as $x ireduce (0; $x)) = 5", "c: 1\nb: 2"),
+        ("k: 1\nl:\n  - 3\n  - 1\nm:\n  c: 1\n  b: 2\n", r#". + {"z": 1} | (.k as $x ireduce (.; .k)) = 5"#, "k: 1\nl:\n  - 3\n  - 1\nm:\n  c: 1\n  b: 2\nz: 1"),
+        ("k: 1\nl:\n  - 3\n  - 1\nm:\n  c: 1\n  b: 2\n", ".l | sort | (.[0] as $x ireduce (.; .[0])) = 5", "- 1\n- 3"),
+        ("k: 1\nl:\n  - 3\n  - 1\nm:\n  c: 1\n  b: 2\n", ".l | map(. + 1) | (.[] as $x ireduce (0; $x)) = 5", "- 4\n- 2"),
+        ("k: 1\nl:\n  - 3\n  - 1\nm:\n  c: 1\n  b: 2\n", r#".m = {"c": .k} | (.k as $x ireduce (.; .m.c)) = 5"#, "k: 1\nl:\n  - 3\n  - 1\nm:\n  c: 1"),
+        ("k: 1\nl:\n  - 3\n  - 1\nm:\n  c: 1\n  b: 2\n", ". = .m | (.[] as $x ireduce (0; $x)) = 5", "c: 1\nb: 2"),
+        ("m: &p {c: 1}\nn: {x: *p}\n", ".z = 1 | (.. as $x ireduce (0; $x)) = 5", "m: &p {c: 1}\nn: {x: *p}\nz: 1"),
+        ("a: x\nk: 0\n", ".z = 1 | ((.a as $x ireduce (.; .k)), (.a as $x ireduce (.; $x | select(line == 1)))) = 5", "a: x\nk: 0\nz: 1"),
     ])
+}
+
+/// `del`s that stay refused rather than answer as if they had deleted the node.
+#[test]
+#[rustfmt::skip]
+fn still_refused_10078() -> Result<()> {
+    let rows: &[(&str, &str)] = &[
+        ("a: x\nk: 0\n", ".z = 1 | del(((.a, .zz) as $x ireduce (0; $x)))"),
+        ("a: x\nk: 0\n", ".z = 1 | del((.a as $x ireduce (.; .new)))"),
+        ("a: x\nk: 0\n", ".z = 1 | del((.a as $x ireduce (.; .k.j)))"),
+        ("a: x\nk: 0\n", ".z = 1 | del((.zz as $x ireduce (.; .k)))"),
+        ("a: x\nk: 0\n", ".z = 1 | del((.zz[] as $x ireduce (0; $x)))"),
+        ("k: 1\nl:\n  - 3\n  - 1\nm:\n  c: 1\n  b: 2\n", r#"{"a": .k, "b": .l} | del((.[] as $x ireduce (0; $x)))"#),
+        ("k: 1\nl:\n  - 3\n  - 1\nm:\n  c: 1\n  b: 2\n", ".m | keys | del((.[] as $x ireduce (0; $x)))"),
+        ("k: 1\nl:\n  - 3\n  - 1\nm:\n  c: 1\n  b: 2\n", ".l | sort | del((.[0] as $x ireduce (.; .[0])))"),
+    ];
+    for (doc, filter) in rows {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
+        assert_eq!((code, out.as_str()), (1, ""), "{filter}");
+        assert!(err.contains("Invalid path expression"), "{filter}: {err}");
+    }
+    Ok(())
 }
