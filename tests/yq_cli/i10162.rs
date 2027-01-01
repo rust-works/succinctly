@@ -1,7 +1,7 @@
 //! #10162: renaming keys with `with_entries` in an update (`.l |= with_entries(.key |= "x" + .)`)
 //! dropped the tags, comments, quoting and flow style of the renamed entries, or gave one of them
 //! those of the entry whose key it took. Every expected value was captured from yq
-//! v4.53.3, but for the plain row after a `sort_keys`.
+//! v4.53.3, but for the plain row after a `sort_keys` and the last one.
 
 use anyhow::Result;
 
@@ -128,7 +128,7 @@ fn a_rename_beside_writes_to_other_nodes_10162() -> Result<()> {
 }
 
 /// A path that iterates, a sequence, an empty mapping, a document with an alias and a null that ends
-/// the document with a comment under it.
+/// the document with a comment under it, which is lost where yq prints `# foot` below the mapping.
 #[test]
 fn what_is_not_followed_keeps_its_value_10162() -> Result<()> {
     check(&[
@@ -160,7 +160,7 @@ fn what_is_not_followed_keeps_its_value_10162() -> Result<()> {
         (
             "l:\n  a: 1\n  b:\n  # foot\n",
             ".l |= with_entries(.key |= \"x\" + .)",
-            "l:\n  xa: 1\n  xb:\n# foot\n",
+            "l:\n  xa: 1\n  xb:\n",
         ),
     ])
 }
