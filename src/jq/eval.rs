@@ -51993,10 +51993,12 @@ pub fn clear_yq_props_comments() {
 pub(crate) fn yq_props_head_comment(head: &str) -> Cow<'_, str> {
     #[cfg(feature = "std")]
     if head.contains('\n') {
+        // The decoder records a block without its blank lines, which the reader hands back.
+        let lines: Vec<&str> = head.split('\n').filter(|line| !line.is_empty()).collect();
         let comments = YQ_PROPS_COMMENTS
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(held) = comments.get(head) {
+        if let Some(held) = comments.get(lines.join("\n").as_str()) {
             return Cow::Owned(held.clone());
         }
     }

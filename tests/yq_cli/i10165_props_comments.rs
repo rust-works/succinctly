@@ -27,6 +27,16 @@ const ROWS: &[(&str, &str, &str)] = &[
         "a.b = 1\n\n# c\n# d\na.c = 2\nl.0 = 3\n\n# e\n# f\nl.1 = 4\nx = 5\n",
     ),
     (".x = 5", "# c\n# d\na.b=1\n", "# c\n# d\na.b = 1\nx = 5\n"),
+    (
+        ".x = 5",
+        "x=1\n# c\n#\n# d\na.y=2\n",
+        "x = 5\n\n# c\n# \n# d\na.y = 2\n",
+    ),
+    (
+        ".x = 5",
+        "x=1\n# c\n# d\n#\n#\ny=2\n",
+        "x = 5\n\n# c\n# d\n# \n# \ny = 2\n",
+    ),
     (r#"pick(["y"])"#, TWO_LINES, "# c\n# d\ny = 2\n"),
     (
         "to_entries",
@@ -46,6 +56,15 @@ fn props_input_writes_each_comment_line_once_10165() -> Result<()> {
             "{filter:?} on {input:?}"
         );
     }
+    Ok(())
+}
+
+/// Not yq's output, which is `x = 5\n\n# c\n# \n# d\n# e\ny = 2\n`: the reader gives `# c` to `x`.
+#[test]
+fn a_block_split_by_an_empty_line_writes_the_rest_once_10165() -> Result<()> {
+    let input = "x=1\n# c\n#\n# d\n# e\ny=2\n";
+    let (out, code) = run_yq_stdin(".x = 5", input, &["-p", "props", "-o", "props"])?;
+    assert_eq!((out.as_str(), code), ("x = 5\n\n# d\n# e\ny = 2\n", 0));
     Ok(())
 }
 

@@ -692,6 +692,8 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     args.raw_output = args.unwrap_scalar == Some(true);
     RAW_SCALARS.store(args.raw_output, std::sync::atomic::Ordering::SeqCst);
 
+    jq::clear_yq_props_comments(); // #10165
+
     // #6850: `-o=props|shell|csv|tsv|base64|uri` is the run's results through that format's
     // encoder, printed raw. The program is wrapped below, once it is parsed; from here on the run
     // is a YAML-output run with `-r`.
@@ -706,7 +708,6 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     };
     CSV_SEPARATOR.store(csv_separator as u8, std::sync::atomic::Ordering::SeqCst); // #6925
                                                                                    // #6922: yq's `@props` and `@csv` operators read the same flags as `-o=props` and `-o=csv`.
-    jq::clear_yq_props_comments(); // #10165
     jq::set_yq_encoder_prefs(jq::YqEncoderPrefs {
         properties_separator: args.properties_separator.clone(),
         properties_array_brackets: args.properties_array_brackets,

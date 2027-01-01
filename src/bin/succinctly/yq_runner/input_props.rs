@@ -1094,21 +1094,35 @@ fn render_comment(out: &mut Out, comment: &str, indent: &str) {
 }
 
 /// Hands `-o props` the comment yq holds for a block of several lines, which the text
-/// [`render_comment`] writes no longer tells: it has `# ` on every line (#10165).
+/// [`render_comment`] writes no longer tells: it has `# ` on every line (#10165). The lines after a
+/// blank one are recorded too, since the reader can give the ones before it to the previous node.
 fn register_block(comment: &str) {
-    let written: Vec<String> = comment
-        .split('\n')
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            if line.starts_with('#') {
-                line.to_owned()
-            } else {
-                format!("# {line}")
+    let lines: Vec<&str> = comment.split('\n').collect();
+    let starts = (0..lines.len()).filter(|&at| at == 0 || lines[at - 1].is_empty());
+    for start in starts {
+        let part = &lines[start..];
+        let written: Vec<String> = part
+            .iter()
+            .filter(|line| !line.is_empty())
+            .map(|line| written_line(line))
+            .collect();
+        if written.len() > 1 && !part[0].is_empty() {
+            let mut held = written_line(part[0]);
+            for line in &part[1..] {
+                held.push('\n');
+                held.push_str(line);
             }
-        })
-        .collect();
-    if written.len() > 1 {
-        register_yq_props_comment(written.join("\n"), comment);
+            register_yq_props_comment(written.join("\n"), &held);
+        }
+    }
+}
+
+/// A non-empty comment line as [`render_comment`] writes it.
+fn written_line(line: &str) -> String {
+    if line.starts_with('#') {
+        line.to_owned()
+    } else {
+        format!("# {line}")
     }
 }
 
