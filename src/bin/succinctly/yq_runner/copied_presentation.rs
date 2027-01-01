@@ -251,6 +251,9 @@ pub(super) fn propagate_assign_copied_presentation(
     pristine: &CommentTree,
     tree: &mut CommentTree,
 ) -> bool {
+    if propagate_built_document(expr, value, pristine_value, pristine, tree) {
+        return true;
+    }
     propagate_arithmetic_write(expr, value, pristine_value, pristine, tree);
     if has_merge_write(expr) {
         propagate_merge_write_keys(expr, value, pristine_value, pristine, tree);
@@ -2494,7 +2497,10 @@ fn propagate_arithmetic_write(
 }
 
 /// The node at `steps`, returning the shared empty leaf for silent fields omitted in sparse trees.
-fn tree_node_at<'t>(mut tree: &'t CommentTree, steps: &[TreeStep<'_>]) -> &'t CommentTree {
+pub(super) fn tree_node_at<'t>(
+    mut tree: &'t CommentTree,
+    steps: &[TreeStep<'_>],
+) -> &'t CommentTree {
     for step in steps {
         tree = match step {
             TreeStep::Key(k) => tree.field(k),
@@ -2533,7 +2539,7 @@ pub(super) fn scalar_arithmetic_node(
 /// (deferred lines, #8783, or an earlier item copy, #9045) and `value_foot` (#9045). Normalising
 /// them into `head_comment`/`foot_comment` lets every copy target read the source value's own
 /// comments uniformly.
-fn copy_source(node: &CommentTree, steps: &[TreeStep<'_>]) -> CommentTree {
+pub(super) fn copy_source(node: &CommentTree, steps: &[TreeStep<'_>]) -> CommentTree {
     let mut node = node.clone();
     let meta = node.meta();
     if matches!(steps.last(), Some(TreeStep::Index(_)))
