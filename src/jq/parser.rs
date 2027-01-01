@@ -55,6 +55,7 @@ use super::expr::{
 use super::value::{parse_i64_exact, parse_i64_or_f64_in, NumberRepr, OwnedValue};
 use super::walk::{any_subexpr, map_subexprs};
 
+mod reencode;
 mod ref_binding;
 pub use ref_binding::yq_binds_by_reference;
 
@@ -6617,7 +6618,7 @@ fn yq_finish_expr(mut expr: Expr) -> Expr {
     if any_subexpr(&expr, &mut |e| matches!(e, Expr::Builtin(Builtin::Del(_)))) {
         yq_pass_on_child_self_del(&mut expr, false);
     }
-    yq_split_whole_program(expr)
+    reencode::yq_chomp_reencoded(yq_split_whole_program(expr))
 }
 
 /// Whether `expr` answers for every input it is given: `.` and what is computed from it, but no

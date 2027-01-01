@@ -100,6 +100,9 @@ a trailing line break, `to_json(N)` takes the indent (`0` is compact with no lin
 `to_yaml` / `to_yaml(N)` is the `@yaml` encoder (yq reads an indent of `0` as four spaces and `1`
 as two). The indent must be a non-negative integer literal directly after the name, as in yq.
 `tojson` is `to_json` (#6158).
+A text that was decoded, edited in place and encoded again ends with a line break only if it had one
+(`.y |= (from_yaml | .a = 2 | to_yaml)`, #10132); the cases that still add one are in
+[limitations.md](../compliance/yq/limitations.md).
 
 ### `ref` (#7069)
 
