@@ -5666,6 +5666,17 @@ fn ireduce_binds_the_text_of_the_loop_variables_node_10076() {
         (".[] as $i ireduce(0; ($i | to_yaml) + ($i | key))", 3),
         (".[] as $i ireduce((\"\", []); . + [$i | to_yaml])", 2),
         (".[] as $i ireduce({}; . + {(\"\\($i)\"): 1})", 2),
+        // A path under `$i`, where the update is `. + ...` and evaluates all of it.
+        (".[] as $i ireduce(0; . + ($i.a | to_yaml))", 2),
+        (
+            ".[] as $i ireduce(0; . + ($i | .a | to_yaml) + \"\\($i[0])\")",
+            3,
+        ),
+        (".[] as $i ireduce([]; . + [$i[] | to_yaml | length])", 2),
+        (
+            ".[] as $i ireduce({}; . + {(\"\\($i.a)\"): ($i.a.b | @yaml)})",
+            3,
+        ),
     ] {
         let Pattern::Array(vars) = &ireduce_patterns(filter)[0] else {
             panic!("the text was not bound: {filter}");
@@ -5676,6 +5687,12 @@ fn ireduce_binds_the_text_of_the_loop_variables_node_10076() {
         ".[] as $i ireduce(0; $i | .a | to_yaml)",
         ".[] as $i ireduce(0; . | to_yaml)",
         ".[] as $i ireduce(0; $i | to_json)",
+        // The step may skip the path, whose error the fold would then raise, or run it over nothing.
+        ".[] as $i ireduce(0; . + (select(. > 1) | $i.a | to_yaml))",
+        ".[] as $i ireduce(0; . + (.a | [$i.a | to_yaml]))",
+        ".[] as $i ireduce(0; ($i.a | to_yaml) + .)",
+        ".[] as $i ireduce(0; . * ($i.a | to_yaml))",
+        ".[] as $i ireduce(0; . + ($i.a | to_yaml) + $i.b)",
         // The result may be a node of the document, or keep one's presentation.
         ".[] as $i ireduce(.; . + ($i | tostring))",
         ".[] as $i ireduce({}; .[$i | tostring] = 1)",

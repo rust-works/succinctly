@@ -9666,7 +9666,9 @@ A read of `$i` stays a value read when passed through a nested `as` binding (`($
 Since [#10076](https://github.com/rust-works/succinctly/issues/10076) the text of the node is such a read too: `$i | to_yaml`, `$i | @yaml`, `$i | tostring` and `"\($i)"` keep its tag, comments, anchor, quotes and flow style.
 It is taken only in a fold that builds its result: INIT is a literal, `[]` or `{}`, UPDATE ends in a string, an array, a mapping, an operator or the encoder, and `$i` is read nowhere else in it.
 Any other fold still encodes the value (`ireduce ({}; .k = ($i | to_yaml))`, `ireduce (.; . + ($i | to_yaml))`, `ireduce ([]; . + [$i, ($i | to_yaml)])`), and so does one that is not in a write under `--eval-all`, whose documents are read as values.
-Only an encoder right after `$i` is: `$i.b | to_yaml` and `"\($i.b)"` still encode the value, so `. as $x ireduce (""; . + ($x.a | to_yaml))` over `a: !foo x` is `!foo x` in yq and `x` here.
+The text of a path of keys, indices and `[]` under it (`$i.b | to_yaml`, `"\($i[0])"`) is taken as well where UPDATE is `. + ...` and evaluates every part of itself, whatever the state is.
+An UPDATE of another form still encodes the value there: `. as $x ireduce (""; $x.a | to_yaml)` and `. as $x ireduce (""; . + (select(. == "") | $x.a | to_yaml))` over `a: !foo x` are `!foo x` in yq and `x` here.
+Taking the path before the fold would raise its error for an element whose step skips it.
 On the value side of a write the text is that of the written document's copy, which has no custom tag or quotes on a scalar, and which has no flow style or comments either where the update also reads `$i`'s position (`.r = (.[] as $i ireduce (""; . + ($i | key) + ($i | to_yaml)))`).
 Every read the update names is taken for every element, whether or not the step reaches it.
 `parent` copies the parent once per element, so it costs the parent's size per step.
