@@ -2558,12 +2558,18 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     let has_aliases = cursor.index().has_aliases();
     // Asked once, and only by a target that compares with a tag a timestamp changes. A merge key
     // keeps the owned route, and so does an alias where a condition reads more than tags (#10116):
-    // the cursor reads through them.
+    // the cursor reads through them. So does a write to a `key` there: a rename takes one target,
+    // and is refused over the several paths a selection can answer.
+    let writes_a_key = meta_slot == Some(MetaSlot::KeyName)
+        || (!deleting
+            && tail
+                .iter()
+                .any(|stage| matches!(strip_parens(stage), Expr::Builtin(Builtin::Key))));
     let mut timestamps = None;
     let mut reads_timestamp = |stage: &Expr| {
         compares_a_timestamp_tag(stage)
             && !has_merge_keys
-            && (!has_aliases || selects_compare_tags_only(navigation))
+            && (!has_aliases || (!writes_a_key && selects_compare_tags_only(navigation)))
             && *timestamps.get_or_insert_with(|| holds_timestamp(cursor))
     };
     // Owned `bind_select_alias` resolves `tag` and `type` on untouched alias nodes directly
@@ -2687,8 +2693,7 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     // So does an update that selects a node and its contents (`..`): once the outer one is
     // rewritten, the inner paths name something else. And so does one that computes from the alias
     // it selects, whose anchor's value is not the alias node's own (#10116).
-    let only_a_timestamp = filters && !more_than_a_timestamp;
-    if only_a_timestamp {
+    if filters && !more_than_a_timestamp {
         // #9330: a wildcard key steps into each member, as `.[]` does.
         let stepped: Vec<_> = navigation
             .iter()
@@ -2881,12 +2886,6 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
         member.extend(appended.iter().map(|stage| (*stage).clone()));
         member.extend(tail.iter().map(|stage| (*stage).clone()));
         matched.push(Expr::pipe(member));
-    }
-    // A key rename takes one target. Over several it is refused, and in a document with an alias
-    // it runs as written, as it did before the cursor answered there (#10116).
-    let writes_values = !deleting && !is_meta_assign;
-    if only_a_timestamp && has_aliases && writes_values && !tail.is_empty() && matched.len() > 1 {
-        return None;
     }
     if matched.is_empty()
         && !deleting
