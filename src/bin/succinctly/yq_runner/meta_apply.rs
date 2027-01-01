@@ -388,7 +388,26 @@ pub(super) fn resolve_one_meta_assign(
     let _int_tag = int_tag.then(jq::computed_int_tag::enter);
     let reports_before = sink.report_count();
     let mut texts = Vec::with_capacity(paths.len());
+    // #10136: a right side that reads comments, styles or anchors asks the document's own nodes,
+    // which `current` does not hold, while no write has changed them.
+    let own_nodes = form.cursor_eval.filter(|_| {
+        plain_value_slot
+            && out.is_empty()
+            && matches!(
+                slot,
+                WritableSlot::LineComment | WritableSlot::Style | WritableSlot::Anchor
+            )
+    });
     if is_update {
+        let own = own_nodes.and_then(|eval| metadata_texts(eval, target, value, &paths, sink));
+        let paths = match own {
+            Some(own) => {
+                let each = paths.into_iter().zip(own);
+                texts.extend(each.map(|((path, on_key), s)| (path, on_key, s)));
+                Vec::new()
+            }
+            None => paths,
+        };
         // `|=` binds `.` to each candidate's own current value -- not the
         // slot's old text (`a: 5 # x` + `.a line_comment |= . + "-suffix"`
         // => `# 5-suffix`, live-verified); a candidate the real evaluation
@@ -454,7 +473,8 @@ pub(super) fn resolve_one_meta_assign(
             tree: form.aliases,
             base: &[],
         };
-        let Some(s) = meta_rhs_text(current, value, at, sink) else {
+        let own = own_nodes.and_then(|eval| metadata_text(eval, value, current, sink));
+        let Some(s) = own.or_else(|| meta_rhs_text(current, value, at, sink)) else {
             return false;
         };
         if sink.report_count() != reports_before {

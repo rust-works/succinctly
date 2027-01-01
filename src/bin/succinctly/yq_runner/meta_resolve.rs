@@ -805,7 +805,7 @@ fn untag_replaced_values(stage: &Expr, out: &mut [ResolvedMetaWrite]) {
 }
 
 /// `expr` as the path of one node, if it is spelled out (`.a.b`, `.l[0]`).
-fn static_meta_path(expr: &Expr) -> Option<Vec<MetaPathStep>> {
+pub(super) fn static_meta_path(expr: &Expr) -> Option<Vec<MetaPathStep>> {
     let mut steps = Vec::new();
     if !static_path_steps(expr, &mut steps) {
         return None;

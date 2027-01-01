@@ -7005,6 +7005,16 @@ A container that is the first node ends the right side, with no text: `(.seq, "y
 That is so for a container read from the document or built from literals; one built from the input (`[.seq]`, `{"a": .b}`) is passed over, and a later member of the `,` is taken.
 yq passes over some of those too (`(.zz | {"a": .}, "y")` writes `y`), but not all of them: `[.b]` and `{"a": .b}` over a present `b` write nothing.
 
+A right-hand side that reads `line_comment`, `style` or `anchor` reads them from the document since [#10136](https://github.com/rust-works/succinctly/issues/10136) (`tests/yq_cli/i10136.rs`): over `a: 1 # one`, `.a line_comment |= line_comment + "!"` writes `# one!`.
+That holds for a `line_comment`, `style` or `anchor` write to value nodes that comes before any other write, in a document without an alias, an explicit tag or a `<<` key.
+The right-hand side is made of those three reads and string literals, joined with `+` and passed through `upcase`, `downcase` or `trim`.
+An `=` may read them behind a path to a node that is there (`.b line_comment = (.a | line_comment)`), and a `|=` reads its own target's.
+Everywhere else they still read as empty, so an existing comment can be dropped where yq keeps or copies it:
+
+- after another write (`.a line_comment = "z" | .b line_comment = (.a | line_comment)`), on a key node, inside `map`, and for a target named twice (`(.a, .a) line_comment |= line_comment + "!"`);
+- in a `head_comment =`, `foot_comment =`, `comments =`, `tag =` or `alias =`;
+- in a right-hand side with `select`, `.[]`, a `,`, a collection, an interpolated string or the node's value (`. + line_comment`), and in one that reads `head_comment` or `foot_comment`.
+
 What is refused explicitly (an error, never a silent no-op — the outcome #798's triage
 ruled out), even though real yq supports every one of them:
 
