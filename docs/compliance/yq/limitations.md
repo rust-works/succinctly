@@ -10575,7 +10575,8 @@ These still differ:
 - **The slice of a `!!null` node is no match only where the node rule applies** ([#8219](https://github.com/rust-works/succinctly/issues/8219)).
   yq's slice keeps its target's tag, so the slice of a null or a missing value is a `!!null` node, printed `!!null []` (`[]` under `-o json`), and `-e` counts it as no match.
   Here it is the empty array it was, which the node rule tells apart from any other array, so it prints `[]` in YAML where yq prints `!!null []`, and `tag` and `type` still read it as an array.
-  `//`, `not`, `and`, `or`, `==`, `!=` and the condition of a `select` read it as a null, as yq does, where the slice is their operand or the input of the stage they are, for a null node or a missing member of a YAML document ([#10171](https://github.com/rust-works/succinctly/issues/10171)).
+  `//`, `not`, `and`, `or` and the condition of a `select` read it as a null, as yq does, where the slice is their operand or the input of the stage they are, for a null node or a missing member of a YAML document ([#10171](https://github.com/rust-works/succinctly/issues/10171)).
+  `==` and `!=` find it equal to a literal `null` and to another slice of a null, as yq does, but to no other null: `.a == .a[1:]` and `.zz == .a[1:]` over `a: ~` are `false` here and `true` in yq, because the value of `.a` does not say whether it is an alias or has a custom tag, which yq finds unequal.
   These are not covered and can still read it as an array, which is truthy: a write (`.c = (.a[1:] // "d")`, `.a |= (.[1:] // 3)`), a slice of the slice (`.a[0:][1:] // "d"`), a variable or a collected slice, a `select(.)`, `sort` or `flatten` after it, `-n`, `-p json`, and `ea`.
   `tests/yq_cli/i10171.rs` pins the rows captured from yq v4.53.3.
   `-e` reads it as no match in a program that only navigates, for a slice of a null node of the document, whose cursor shows that it is no alias and has no other tag.

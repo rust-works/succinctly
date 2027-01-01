@@ -11703,6 +11703,28 @@ fn eval_on_owned<S: EvalSemantics, V: DocumentValue>(
     eval_on_owned_over::<S, V>(expr, owned, optional, reentry, None)
 }
 
+/// [`try_compare_op`] over the outputs of the operands `exprs`, where yq's `==` and `!=` find the
+/// slice of a `!!null` node equal to a literal `null` (#10171). The value of any other operand does
+/// not say whether its null is an alias or has a custom tag, which yq finds unequal.
+#[inline]
+fn yq_try_compare_operands<S: EvalSemantics>(
+    op: CompareOp,
+    exprs: (&Expr, &Expr),
+    left: &OwnedValue,
+    right: &OwnedValue,
+) -> Result<OwnedValue, EvalError> {
+    let slice_and_null = |slice: &OwnedValue, other: &Expr| {
+        super::eval::yq_reads_null_slice::<S>(slice)
+            && matches!(strip_parens(other), Expr::Literal(Literal::Null))
+    };
+    if matches!(op, CompareOp::Eq | CompareOp::Ne)
+        && (slice_and_null(left, exprs.1) || slice_and_null(right, exprs.0))
+    {
+        return Ok(OwnedValue::Bool(op == CompareOp::Eq));
+    }
+    try_compare_op::<S>(op, left, right).map(OwnedValue::Bool)
+}
+
 /// The slice of a `!!null` node (#10171) as the pipe `stages` after it reads it: a null where the
 /// first stage that does more than pass it on reads only its truthiness or equality, itself where
 /// there is no such stage, and otherwise a plain empty array.
@@ -15013,6 +15035,10 @@ fn owned_prefix_partial<V: DocumentValue, T>(
 /// keeps its control with its own prefix filtered, matching
 /// `super::eval::retain_truthy`'s `Partial` arm and #400's rule: `(1, false,
 /// error("x")) // 2` is `1` and then the error, not `1 false`.
+///
+/// Both callers are jq mode's: yq's `//` is per left output and asks [`generic_item_is_truthy`]. So
+/// an owned value is tested here with plain `is_truthy`, not [`owned_is_truthy`], and a yq caller
+/// would have to read the slice of a null as falsy (#10171).
 fn retain_truthy_generic<V: DocumentValue, S: EvalSemantics>(
     result: GenericResult<V>,
 ) -> GenericResult<V> {
@@ -36391,7 +36417,7 @@ fn eval_compare_each_generic<S: EvalSemantics, V: DocumentValue>(
             } else {
                 (&inner_val, outer_val)
             };
-            try_compare_op::<S>(op, left_val, right_val).map(OwnedValue::Bool)
+            yq_try_compare_operands::<S>(op, (left, right), left_val, right_val)
         },
         sink,
     )
@@ -51035,7 +51061,7 @@ fn cross_together<S: EvalSemantics, V: DocumentValue>(
                 } else {
                     (&inner_val, outer_val)
                 };
-                try_compare_op::<S>(*op, left_val, right_val).map(OwnedValue::Bool)
+                yq_try_compare_operands::<S>(*op, (left, right), left_val, right_val)
             },
             &mut collect,
         ),
@@ -53535,7 +53561,7 @@ fn eval_compare_generic<S: EvalSemantics, V: DocumentValue>(
             } else {
                 (&inner_val, outer_val)
             };
-            try_compare_op::<S>(op, left_val, right_val).map(OwnedValue::Bool)
+            yq_try_compare_operands::<S>(op, (left, right), left_val, right_val)
         },
         &mut |item: GenericItem<V>| {
             // Total, rather than a `GenericItem::Owned` match with an

@@ -45,8 +45,14 @@ fn a_slice_of_a_null_node_reads_as_null_10171() -> Result<()> {
         ("null == .a[1:]", "true"),
         (".a[1:] != null", "false"),
         (".a[1:] | . == null", "true"),
-        (".a[1:] == .a", "true"),
+        (".a[1:] == (null)", "true"),
+        ("null != .a[1:]", "false"),
+        ("(.a[1:], .b) == null", "true\nfalse"),
+        (".a[1:] | null == .", "true"),
+        (".a[1:] | . == .", "true"),
         (".a[1:] == .a[:1]", "true"),
+        (".a[1:] != .a[:1]", "false"),
+        (".a[1:] == .zz[1:]", "true"),
         ("select(.a[1:])", ""),
         ("select(.a[1:] == null) | .m.k", "1"),
     ])?;
@@ -75,6 +81,27 @@ fn a_slice_of_a_missing_member_reads_as_null_10171() -> Result<()> {
         (".a.b[1:] // 2", "2"),
         (".c[7][1:] | not", "true"),
         (".zz[1:] | length", "0"),
+    ])
+}
+
+/// A slice of a null equals no alias to a null and no `~` under a custom tag, nor do their slices.
+#[test]
+#[rustfmt::skip]
+fn an_alias_or_a_custom_tag_is_not_equal_10171() -> Result<()> {
+    check("x: &x ~\na: ~\nfo: !foo ~\nal: *x\n", &[], &[
+        (".fo == .a[1:]", "false"),
+        (".a[1:] == .fo", "false"),
+        (".fo != .a[1:]", "true"),
+        (".al == .a[1:]", "false"),
+        (".a[1:] == .al", "false"),
+        (".al != .a[1:]", "true"),
+        (".a[1:] != .al", "true"),
+        (".fo[1:] == .a[1:]", "false"),
+        (".al[1:] == .a[1:]", "false"),
+        (".al[1:] == null", "false"),
+        ("null == .fo[1:]", "false"),
+        (".fo[1:] | null == .", "false"),
+        (".x[1:] == null", "true"),
     ])
 }
 
@@ -111,13 +138,20 @@ fn another_slice_stays_truthy_10171() -> Result<()> {
     ])
 }
 
-/// Left as they were: yq prints nothing for the `select`, and `d` for the other two.
+/// Left as they were: yq prints nothing for the `select`, `true` for each `==`, and `d` for the
+/// slice of the slice and for `ea`.
 #[test]
 fn gaps_10171() -> Result<()> {
     check(
         DOC,
         &[],
-        &[(".a[1:] | select(.)", "[]"), (r#".a[1:][1:] // "d""#, "[]")],
+        &[
+            (".a[1:] | select(.)", "[]"),
+            (r#".a[1:][1:] // "d""#, "[]"),
+            (".a[1:] == .a", "false"),
+            (".a == .a[1:]", "false"),
+            (".zz == .a[1:]", "false"),
+        ],
     )?;
     check(DOC, &["ea"], &[(r#".a[1:] // "d""#, "[]")])
 }

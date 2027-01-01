@@ -999,11 +999,10 @@ pub(crate) fn yq_scalar_text_eq<S: EvalSemantics>(
                 yq_match_key(&l, &r)
             }
         }
-        // #10171: yq's slice of a `!!null` node is a `!!null` node too, equal to a null.
-        _ => {
-            let null_node = |v: &OwnedValue| v.is_null() || yq_reads_null_slice::<S>(v);
-            null_node(left) && null_node(right)
-        }
+        // #10171: yq's slice of a `!!null` node is a `!!null` node too, equal to another. Not to an
+        // owned null here, which may be an alias or a `~` under a custom tag, neither equal in yq:
+        // only `eval_generic`'s `yq_try_compare_operands` sees that the null is a literal.
+        _ => yq_reads_null_slice::<S>(left) && yq_reads_null_slice::<S>(right),
     };
     Some(if op == CompareOp::Eq { equal } else { !equal })
 }
@@ -52863,8 +52862,8 @@ fn is_marked_null_slice(value: &OwnedValue) -> bool {
     false
 }
 
-/// Whether yq's `//`, `not`, `and`, `or`, `==` and `!=` read `value` as a null, being the slice of a
-/// `!!null` node (#10171).
+/// Whether yq's `//`, `not`, `and` and `or` read `value` as a null, being the slice of a `!!null`
+/// node (#10171). `==` and `!=` do too, against another such slice or a literal `null`.
 ///
 /// Never while `-e`'s node rule is on: such a program only navigates, and its results are
 /// [`is_yq_null_slice`]'s to read.
