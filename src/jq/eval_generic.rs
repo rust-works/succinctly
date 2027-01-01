@@ -89025,6 +89025,14 @@ fn eval_map_family_positioned<S: EvalSemantics, V: DocumentValue>(
         }
     }
     drop(write_rhs);
+    // #10197: yq writes only the values, so each key stays what it was (`"80"` stays a string).
+    if let (EvalTag::Yq, MapFamily::MapValues, OwnedValue::Object(fields)) =
+        (S::TAG, family, container)
+    {
+        if let Some(notes) = fields.key_notes() {
+            object.set_key_notes(notes.clone());
+        }
+    }
     let result = match family {
         // #5918: yq's `map(f)` over an empty mapping is that mapping, as the unpositioned sites
         // answer (`eval.rs`'s `builtin_map` and `eval_builtin_in`'s `Builtin::Map` arm).
