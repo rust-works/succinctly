@@ -5,13 +5,11 @@
 //! `load("f.yaml")`, `--front-matter`, `env(X)`, and `-p csv` auto-parse (which falls back to a
 //! string scalar, matching `yq` v4.53.3).
 //!
-//! Preserved routes: `-p json` stdin, `.json` file auto-detection, lossy `yq-locate`, `fromjson`
-//! (#3032), `load("f.json")`, `\'` (#8759), and `succinctly jq` over JSON.
+//! Preserved routes: `-p json` stdin, `.json` file auto-detection, lossy `yq-locate`,
+//! `load("f.json")`, `\'` (#8759), and `succinctly jq` over JSON.
 //!
 //! Expected outputs were captured live from pinned `yq` v4.53.3 (and `/usr/bin/jq` 1.7.1 for jq),
-//! except `yq-locate` (a succinctly-only subcommand) and `fromjson` / `load("f.json")` (where
-//! succinctly intentionally uses JSON parsers, #3032, while `yq` v4.53.3 routes them through
-//! go-yaml).
+//! except `yq-locate` (a succinctly-only subcommand).
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -206,11 +204,11 @@ fn preserved_escaped_slash_routes_8802() -> Result<()> {
     );
     assert_eq!(String::from_utf8(output.stdout)?.trim(), r#".[0]["b/c"]"#);
 
-    // `fromjson` (#3032) uses a JSON parser and remains out of scope (accepts `\/`).
+    // `fromjson` is `from_yaml` (#10175), which refuses it, as yq does.
     let (out, err, code) =
         run_yq_stdin_with_stderr("fromjson", "'{\"a\":\"x\\/y\"}'\n", &["-o=json", "-I=0"])?;
-    assert_eq!((code, err.as_str()), (0, ""));
-    assert_eq!(out, "{\"a\":\"x/y\"}\n");
+    assert_eq!((code, out.as_str()), (1, ""), "{err}");
+    assert!(err.contains("unknown escape character"), "{err}");
 
     let load_json = format!("load({:?})", json_path.to_str().unwrap());
     // `load` reads every file as YAML (#9194), which refuses it, as yq does.

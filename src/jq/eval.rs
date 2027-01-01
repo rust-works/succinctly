@@ -56590,6 +56590,8 @@ fn builtin_fromjson<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 pub(crate) fn parse_complete_json(s: &str, yq_mode: bool) -> Result<OwnedValue, String> {
     // #5312: jq's parser skips one UTF-8 BOM at the front of the text, as it does for its input
     // stream (#5291); a second one, or one behind whitespace, is still refused.
+    // Since #10175 a yq-mode program's `fromjson` is `from_yaml`: `yq_mode` is reached only by a
+    // jq-mode parse evaluated with yq semantics through the library.
     // #5325: yq's `fromjson` skips two: yq's reader drops one and go-yaml's another, and a third
     // is a character of the text (yq v4.53.3: `"<BOM><BOM>[1]"` is `[1]`, three are the string).
     let marks = if yq_mode { 2 } else { 1 };

@@ -4686,48 +4686,17 @@ Both filed together as [#1998](https://github.com/rust-works/succinctly/issues/1
   malformed-input wording fix. Filed as
   [#2006](https://github.com/rust-works/succinctly/issues/2006).
 
-### yq-mode `fromjson` retains the hand-written decoder and its narrow surrogate gate
+### yq-mode `fromjson` is `from_yaml` ([#10175](https://github.com/rust-works/succinctly/issues/10175))
 
-Before #3032, `Builtin::FromJson` dispatched to the same hand-written parser
-(`parse_json_string_value` in `src/jq/eval.rs`) in both modes. Jq-mode `fromjson`
-now uses the shared lenient JSON validator and cursor; yq mode retains the
-hand-written parser. `tonumber` uses a separate number-conversion path and
-calls `parse_complete_json` only to classify non-numeric strings for jq-mode
-diagnostics. [#2008](https://github.com/rust-works/succinctly/issues/2008) (a lone
-*low* surrogate escape, `\uDC00`-`\uDFFF`, should substitute U+FFFD rather than error,
-matching real jq) initially applied that fix unconditionally, which broke yq-mode fidelity
-here: real yq's `fromjson` doesn't use jq's JSON string grammar at all -- it decodes
-through go-yaml's own quoted-scalar scanner, which rejects *any* `\u` escape encoding a
-surrogate codepoint outright (confirmed live against yq v4.53.3, including a **valid**,
-correctly-paired surrogate escape, not just a lone one). Fixed during that PR's own review
-by gating the new low-surrogate arm behind `S::TAG == EvalTag::Yq` (threaded as a plain
-`yq_mode: bool` through `parse_complete_json`/`parse_json_value`/`parse_json_array`/
-`parse_json_object`/`parse_json_string_value`, since none of those carried an
-`EvalSemantics` type parameter before): yq mode keeps erroring on a lone low surrogate,
-unchanged from before #2008; only jq mode gained the new leniency.
+`succinctly yq` reads `fromjson`, like `from_json`, as `from_yaml`, which is what yq does: numbers keep their spelling, a repeated key stays, text that is not JSON is read as YAML (`"a: 1"` is `{"a":1}`), and `fromjson.b` is a `bad expression`.
+Before [#10175](https://github.com/rust-works/succinctly/issues/10175) it had its own JSON-only decoder, whose messages for a surrogate escape ([#2018](https://github.com/rust-works/succinctly/issues/2018)) matched yq's word for word.
+Jq mode's `fromjson` is unchanged.
+What still differs from yq v4.53.3 is what `from_yaml` differs in:
+- Text after a flow collection's closing delimiter is refused here (`"[1] 2" | fromjson` is `[1]` in yq).
+- Whitespace alone prints as an empty line, where yq prints `#` and the blanks (both are `null` under `-o=json`).
+- A refused text is worded differently, with the same exit status: every surrogate escape (`\ud83d\ude00` included, which both refuse) is `found unknown escape character` here and `found invalid Unicode character escape code` in yq, which also names the line and column its own way.
 
-That gate was deliberately narrow, and it is superseded: [#2018](https://github.com/rust-works/succinctly/issues/2018)
-made yq-mode `fromjson` reject **every** `\uD800`-`\uDFFF` escape before any pairing runs, as go-yaml's
-quoted-scalar scanner does -- a lone high, a lone low and a **valid** high+low pair alike -- with yq's
-own wording, `yaml: while scanning a quoted scalar at line L[, column C]: line L, column N: found
-invalid Unicode character escape code`. `L`/`C` locate the opening quote (`, column C` is left off at
-column 1) and `N` the first hex digit of the escape, both counted in characters from the start of the
-string, a `\n` starting a new line. jq mode is not on this decoder (#3032) and still pairs surrogates
-as real jq does. An earlier PR ([#2013](https://github.com/rust-works/succinctly/issues/2013)) had
-already made a lone **high** surrogate an error in both modes, which also stopped two `fromjson`-parsed
-object keys differing only by an unpaired high surrogate from silently collapsing.
-
-Yq-mode `fromjson` skips up to two leading byte-order marks ([#5325](https://github.com/rust-works/succinctly/issues/5325)).
-Real yq drops one in its reader and go-yaml another, so `[1]` behind one or two U+FEFF marks reads as `[1]`, and a third mark is a character of the text.
-Jq mode skips exactly one ([#5312](https://github.com/rust-works/succinctly/issues/5312)).
-What stays different is the rest of go-yaml's decoding, which this hand-written parser does not do (yq v4.53.3):
-- Trailing content after the first value is ignored (`"[1] 2" | fromjson` is `[1]`); here it is an error.
-- Text that is not JSON is decoded as YAML (`"abc"` is the string `abc`, `"a: 1"` is `{"a":1}`, a mark behind whitespace stays in the string); here it is an error.
-- Three marks before `[1]` leave the third in the text, so yq answers the string; here it is an error.
-- Whitespace alone is `null`; here it is an error.
-- An error is worded by go-yaml (`Error: EOF`, `yaml: while parsing a flow sequence ...`); here it is `Invalid numeric literal` or `Expected JSON value`, with the same exit status.
-- Escaped solidus `\/` in JSON strings is rejected by real `yq` v4.53.3 in both `fromjson` and `load("f.json")` because yq routes them through go-yaml (`found unknown escape character`).
-  `succinctly yq` refuses it in `load("f.json")` too since [#9194](https://github.com/rust-works/succinctly/issues/9194) (`load` reads every file as YAML), and continues to accept it in `fromjson` (#3032), which uses a JSON parser ([#8802](https://github.com/rust-works/succinctly/issues/8802), out of scope for YAML-mode escape validation).
+The JSON-only decoder is reached now only through the library, by a jq-mode parse evaluated with yq semantics.
 
 ### `parent` auto-vivifies the missing node it navigated through (synthesized view, [#2435](https://github.com/rust-works/succinctly/issues/2435))
 

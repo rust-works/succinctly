@@ -5981,6 +5981,7 @@ const YQ_BARE_ENDS_THE_TERM: &[&str] = &[
     "from_yaml",
     "fromyaml",
     "from_json",
+    "fromjson",
     "from_xml",
     "fromxml",
     "from_props",
@@ -15826,6 +15827,7 @@ impl<'a> Parser<'a> {
         // #4206: yq's own spellings. `to_number` is `tonumber` (yq words its error differently);
         // `from_json` and `from_yaml` both decode YAML, JSON being a subset. Not jq names, so a
         // jq-mode program may define them.
+        // #10175: yq's `fromjson` is the same operator as `from_json`.
         if self.mode == ParserMode::Yq {
             if self.matches_keyword("to_number") {
                 self.consume_keyword("to_number");
@@ -15833,6 +15835,10 @@ impl<'a> Parser<'a> {
             }
             if self.matches_keyword("from_json") {
                 self.consume_keyword("from_json");
+                return Ok(Some(Builtin::FromYaml));
+            }
+            if self.matches_keyword("fromjson") {
+                self.consume_keyword("fromjson");
                 return Ok(Some(Builtin::FromYaml));
             }
             if self.matches_keyword("from_yaml") {
