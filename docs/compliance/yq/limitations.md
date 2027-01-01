@@ -10393,6 +10393,8 @@ Matching either needs a string that can hold bytes that are not UTF-8, or the su
 - **A boolean flag's value that is not a boolean exits 2 here and 1 in yq.**
   `--string-interpolation=maybe` and `--verbose=zz` are refused at the flag in both, and neither writes output.
   yq says `invalid argument "maybe" for "--string-interpolation" flag: strconv.ParseBool: parsing "maybe": invalid syntax` and prints its usage; this says the same cause in clap's wording, and exits 2 like every other flag clap refuses (`-p badformat`).
+- **A repeated `-j` warns once.**
+  yq prints the `--tojson` deprecation warning once for every occurrence (`-j -j=false`); this prints it once for the run ([#10180](https://github.com/rust-works/succinctly/issues/10180)).
 - **`--string-interpolation=false` is one setting for the whole run, as in yq.**
   A `\(` in a string literal stays the two characters, in the program and in an `eval(..)` text, and the backslash pair in front of a `(` is left alone (`"\\(1)"` is two backslashes).
   A string inside an interpolation slot is a lexer error in yq whatever the flag says, and here too.

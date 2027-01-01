@@ -1374,6 +1374,10 @@ pub enum FrontMatterMode {
 /// than jq's (`-I` takes a default value, not `Option`; no `-c` at all)
 /// and would need their own oracle verification before adding an
 /// `overrides_with_all` last-wins group, not attempted here.
+///
+/// Every boolean flag of yq's own also takes a value after `=` only, as [`parse_go_bool`]
+/// reads it (#10180): `-P=false`, and in a short cluster `-PN=false` is `-P -N=false`.
+/// `-V`, `--build-configuration` and the flags yq lacks take none.
 #[derive(Debug, Parser)]
 #[command(name = "yq")]
 #[command(about = "Command-line YAML processor (yq-compatible)", long_about = None)]
@@ -1391,7 +1395,16 @@ pub struct YqCommand {
 
     // === Input Options ===
     /// Don't read any input; use null as the single input value
-    #[arg(short = 'n', long, overrides_with = "null_input")]
+    #[arg(
+        short = 'n',
+        long,
+        overrides_with = "null_input",
+        value_parser = parse_go_bool,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        default_value = "false"
+    )]
     pub null_input: bool,
 
     /// Read each line as a string instead of parsing as YAML/JSON
@@ -1483,8 +1496,16 @@ pub struct YqCommand {
     /// Real yq's own `-j`: a deprecated alias for `--tojson` that prints a
     /// warning to stderr and wins over `-o` in either order. jq's `-j`
     /// (join output) is `succinctly jq`'s, not this (#1731).
-    #[arg(short = 'j', long = "tojson", overrides_with = "tojson")]
-    pub tojson: bool,
+    #[arg(
+        short = 'j',
+        long = "tojson",
+        overrides_with = "tojson",
+        value_parser = parse_go_bool,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
+    pub tojson: Option<bool>,
 
     /// Set by the yq runner when `-o` names an encoder that writes its own line ends (#6850).
     #[arg(skip)]
@@ -1503,7 +1524,12 @@ pub struct YqCommand {
     /// Write `a[0]` rather than `a.0` for an array element in `-o=props` (#6922)
     #[arg(
         long = "properties-array-brackets",
-        overrides_with = "properties_array_brackets"
+        overrides_with = "properties_array_brackets",
+        value_parser = parse_go_bool,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        default_value = "false"
     )]
     pub properties_array_brackets: bool,
 
@@ -1545,7 +1571,15 @@ pub struct YqCommand {
 
     /// Keep the quotes that surround an INI value when `-p ini` reads it, as yq's
     /// `--ini-preserve-quotes` (#6925)
-    #[arg(long = "ini-preserve-quotes", overrides_with = "ini_preserve_quotes")]
+    #[arg(
+        long = "ini-preserve-quotes",
+        overrides_with = "ini_preserve_quotes",
+        value_parser = parse_go_bool,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        default_value = "false"
+    )]
     pub ini_preserve_quotes: bool,
 
     /// Text before the table of `-o=lua`; `\n`, `\r`, `\t`, `\\`, `\'` and `\"` are read (#6924)
@@ -1569,11 +1603,27 @@ pub struct YqCommand {
     pub lua_suffix: String,
 
     /// Write the top-level keys of `-o=lua` as global assignments (#6924)
-    #[arg(long = "lua-globals", overrides_with = "lua_globals")]
+    #[arg(
+        long = "lua-globals",
+        overrides_with = "lua_globals",
+        value_parser = parse_go_bool,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        default_value = "false"
+    )]
     pub lua_globals: bool,
 
     /// Write a string key that is a Lua name unquoted in `-o=lua` (#6924)
-    #[arg(long = "lua-unquoted", overrides_with = "lua_unquoted")]
+    #[arg(
+        long = "lua-unquoted",
+        overrides_with = "lua_unquoted",
+        value_parser = parse_go_bool,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        default_value = "false"
+    )]
     pub lua_unquoted: bool,
 
     /// Keep the namespace prefix of an element and an attribute name when `-p xml` reads them, as
@@ -1690,7 +1740,16 @@ pub struct YqCommand {
     pub shell_key_separator: String,
 
     /// Use NUL char to separate values instead of newline
-    #[arg(short = '0', long = "nul-output", overrides_with = "nul_output")]
+    #[arg(
+        short = '0',
+        long = "nul-output",
+        overrides_with = "nul_output",
+        value_parser = parse_go_bool,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        default_value = "false"
+    )]
     pub nul_output: bool,
 
     /// Output ASCII only, escaping non-ASCII as \uXXXX
@@ -1698,11 +1757,29 @@ pub struct YqCommand {
     pub ascii_output: bool,
 
     /// Force colorized output
-    #[arg(short = 'C', long = "colors", overrides_with = "color_output")]
+    #[arg(
+        short = 'C',
+        long = "colors",
+        overrides_with = "color_output",
+        value_parser = parse_go_bool,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        default_value = "false"
+    )]
     pub color_output: bool,
 
     /// Disable colorized output
-    #[arg(short = 'M', long = "no-colors", overrides_with = "monochrome_output")]
+    #[arg(
+        short = 'M',
+        long = "no-colors",
+        overrides_with = "monochrome_output",
+        value_parser = parse_go_bool,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        default_value = "false"
+    )]
     pub monochrome_output: bool,
 
     /// Sort keys of each object on output
@@ -1710,7 +1787,16 @@ pub struct YqCommand {
     pub sort_keys: bool,
 
     /// Don't print document separators (---)
-    #[arg(short = 'N', long = "no-doc", overrides_with = "no_doc")]
+    #[arg(
+        short = 'N',
+        long = "no-doc",
+        overrides_with = "no_doc",
+        value_parser = parse_go_bool,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        default_value = "false"
+    )]
     pub no_doc: bool,
 
     /// Select specific document by 0-based index from multi-document stream
@@ -1719,7 +1805,16 @@ pub struct YqCommand {
 
     /// Pretty print, expand flow styles to block style (currently a no-op:
     /// output is already always block-style pending style preservation, #707)
-    #[arg(short = 'P', long = "prettyPrint", overrides_with = "pretty_print")]
+    #[arg(
+        short = 'P',
+        long = "prettyPrint",
+        overrides_with = "pretty_print",
+        value_parser = parse_go_bool,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        default_value = "false"
+    )]
     pub pretty_print: bool,
 
     /// Use tabs for indentation. Write-only: succinctly's own YAML reader (like
@@ -1747,7 +1842,16 @@ pub struct YqCommand {
 
     /// Update the file in place. Over several files every result is written to the first one
     /// and the others are left as they are, as yq does (#9042)
-    #[arg(short = 'i', long, overrides_with = "inplace")]
+    #[arg(
+        short = 'i',
+        long,
+        overrides_with = "inplace",
+        value_parser = parse_go_bool,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        default_value = "false"
+    )]
     pub inplace: bool,
 
     /// Split output into multiple files, one per result, named by evaluating
@@ -1804,7 +1908,12 @@ pub struct YqCommand {
     /// Refuse `env()`, `strenv()` and `envsubst` (yq's `--security-disable-env-ops`, #7025)
     #[arg(
         long = "security-disable-env-ops",
-        overrides_with = "security_disable_env_ops"
+        overrides_with = "security_disable_env_ops",
+        value_parser = parse_go_bool,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        default_value = "false"
     )]
     pub security_disable_env_ops: bool,
 
@@ -1812,7 +1921,12 @@ pub struct YqCommand {
     /// #7025). Reading the input files, `-i` and `--split-exp` still work, as in yq.
     #[arg(
         long = "security-disable-file-ops",
-        overrides_with = "security_disable_file_ops"
+        overrides_with = "security_disable_file_ops",
+        value_parser = parse_go_bool,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        default_value = "false"
     )]
     pub security_disable_file_ops: bool,
 
@@ -1820,7 +1934,12 @@ pub struct YqCommand {
     /// `--security-enable-system-operator`, #7025). Without it the operator is an error.
     #[arg(
         long = "security-enable-system-operator",
-        overrides_with = "security_enable_system_operator"
+        overrides_with = "security_enable_system_operator",
+        value_parser = parse_go_bool,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        default_value = "false"
     )]
     pub security_enable_system_operator: bool,
 
@@ -1928,7 +2047,16 @@ pub struct YqCommand {
 
     // === Exit Status ===
     /// Set exit status based on output (0 if last output != false/null)
-    #[arg(short = 'e', long, overrides_with = "exit_status")]
+    #[arg(
+        short = 'e',
+        long,
+        overrides_with = "exit_status",
+        value_parser = parse_go_bool,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        default_value = "false"
+    )]
     pub exit_status: bool,
 
     /// What an uncaught error does to the run (succinctly extension, not a yq flag). Without it
