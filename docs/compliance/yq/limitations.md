@@ -9568,6 +9568,11 @@ When the paths cannot be resolved on the cursor (the left side errors, or a path
 A path step that is an integer-spelled key (`0x1F`, `01`, `+5`) is written as the document spells it, not as the `31` that `path` reports ([#10106](https://github.com/rust-works/succinctly/issues/10106), `tests/yq_cli/i10106.rs`).
 A write that selects such a key, or a node below it, by a condition that compares its value in `path` (`select(style == "double" and (path | .[0]) == 31)`) is refused, where yq writes it; `|= map(...)` and `filter(...)` are refused only where the selected member is itself such a key.
 Where the condition selects no such key (`(path | .[0]) < 10` over `0x1F` and `5`), the write runs as in yq.
+An `ireduce` target goes to such a key too ([#10114](https://github.com/rust-works/succinctly/issues/10114), `tests/yq_cli/i10114.rs`), where it added `31` beside `0x1F`.
+It still adds `31` where its UPDATE selects the node by comparing its value in `path` (`(.a as $x ireduce (.; .[] | select((path | .[0]) == 31))) = 5`), and where it creates a key through the loop variable (`(.0x1F.c as $x ireduce (.; $x | parent | .new)) = 5`).
+It leaves such a key as it was where the target names it by an integer in brackets (`.[0x1F]`).
+A `del` below such a key now deletes where the fold source is missing (`del((.missing as $x ireduce (.0x1F; .b)))`), and a comma target beside an iterating fold can write it, where yq leaves both; a plain key does the same.
+Where one mapping holds both `0x1F` and `31` and the UPDATE selects by `path`, the wrong one of the two can be written.
 A key that is not there after a selection is created, as in yq ([#8621](https://github.com/rust-works/succinctly/issues/8621)): the paths of the left side as far as its last selection are asked for, and the key and index steps after it are appended as written.
 Where the selected node itself is not there (`(.nokey | select(style == "")) = 9`), the write is refused where yq creates the key, and a `del()` removes only the keys whose paths are known (a comma of keys after a selection, such as `(select(line == 1) | (.hit, .m)) = 9`, creates missing keys as yq does since [#4931](https://github.com/rust-works/succinctly/issues/4931)).
 A key missing after `..` or `.[]` and a selection that reads node metadata, in a document with merge keys, refuses the write and the `del()` alike.
