@@ -5,10 +5,13 @@
 //! yq looks the node up by its path, so only stages that answer the decoded node, changed or not,
 //! may stand between the two; behind any other stage the line break stays. The pair is read as
 //! `. as $text | from_yaml | EDIT | to_yaml | CHOMP`, with `CHOMP` ([`chomp`]) asking `$text`.
+//!
+//! Only a decoder that reads a node below the document's root is rewritten. yq does not take the line
+//! break away where the first stage of the program decodes the document itself, and `.` at the root
+//! is every document of an `--eval-all`.
 
 use super::*;
 use crate::jq::eval::unwrap_paren;
-use crate::jq::walk::{search_subexpr, Visit};
 
 /// The variable that holds the decoded text. No program can spell it.
 const TEXT_VAR: &str = "%decoded text";
@@ -106,17 +109,34 @@ fn chomp() -> Expr {
     }
 }
 
-/// `stages` with each decoder from index `from` on that an encoder follows read as the module says.
-fn chomped(stages: Vec<Expr>, from: usize) -> Expr {
-    let (mut out, mut at, mut found) = (Vec::with_capacity(stages.len()), 0, false);
+/// Whether `stage` answers only nodes below the document's root, where `below` tells that of its
+/// input.
+fn answers_below(stage: &Expr, below: bool) -> bool {
+    match stage {
+        Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
+        Expr::Paren(inner) => answers_below(inner, below),
+        Expr::Pipe(stages) => stages
+            .iter()
+            .fold(below, |below, stage| answers_below(stage, below)),
+        Expr::Comma(items) => items.iter().all(|item| answers_below(item, below)),
+        _ => below && (keeps_path(stage) || is_decoder(stage) || is_encoder(stage)),
+    }
+}
+
+/// The pipe `stages` with each decoder that an encoder follows read as the module says.
+fn chomped(stages: &[Expr], mut below: bool) -> Expr {
+    let (mut out, mut at) = (Vec::with_capacity(stages.len()), 0);
     while at < stages.len() {
-        let len = if at >= from && is_decoder(unwrap_paren(&stages[at])) {
+        let len = if below && is_decoder(unwrap_paren(&stages[at])) {
             reencoded_len(&stages[at..])
         } else {
             0
         };
         if len == 0 {
-            out.push(stages[at].clone());
+            let mut stage = stages[at].clone();
+            rewrite(&mut stage, below);
+            out.push(stage);
+            below = answers_below(&stages[at], below);
             at += 1;
             continue;
         }
@@ -133,64 +153,49 @@ fn chomped(stages: Vec<Expr>, from: usize) -> Expr {
             body: Box::new(Expr::pipe(body)),
         })));
         at += len;
-        found = true;
     }
-    if found {
+    if out.len() < stages.len() {
         Expr::pipe(out)
     } else {
         // A pipe of one stage marks a dotless bracket, which `Expr::pipe` would drop.
-        Expr::Pipe(stages.into())
+        Expr::Pipe(out.into())
     }
 }
 
-/// `expr`, which no top-level pipe starts with, with every pipe in it [`chomped`].
-fn rewritten(expr: &Expr) -> Expr {
-    match map_subexprs(expr, &mut rewritten) {
-        Expr::Pipe(stages) => chomped(stages.to_vec(), 0),
-        other => other,
-    }
-}
-
-/// [`rewritten`] for the program itself: yq forgets what the first stage of the program decoded
-/// (`from_yaml | to_yaml` over a string document keeps the line break, `. | from_yaml | to_yaml`
-/// does not).
-fn rewritten_program(expr: &Expr) -> Expr {
+/// Rewrites the pipes of `expr` whose value is stored or answered as it is: not those in the path of
+/// a write or a `del`, which must stay a path, nor in an operand or a condition.
+fn rewrite(expr: &mut Expr, below: bool) {
     match expr {
-        Expr::Paren(inner) => Expr::Paren(Box::new(rewritten_program(inner))),
-        Expr::Comma(items) => Expr::Comma(items.iter().map(rewritten_program).collect()),
-        Expr::Pipe(stages) => {
-            let stages = stages.iter().enumerate().map(|(at, stage)| match at {
-                0 => rewritten_program(stage),
-                _ => rewritten(stage),
-            });
-            chomped(stages.collect(), 1)
+        Expr::Paren(inner) | Expr::Array(inner) => rewrite(inner, below),
+        Expr::Comma(items) => {
+            for item in items {
+                rewrite(item, below);
+            }
         }
-        _ => rewritten(expr),
+        Expr::Object(entries) => {
+            for entry in entries {
+                rewrite(&mut entry.value, below);
+            }
+        }
+        Expr::Builtin(Builtin::Map(body) | Builtin::MapValues(body)) => rewrite(body, true),
+        Expr::Assign { value, .. } => rewrite(value, below),
+        Expr::Update { path, filter } => rewrite(filter, answers_below(path, below)),
+        Expr::Pipe(stages) => *expr = chomped(stages, below),
+        _ => {}
     }
 }
 
 /// The program `expr` with yq's rule for the line break of a text that is decoded and encoded again.
 ///
-/// A mapping key has a path of its own that decoding it does not keep, so a program that may hand
-/// one to a decoder (`key`, and `...` but for a write of a literal to all it names) stays as it is.
-pub(super) fn yq_chomp_reencoded(expr: Expr) -> Expr {
-    let (mut decodes, mut encodes) = (false, false);
-    let names_keys = search_subexpr(&expr, &mut |e: &Expr| {
-        decodes |= is_decoder(e);
-        encodes |= is_encoder(e);
-        match e {
-            Expr::Builtin(Builtin::Key) | Expr::RecursiveDescentWithKeys => Visit::Found,
-            Expr::MetaAssign { target, value, .. }
-                if matches!(unwrap_paren(target), Expr::RecursiveDescentWithKeys)
-                    && matches!(unwrap_paren(value), Expr::Literal(_)) =>
-            {
-                Visit::Skip
-            }
-            _ => Visit::Descend,
-        }
-    });
-    if names_keys || !decodes || !encodes {
-        return expr;
+/// A program that ends with `to_yaml` stays as it is: the runner encodes the decoded node with its
+/// own style, tags and key types there, which the value a binding's body answers has lost.
+pub(super) fn yq_chomp_reencoded(mut expr: Expr) -> Expr {
+    let ends_in_yaml = matches!(&expr, Expr::Pipe(stages) if matches!(
+        stages.last(),
+        Some(Expr::Format(FormatType::Yaml | FormatType::YqYaml(_)))
+    ));
+    if !ends_in_yaml && any_subexpr(&expr, &mut is_decoder) {
+        rewrite(&mut expr, false);
     }
-    rewritten_program(&expr)
+    expr
 }

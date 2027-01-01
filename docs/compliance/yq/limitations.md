@@ -10155,13 +10155,16 @@ Every row of `tests/yq_cli/i6998.rs` was captured from yq v4.53.3.
 What differs:
 
 - yq's encode operators remove the trailing line break when the same path was decoded earlier in the pipe from text that had none (`"a: 1" | from_yaml | to_yaml` is `a: 1`), over every codec pair.
-  `succinctly yq` does too ([#10132](https://github.com/rust-works/succinctly/issues/10132)) where the encoder follows the decoder in one pipe and each stage between them answers the decoded node: a write, arithmetic with `.` on the left, `select`, `del`, `sort_keys`, `pick`, `omit`, `map_values`, `to_entries`, `sort`, `sort_by`, `reverse`, `unique`, `unique_by`, `flatten` or `length`.
+  `succinctly yq` does too ([#10132](https://github.com/rust-works/succinctly/issues/10132)) for a node below the document's root, where the encoder follows the decoder in one pipe and each stage between them answers the decoded node: a write, arithmetic with `.` on the left, `select`, `del`, `sort_keys`, `pick`, `omit`, `map_values`, `to_entries`, `sort`, `sort_by`, `reverse`, `unique`, `unique_by`, `flatten` or `length`.
+  The pipe may be the program, a branch of a comma, in a collection or a `map`, or the right side of `|=` or `=`.
   The line break stays, where yq removes it:
-  - behind any other stage that yq answers at the decoded path: a binding (`from_yaml | . as $v | to_yaml`), `//`, a string function, or a literal or a new collection where the decoded text is no node of the document (`"a: 1" | from_yaml | {"b": .} | to_yaml`);
-  - for an encoder inside another stage (`from_yaml | (to_yaml, to_json)`, `from_yaml | .b = (. | to_yaml)`);
-  - anywhere in a program that uses `key`, or `...` other than to write a literal to all it names (`... comments=""`), since yq decodes a mapping key at a path of its own.
+  - in a program that ends with `to_yaml` or `@yaml` (`.y | from_yaml | to_yaml`), where the decoded node keeps its style, tags and integer keys, which the rewrite would lose;
+  - over the document itself (`. | from_yaml | to_json` and `. |= (from_yaml | to_yaml)` over a string document), and over a node that is not reached by a path (`"a: 1" | from_yaml | to_json`);
+  - in an operand, the right side of `+=`, a condition, a string interpolation or the source of a binding (`(.y | from_yaml | to_yaml) + "x"`);
+  - behind any other stage that yq answers at the decoded path: a binding (`from_yaml | . as $v | to_yaml`), `//` or a string function;
+  - for an encoder inside another stage (`from_yaml | (to_yaml, to_json)`, `from_yaml | .b = (. | to_yaml)`).
 
-  Under `--eval-all` over several files yq mixes up the texts at the same path of each (`.y | from_yaml | to_yaml` takes the last file's for all), and this reads each node's own.
+  Under `--eval-all` over several files yq mixes up the texts at the same path of each (`.y | from_yaml | to_json` takes the last file's for all), and this reads each node's own.
 - A `to_xml` result of a `null` from `from_xml` is `<a>null</a>`, where yq's empty node writes `<a></a>`; `-o xml` of a run that read `-p xml` writes the empty element (`-p xml`, above).
 - `load_csv` and `load_tsv` are not yq operators and stay undefined.
 
