@@ -9257,6 +9257,7 @@ An explicit `-p=json` makes `-o auto` YAML, as in yq, where `-o auto` over a `.j
 
 Under `--eval-all` yq sets the leading comments of the first file aside as a header and makes a document of them, and gives every later file to its YAML decoder as it is, which reads no document from one that holds only comments or blank lines: `yq ea '[.] | length'` over `a: 1` and `# c` is `1`.
 A first file that starts with a byte-order mark is read the same way, a CSV or TSV file with no record is no document wherever it stands, and a run that read none evaluates once against one empty document.
+Without `--eval-all` too, a CSV or TSV file with no record holds no document ([#10170](https://github.com/rust-works/succinctly/issues/10170), `tests/yq_cli/i10170.rs`): it is skipped among other files, and a run that read none evaluates once against one empty document, so `.` over an empty `.csv` file prints a blank line, and `-i` writes that.
 `---`, `~` and `null` are documents, and under `--header-preprocess=false` yq makes a document of every file that holds a byte.
 `succinctly yq` follows those rules (`eval_all_reads_no_document`), pinned against yq v4.53.3 in `tests/yq_cli/i8127.rs`.
 A later file that holds one `---` document and nothing but blank lines and comments around the marker is printed as yq prints it, as a blank line, under `-N` too ([#8154](https://github.com/rust-works/succinctly/issues/8154), `tests/yq_cli/i8154.rs`).
@@ -9285,7 +9286,7 @@ Still different:
 - A later file whose content follows a comment and a Unicode line break (`# c`, U+2028, `b: 2`) is a `null` document, where yq reads the mapping after the break.
 - A few texts yq reads nothing from are still a `null` document: ones that mix a tab with a Unicode line break (U+0085, U+2028, U+2029), and some that start with two byte-order marks.
   A comment-only text with a tab that yq fails to read is read as a `null` document too; disallowed control characters are now rejected at exit 1 as yq does ([#8804](https://github.com/rust-works/succinctly/issues/8804)).
-- Without `--eval-all`, a file that is a byte-order mark followed by comments or blank lines, and a CSV or TSV file with no record, are each a `null` document, where yq reads none among other files.
+- Without `--eval-all`, a file that is a byte-order mark followed by comments or blank lines is a `null` document, where yq reads none among other files.
 - Under `--header-preprocess=false`, a later file of only a byte-order mark is no document, where yq reads one.
 
 ### A write that changes the kind of a document root keeps its comments ([#4997](https://github.com/rust-works/succinctly/issues/4997))
@@ -10149,7 +10150,7 @@ These rows differ:
 ### `-p csv` and `-p tsv` — a cell go-yaml rejects, a marker in a cell and a comment around a scalar differ ([#6925](https://github.com/rust-works/succinctly/issues/6925))
 
 `-p csv` (alias `c`) and `-p tsv` (alias `t`) read each input with a port of Go's `encoding/csv` reader, the one yq's decoder uses, and write the nodes yq makes of its records as YAML text; the run reads that text as `-p yaml`, so every route after the read is the YAML one.
-The first record is the header and every later record is a mapping from the header's names to its cells, so a document is a sequence of mappings; a header alone is `[]` and an input with no record is `null`.
+The first record is the header and every later record is a mapping from the header's names to its cells, so a document is a sequence of mappings; a header alone is `[]` and an input with no record is no document, as an empty file is (#10170).
 The reader is Go's with its defaults: the separator is `--csv-separator` (a tab for TSV, which ignores it), blank lines are skipped, a quote is only allowed in a quoted field, a record must have the header's field count, a `\r\n` is a `\n` even inside a quoted field, and a byte-order mark is dropped.
 Its errors are Go's, with the line and column Go counts, behind `bad file '<name>': ` (`parse error on line 2, column 6: extraneous or missing " in quoted-field`, `bare " in non-quoted-field`, `record on line 2: wrong number of fields`).
 A header repeated becomes a key repeated, as in yq.
