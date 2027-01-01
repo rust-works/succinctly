@@ -40,8 +40,9 @@ use super::value::{
     infinite_float_preview_text, jq_bare_float_display, NumberRepr, OwnedValue,
 };
 use crate::yaml::encode_style::{
-    go_yaml_block_scalar, go_yaml_multiline_scalar, go_yaml_unicode_separator_scalar,
-    write_go_yaml_double_quoted, write_go_yaml_single_quoted, write_go_yaml_string,
+    go_yaml_block_scalar, go_yaml_dom_scalar, go_yaml_multiline_scalar, go_yaml_resolved_tag,
+    go_yaml_unicode_separator_scalar, write_go_yaml_double_quoted, write_go_yaml_single_quoted,
+    write_go_yaml_string,
 };
 use crate::yaml::{format_float_with_fraction, format_float_yq_yaml, format_float_yq_yaml_nested};
 
@@ -1533,8 +1534,10 @@ fn write_yaml_key_block_scalar(
 /// [`stream_yaml_key_value`] for a key read straight from its node, which a `keys` result
 /// writes as that node (#5469): an alias key is `*name`, and any other key takes its own
 /// `&anchor` and explicit tag first (`&k !!str key`), with yq's `!!merge` on a plain `<<`. A
-/// tagged plain key keeps its plain text (`!!str 1`), which the tag already types. A JSON
-/// cursor has none of these (its `"<<"` is an ordinary string), so it reaches the plain writer.
+/// tagged plain key keeps its plain text (`!!str 1`), which the tag already types. An untagged
+/// plain key of YAML text that reads as another type (`2024-01-01`, `0b11`, `~`) is written as
+/// it is (#10198). A JSON cursor has none of these (its `"<<"` is an ordinary string), so it
+/// reaches the plain writer.
 fn stream_yaml_key_node<W: core::fmt::Write, C: DocumentCursor>(
     out: &mut W,
     key: &OwnedValue,
@@ -1561,10 +1564,10 @@ fn stream_yaml_key_node<W: core::fmt::Write, C: DocumentCursor>(
         false
     };
     // yq drops the non-specific `!` (`! z` is `- z`).
-    match cursor
+    let tag = cursor
         .explicit_tag_of_non_alias()
-        .filter(|tag| !crate::yaml::is_non_specific_tag(tag))
-    {
+        .filter(|tag| !crate::yaml::is_non_specific_tag(tag));
+    match tag {
         Some(tag) => {
             if after_property {
                 out.write_char(' ')?;
@@ -1595,6 +1598,17 @@ fn stream_yaml_key_node<W: core::fmt::Write, C: DocumentCursor>(
             return Ok(());
         }
         out.write_char(' ')?;
+    }
+    // #10198: quoting would turn a plain date into a string. A JSON string is one already, and
+    // `[...]` (no block indent) still single-quotes a `:`.
+    if tag.is_none() && !cursor.canonicalize_numbers() && !cursor.materializes_members_one_to_one()
+    {
+        if let Some(scalar) = plain_string
+            .filter(|s| go_yaml_resolved_tag(s) != "!!str")
+            .and_then(|s| go_yaml_dom_scalar(s, block_indent.is_none(), false, true))
+        {
+            return out.write_str(&scalar);
+        }
     }
     if let OwnedValue::String(text) = key {
         if matches!(style, "literal" | "folded") {
