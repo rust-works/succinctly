@@ -4,7 +4,7 @@
 //! a custom-tagged `~` or of a `false` is a match (`[]`, `!foo []`, `!!bool []`). The rule applies
 //! where #8181's node rule does, to a program that only navigates, and only to a slice whose
 //! target is a document node (its cursor shows its tag), outside `--eval-all`; elsewhere the slice
-//! keeps the empty array's truthiness, which counts a match. Every exit status and stderr was captured from yq v4.53.3. stdout is
+//! counts as a match, though `//`, `not` and `== null` read it as a null (#10171). Every exit status and stderr was captured from yq v4.53.3. stdout is
 //! this binary's own: it prints the slice as `[]` where yq prints `!!null []` in YAML (`-o json`
 //! prints `[]` in both), which this issue leaves as it was.
 

@@ -10574,7 +10574,10 @@ These still differ:
   `ea -e .` over a document whose root has a custom tag over `~` reports no match where yq exits 0.
 - **The slice of a `!!null` node is no match only where the node rule applies** ([#8219](https://github.com/rust-works/succinctly/issues/8219)).
   yq's slice keeps its target's tag, so the slice of a null or a missing value is a `!!null` node, printed `!!null []` (`[]` under `-o json`), and `-e` counts it as no match.
-  Here it is the empty array it was, which the node rule tells apart from any other array, so it prints `[]` in YAML where yq prints `!!null []`, and `tag`, `type`, `not`, `select`, `//` and `== null` still read it as an array.
+  Here it is the empty array it was, which the node rule tells apart from any other array, so it prints `[]` in YAML where yq prints `!!null []`, and `tag` and `type` still read it as an array.
+  `//`, `not`, `and`, `or`, `==`, `!=` and the condition of a `select` read it as a null, as yq does, where the slice is their operand or the input of the stage they are, for a null node or a missing member of a YAML document ([#10171](https://github.com/rust-works/succinctly/issues/10171)).
+  These are not covered and can still read it as an array, which is truthy: a write (`.c = (.a[1:] // "d")`, `.a |= (.[1:] // 3)`), a slice of the slice (`.a[0:][1:] // "d"`), a variable or a collected slice, a `select(.)`, `sort` or `flatten` after it, `-n`, `-p json`, and `ea`.
+  `tests/yq_cli/i10171.rs` pins the rows captured from yq v4.53.3.
   `-e` reads it as no match in a program that only navigates, for a slice of a null node of the document, whose cursor shows that it is no alias and has no other tag.
   These count it as a match, where yq exits 1, and `-i -e` writes `[]` there: a program that does more (`[.a[0:]][0]`, `.a[0:] | select(.)`, `null | .[0:]`), a computed bound (`.a[(1 - 1):]`), a slice of the slice (`.a[0:][1:]`), `-o shell`, a slice of a missing member (`.missing[0:]`, `.a.b[1:]` over `a: ~`), which has no node to read, and every slice under `ea`, whose rebuilt tree keeps no alias or tag.
   `tests/yq_cli/i8219.rs` pins the rows captured from yq v4.53.3.

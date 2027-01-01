@@ -1020,10 +1020,11 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                     && (args.output_format != OutputFormat::Yaml || output_encoder.is_some())),
             args.inplace,
         );
-        // #8219: `--eval-all` reads its documents through a rebuilt tree that keeps no alias and no
-        // custom tag, so a slice there cannot tell a `!!null` node from an alias to one.
-        jq::set_yq_slice_reads_node_tags(!args.eval_all);
     }
+    // #8219: `--eval-all` reads its documents through a rebuilt tree that keeps no alias and no
+    // custom tag, so a slice there cannot tell a `!!null` node from an alias to one. Not only for
+    // `-e`: `//`, `not`, `and`, `or` and `== null` read the slice of a null as a null (#10171).
+    jq::set_yq_slice_reads_node_tags(!args.eval_all);
     // #9042: `-i` over several files is yq's plain run with its output written to the first file.
     // From here on it runs as the stdout run it is; [`run_yq`] writes the file. `--eval-all`
     // collects its own (#7042).
