@@ -74,6 +74,7 @@ fn a_file_with_no_record_is_the_empty_document_10170() -> Result<()> {
 }
 
 #[test]
+#[allow(clippy::type_complexity)]
 fn a_file_with_no_record_is_skipped_among_others_10170() -> Result<()> {
     let e2 = ("e2.csv", "");
     let h = ("h.csv", "a,b\n");
@@ -118,6 +119,7 @@ fn errors_and_exit_status_over_a_file_with_no_record_10170() -> Result<()> {
 }
 
 #[test]
+#[allow(clippy::type_complexity)]
 fn inplace_writes_a_blank_line_for_a_file_with_no_record_10170() -> Result<()> {
     let e2 = ("e2.csv", "");
     let rows: &[(&[(&str, &str)], &[&str])] = &[

@@ -10119,7 +10119,7 @@ These rows differ:
 ### `-p csv` and `-p tsv` — a cell go-yaml rejects, a marker in a cell and a comment around a scalar differ ([#6925](https://github.com/rust-works/succinctly/issues/6925))
 
 `-p csv` (alias `c`) and `-p tsv` (alias `t`) read each input with a port of Go's `encoding/csv` reader, the one yq's decoder uses, and write the nodes yq makes of its records as YAML text; the run reads that text as `-p yaml`, so every route after the read is the YAML one.
-The first record is the header and every later record is a mapping from the header's names to its cells, so a document is a sequence of mappings; a header alone is `[]` and an input with no record is `null`.
+The first record is the header and every later record is a mapping from the header's names to its cells, so a document is a sequence of mappings; a header alone is `[]` and an input with no record is no document, as an empty file is (#10170).
 The reader is Go's with its defaults: the separator is `--csv-separator` (a tab for TSV, which ignores it), blank lines are skipped, a quote is only allowed in a quoted field, a record must have the header's field count, a `\r\n` is a `\n` even inside a quoted field, and a byte-order mark is dropped.
 Its errors are Go's, with the line and column Go counts, behind `bad file '<name>': ` (`parse error on line 2, column 6: extraneous or missing " in quoted-field`, `bare " in non-quoted-field`, `record on line 2: wrong number of fields`).
 A header repeated becomes a key repeated, as in yq.
