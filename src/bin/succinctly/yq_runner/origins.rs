@@ -1050,6 +1050,17 @@ pub(super) fn clear_last_dom_origins() {
     });
 }
 
+/// Records the origin of a document's one result for each of the `times` it is printed (#10137).
+pub(super) fn repeat_last_dom_origin(times: usize) {
+    DOM_ORIGINS.with(|origins| {
+        if let Some(origins) = origins.borrow_mut().as_mut() {
+            if let Some(origin) = origins.last.pop().filter(|_| origins.last.is_empty()) {
+                origins.last.resize(times, origin);
+            }
+        }
+    });
+}
+
 /// Files the origins of the results a document's evaluation answered: `results` of them, or none
 /// when they cannot be paired with the results (the caller then separates as before).
 pub(super) fn file_dom_origins(local_document: usize, results: usize) {

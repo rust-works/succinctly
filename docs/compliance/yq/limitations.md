@@ -1725,6 +1725,17 @@ What still differs:
 - A `load()`ed document detaches its origin (`load("f2.yaml") | document_index` is `0` as in yq), but does not stamp the loaded file's name on its nodes (`yq -n '[load("f1.yaml") | filename]'` is `f1.yaml`, and `yq '[load("f2.yaml") | filename]' f1.yaml` is `f2.yaml`, where succinctly answers `""`).
 - A metadata assignment (`.x line_comment = filename`) is still refused with the `document_index/file_index/filename` error rather than resolved once against the first document, so a multi-file run never stamps every file with the first one's name — yq answers each file's own name there.
 
+### Writes under a binding over several values ([#10137](https://github.com/rust-works/succinctly/issues/10137))
+
+yq makes every value's writes on the document's own nodes, and prints the one node they leave once per value: `.names[] as $s | .m[$s] = 1 | .m` over `names: [x, y]` and `m: {}` is `{"x":1,"y":1}` twice.
+`succinctly yq` does the same where the source is fixed steps and `.[]` over sequences that no write touches, each write is a `=`, `+=`, `-=`, `*=`, `|=` or `del` of fixed steps and of string keys read from the variable (`.m[$p.name]`), the right sides hold literals, fixed reads, arithmetic and constructions, and nothing but fixed steps follows.
+Everywhere else each value still writes a copy of its own:
+
+- a stage that builds a value after the writes (`.names[] as $s | .k += $s | .k + "z"` over `k: q` is `qxz` and `qxyz` in yq, and `qxz` and `qyz` here), a `select`, or a write behind a group (`(.names[] as $s | .k += $s) | .n += 1`);
+- a union (`("a", "b") as $s`), a mapping's `.[]`, a computed source, or a second binding under the first;
+- a write to another computed path (`.m[] = $s`) or to the source (`.names += $s`), `//=`, a metadata write, and a key that reads as no string (`"1"`);
+- a file with an alias or an explicit tag, a document with a `<<`, `--eval-all` and `--split-exp`.
+
 ### `as` bindings under `--eval-all` cross the document list ([#2427](https://github.com/rust-works/succinctly/issues/2427), [#8497](https://github.com/rust-works/succinctly/issues/8497), [#8452](https://github.com/rust-works/succinctly/issues/8452))
 
 Since [#8497](https://github.com/rust-works/succinctly/issues/8497) (`YqListStage::AsTogether` / `as_together`), `--eval-all` follows real yq's `EvaluateTogether` rule for variable bindings (`operator_variables.go`) as well as for `[E]`, binary operators, `ireduce`, and `{}`: the binding source runs once read-only over the whole document list, and the body runs once per bound value against the whole document list (or against the single bound node when the body starts with the bare `$var`).

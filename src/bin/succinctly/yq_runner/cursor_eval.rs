@@ -20,6 +20,12 @@ pub(super) fn evaluate_yaml_cursor<W: AsRef<[u64]> + Clone>(
     strip_style: bool,
     sort_keys: bool,
 ) -> Result<Vec<ResultWithComments>> {
+    // #10137: writes under a binding over several values land on one document.
+    if let Some(results) =
+        binding_writes::evaluate(cursor, expr, need_comments, strip_style, sort_keys)?
+    {
+        return Ok(results);
+    }
     let by_stages = select_bodies::for_document(cursor, expr);
     let expr = by_stages.as_ref().unwrap_or(expr);
     let hoisted = hoist_inner_writes(cursor, expr);
