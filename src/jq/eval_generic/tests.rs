@@ -2667,7 +2667,7 @@ fn label_without_a_prefetch_hook_keeps_its_body_3639() {
                 prefetch_escaped: None,
                 prefetch_catch_break: None,
                 resolving: None,
-                allow_map_prefetch: false,
+                map_prefetch: MapPrefetch::Never,
                 key_as: KeyAs::Literal,
             },
         )

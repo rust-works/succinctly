@@ -21197,7 +21197,7 @@ pub(crate) fn resolve_path_context_at<S: EvalSemantics>(
             prefetch_catch_break: None,
             jq_meta: None,
             resolving: None,
-            allow_map_prefetch: false,
+            map_prefetch: MapPrefetch::Never,
             key_as: if S::TAG == EvalTag::Yq {
                 KeyAs::LiteralOutsideUnions
             } else {
@@ -30295,7 +30295,7 @@ impl PlacedStep {
                 prefetch_catch_break: None,
                 jq_meta: Some(&node_meta),
                 resolving: None,
-                allow_map_prefetch: false,
+                map_prefetch: MapPrefetch::Never,
                 key_as: KeyAs::LiteralOutsideUnions,
             },
         )?;
@@ -73696,7 +73696,7 @@ fn path_context_resolve_absent<S: EvalSemantics, V: DocumentValue>(
                 None
             },
             resolving: None,
-            allow_map_prefetch: false,
+            map_prefetch: MapPrefetch::Never,
             key_as: KeyAs::Literal,
         },
     )
@@ -73755,13 +73755,27 @@ struct PathContextAt<'a> {
     /// The top-level stage currently being resolved by [`owned_identity_resolve_at`]: `other =>`
     /// never re-enters `prefetch` on the same pointer, preventing infinite recursion (#8611).
     resolving: Option<*const Expr>,
-    /// Whether a nested `map`/`map_values`/`sort_by`/`group_by`/`unique_by` reading `line`/`column`
-    /// may be prefetched eagerly here (`false` inside short-circuit/error-trapping branches, #4712).
-    allow_map_prefetch: bool,
+    /// Which nested `map`/`filter`/`map_values`/`sort_by`/`group_by`/`unique_by` may be prefetched
+    /// eagerly here (#4712).
+    map_prefetch: MapPrefetch,
     /// [`KeyAs::Tracked`]: a `key` here stays a read, which yields nothing behind a `select` that matched nothing
     /// where a literal would re-emit: the position is an ancestor a `parent` stage climbed to
     /// (yq, #9343), or the rewrite stands in a fold source (#9353).
     key_as: KeyAs,
+}
+
+/// Which reads in its body have a nested map-family stage prefetched
+/// ([`PathContextAt::map_prefetch`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MapPrefetch {
+    /// None: a short-circuit or error-trapping branch, which may not run.
+    Never,
+    /// `line`, `style` and the other metadata getters, in all but a `filter`: the right side of a
+    /// write that may be read again for a later target. What is prefetched is not read again, so
+    /// a `map` or `filter` by `tag` would miss what the earlier targets were given (#10085).
+    Metadata,
+    /// `tag`, `kind` and `type` as well, and a `filter`.
+    AnyGetter,
 }
 
 /// What a `key` is rewritten to ([`PathContextAt::key_as`]).
@@ -74075,7 +74089,7 @@ fn path_context_resolve_constants<S: EvalSemantics>(
     };
     let guarded = |e: &Expr| -> Result<Box<Expr>, EvalError> {
         let at = PathContextAt {
-            allow_map_prefetch: false,
+            map_prefetch: MapPrefetch::Never,
             ..*at
         };
         Ok(Box::new(path_context_resolve_constants::<S>(e, &at)?))
@@ -74331,28 +74345,16 @@ fn path_context_resolve_constants<S: EvalSemantics>(
         // `[line, map(line)]` after a write, #4712), prefetch through the owned identity pipe so
         // each member reads from the position tree.
         Expr::Builtin(
-            Builtin::Map(f)
-            | Builtin::MapValues(f)
-            | Builtin::SortBy(f)
-            | Builtin::GroupBy(f)
-            | Builtin::UniqueBy(f),
-        ) => {
-            if let Some(prefetch) = at.prefetch.filter(|_| {
-                S::TAG == EvalTag::Yq
-                    && at.allow_map_prefetch
-                    && at.jq_meta.is_some()
-                    && at
-                        .resolving
-                        .is_none_or(|p| !core::ptr::eq(p, core::ptr::from_ref::<Expr>(expr)))
-                    && expr_reads_any_node_metadata(f)
-                    && !crate::jq::walk::any_subexpr(f, &mut |n| matches!(n, Expr::Var(_)))
-                    && owned_identity_pipe_supported(owned_identity_body_stages(f))
-            }) {
-                prefetched_literal(prefetch(expr)?)
-            } else {
-                expr.clone()
-            }
-        }
+            Builtin::Map(_)
+            | Builtin::Filter(_)
+            | Builtin::MapValues(_)
+            | Builtin::SortBy(_)
+            | Builtin::GroupBy(_)
+            | Builtin::UniqueBy(_),
+        ) => match (at.prefetch, member_stage_to_prefetch::<S>(expr, at)) {
+            (Some(prefetch), Some(stage)) => prefetched_literal(prefetch(stage)?),
+            _ => expr.clone(),
+        },
         Expr::Builtin(Builtin::WithEntries(_)) => expr.clone(),
         // A definition is a transparent construct with no rewriter arm of
         // its own: evaluated at the position through the prefetch hook,
@@ -74568,7 +74570,7 @@ fn path_context_resolve_constants<S: EvalSemantics>(
                     at.jq_meta
                 },
                 resolving: at.resolving,
-                allow_map_prefetch: false,
+                map_prefetch: MapPrefetch::Never,
                 key_as: at.key_as,
             };
             Expr::Try {
@@ -74658,7 +74660,7 @@ fn path_context_resolve_constants<S: EvalSemantics>(
         // refused there rather than rewritten.
         Expr::Assign { path, value } => Expr::Assign {
             path: path.clone(),
-            value: boxed(value)?,
+            value: path_context_resolve_written::<S>(path, value, at)?,
         },
         // spine 2416 (identity pass): the rewriter's half of
         // [`path_context_resolvable`]'s arms of the same names. A `|=` is
@@ -74679,11 +74681,11 @@ fn path_context_resolve_constants<S: EvalSemantics>(
         Expr::CompoundAssign { op, path, value } => Expr::CompoundAssign {
             op: *op,
             path: path.clone(),
-            value: boxed(value)?,
+            value: path_context_resolve_written::<S>(path, value, at)?,
         },
         Expr::AlternativeAssign { path, value } => Expr::AlternativeAssign {
             path: path.clone(),
-            value: boxed(value)?,
+            value: path_context_resolve_written::<S>(path, value, at)?,
         },
         Expr::Reduce {
             input,
@@ -74907,6 +74909,73 @@ fn prefetch_whole_consumer(at: &PathContextAt<'_>, expr: &Expr) -> Result<Expr, 
     Ok(prefetched_literal(prefetch(expr)?))
 }
 
+/// [`path_context_resolve_constants`] of `value`, the right side of a write to `path`. One that is
+/// read again for a later target keeps its maps by `tag` for that ([`MapPrefetch::Metadata`]).
+#[inline(never)]
+fn path_context_resolve_written<S: EvalSemantics>(
+    path: &Expr,
+    value: &Expr,
+    at: &PathContextAt<'_>,
+) -> Result<Box<Expr>, EvalError> {
+    let again = S::TAG == EvalTag::Yq
+        && at.map_prefetch == MapPrefetch::AnyGetter
+        && !super::eval::reads_the_document_once(value, path);
+    let at = PathContextAt {
+        map_prefetch: if again {
+            MapPrefetch::Metadata
+        } else {
+            at.map_prefetch
+        },
+        ..*at
+    };
+    Ok(Box::new(path_context_resolve_constants::<S>(value, &at)?))
+}
+
+/// The stage to prefetch for `expr`, a `map`, a `filter` or a by-key builtin inside the stage being
+/// resolved, where its body reads its member's own node in yq mode (#4712). `None` leaves `expr` as
+/// written.
+///
+/// `map` and `filter` also count `tag`, `kind` and `type` as such reads, so that
+/// `. = map(select(tag == "!Sub"))` sees the nodes' tags (#10085). The others read those off the
+/// value: `map_values` would make a mapping's keys strings here. So do all of them in the right side
+/// of a write that is read again ([`MapPrefetch::Metadata`]).
+#[inline(never)]
+fn member_stage_to_prefetch<'e, S: EvalSemantics>(
+    expr: &'e Expr,
+    at: &PathContextAt<'_>,
+) -> Option<&'e Expr> {
+    if S::TAG != EvalTag::Yq || at.map_prefetch == MapPrefetch::Never || at.jq_meta.is_none() {
+        return None;
+    }
+    let Expr::Builtin(builtin) = expr else {
+        return None;
+    };
+    let any_getter = at.map_prefetch == MapPrefetch::AnyGetter;
+    let (stage, body, reads) = match builtin {
+        // Held as the array it stands for, `[.[] | select(f)]`, which is prefetched in its place.
+        Builtin::Filter(array) => (
+            &**array,
+            array,
+            any_getter && expr_reads_any_yq_node_getter(array),
+        ),
+        Builtin::Map(f) if any_getter => (expr, f, expr_reads_any_yq_node_getter(f)),
+        Builtin::Map(f)
+        | Builtin::MapValues(f)
+        | Builtin::SortBy(f)
+        | Builtin::GroupBy(f)
+        | Builtin::UniqueBy(f) => (expr, f, expr_reads_any_node_metadata(f)),
+        _ => return None,
+    };
+    let is_the_stage = at
+        .resolving
+        .is_some_and(|p| core::ptr::eq(p, core::ptr::from_ref::<Expr>(stage)));
+    (reads
+        && !is_the_stage
+        && !crate::jq::walk::any_subexpr(body, &mut |n| matches!(n, Expr::Var(_)))
+        && owned_identity_pipe_supported(owned_identity_body_stages(body)))
+    .then_some(stage)
+}
+
 /// The literal of a prefetched sub-expression's outputs: `empty` for none,
 /// the value for one, a comma of them for several.
 fn prefetched_literal(values: Vec<OwnedValue>) -> Expr {
@@ -74946,7 +75015,7 @@ fn path_context_resolve_climbed<S: EvalSemantics>(
         prefetch_catch_break: None,
         jq_meta: None,
         resolving: at.resolving,
-        allow_map_prefetch: false,
+        map_prefetch: MapPrefetch::Never,
         key_as: KeyAs::Tracked,
     };
     path_context_resolve_constants::<S>(expr, &stage_at)
@@ -85414,7 +85483,7 @@ fn owned_identity_resolve_component<S: EvalSemantics, V: DocumentValue>(
             prefetch_catch_break: None,
             jq_meta: Some(&node_meta),
             resolving: None,
-            allow_map_prefetch: false,
+            map_prefetch: MapPrefetch::Never,
             key_as: KeyAs::Literal,
         },
     )
@@ -89635,7 +89704,7 @@ fn owned_identity_resolve_at<S: EvalSemantics, V: DocumentValue>(
             prefetch_catch_break: Some(&prefetch_catch_break),
             jq_meta: Some(&node_meta),
             resolving: Some(core::ptr::from_ref::<Expr>(strip_parens(stage))),
-            allow_map_prefetch: true,
+            map_prefetch: MapPrefetch::AnyGetter,
             key_as: KeyAs::Literal,
         },
     )

@@ -3186,7 +3186,7 @@ They are still read from the value, which has the plain value's own tag for a cu
 - one behind an earlier write of the same pipe: `.z = 1 | .k = (.l[0] | tag)`;
 - one that also encodes a node, or that encodes and calls `map`: `.k = (.l[] | select(tag == "!Sub") | to_yaml)`;
 - one that calls `map_values`: `.k = (.m | map_values(tag))`;
-- one that is itself `map`, `filter`, `sort_by`, `group_by`, `unique_by` or `with_entries` of the node the write stands on: `. = map(select(tag == "!Sub"))` writes `[]`, where `. = [.[] | select(tag == "!Sub")]` keeps the items;
+- one that calls `sort_by`, `group_by`, `unique_by` or `with_entries` directly on the node the write stands on: `. = sort_by(tag)`, where `. = (. | sort_by(tag))` reads the nodes;
 - any in a document that holds equal values under different tags, which could not be told apart once written: `.l = [.l[] | select(tag != "!Sub")]` over `l: [!Sub a, !Ref a]` keeps both, and `select(tag == "!Sub")` writes `l: []`.
   Such a pair anywhere below the node the write stands on counts, `1` and `1.0` as well as `!Ref a` and a plain `a`;
 - any in a document with an alias, where the `tag`, `type` and `kind` of the alias itself are read as in yq ([#8519](https://github.com/rust-works/succinctly/issues/8519)).
