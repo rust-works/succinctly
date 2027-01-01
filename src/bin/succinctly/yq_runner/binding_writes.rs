@@ -9,6 +9,9 @@
 use super::fold_copies::nodes_at;
 use super::*;
 
+/// The most values unrolled: each has its own copy of the one result's [`CommentTree`].
+const MAX_TURNS: usize = 256;
+
 /// The value of the binding in one turn.
 struct Turn<'a> {
     var: &'a str,
@@ -147,7 +150,7 @@ fn in_turn<W: AsRef<[u64]> + Clone>(
             !matches!(at, MetaPathStep::Key(key) if *step == PathStep::Each || !is_plain_key(key))
         })
     };
-    if values.len() < 2 || !values.iter().all(listed) {
+    if !(2..=MAX_TURNS).contains(&values.len()) || !values.iter().all(listed) {
         return None;
     }
     // The node that holds the values, which no write may touch.
@@ -191,14 +194,11 @@ fn in_turn<W: AsRef<[u64]> + Clone>(
         }
         chain.extend(made.into_iter().map(|write| write.write));
     }
-    // An answer that no write reaches is right as written.
-    if !reaches_answer {
-        return None;
-    }
     chain.extend(nav_expr_of(&answers));
     let chain = Expr::pipe(chain);
     let program = std::iter::once(chain).chain(encoder.cloned()).collect();
-    Some((Expr::pipe(program), values.len()))
+    // An answer that no write reaches is right as written.
+    reaches_answer.then(|| (Expr::pipe(program), values.len()))
 }
 
 /// Whether `.key` names the one string key `key`, and matches no others.
@@ -313,7 +313,14 @@ impl Turn<'_> {
                 op, left, right, ..
             } => Expr::arithmetic(*op, read(left)?, read(right)?),
             Expr::Array(items) => Expr::array(match &**items {
-                Expr::Comma(items) => Expr::Comma(items.iter().map(read).collect::<Option<_>>()?),
+                Expr::Comma(items) => {
+                    // yq keeps one of a node listed twice (#4183), which the copies are not.
+                    let bound = |item: &&Expr| self.below(item).is_some_and(|at| at.is_empty());
+                    if items.iter().filter(bound).count() > 1 {
+                        return None;
+                    }
+                    Expr::Comma(items.iter().map(read).collect::<Option<_>>()?)
+                }
                 item => read(item)?,
             }),
             Expr::Object(entries) => Expr::object(

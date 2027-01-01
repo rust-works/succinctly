@@ -1734,7 +1734,10 @@ Everywhere else each value still writes a copy of its own:
 - a stage that builds a value after the writes (`.names[] as $s | .k += $s | .k + "z"` over `k: q` is `qxz` and `qxyz` in yq, and `qxz` and `qyz` here), a `select`, or a write behind a group (`(.names[] as $s | .k += $s) | .n += 1`);
 - a union (`("a", "b") as $s`), a mapping's `.[]`, a computed source, or a second binding under the first;
 - a write to another computed path (`.m[] = $s`) or to the source (`.names += $s`), `//=`, a metadata write, and a key that reads as no string (`"1"`);
+- an array that lists the variable twice (`.n = [$s, $s]`), and a source of more than 256 values in one document, whose results would each hold a copy of the whole answer;
 - a file with an alias or an explicit tag, a document with a `<<`, `--eval-all` and `--split-exp`.
+
+A key made from a quoted or commented item is written plain, where yq copies the item's quoting and comment to it.
 
 ### `as` bindings under `--eval-all` cross the document list ([#2427](https://github.com/rust-works/succinctly/issues/2427), [#8497](https://github.com/rust-works/succinctly/issues/8497), [#8452](https://github.com/rust-works/succinctly/issues/8452))
 
