@@ -7108,6 +7108,11 @@ ruled out), even though real yq supports every one of them:
   Removing the tag of a quoted `!!str` scalar that reads as another type also drops the quoting:
   `tag = ""` on `a: !!str "1_000"` (or `!!str "42"`) writes `a: 1_000`, where yq writes `a: "1_000"`
   (its `-o=json` reads the number, as this does).
+- **A metadata write stays on its item past a later `del`** ([#10179](https://github.com/rust-works/succinctly/issues/10179), `tests/yq_cli/i10179.rs`), as in yq: over `b: [a, b, c]`, `.b[1] line_comment = "k" | del(.b[0])` leaves the comment on the `b`, and one on an item that is deleted goes with it.
+  That holds for a `del` of paths spelled out (`del(.b[0], .b[-1])`, `del(.b[1].k[0])`), where every other stage after the write is a metadata write, a `select`, a `sort_keys`, or an assignment to a path spelled out whose value is made of literals and single nodes.
+  In any other case the write still goes to the item that has the old index after the `del`: a computed path, a slice or a numeric string key (`del(.b[] | select(. == "a"))`, `del(.b["0"])`), a deletion in an update body (`.b |= del(.[0])`, `with(.b; del(.[0]))`), `delpaths`, a write behind an `as` binding, a document with an alias, an explicit tag or a merge key, and a stage that replaces or reorders the sequence (`.b |= reverse`), copies another node over the item, or navigates before the `del`.
+  So does a write to an item that is copied (`.c = .b[0]`) after both the `del` and a further metadata write.
+
 - **The document root takes a text** ([#2796](https://github.com/rust-works/succinctly/issues/2796),
   part 2): `. head_comment = "x"`, `. foot_comment = "x"` and `. comments = "x"` (and `|=`)
   replace the root's own standalone lines, a multi-line text becoming one `# ` line each, and
