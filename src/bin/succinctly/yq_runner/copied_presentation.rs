@@ -382,7 +382,8 @@ pub(super) fn propagate_assign_copied_presentation(
             // Read before any target is written, as `(.c, .d) = .c` must copy what `.c` held going
             // in. If the finished source no longer matches any target, because a later stage rewrote
             // or deleted it (`.c += .b | .b = 9`) or a target replaced the node it was in
-            // (`.a = .a.x`, `. = .a`, #10081), stage 0 falls back to the pristine node it read.
+            // (`.a = .a.x`, `. = .a`, #10081), stage 0 falls back to the pristine node it read. So
+            // does a later stage whose target did that, where no stage before wrote what it read.
             let mut sources: Option<Vec<(CommentTree, &OwnedValue)>> = reads
                 .iter()
                 .filter_map(|steps| {
@@ -407,10 +408,12 @@ pub(super) fn propagate_assign_copied_presentation(
                         .any(|read| read.len() > target.len() && read.starts_with(target))
                 })
             };
-            if stage == 0
-                && (!lone || self_mutated || replaces_source())
-                && !sources.as_deref().is_some_and(has_matching_target)
-            {
+            let reads_pristine = if stage == 0 {
+                !lone || self_mutated || replaces_source()
+            } else {
+                replaces_source() && written_apart(&stages[..stage], reads)
+            };
+            if reads_pristine && !sources.as_deref().is_some_and(has_matching_target) {
                 sources = reads
                     .iter()
                     .filter_map(|steps| {
@@ -3196,6 +3199,20 @@ fn copied_reads<'e>(
             written.iter().all(|target| !overlaps(&read, target))
         })
         .then_some(reads)
+}
+
+/// Whether the stages `earlier` in a chain leave each node of `reads` as the document came in: they
+/// name what they write, and none of it is at, above or below such a node.
+fn written_apart(earlier: &[CopyStage<'_>], reads: &[Vec<TreeStep<'_>>]) -> bool {
+    let reads: Vec<_> = reads.iter().map(|steps| meta_path_of(steps)).collect();
+    let apart = |at: &[MetaPathStep]| !reads.iter().any(|read| same_node_or_under(at, read));
+    earlier.iter().all(|stage| match stage {
+        CopyStage::Assign(path, _) | CopyStage::AddSub(_, path, _) | CopyStage::Update(path, _) => {
+            write_regions(path, None)
+                .is_some_and(|regions| regions.iter().all(|(steps, _)| apart(&meta_path_of(steps))))
+        }
+        CopyStage::Del(steps) => meta_path_of_path_steps(steps).is_some_and(|at| apart(&at)),
+    })
 }
 
 /// The node a plain assignment leaves at a target from a copy of `source`, the node that reads as

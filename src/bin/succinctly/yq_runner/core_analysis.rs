@@ -432,16 +432,17 @@ impl<'e> Rewrites<'e> {
             need_comments && !has_aliases && !succinctly::yaml::may_hold_merge_keys(cursor)
         }) {
             let written = rewrites.written();
-            let lifted = lift_scoped_copies(written)
-                .filter(|_| !may_move_items(written) && !tree_has_any_mistagged_spelling(tree))
-                // #10073: `P |= map([.])` as `P = (P | map([.]))`. Only of the program itself, for
-                // which the core took a whole snapshot.
-                .or_else(|| {
-                    let unchanged = rewrites.fold_write.is_none();
-                    unchanged
-                        .then(|| lift_leading_wrap(expr, pristine_value, tree))
-                        .flatten()
-                });
+            let scoped = lift_scoped_copies(written, pristine_value)
+                .filter(|_| !may_move_items(written) && !tree_has_any_mistagged_spelling(tree));
+            // #10073: `P |= map([.])` as `P = (P | map([.]))`. Only of the program itself, for
+            // which the core took a whole snapshot, with what was lifted after it (#10081).
+            let wrap = |expr: &Expr| lift_leading_wrap(expr, pristine_value, tree);
+            let unchanged = rewrites.fold_write.is_none();
+            let wrapped = unchanged.then(|| wrap(expr)).flatten();
+            let lifted = match (scoped, wrapped) {
+                (Some(scoped), Some(_)) => Some(wrap(&scoped).unwrap_or(scoped)),
+                (scoped, wrapped) => scoped.or(wrapped),
+            };
             if lifted.is_some() {
                 rewrites.fold_write = lifted;
             }

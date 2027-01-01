@@ -230,13 +230,51 @@ fn lift_stages(expr: &Expr, lift: &dyn Fn(&Expr) -> Option<Expr>) -> Option<Expr
 /// `None` where there is no such update, and for one that holds anything but copies, literals, and
 /// `del`s of a key, or has a `P` that is not fixed steps down. Over a `P` with several nodes only a
 /// merge that reads variables alone is written so: any other right side is read at each node.
+///
+/// `P |= .x` is `P = P.x` in the same way ([`own_member_as_write`]). `root` is the document.
 #[cold]
 #[inline(never)]
-pub(super) fn lift_scoped_copies(expr: &Expr) -> Option<Expr> {
+pub(super) fn lift_scoped_copies(expr: &Expr, root: &OwnedValue) -> Option<Expr> {
     match expr {
-        Expr::Update { path, filter } => scoped_copies_as_writes(path, filter),
-        _ => lift_stages(expr, &lift_scoped_copies),
+        Expr::Update { path, filter } => own_member_as_write(path, filter, root)
+            .or_else(|| scoped_copies_as_writes(path, filter)),
+        _ => lift_stages(expr, &|stage| lift_scoped_copies(stage, root)),
     }
+}
+
+/// `path |= filter` as an assignment, where `filter` is a member of the node at `path` (`.x`,
+/// `.[0].k`), or a literal added to, taken from or merged into one (#10081).
+///
+/// `None` where `root` has no such member: yq's `|=` writes a `null` there, and its `=` nothing.
+fn own_member_as_write(path: &Expr, filter: &Expr, root: &OwnedValue) -> Option<Expr> {
+    let mut nav = Vec::new();
+    push_steps(path, &mut nav);
+    let depth = nav.len();
+    let (member, literal) = match strip_parens(filter) {
+        Expr::Arithmetic {
+            op: op @ (ArithOp::Add | ArithOp::Sub | ArithOp::Mul(_)),
+            left,
+            right,
+            ..
+        } if depth > 0 && is_closed_literal(right) && !holds_comma_outside_an_array(right) => {
+            (&**left, Some((*op, &**right)))
+        }
+        member => (member, None),
+    };
+    push_steps(member, &mut nav);
+    if nav.len() == depth || !are_fixed_steps(&nav) {
+        return None;
+    }
+    let read = Expr::pipe(nav.into_iter().cloned().collect());
+    owned_value_at(root, &meta_path_of(&static_nav_steps(&read)?))?;
+    let value = match literal {
+        Some((op, literal)) => Expr::arithmetic(op, read, literal.clone()),
+        None => read,
+    };
+    Some(Expr::Assign {
+        path: Box::new(strip_parens(path).clone()),
+        value: Box::new(value),
+    })
 }
 
 /// Whether `steps` go down by plain keys and indexes, not by a key that yq may read as an index or a
