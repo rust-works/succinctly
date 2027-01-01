@@ -1044,6 +1044,12 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     }
     // Read before the #5450 fold below, which moves a navigation inside an array, and before the `-o`
     // encoder is piped on.
+    //
+    // #10118: a fold that only writes its document answers that document's own node, whichever of
+    // its two readings a document is evaluated by.
+    let in_place = (!args.eval_all)
+        .then(|| fold_copies::as_document_update(&program.expr))
+        .flatten();
     let OriginPolicy {
         results_have_no_document,
         built_unless_aliased,
@@ -1053,7 +1059,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         eval_all_origins,
     } = OriginPolicy::of(
         &args,
-        &program.expr,
+        in_place.as_ref().unwrap_or(&program.expr),
         &input_files,
         into_first_file.is_some(),
     );
@@ -1074,7 +1080,8 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         if let Some(folded) = fold_nav_into_key_array(&program.expr) {
             program.expr = folded;
         }
-        select_bodies::set(&filter_str, args.jq_extensions, &all_vars, &program.expr);
+        let extensions = args.jq_extensions;
+        select_bodies::set(&filter_str, extensions, &all_vars, &program.expr, in_place);
     }
 
     // #7036: `--split-exp` encodes each result after naming it, in `write_split_result`.
