@@ -2098,6 +2098,10 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     let _presentation_gate = (encodes_yaml
         || ((need_comments || bad_int_json) && presentation_sync_ctx.is_none()))
     .then(|| jq::presentation_src::enter(DocumentCursor::document_token(&cursor)));
+    // #10184: a plain date has no presentation but its text, which an encoder writes bare.
+    if encodes_yaml && cursor.index().may_hold_bare_text(cursor.text()) {
+        jq::presentation_src::mark_bare_text();
+    }
 
     // Before evaluation, so that a write that is refused prints no document.
     let Some(resolved_meta_writes) = meta_writes(
@@ -2616,7 +2620,7 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         if let jq::presentation_src::SourceFormat::JsonIntError(base_depth) = fmt {
             return succinctly::jq::yq_owned_json_int_error_msg(v, &cursor, base_depth);
         }
-        let tree = source_presentation::tree_of(v, &cursor)?;
+        let tree = source_presentation::encoded_tree_of(v, &cursor)?;
         Some(match fmt {
             jq::presentation_src::SourceFormat::Yaml(indent, trailing_newline) => {
                 format_yaml_value_from_tree(v, &tree, indent, trailing_newline)

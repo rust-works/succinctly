@@ -43,6 +43,160 @@ pub(super) fn tree_of<C: DocumentCursor>(value: &OwnedValue, root: &C) -> Option
     )
 }
 
+/// [`tree_of`] for a value a YAML encoder writes. Where the tree exists only because a plain date
+/// or `0b11` was copied from the document (#10184), a string or key that no node holds
+/// (`{"a": .date, "b": "2024-01-02"}`) keeps the quotes it has without a tree, in which the
+/// printer would take its text for such a copy.
+pub(super) fn encoded_tree_of<C: DocumentCursor>(
+    value: &OwnedValue,
+    root: &C,
+) -> Option<CommentTree> {
+    let mut tree = tree_of(value, root)?;
+    if presentation_src::stamps_bare_text()
+        && !root.document_may_hold_bad_int()
+        && !holds_marked_node(value, root, 0)
+    {
+        quote_unsourced(value, &mut tree, root, 0);
+    }
+    Some(tree)
+}
+
+/// Whether `value` carries presentation other than the text of a plain scalar: a flow style or
+/// sequence tag of its own, a key's handle, or the handle of a node whose lines may hold some. A
+/// sum of arrays and a reshaped mapping name their source in `map_src` whatever its lines hold.
+#[cold]
+#[inline(never)]
+fn holds_marked_node<C: DocumentCursor>(value: &OwnedValue, root: &C, depth: usize) -> bool {
+    if depth >= MAX_VALUE_TREE_DEPTH {
+        return true;
+    }
+    let marked = |src: SrcRef| handle_is_marked(src, root, 0);
+    let len = match value {
+        OwnedValue::Array(items) => items.len(),
+        OwnedValue::Object(map) => map.len(),
+        _ => return false,
+    };
+    if let Some(src) = value.source() {
+        if src.flow
+            || src.tagged_seq
+            || src.map_src.is_some_and(|(src, _)| marked(src))
+            || src.node.is_some_and(marked)
+            || src
+                .entry_meta(len)
+                .is_some_and(|meta| meta.iter().any(|entry| entry.key.is_some()))
+            || src
+                .elem_refs(len)
+                .is_some_and(|refs| refs.iter().flatten().any(|&src| marked(src)))
+        {
+            return true;
+        }
+    }
+    match value {
+        OwnedValue::Array(items) => items
+            .iter()
+            .any(|item| holds_marked_node(item, root, depth + 1)),
+        OwnedValue::Object(map) => map
+            .iter()
+            .any(|(_, item)| holds_marked_node(item, root, depth + 1)),
+        _ => false,
+    }
+}
+
+fn handle_is_marked<C: DocumentCursor>(src: SrcRef, root: &C, depth: usize) -> bool {
+    let token = root.document_token();
+    match presentation_src::resolve_merged(src, token) {
+        Some(_) if depth >= MAX_VALUE_TREE_DEPTH => true,
+        Some((left, right, _)) => {
+            handle_is_marked(left, root, depth + 1)
+                || right.is_some_and(|right| handle_is_marked(right, root, depth + 1))
+        }
+        None => presentation_src::resolve(src, token)
+            .and_then(|id| root.at_node_id(id))
+            .is_none_or(|node| node.may_hold_presentation()),
+    }
+}
+
+/// Quotes, in `tree`, each string and key of `value` that reads as another type and that no node
+/// of the document at `root` holds.
+#[cold]
+#[inline(never)]
+fn quote_unsourced<C: DocumentCursor>(
+    value: &OwnedValue,
+    tree: &mut CommentTree,
+    root: &C,
+    depth: usize,
+) {
+    if depth >= MAX_VALUE_TREE_DEPTH || own_node(value).is_some() {
+        return;
+    }
+    let quote = |item: &OwnedValue, src: Option<SrcRef>, tree: Option<&mut CommentTree>| {
+        let Some(tree) = tree.filter(|_| src.is_none_or(|src| !node_holds(src, item, root))) else {
+            return;
+        };
+        match item {
+            OwnedValue::String(_) => {
+                if tree.meta().style.is_empty() && tree.meta().tag().is_none() {
+                    tree.meta_mut().style = "double";
+                }
+            }
+            _ => quote_unsourced(item, tree, root, depth + 1),
+        }
+    };
+    let needs_quotes = |item: &OwnedValue| match item {
+        OwnedValue::String(text) => presentation_src::reads_as_number_or_date(text),
+        OwnedValue::Array(items) => !items.is_empty(),
+        OwnedValue::Object(map) => !map.is_empty(),
+        _ => false,
+    };
+    match value {
+        OwnedValue::Array(items) => {
+            let len = items.len();
+            let refs = items.source().and_then(|src| src.elem_refs(len));
+            for (at, item) in items.iter().enumerate() {
+                if needs_quotes(item) {
+                    let src = refs.and_then(|refs| refs[at]);
+                    quote(item, src, tree.item_mut_or_fill(at, len));
+                }
+            }
+        }
+        // A mapping with a repeated key has no tree of its own (`tree_at`).
+        OwnedValue::Object(map) if !map.has_shadows() => {
+            let refs = map.source().and_then(|src| src.elem_refs(map.len()));
+            for (at, (key, item)) in map.iter().enumerate() {
+                if go_yaml_resolved_tag(key) != "!!str" {
+                    tree.mark_key_double_quoted(key);
+                }
+                if needs_quotes(item) {
+                    let src = refs.and_then(|refs| refs[at]);
+                    quote(item, src, tree.field_mut_or_insert(key));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether the node `src` names still holds `item`, as [`node_tree`] asks it: a collection with a
+/// handle is the node's copy, and a string must be the node's own text.
+fn node_holds<C: DocumentCursor>(src: SrcRef, item: &OwnedValue, root: &C) -> bool {
+    let OwnedValue::String(text) = item else {
+        return true;
+    };
+    let token = root.document_token();
+    let mut at = src;
+    while let Some((_, right, _)) = presentation_src::resolve_merged(at, token) {
+        let Some(right) = right else { return false };
+        at = right;
+    }
+    presentation_src::resolve(at, token)
+        .and_then(|id| root.at_node_id(id))
+        .is_some_and(|node| {
+            node.value()
+                .as_str()
+                .is_some_and(|own| own == text.as_str())
+        })
+}
+
 /// [`tree_of`] for a result whose handles name nodes of several documents (`--eval-all`, #5429):
 /// `node_tree` answers the tree of the node a handle names, when it still holds the item.
 pub(super) fn tree_with(
