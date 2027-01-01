@@ -48,3 +48,23 @@ fn test_nothing_traverses_a_bare_fromjson_10175() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn test_a_quoted_merge_key_stays_a_key_of_the_decoded_mapping_10175() -> Result<()> {
+    let doc = "'{\"<<\":{\"a\":1},\"b\":2}'\n";
+    for decode in ["fromjson", "from_json", "from_yaml"] {
+        for (filter, expected) in [
+            ("keys", "[\"<<\",\"b\"]\n"),
+            ("length", "2\n"),
+            (
+                "to_entries",
+                "[{\"key\":\"<<\",\"value\":{\"a\":1}},{\"key\":\"b\",\"value\":2}]\n",
+            ),
+        ] {
+            let filter = format!("{decode} | {filter}");
+            let (out, code) = run_yq_stdin(&filter, doc, &["-o=json", "-I=0"])?;
+            assert_eq!((out.as_str(), code), (expected, 0), "{filter}");
+        }
+    }
+    Ok(())
+}

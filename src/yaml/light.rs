@@ -7105,10 +7105,14 @@ impl<'a, W: AsRef<[u64]>> YamlFields<'a, W> {
     /// list is the iteration (`MergeView::Iteration`: `.[]`, `.[] | key`); a mapping without a merge key reads
     /// the same either way.
     pub(crate) fn rendered(&self) -> Self {
+        // #10175: a materialized `from_yaml` value keeps a quoted `"<<"` as the ordinary key it is
+        // (`keys`, YAML output), unless a real merge key shares the mapping.
         let json = matches!(
             &self.inner,
             FieldsInner::Merged { first_key, .. }
                 if (**first_key).is_some_and(|key| key.index.owned_merges_aliases_only)
+                    && Self::raw(**first_key)
+                        .any(|f| is_spec_merge_key(&f.key_cursor, &f.key()))
         );
         self.rendered_as(if json {
             MergeView::JsonRendering

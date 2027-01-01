@@ -4688,10 +4688,12 @@ Both filed together as [#1998](https://github.com/rust-works/succinctly/issues/1
 
 ### yq-mode `fromjson` is `from_yaml` ([#10175](https://github.com/rust-works/succinctly/issues/10175))
 
-`succinctly yq` reads `fromjson`, like `from_json`, as `from_yaml`, which is what yq does: numbers keep their spelling, a repeated key stays, text that is not JSON is read as YAML (`"a: 1"` is `{"a":1}`), and `fromjson.b` is a `bad expression`.
+`succinctly yq` reads `fromjson`, like `from_json`, as `from_yaml`, which is what yq does: numbers keep their spelling, a repeated key stays, text that is not JSON is read as YAML (`"a: 1"` is `{"a":1}`, and `"{a:1}"` is a mapping with the one key `a:1`), and `fromjson.b` is a `bad expression`.
 Before [#10175](https://github.com/rust-works/succinctly/issues/10175) it had its own JSON-only decoder, whose messages for a surrogate escape ([#2018](https://github.com/rust-works/succinctly/issues/2018)) matched yq's word for word.
 Jq mode's `fromjson` is unchanged.
 What still differs from yq v4.53.3 is what `from_yaml` differs in:
+- A date is not typed: `"2020-01-01" | fromjson | tag` is `!!timestamp` in yq and `!!str` here.
+- A quoted `"<<"` stays a key of the decoded mapping, as in yq's `keys`, `length` and `to_entries`, but `-o=json` then prints it, where yq's JSON encoder treats it as a merge (`{"<<":{"a":1},"b":2}` is `{"b":2}` there).
 - Text after a flow collection's closing delimiter is refused here (`"[1] 2" | fromjson` is `[1]` in yq).
 - Whitespace alone prints as an empty line, where yq prints `#` and the blanks (both are `null` under `-o=json`).
 - A refused text is worded differently, with the same exit status: every surrogate escape (`\ud83d\ude00` included, which both refuse) is `found unknown escape character` here and `found invalid Unicode character escape code` in yq, which also names the line and column its own way.
