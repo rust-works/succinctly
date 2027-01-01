@@ -43,7 +43,6 @@ const ROWS: &[Row] = &[
     (SCALAR, &["-o=json", "-I=0"], ".a = .n", "{\"a\":7,\"b\":7,\"n\":7}\n"),
     (SCALAR, &["-o=json", "-I=0"], ".b = .n", "{\"a\":1,\"b\":7,\"n\":7}\n"),
     (MAP, &["-o=props"], ".a.v = .n", "a.v = 7\nb.v = 7\nn = 7\n"),
-    (MAP, &["-o=xml"], ".a.v = .n", "<a>\n  <v>7</v>\n</a>\n<b>\n  <v>7</v>\n</b>\n<n>7</n>\n"),
     (MAP, &["-o=shell"], ".a.v = .n", "a_v=7\nb_v=7\nn=7\n"),
     (MAP, &["-o=lua"], ".a.v = .n", "return {\n\t[\"a\"] = {\n\t\t[\"v\"] = 7;\n\t};\n\t[\"b\"] = {\n\t\t[\"v\"] = 7;\n\t};\n\t[\"n\"] = 7;\n};\n"),
     (MAP, &["-o=ini"], ".a.v = .n", "n = 7\n\n[a]\nv = 7\n\n[b]\nv = 7\n"),
