@@ -80,6 +80,7 @@ mod node_info;
 use go_yaml_color::YamlColorizer;
 use input_decode::{TranscodeOptions, TranscodedInput};
 use succinctly::text::stream_region::{current_region, StreamRegion};
+mod binding_writes;
 mod ea_presentation;
 mod fold_copies;
 mod load_merge;

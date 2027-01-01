@@ -467,7 +467,7 @@ fn may_lose_an_anchor(
 }
 
 /// The path of every node `steps` names in `root`, in order; `None` where one is not there.
-fn nodes_at(root: &OwnedValue, steps: &[PathStep]) -> Option<Vec<Vec<MetaPathStep>>> {
+pub(super) fn nodes_at(root: &OwnedValue, steps: &[PathStep]) -> Option<Vec<Vec<MetaPathStep>>> {
     let mut nodes = vec![(Vec::new(), root)];
     for step in steps {
         let mut next = Vec::with_capacity(nodes.len());
