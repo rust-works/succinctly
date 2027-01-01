@@ -903,6 +903,12 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     if let Some(ended) = jq::yq_end_dels_at_root(&program.expr) {
         program.expr = ended;
     }
+    // #10118: before anything below asks whether the program is a write of its document.
+    if !args.eval_all {
+        if let Some(update) = fold_copies::as_document_update(&program.expr) {
+            program.expr = update;
+        }
+    }
     ONE_COPY.store(
         is_one_copy(&program.expr),
         std::sync::atomic::Ordering::Relaxed,
