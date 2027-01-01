@@ -3,8 +3,8 @@
 //! an updated one lands in the detached subtree and is lost. `(.m, .m[1]) = .o` over `m: [p, q]` /
 //! `o: {"1": 5}` writes `m: {"1": 5}` in yq v4.53.3; writing the paths in turn resolved `.m[1]`
 //! against the new mapping and wrote `m: {"1": {"1": 5}}`. `=` and `op=` follow yq for one narrow
-//! shape of nesting; `|=` writes its targets in turn as before, which is a recorded gap. yq's
-//! answers are captured from yq v4.53.3 (`-o json -I0`).
+//! shape of nesting, and `|=` updates its targets last to first (#10126). yq's answers are
+//! captured from yq v4.53.3 (`-o json -I0`).
 
 use anyhow::Result;
 
@@ -103,28 +103,19 @@ fn nestings_outside_the_route_8142() -> Result<()> {
     Ok(())
 }
 
-/// Recorded gap (#8142's third review): `|=` writes its targets in the order they are named, as
-/// before, where yq updates them last to first and drops a write under a node it replaced. Pinned
-/// at main's answer so a change is deliberate; each row is followed by yq v4.53.3's answer.
+/// `|=` updates its targets last to first and drops a write under a node it replaced, as yq does
+/// since #10126.
 #[test]
-fn an_update_keeps_its_in_order_writes_gap_8142() -> Result<()> {
+fn an_update_runs_its_targets_last_to_first_8142() -> Result<()> {
     for (filter, d) in [
-        // yq: d {"x":3}.
-        (
-            "(.d, .d.b.x) |= {\"x\": 3}",
-            "{\"x\":3,\"b\":{\"x\":{\"x\":3}}}",
-        ),
-        // yq: d null.
-        ("(.d, .d.b) |= .b", "{\"x\":1,\"b\":null}"),
-        // yq: d {"x":1}.
-        ("(.d.b, .d) |= .b", "null"),
-        // yq: d {"q":{"b":{"q":{"x":1}}}}.
+        ("(.d, .d.b.x) |= {\"x\": 3}", "{\"x\":3}"),
+        ("(.d, .d.b) |= .b", "null"),
+        ("(.d.b, .d) |= .b", "{\"x\":1}"),
         (
             "(.d, .d.b) |= {\"q\": .}",
-            "{\"q\":{\"b\":{\"x\":1}},\"b\":{\"q\":null}}",
+            "{\"q\":{\"b\":{\"q\":{\"x\":1}}}}",
         ),
-        // yq: d {"z":1}.
-        ("(.d, .d[]) |= {\"z\": 1}", "{\"z\":{\"z\":1}}"),
+        ("(.d, .d[]) |= {\"z\": 1}", "{\"z\":1}"),
     ] {
         assert_json(filter, MIX, &[], &mix(M, d, "null", S))?;
     }
@@ -136,12 +127,11 @@ fn an_update_keeps_its_in_order_writes_gap_8142() -> Result<()> {
         &[],
         "{\"d\":0}\n",
     )?;
-    // yq: {"d":{"n":1}}.
     assert_json(
         "(.d, .d.b) |= (. = {\"n\": 1})",
         "d: {b: {x: 0}}\n",
         &[],
-        "{\"d\":{\"n\":1,\"b\":{\"n\":1}}}\n",
+        "{\"d\":{\"n\":1}}\n",
     )?;
     Ok(())
 }
