@@ -1008,6 +1008,7 @@ fn resolve_pipeline_writes(
         .iter()
         .rposition(SlotStage::counts_from_the_end)
         .map_or(last_meta, |del| del.max(last_meta));
+    let mut scalars = Vec::new();
     let mut starts = Vec::new();
     for (i, stage) in stages.iter().enumerate() {
         starts.push(out.len());
@@ -1029,6 +1030,10 @@ fn resolve_pipeline_writes(
                 };
                 if !resolve_one_meta_assign(target, *slot, value, form, &current, sink, out) {
                     return false;
+                }
+                if !slots.is_empty() {
+                    let new = out[scalars.len()..].iter();
+                    scalars.extend(new.map(|write| scalar_at(&current, &write.path)));
                 }
             }
             Expr::As { expr, var, body } if reachable_meta_assigns(&[*stage]) > 0 => {
@@ -1069,7 +1074,7 @@ fn resolve_pipeline_writes(
                 untag_replaced_values(stage, out);
                 if carries && exact {
                     carry_writes_to_copy(stages, i, &starts, &current, source, out);
-                    slide_past_del(&slots, i, &starts, &current, out);
+                    slide_past_del(&slots, i, &starts, &current, &scalars, out);
                 }
             }
         }
@@ -1126,7 +1131,7 @@ fn resolve_pipeline_writes(
             carry_writes_to_copy(stages, i, &starts, &current, source, out);
             // A stage that failed to evaluate left `current` behind.
             if walked > walk_to {
-                slide_past_del(&slots, i, &starts, &current, out);
+                slide_past_del(&slots, i, &starts, &current, &scalars, out);
             }
         }
     }

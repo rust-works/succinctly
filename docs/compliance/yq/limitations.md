@@ -7112,6 +7112,8 @@ ruled out), even though real yq supports every one of them:
   That holds for a `del` of paths spelled out (`del(.b[0], .b[-1])`, `del(.b[1].k[0])`), where every other stage after the write is a metadata write, a `select`, a `sort_keys`, or an assignment to a path spelled out whose value is made of literals and single nodes.
   In any other case the write still goes to the item that has the old index after the `del`: a computed path, a slice or a numeric string key (`del(.b[] | select(. == "a"))`, `del(.b["0"])`), a deletion in an update body (`.b |= del(.[0])`, `with(.b; del(.[0]))`), `delpaths`, a write behind an `as` binding, a document with an alias, an explicit tag or a merge key, and a stage that replaces or reorders the sequence (`.b |= reverse`), copies another node over the item, or navigates before the `del`.
   So does a write to an item that is copied (`.c = .b[0]`) after both the `del` and a further metadata write.
+  So does a `tag =` where a later stage computes the item or writes below it (`.b[1].k = 1`), a `style =` where a later stage may give the item another type (`.b[1] = "z"` over a number) or writes it in a pipe that has a `tag =` too, and any write on an item that a later compound assignment makes from `null`.
+  A head or foot text that was dropped without a word because its index was past the end can now be refused (#2796), also where a later stage clears it and yq's output was right by chance (`.b[2] head_comment = "k" | del(.b[0]) | .b[1] head_comment = ""` where `c` has a head comment).
 
 - **The document root takes a text** ([#2796](https://github.com/rust-works/succinctly/issues/2796),
   part 2): `. head_comment = "x"`, `. foot_comment = "x"` and `. comments = "x"` (and `|=`)
