@@ -11696,7 +11696,116 @@ fn eval_on_owned<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     reentry: Reentry,
 ) -> GenericResult<V> {
+    let owned = if super::eval::yq_reads_null_slice::<S>(&owned) {
+        yq_null_slice_as_read_by(core::slice::from_ref(expr), owned)
+    } else {
+        owned
+    };
     eval_on_owned_over::<S, V>(expr, owned, optional, reentry, None)
+}
+
+/// [`try_compare_op`] over the outputs of the operands `exprs`, where yq's `==` and `!=` find the
+/// slice of a `!!null` node equal to a literal `null` (#10171). The value of any other operand does
+/// not say whether its null is an alias or has a custom tag, which yq finds unequal.
+#[inline]
+fn yq_try_compare_operands<S: EvalSemantics>(
+    op: CompareOp,
+    exprs: (&Expr, &Expr),
+    left: &OwnedValue,
+    right: &OwnedValue,
+) -> Result<OwnedValue, EvalError> {
+    let slice_and_null = |slice: &OwnedValue, other: &Expr| {
+        super::eval::yq_reads_null_slice::<S>(slice)
+            && matches!(strip_parens(other), Expr::Literal(Literal::Null))
+    };
+    if matches!(op, CompareOp::Eq | CompareOp::Ne)
+        && (slice_and_null(left, exprs.1) || slice_and_null(right, exprs.0))
+    {
+        return Ok(OwnedValue::Bool(op == CompareOp::Eq));
+    }
+    try_compare_op::<S>(op, left, right).map(OwnedValue::Bool)
+}
+
+/// The slice of a `!!null` node (#10171) as the pipe `stages` after it reads it: a null where the
+/// first stage that does more than pass it on reads only its truthiness or equality, itself where
+/// there is no such stage, and otherwise a plain empty array.
+///
+/// yq's `map`, `reverse`, `unique` and `del` answer a sequence, which is truthy, and some of them
+/// hand an empty array on as it is.
+#[cold]
+#[inline(never)]
+fn yq_null_slice_as_read_by(stages: &[Expr], slice: OwnedValue) -> OwnedValue {
+    match stages
+        .iter()
+        .map(strip_parens)
+        .find_map(|stage| match stage {
+            Expr::Identity => None,
+            Expr::Pipe(inner) => inner
+                .iter()
+                .map(strip_parens)
+                .find(|stage| !matches!(stage, Expr::Identity)),
+            stage => Some(stage),
+        }) {
+        None => slice,
+        Some(stage) if yq_reads_null_slice_as_null(stage) => OwnedValue::Null,
+        Some(_) => OwnedValue::array(),
+    }
+}
+
+/// Whether yq's `stage` answers the same for the slice of a null, its input, as for a null (#10171):
+/// `not`, and `==`, `!=`, `and`, `or` and `//` between `.` and a literal. A string on the left of
+/// `==` is compared by text, and the slice has none, so only a null may stand there.
+fn yq_reads_null_slice_as_null(stage: &Expr) -> bool {
+    let dot = |e: &Expr| matches!(strip_parens(e), Expr::Identity);
+    let literal = |e: &Expr| matches!(strip_parens(e), Expr::Literal(_));
+    match strip_parens(stage) {
+        Expr::Not => true,
+        Expr::Compare {
+            op: CompareOp::Eq | CompareOp::Ne,
+            left,
+            right,
+        } => {
+            (dot(left) && (literal(right) || dot(right)))
+                || (dot(right) && matches!(strip_parens(left), Expr::Literal(Literal::Null)))
+        }
+        Expr::And(left, right) | Expr::Or(left, right) => {
+            (dot(left) || literal(left)) && (dot(right) || literal(right))
+        }
+        Expr::Alternative(left, right) => dot(left) && literal(right),
+        _ => false,
+    }
+}
+
+/// The rest of a pipe whose stage `first` read a member that is not there, when it slices that null
+/// and then at most reads it as one: `.missing[1:]`, `.missing[1:] | not` (#10171).
+///
+/// The cursor route reads a member that is there as its node, so the null `first` handed on is a
+/// missing member's: not an alias, and with no tag of its own. `None` for any other pipe.
+#[cold]
+#[inline(never)]
+fn yq_slice_of_missing_member<V: DocumentValue>(
+    first: &Expr,
+    stages: &[Expr],
+    optional: bool,
+) -> Option<GenericResult<V>> {
+    fn step(stage: &Expr) -> &Expr {
+        strip_parens(peel_optional(strip_parens(stage)))
+    }
+    fn is_member(stage: &Expr) -> bool {
+        matches!(step(stage), Expr::Field(_) | Expr::Index { .. })
+    }
+    if !is_member(first) || node_origin::tracking_active() {
+        return None;
+    }
+    let at = stages.iter().position(|stage| !is_member(stage))?;
+    let rest = &stages[at + 1..];
+    if !matches!(step(&stages[at]), Expr::Slice { .. })
+        || !rest.iter().all(yq_reads_null_slice_as_null)
+    {
+        return None;
+    }
+    let slice = GenericResult::Owned(super::eval::yq_slice_of_missing()?);
+    Some(fold_pipe_stages::<YqSemantics, V>(slice, rest, optional))
 }
 
 /// [`eval_on_owned`], evaluating over `rooted`'s existing text and index
@@ -14757,6 +14866,13 @@ fn cursor_truthiness<S: EvalSemantics, C: DocumentCursor>(c: &C) -> Result<bool,
     c.truthiness()
 }
 
+/// Truthiness of a value held without its node. In yq mode the slice of a `!!null` node is an empty
+/// array that reads as the null it is there (#10171).
+#[inline]
+fn owned_is_truthy<S: EvalSemantics>(value: &OwnedValue) -> bool {
+    value.is_truthy() && !super::eval::yq_reads_null_slice::<S>(value)
+}
+
 /// Visit one truthiness bit per output of a `GenericResult` stream, calling
 /// `push` for each bit without allocating an intermediate `Vec<bool>`.
 fn for_each_generic_truthiness<V: DocumentValue, S: EvalSemantics>(
@@ -14827,10 +14943,10 @@ fn for_each_generic_truthiness<V: DocumentValue, S: EvalSemantics>(
             Err(e) => return Some(Control::Error(e)),
         },
         GenericResult::None => {}
-        GenericResult::Owned(v) => push(v.is_truthy()),
+        GenericResult::Owned(v) => push(owned_is_truthy::<S>(&v)),
         GenericResult::ManyOwned(vs) => {
             for v in &vs {
-                push(v.is_truthy());
+                push(owned_is_truthy::<S>(v));
             }
         }
         GenericResult::Error(e) => return Some(Control::Error(e)),
@@ -14838,7 +14954,7 @@ fn for_each_generic_truthiness<V: DocumentValue, S: EvalSemantics>(
         GenericResult::Halt(code) => return Some(Control::Halt(code)),
         GenericResult::Partial(vs, control) => {
             for v in &vs {
-                push(v.is_truthy());
+                push(owned_is_truthy::<S>(v));
             }
             return Some(control);
         }
@@ -14920,6 +15036,10 @@ fn owned_prefix_partial<V: DocumentValue, T>(
 /// keeps its control with its own prefix filtered, matching
 /// `super::eval::retain_truthy`'s `Partial` arm and #400's rule: `(1, false,
 /// error("x")) // 2` is `1` and then the error, not `1 false`.
+///
+/// Both callers are jq mode's: yq's `//` is per left output and asks [`generic_item_is_truthy`]. So
+/// an owned value is tested here with plain `is_truthy`, not [`owned_is_truthy`], and a yq caller
+/// would have to read the slice of a null as falsy (#10171).
 fn retain_truthy_generic<V: DocumentValue, S: EvalSemantics>(
     result: GenericResult<V>,
 ) -> GenericResult<V> {
@@ -28055,8 +28175,18 @@ fn fold_pipe_stages<S: EvalSemantics, V: DocumentValue>(
             GenericResult::One(v) => eval_single::<S, _>(expr, v, optional, None),
             GenericResult::OneCursor(c) => {
                 let v = c.value();
-                eval_yq_stage_for_descent::<S, V>(expr, stages.get(j + 1), &v, optional, Some(c))
-                    .unwrap_or_else(|| eval_single::<S, _>(expr, v, optional, Some(c)))
+                let next = stages.get(j + 1);
+                let out = eval_yq_stage_for_descent::<S, V>(expr, next, &v, optional, Some(c))
+                    .unwrap_or_else(|| eval_single::<S, _>(expr, v, optional, Some(c)));
+                // #10171: `.m.missing[1:] | not`. A pipe's first stage is asked the same by
+                // [`yq_try_stamped_owned_pipe`].
+                if S::TAG == EvalTag::Yq && matches!(out, GenericResult::Owned(OwnedValue::Null)) {
+                    let rest = &stages[j + 1..];
+                    if let Some(done) = yq_slice_of_missing_member::<V>(expr, rest, optional) {
+                        return done;
+                    }
+                }
+                out
             }
             GenericResult::Many(vs) => {
                 let mut results = Vec::new();
@@ -29994,6 +30124,11 @@ fn continue_owned_pipe_generic<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
+    let o = if super::eval::yq_reads_null_slice::<S>(&o) {
+        yq_null_slice_as_read_by(rest.stages(), o)
+    } else {
+        o
+    };
     let o = match try_owned_format_or_tostring_bypass::<S, V>(rest.stages(), o, optional, sink) {
         Ok(flow) => return flow,
         Err(o) => o,
@@ -31676,13 +31811,9 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
                     eval_single_pipe::<S, _>(rest, &rest_whole, c.value(), optional, Some(c))
                 })
             }
-            other => fold_pipe_stages_or_stamped::<S, V>(
-                other,
-                &exprs[1..],
-                cursor,
-                needs_path,
-                optional,
-            ),
+            other => {
+                fold_pipe_stages_or_stamped::<S, V>(other, exprs, cursor, needs_path, optional)
+            }
         };
         if S::TAG == EvalTag::Yq && loaded_alias_guard.transitioned() {
             if generic_result_produced_value(&out) {
@@ -31695,17 +31826,24 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
         out
     }
     #[cfg(not(feature = "std"))]
-    fold_pipe_stages_or_stamped::<S, V>(current, &exprs[1..], cursor, needs_path, optional)
+    fold_pipe_stages_or_stamped::<S, V>(current, exprs, cursor, needs_path, optional)
 }
 
+/// `stages` over `owned`, the value their pipe's stage `first` answered at `cursor`, where yq reads
+/// the node behind it: a missing member's slice, or a value stamped with its source.
 #[inline]
 fn yq_try_stamped_owned_pipe<S: EvalSemantics, V: DocumentValue>(
     owned: &OwnedValue,
+    first: &Expr,
     stages: &[Expr],
     cursor: Option<V::Cursor>,
     needs_path: bool,
     optional: bool,
 ) -> Option<GenericResult<V>> {
+    if S::TAG == EvalTag::Yq && !needs_path && cursor.is_some() && matches!(owned, OwnedValue::Null)
+    {
+        return yq_slice_of_missing_member::<V>(first, stages, optional);
+    }
     (S::TAG == EvalTag::Yq && !needs_path && crate::jq::presentation_src::stamped())
         .then(|| {
             cursor.filter(|c| {
@@ -31717,17 +31855,19 @@ fn yq_try_stamped_owned_pipe<S: EvalSemantics, V: DocumentValue>(
         .and_then(|root| yq_step_stamped_owned_pipe::<V>(owned, stages, root, optional))
 }
 
+/// [`fold_pipe_stages`] over the stages of `exprs` after its first, which answered `current`.
 #[inline]
 fn fold_pipe_stages_or_stamped<S: EvalSemantics, V: DocumentValue>(
     current: GenericResult<V>,
-    stages: &[Expr],
+    exprs: &[Expr],
     cursor: Option<V::Cursor>,
     needs_path: bool,
     optional: bool,
 ) -> GenericResult<V> {
+    let (first, stages) = (&exprs[0], &exprs[1..]);
     if let Some(res) = match &current {
         GenericResult::Owned(o) => {
-            yq_try_stamped_owned_pipe::<S, V>(o, stages, cursor, needs_path, optional)
+            yq_try_stamped_owned_pipe::<S, V>(o, first, stages, cursor, needs_path, optional)
         }
         _ => None,
     } {
@@ -32265,12 +32405,13 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
             }
         }
 
-        // #8219: under `-e`'s node rule, a null node yq tags `!!null` (no alias, no other tag)
-        // slices to the `!!null []` node, which the rule reads as no match. Only here, where the
-        // cursor shows the node's tag; the value alone does not tell `!foo ~` or an alias from it.
+        // #8219, #10171: a null node yq tags `!!null` (no alias, no other tag) slices to the
+        // `!!null []` node, no match to `-e`'s node rule and a null to `//` and `not`. Only here,
+        // where the cursor shows the node's tag; the value alone does not tell `!foo ~` or an alias
+        // from it.
         Expr::Slice { .. }
             if S::TAG == EvalTag::Yq
-                && super::eval::yq_slice_marks_null()
+                && super::eval::yq_slice_marks_null(V::Cursor::HAS_DELIMITER_CHECKS)
                 && value.type_name() == "null"
                 && cursor
                     .as_ref()
@@ -36287,7 +36428,7 @@ fn eval_compare_each_generic<S: EvalSemantics, V: DocumentValue>(
             } else {
                 (&inner_val, outer_val)
             };
-            try_compare_op::<S>(op, left_val, right_val).map(OwnedValue::Bool)
+            yq_try_compare_operands::<S>(op, (left, right), left_val, right_val)
         },
         sink,
     )
@@ -42862,6 +43003,7 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                         if let Some(res) = match &item {
                             GenericItem::Owned(o) => yq_try_stamped_owned_pipe::<S, V>(
                                 o,
+                                first,
                                 target_rest.stages(),
                                 cursor,
                                 needs_path,
@@ -50930,7 +51072,7 @@ fn cross_together<S: EvalSemantics, V: DocumentValue>(
                 } else {
                     (&inner_val, outer_val)
                 };
-                try_compare_op::<S>(*op, left_val, right_val).map(OwnedValue::Bool)
+                yq_try_compare_operands::<S>(*op, (left, right), left_val, right_val)
             },
             &mut collect,
         ),
@@ -53430,7 +53572,7 @@ fn eval_compare_generic<S: EvalSemantics, V: DocumentValue>(
             } else {
                 (&inner_val, outer_val)
             };
-            try_compare_op::<S>(op, left_val, right_val).map(OwnedValue::Bool)
+            yq_try_compare_operands::<S>(op, (left, right), left_val, right_val)
         },
         &mut |item: GenericItem<V>| {
             // Total, rather than a `GenericItem::Owned` match with an
@@ -53710,7 +53852,7 @@ fn pushed_item_truthiness<S: EvalSemantics, V: DocumentValue>(
         GenericItem::OneCursor(c)
         | GenericItem::OneCursorValue(c, _)
         | GenericItem::OneCursorOwned(c, _) => cursor_truthiness::<S, _>(c)?,
-        GenericItem::Owned(o) => o.is_truthy(),
+        GenericItem::Owned(o) => owned_is_truthy::<S>(o),
         GenericItem::LazyKeys { .. }
         | GenericItem::LazyIndexRange(_)
         | GenericItem::LazySeq(_)

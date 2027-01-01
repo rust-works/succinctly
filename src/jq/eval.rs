@@ -999,7 +999,10 @@ pub(crate) fn yq_scalar_text_eq<S: EvalSemantics>(
                 yq_match_key(&l, &r)
             }
         }
-        _ => false,
+        // #10171: yq's slice of a `!!null` node is a `!!null` node too, equal to another. Not to an
+        // owned null here, which may be an alias or a `~` under a custom tag, neither equal in yq:
+        // only `eval_generic`'s `yq_try_compare_operands` sees that the null is a literal.
+        _ => yq_reads_null_slice::<S>(left) && yq_reads_null_slice::<S>(right),
     };
     Some(if op == CompareOp::Eq { equal } else { !equal })
 }
@@ -40630,6 +40633,11 @@ pub(crate) fn arith_combine<S: EvalSemantics>(
     } else {
         computed_operands::<S>(left, right)
     };
+    let (left, right) = if S::TAG == EvalTag::Yq {
+        yq_null_slice_operands(left, right)
+    } else {
+        (left, right)
+    };
     if S::TAG == EvalTag::Yq {
         if let Some(error) = yq_non_finite_operand_error(&left, &right) {
             return Err(error);
@@ -40642,6 +40650,23 @@ pub(crate) fn arith_combine<S: EvalSemantics>(
         }
     }
     arith_combine_plain::<S>(op, left, right)
+}
+
+/// Two array operands, where at most one is the slice of a `!!null` node (#10171): that one as a
+/// plain array, since `+ []` and `*` hand an operand on as it is and yq's result is a sequence.
+#[inline]
+fn yq_null_slice_operands(left: OwnedValue, right: OwnedValue) -> (OwnedValue, OwnedValue) {
+    if let (OwnedValue::Array(_), OwnedValue::Array(_)) = (&left, &right) {
+        match (
+            yq_reads_null_slice::<YqSemantics>(&left),
+            yq_reads_null_slice::<YqSemantics>(&right),
+        ) {
+            (true, false) => return (OwnedValue::array(), right),
+            (false, true) => return (left, OwnedValue::array()),
+            _ => {}
+        }
+    }
+    (left, right)
 }
 
 /// yq's failure on a document `.inf`, `-.inf`, `.nan` (any of [`NONFINITE_LITERALS`]) used as a
@@ -52807,8 +52832,8 @@ pub fn set_yq_header_preprocess(enabled: bool) {
     YQ_HEADER_PREPROCESS.store(enabled, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether a slice's cursor shows its target's own alias mark and tag, set by the yq CLI with the
-/// node rule (#8219).
+/// Whether a slice's cursor shows its target's own alias mark and tag, set by the yq CLI for every
+/// run (#8219, #10171).
 static YQ_SLICE_READS_NODE_TAGS: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
@@ -52822,19 +52847,23 @@ pub fn set_yq_slice_reads_node_tags(known: bool) {
 }
 
 /// Whether a slice of a `!!null` node answers [`yq_slice_of_null`]'s marked array (#8219): the
-/// node rule is on and the cursor shows the node's tag.
-pub(crate) fn yq_slice_marks_null() -> bool {
-    yq_node_rule_on() && YQ_SLICE_READS_NODE_TAGS.load(core::sync::atomic::Ordering::Relaxed)
+/// cursor shows the node's tag.
+///
+/// `rebuilt` is whether the cursor walks a value written out and indexed again, which keeps no alias
+/// and no tag. Only `-e`'s node rule marks there: its programs reach one only for `-n` (#10171).
+pub(crate) fn yq_slice_marks_null(rebuilt: bool) -> bool {
+    YQ_SLICE_READS_NODE_TAGS.load(core::sync::atomic::Ordering::Relaxed)
+        && (!rebuilt || yq_node_rule_on())
 }
 
-/// The one empty array a slice of a `!!null` node answers with while yq's node rule is on (#8219).
+/// The one empty array a slice of a `!!null` node answers with (#8219).
 ///
 /// yq's slice is a new sequence node that keeps its target's tag, so the slice of a null is printed
-/// `!!null []`, and `-e` reads that tag as no match. Here the slice is the empty array main answers,
-/// so the value, its text and every reader of it stay as they are; the node rule tells it from any
-/// other empty array by its storage. A slice of it is a view of the same storage (and yq's slice of
-/// it keeps `!!null` too), and a write through it copies first, so only a result that is still the
-/// slice of a null is this array. A handle on another thread is another array, which reads as a
+/// `!!null []`, `-e` reads that tag as no match, and `//`, `not`, `and`, `or` and `== null` read it
+/// as a null (#10171). Here the slice is an empty array, printed and tagged as one; the node rule
+/// and [`yq_reads_null_slice`] tell it from any other empty array by its storage. A slice of it is a
+/// view of the same storage (and yq's slice of it keeps `!!null` too), and a write through it copies
+/// first, so only a result that is still the slice of a null is this array. A handle on another thread is another array, which reads as a
 /// match, as on main.
 #[cfg(feature = "std")]
 mod yq_null_slice {
@@ -52847,13 +52876,13 @@ mod yq_null_slice {
 
 /// What yq mode's read slice of a `!!null` node answers (#1065, #8219).
 ///
-/// An empty array, under the node rule the one [`yq_null_slice`] keeps. Only a route that holds
-/// the node's cursor asks, since only the cursor tells a `!!null` node from an alias to one or a
+/// An empty array, the one [`yq_null_slice`] keeps where [`yq_slice_marks_null`]. Only a route that
+/// holds the node's cursor asks, or [`yq_slice_of_missing`], since only the cursor tells a `!!null` node from an alias to one or a
 /// custom-tagged `~` (both matches in yq); a slice of a null read from an owned value is a fresh
 /// empty array, as before.
 pub(crate) fn yq_slice_of_null() -> OwnedValue {
     #[cfg(feature = "std")]
-    let marked = yq_slice_marks_null().then(|| yq_null_slice::ARRAY.with(OwnedValue::clone));
+    let marked = yq_slice_marks_null(false).then(|| yq_null_slice::ARRAY.with(OwnedValue::clone));
     #[cfg(not(feature = "std"))]
     let marked = None;
     marked.unwrap_or_else(OwnedValue::array)
@@ -52862,15 +52891,40 @@ pub(crate) fn yq_slice_of_null() -> OwnedValue {
 /// Whether `value` is still the slice of a `!!null` node, which yq's `-e` reads as no match while
 /// its node rule is on (#8219).
 pub(crate) fn is_yq_null_slice(value: &OwnedValue) -> bool {
+    yq_node_rule_on() && is_marked_null_slice(value)
+}
+
+/// Whether `value` is the array [`yq_null_slice`] keeps.
+fn is_marked_null_slice(value: &OwnedValue) -> bool {
     #[cfg(feature = "std")]
     if let OwnedValue::Array(items) = value {
-        return yq_node_rule_on()
+        return items.is_empty()
             && yq_null_slice::ARRAY.with(
                 |marker| matches!(marker, OwnedValue::Array(marker) if marker.ptr_eq(items)),
             );
     }
     let _ = value;
     false
+}
+
+/// Whether yq's `//`, `not`, `and` and `or` read `value` as a null, being the slice of a `!!null`
+/// node (#10171). `==` and `!=` do too, against another such slice or a literal `null`.
+///
+/// Never while `-e`'s node rule is on: such a program only navigates, and its results are
+/// [`is_yq_null_slice`]'s to read.
+#[inline]
+pub(crate) fn yq_reads_null_slice<S: EvalSemantics>(value: &OwnedValue) -> bool {
+    S::TAG == EvalTag::Yq
+        && matches!(value, OwnedValue::Array(_))
+        && !yq_node_rule_on()
+        && is_marked_null_slice(value)
+}
+
+/// What yq mode's slice of a missing member answers where its `!!null` tag is read (#10171): the
+/// member has no node, so only a caller that knows the member is missing asks. `None` while `-e`'s
+/// node rule is on, which counts that slice as a match (#8219).
+pub(crate) fn yq_slice_of_missing() -> Option<OwnedValue> {
+    (yq_slice_marks_null(false) && !yq_node_rule_on()).then(yq_slice_of_null)
 }
 
 /// Whether yq's `-e` reads a result held as a value alone as no match: `null`, `false`, or the
@@ -67519,7 +67573,7 @@ pub fn eval_owned_scalar_fast<S: EvalSemantics>(
     input: &OwnedValue,
 ) -> Option<QueryResult<'static, Vec<u64>>> {
     if matches!(input, OwnedValue::Array(_) | OwnedValue::Object(_))
-        || (S::TAG == EvalTag::Yq && matches!(input, owned_null!()) && yq_slice_marks_null())
+        || (S::TAG == EvalTag::Yq && matches!(input, owned_null!()) && yq_slice_marks_null(true))
     {
         return None;
     }
