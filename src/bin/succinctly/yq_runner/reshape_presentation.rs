@@ -899,7 +899,7 @@ enum Place<'a> {
     Any,
 }
 
-impl<'a> Place<'a> {
+impl Place<'_> {
     /// Where the static read `stage` leads; `None` for any other stage, for the entry's `key` and
     /// for what an alias or a merge brings in.
     fn step(self, stage: &Expr) -> Option<Self> {
@@ -907,7 +907,7 @@ impl<'a> Place<'a> {
             Expr::Identity => return Some(self),
             Expr::Paren(inner) => return self.step(inner),
             Expr::Pipe(stages) => {
-                return stages.iter().try_fold(self, |at, stage| at.step(stage));
+                return stages.iter().try_fold(self, Place::step);
             }
             Expr::Field(key) => key.as_str(),
             _ => return None,
@@ -1004,7 +1004,7 @@ fn with_types_answered(cond: &Expr, at: Option<Place<'_>>) -> Option<Expr> {
         Expr::Pipe(stages) => {
             let mut at = at;
             let mut answered = Vec::with_capacity(stages.len());
-            for stage in stages.iter() {
+            for stage in stages {
                 if matches!(at, Some(Place::Absent)) && reads_type(stage) {
                     return Some(Expr::Builtin(Builtin::Empty));
                 }
