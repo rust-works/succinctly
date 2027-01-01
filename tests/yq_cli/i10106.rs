@@ -159,6 +159,12 @@ const WRITES: &[(&str, &str, &str)] = &[
         "(.[] | select(style == \"double\" and (path | .[0]) != 31)) = \"z\"",
         "0x1F: \"x\"\nb: \"z\"\n",
     ),
+    // Such a key is met, and not the one selected, or not the step that is written.
+    ("0x1F: \"x\"\n5: \"y\"\n", "(.[] | select((path | .[0]) < 10 and style == \"double\")) = \"z\"", "0x1F: \"x\"\n5: \"z\"\n"),
+    ("0x1F: \"x\"\n5: [\"y\", w]\n", "(.[] | select((path | .[0]) < 10 and kind == \"seq\")) |= map(select(style == \"double\"))", "0x1F: \"x\"\n5: [\"y\"]\n"),
+    ("a:\n  0x1F: \"x\"\n  5: y\n", ".a |= map(select((path | .[1]) < 10 and line == 3))", "a:\n  - y\n"),
+    ("5: [\"x\", y]\n0x1F: [\"x\", y]\n", ".[] |= map(select((path | .[0]) < 10 and style == \"double\"))", "5: [\"x\"]\n0x1F: []\n"),
+    ("0x1F: [\"x\", y]\n", ".[] |= map(select(style == \"double\" and (path | .[0]) < 100))", "0x1F: [\"x\"]\n"),
 ];
 
 #[test]
@@ -170,13 +176,26 @@ fn a_selected_node_is_written_under_its_own_key() -> Result<()> {
     Ok(())
 }
 
-/// Where the condition selects the node by the value of its key, the write is refused: it added
-/// `31: z`, where yq writes `0x1F: z`.
+/// Where the condition selects the node by the value of its key, the write is refused, where yq
+/// makes it: it added `31: z`, or put a `null` in the list.
 #[test]
 fn a_node_selected_by_the_value_of_its_key_is_refused() -> Result<()> {
-    let filter = "(.[] | select(style == \"double\" and (path | .[0]) == 31)) = \"z\"";
-    let (out, stderr, code) = run_yq_stdin_with_stderr(filter, "0x1F: \"x\"\nb: \"y\"\n", &[])?;
-    assert_eq!((out.as_str(), code), ("", 1), "{stderr}");
-    assert!(stderr.contains("could not be resolved"), "{stderr}");
+    for (input, filter) in [
+        (
+            "0x1F: \"x\"\nb: \"y\"\n",
+            "(.[] | select(style == \"double\" and (path | .[0]) == 31)) = \"z\"",
+        ),
+        (
+            "a:\n  0x1F: \"x\"\n  5: y\n",
+            ".a |= map(select((path | .[1]) < 100 and line == 2))",
+        ),
+    ] {
+        let (out, stderr, code) = run_yq_stdin_with_stderr(filter, input, &[])?;
+        assert_eq!((out.as_str(), code), ("", 1), "{filter}: {stderr}");
+        assert!(
+            stderr.contains("could not be resolved"),
+            "{filter}: {stderr}"
+        );
+    }
     Ok(())
 }

@@ -1888,29 +1888,58 @@ fn key_paths<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
     prefix: &[&Expr],
 ) -> Option<Vec<OwnedValue>> {
-    answered_key_paths(cursor, &question(prefix, Builtin::PathNoArg))
+    answered_key_paths(cursor, &question(prefix, Builtin::PathNoArg), false)?.ok()
 }
 
+/// The second run of [`answered_key_paths`] did not spell the paths of the first: a write to them
+/// would go to another key, so it is refused.
+struct UnspelledPaths;
+
 /// The paths `query` answers, each key as the document spells it (#10106): a `path` writes `0x1F`
-/// as `31`, and a write there adds that key.
+/// as `31`, and a write there adds that key. `None` where `query` raises an error.
 ///
-/// The keys are spelled in a second run, made only where the first met such a key. A condition that
-/// reads `path` can select otherwise in it, so the nodes are those of the first, in its order;
-/// `None` where the second does not hold them.
+/// The keys are spelled in a second run. A condition that reads `path` can select otherwise in it,
+/// or raise an error, so it is made only where a path of the first names the value of such a key
+/// (`last_only`: in its last step, the only one the caller writes), and the nodes are those of the
+/// first, in its order.
 fn answered_key_paths<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
     query: &Expr,
-) -> Option<Vec<OwnedValue>> {
-    let (paths, respelled) = jq::key_spelling::noting(|| query_answers(cursor, query));
+    last_only: bool,
+) -> Option<Result<Vec<OwnedValue>, UnspelledPaths>> {
+    let (paths, met) = jq::key_spelling::noting(|| query_answers(cursor, query));
     let paths = paths?;
+    // The path of a key node (`...`) ends in the text of its value.
+    let lists_keys = !met.is_empty()
+        && jq::walk::any_subexpr(query, &mut |e| matches!(e, Expr::RecursiveDescentWithKeys));
+    let names_met = |step: &OwnedValue| match step {
+        OwnedValue::Int(value) => met.contains(value),
+        OwnedValue::String(text) if lists_keys => {
+            jq::yq_parse_int64(text.as_str()).is_some_and(|value| met.contains(&value))
+        }
+        _ => false,
+    };
+    let respelled = !met.is_empty()
+        && paths.iter().any(|path| {
+            path.as_array().is_some_and(|steps| {
+                let from = if last_only {
+                    steps.len().saturating_sub(1)
+                } else {
+                    0
+                };
+                steps[from..].iter().any(names_met)
+            })
+        });
     if !respelled {
-        return Some(paths);
+        return Some(Ok(paths));
     }
-    let mut spelled = jq::key_spelling::keeping(|| query_answers(cursor, query))?.into_iter();
-    paths
+    let spelled = jq::key_spelling::keeping(|| query_answers(cursor, query));
+    let mut spelled = spelled.unwrap_or_default().into_iter();
+    let found: Option<Vec<OwnedValue>> = paths
         .iter()
         .map(|path| spelled.find(|spelled| is_path_spelled(path, spelled)))
-        .collect()
+        .collect();
+    Some(found.ok_or(UnspelledPaths))
 }
 
 /// Whether `spelled` is `path` with the integer keys as the document writes them.
@@ -2216,7 +2245,21 @@ fn resolve_update_map_metadata<W: AsRef<[u64]> + Clone>(
                 continue;
             }
         };
-        let selected = key_paths(cursor, &[&node_nav, &Expr::Iterate, &selection])?;
+        let below = [&node_nav, &Expr::Iterate, &selection];
+        let selected = if seq_len.is_some() {
+            cursor_answers(cursor, &below, Builtin::PathNoArg)?
+        } else {
+            match answered_key_paths(cursor, &question(&below, Builtin::PathNoArg), true)? {
+                Ok(selected) => selected,
+                // As written, the body would select on the owned value and empty the node.
+                Err(UnspelledPaths) => {
+                    return Some(Expr::Update {
+                        path: Box::new(path_refusal(UNRESOLVED_SELECTION)),
+                        filter: Box::new(Expr::Identity),
+                    });
+                }
+            }
+        };
         if let Some(len) = seq_len.filter(|_| transform.is_none() && !cursor.index().has_aliases())
         {
             let kept: BTreeSet<i64> = selected
@@ -2647,13 +2690,7 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
         return None;
     }
     let navigation_expr = Expr::pipe(navigation.iter().map(|stage| (*stage).clone()).collect());
-    let refusal = |why: &str| {
-        (!only_alias_tag).then(|| {
-            Expr::Error(Some(Box::new(Expr::Literal(Literal::String(
-                format!("Invalid path expression: {why}").into(),
-            )))))
-        })
-    };
+    let refusal = |why: &str| (!only_alias_tag).then(|| path_refusal(why));
     if inexact {
         return refusal(
             "this document holds what yq reads differently in that selection (an alias, a merge \
@@ -2692,14 +2729,14 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
             } // patchcov: coverage tolerate-line reason="unreachable: resolve_metadata_write_targets_in pushes only FuncDef nodes into defs"
             def
         });
-        answered_key_paths(cursor, &query)?
+        answered_key_paths(cursor, &query, false)?
+            .ok()?
             .iter()
             .map(navigation_for)
             .collect()
     };
-    let unresolved = "the selection could not be resolved on the document";
     let Some(mut results) = paths_of(navigation) else {
-        return refusal(unresolved);
+        return refusal(UNRESOLVED_SELECTION);
     };
     // A key that is not there has no node, and so an empty `path`, which as a target is the root
     // (#8621). Whether an empty path among `found`, the paths of `stages`, is such a missing node:
@@ -2794,6 +2831,15 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
         1 => matched.remove(0),
         _ => Expr::Paren(Box::new(Expr::Comma(matched))),
     })
+}
+
+const UNRESOLVED_SELECTION: &str = "the selection could not be resolved on the document";
+
+/// The target of a write that is refused.
+fn path_refusal(why: &str) -> Expr {
+    Expr::Error(Some(Box::new(Expr::Literal(Literal::String(
+        format!("Invalid path expression: {why}").into(),
+    )))))
 }
 
 /// Whether an empty metadata write target passes a missing/null node without reaching existing

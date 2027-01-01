@@ -2,7 +2,7 @@
 //!
 //! A `path` names the key `0x1F` by its value, `31`, as yq's does (#2801). A write that is resolved
 //! to the paths of the nodes it selects needs the key itself: `31` names another one. [`noting`]
-//! tells whether a query met such a key, and [`keeping`] runs it with the key's text in the path.
+//! tells which such keys a query met, and [`keeping`] runs it with the key's text in the path.
 //!
 //! `std` only, like `tostring_style`: without `std` every key is reported by its value.
 
@@ -18,11 +18,12 @@ pub(crate) fn is_respelled(text: &str) -> bool {
 
 #[cfg(feature = "std")]
 mod imp {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeSet;
 
     thread_local! {
         static KEEPS: Cell<bool> = const { Cell::new(false) };
-        static MET: Cell<bool> = const { Cell::new(false) };
+        static MET: RefCell<BTreeSet<i64>> = const { RefCell::new(BTreeSet::new()) };
     }
 
     /// Restores [`KEEPS`] when dropped.
@@ -40,34 +41,36 @@ mod imp {
         run()
     }
 
-    /// `run`, and whether it put a respelled key in a path.
-    pub fn noting<R>(run: impl FnOnce() -> R) -> (R, bool) {
-        MET.with(|met| met.set(false));
+    /// `run`, and the values of the respelled keys it met, selected or not.
+    pub fn noting<R>(run: impl FnOnce() -> R) -> (R, BTreeSet<i64>) {
+        MET.with(|met| met.borrow_mut().clear());
         let result = run();
-        (result, MET.with(Cell::get))
+        (result, MET.with(RefCell::take))
     }
 
-    /// Notes a respelled key, and answers whether the path takes its text.
-    pub(crate) fn keeps_respelled() -> bool {
-        MET.with(|met| met.set(true));
+    /// Notes a respelled key of the value `value`, and answers whether the path takes its text.
+    pub(crate) fn keeps_respelled(value: i64) -> bool {
+        MET.with(|met| met.borrow_mut().insert(value));
         KEEPS.with(Cell::get)
     }
 }
 
 #[cfg(not(feature = "std"))]
 mod imp {
+    use alloc::collections::BTreeSet;
+
     /// `run`, as without `std` no text is kept.
     pub fn keeping<R>(run: impl FnOnce() -> R) -> R {
         run()
     }
 
     /// `run`, as without `std` no key is noted.
-    pub fn noting<R>(run: impl FnOnce() -> R) -> (R, bool) {
-        (run(), false)
+    pub fn noting<R>(run: impl FnOnce() -> R) -> (R, BTreeSet<i64>) {
+        (run(), BTreeSet::new())
     }
 
     /// Without `std` a path takes the key's value.
-    pub(crate) fn keeps_respelled() -> bool {
+    pub(crate) fn keeps_respelled(_value: i64) -> bool {
         false
     }
 }
