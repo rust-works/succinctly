@@ -78360,6 +78360,14 @@ impl<V: DocumentValue> crate::jq::eval::YqMatchEvalCtx for CursorYqMatchCtx<'_, 
                     }
                 }
             }
+            GenericResult::Partial(vs, control) => {
+                for v in &vs {
+                    if let Some(n) = YqMatchNode::of_owned(v) {
+                        out.push(n.into_owned());
+                    }
+                }
+                return crate::jq::eval::yq_match_stream_cut(control, optional);
+            }
             GenericResult::One(v) => match to_owned::<YqSemantics, _>(&v) {
                 Ok(o) => {
                     if let Some(n) = YqMatchNode::of_owned(&o) {
