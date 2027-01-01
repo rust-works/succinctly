@@ -130,7 +130,7 @@ fn leading_steps_may_nest(paths: &[Expr]) -> bool {
 
 /// Creates the targets in `doc` in the order they are named, as yq does while it finds them, and
 /// lists them in that order. A path that still names nothing (a key of a scalar) has no node in
-/// yq either, and is left out. `None` where the targets cannot be listed.
+/// yq either, and is left out, so it nests under nothing. `None` where the targets cannot be listed.
 fn create_targets(
     doc: &mut OwnedValue,
     paths: &[Expr],

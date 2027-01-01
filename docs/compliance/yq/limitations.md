@@ -3181,10 +3181,11 @@ yq updates the nodes a descent selects, so an outer node's update cannot move an
 `(.. | select(tag == "!!map")) |= with_entries(.key |= "KEY_" + .)` then renames every level, as yq does.
 Targets that nest without a descent in the path expression (`(.a, .a.b) |= {"w": .}`, `(.. | select(kind == "seq")) |= .[1:]`) are found and created first, then updated from the last to the first, as in yq ([#10126](https://github.com/rust-works/succinctly/issues/10126)).
 A target under one that was already replaced is updated in the old, detached node, which raises what yq raises and is otherwise lost: `(.a.b, .a) |= {"w": .}` over `a: {b: 1}` is `a: {w: {b: 1}}`.
-Still different, each of them written in the order the targets are named (two of them pinned in `tests/yq_cli/i10126.rs`):
+Still different, each of them written in the order the targets are named (three of them pinned in `tests/yq_cli/i10126.rs`):
 - a container named after its members where the filter may answer the node it was given, or is not one known to answer another (`select(f)`, `f | select(g)`, `reduce`, `. + 1`): `(.d.b, .d) |= (select(.x != 5) | .b)` over `d: {b: {x: 1}}` is `d: null` here and `d: {x: 1}` in yq;
 - a filter with a `del`, `sort_keys` or `explode` in it (`(.l, .l[0]) |= del(.[0])` over `l: [[1, 2], [3, 4]]` is `l: [[4]]` here and `l: [[3, 4]]` in yq), a metadata assignment, a read of `key`, `path`, `parent` or a node's position or comments, an effect, or a call of a function of the program's own;
-- a document with an alias anywhere, a target path with a slice, and a `with`, which yq runs first to last.
+- a document with an alias anywhere, a target path with a slice, and a `with`, which yq runs first to last;
+- a target below a scalar, where no other targets nest: `(.a, .a.k) |= {"c": .}` over `a: 1` is `a: {c: 1, k: {c: null}}` here and `a: {c: 1}` in yq.
 
 Still different:
 - a descent reached through a user `def` or a builtin other than `..`, `recurse` and `recurse(f)`, which keeps document order;

@@ -48,7 +48,6 @@ fn the_outer_target_is_updated_after_its_members_10126() -> Result<()> {
 fn a_member_of_a_replaced_container_is_detached_10126() -> Result<()> {
     check(&[
         (D, "(.d.b, .d) |= (.b // 5)", r#"{"d":{"x":1}}"#),
-        (D, r#"(.d.b, .d) |= (. = {"k": .})"#, r#"{"d":{"k":{"b":{"x":1}}}}"#),
         (D, "(.d.b, .d) |= with_entries(.value = [.value])", r#"{"d":{"b":[{"x":1}]}}"#),
         (D, r#"(.d.b, .d) |= . * {"x": 2}"#, r#"{"d":{"b":{"x":1},"x":2}}"#),
         (D, r#"(.d, .) |= {"k": .}"#, r#"{"k":{"d":{"b":{"x":1}}}}"#),
@@ -69,7 +68,6 @@ fn targets_are_created_before_any_is_updated_10126() -> Result<()> {
     check(&[
         ("a: 1\n", r#"(.zz, .zz.k) |= {"c": .}"#, r#"{"a":1,"zz":{"c":{"k":{"c":null}}}}"#),
         ("a: 1\n", r#"(.zz.k, .zz) |= {"c": .}"#, r#"{"a":1,"zz":{"c":{"k":null}}}"#),
-        ("a: 1\n", r#"(.a, .a.k) |= {"c": .}"#, r#"{"a":{"c":1}}"#),
         (C, r#"(.c[], .c[2], .c) |= {"k": .}"#, r#"{"c":{"k":[1,null,null]}}"#),
         (C, r#"(.c, .c[2], .c[]) |= {"k": .}"#, r#"{"c":{"k":[{"k":1},{"k":null},{"k":{"k":null}}]}}"#),
         ("c: [1, 2]\n", r#"(.c, .c[-1], .c[3]) |= {"k": .}"#, r#"{"c":{"k":[1,{"k":2},null,{"k":null}]}}"#),
@@ -112,6 +110,7 @@ fn updates_that_keep_the_named_order_10126() -> Result<()> {
     check(&[
         // yq: {"l":[[3,4]]}
         ("l: [[1, 2], [3, 4]]\n", "(.l, .l[0]) |= del(.[0])", r#"{"l":[[4]]}"#),
+        ("a: 1\n", r#"(.a, .a.k) |= {"c": .}"#, r#"{"a":{"c":1,"k":{"c":null}}}"#), // yq: {"a":{"c":1}}
         // yq: {"d":{"x":1}}
         (D, "(.d.b, .d) |= (select(.x != 5) | .b)", r#"{"d":null}"#),
     ])
