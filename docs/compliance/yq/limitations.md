@@ -4582,7 +4582,7 @@ and an owned object has no `<<` entry to list:
   members of a mapping it reaches.
 - A mapping that a write, `+`, `*`, `del`, `sort_keys`, `map_values` or `to_entries | ...`
   materialized first (`.item | del(.r) | keys` is `["<<"]` in yq) lists the merged members.
-  So does a variable bound to such a mapping on the right of a write (`.w as $w | .k = ($w | keys)`, and `has` and `length`), while `$w.p` is the merged member as in yq ([#10158](https://github.com/rust-works/succinctly/issues/10158)).
+  So does a variable bound to a mapping with a `<<` and read on the right of a write (`.w as $w | .k = ($w | keys)`, and `has`, `length`, `pick`, `contains` and `*?`), while `$w.p` is the merged member as in yq ([#10158](https://github.com/rust-works/succinctly/issues/10158)).
 - The `<<` key of a `keys` result prints as `"<<"` in YAML output; yq prints `!!merge <<`
   (the key node keeps its tag). JSON output is identical.
 - A complex key in a listed mapping is spelled `""`, as everywhere else ([#1753](https://github.com/rust-works/succinctly/issues/1753)).
