@@ -167235,7 +167235,8 @@ fn builtin_strenv<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         return QueryResult::Error(EvalError::new(refusal));
     }
     match std::env::var(name) {
-        Ok(val) => QueryResult::Owned(OwnedValue::String(val.into())),
+        // The text is a `!!str` in yq whatever it reads as, unlike `env(NAME)`'s (#10091).
+        Ok(val) => QueryResult::Owned(OwnedValue::String(mark_yq_string::<S>(val.into()))),
         Err(std::env::VarError::NotPresent) if S::TAG == EvalTag::Yq => {
             QueryResult::Owned(OwnedValue::String("".into()))
         }

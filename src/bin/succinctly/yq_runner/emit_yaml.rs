@@ -670,7 +670,8 @@ pub(super) fn emit_yaml_value_at_depth(
             literal.to_string()
         }
         OwnedValue::String(s) => {
-            emit_string_scalar(s, comments.style(), in_flow, config, indent, owner_indent)
+            let style = known_string_style(value, comments.style());
+            emit_string_scalar(s, style, in_flow, config, indent, owner_indent)
         }
         OwnedValue::Array(arr) => {
             if arr.is_empty() {
@@ -1976,6 +1977,24 @@ fn tagged_string_text(s: &str, indent: &str, digit: usize, in_flow: bool) -> Opt
     } else {
         text
     })
+}
+
+/// The style to write the string `value` in: its own, or [`VALUE_STYLE_STRING`] for one with no
+/// quoting to keep that is known to be a string (`TimeMark::Text`, #10091).
+///
+/// `.a = "2027-01-01"`, `{"a": "0b11"}` and `strenv(D)` are `!!str` in yq, which quotes text that
+/// would read back as another type. A string with no mark may be a plain scalar of the document, and
+/// keeps the text rule of `go_yaml_dom_scalar`.
+#[inline(never)]
+fn known_string_style(value: &OwnedValue, style: &'static str) -> &'static str {
+    match value {
+        OwnedValue::String(s)
+            if matches!(style, "" | "flow") && s.time_mark() == jq::TimeMark::Text =>
+        {
+            VALUE_STYLE_STRING
+        }
+        _ => style,
+    }
 }
 
 /// A string scalar as the DOM writer prints it: a block scalar when its style is

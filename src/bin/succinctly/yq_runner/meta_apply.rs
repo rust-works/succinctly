@@ -1245,6 +1245,15 @@ fn retype_from_text(text: &str) -> Option<(OwnedValue, Option<String>)> {
 /// quoted needs no `!!str`. A tag that does not start with `!` is written in the verbatim form
 /// `!<tag>`. An empty text clears the tag. Every row is captured from yq v4.53.3.
 pub(super) fn apply_tag(tag: &str, value: &mut OwnedValue, node: &mut CommentTree) {
+    // Under any tag but `!!str` the text is no longer known to be a string (#10091): `.a = "2027-01-01"`
+    // with `!!timestamp`, or with its tag cleared, is a plain date.
+    if tag != "!!str" {
+        if let OwnedValue::String(text) = value {
+            if text.time_mark() == jq::TimeMark::Text {
+                *text = jq::SharableString::from(text.as_str());
+            }
+        }
+    }
     let mut current = node.meta().clone();
     // A tag written in the source keeps go-yaml's tagged style when the tag is replaced, so the
     // new one is written even where it is the scalar's own (`a: !!str 1` with `!!int` is
