@@ -1884,6 +1884,8 @@ Such a target still runs as written, so its write is dropped and its `del` fails
 - the node's key holds `*` or `?`, or is an integer spelled another way (`0x1F`) below a navigation.
 
 A key that only the fold's source reads (`.z = 1 | (.a as $x ireduce (.; .k)) = 5` with no `a`) is not added as `a: null`, which yq does in any stage.
+Where UPDATE filters with a `select` that compares an alias by value, a later-stage target now writes or deletes that member, as the first stage already does: `.z = 1 | del((.k as $x ireduce (.; .j[] | select(. == 1))))` over `k: &p 1` and `j: {c: *p}` drops `c`, where yq keeps it.
+Where a mapping holds both `0x1F` and `31` as keys, a target naming the first can write the second.
 An `error` behind a stage of UPDATE that yields nothing fires in yq and not here, as on the right side of `|=` ([#8002](https://github.com/rust-works/succinctly/issues/8002)): `1 as $x ireduce (0; (select($x == 2) | error("u")), .)` is `Error: u` in yq and `0` here.
 A literal behind such a stage is not answered either while the list holds one accumulator, so the step drops it: `.[] as $x ireduce (select(false); select(false) | 1)` over `[1, 2]` is `1` in yq and prints nothing here, since the first node's step runs over the empty list and answers `1` and the second's runs over that one accumulator ([#8035](https://github.com/rust-works/succinctly/issues/8035)).
 The answer here therefore alternates with the length of the source: over `[1, 2, 3]` the third node's step runs over the empty list again, and both tools print `1`, by coincidence.
