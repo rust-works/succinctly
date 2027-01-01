@@ -548,15 +548,16 @@ fn duplicate_values_with_unequal_multiplicity_or_reorder_drop_presentation_8484(
         "[{\"k\":1}]\n",
     )?;
 
-    // Equal-multiplicity reorder/prepend (`pool_count == result_count == 2`, not order-preserving)
-    // and no-`del` prepend (`pool_count=3 != result_count=4`) drop presentation rather than
-    // emitting tags/comments on the wrong elements.
+    // A construction of static reads keeps each node's own presentation (#10147, matches live yq).
     assert_yaml_and_roundtrip(
         swap_x,
         ".a[0:] | . = [.[1], .[0]]",
-        "- x\n- x\n",
+        "- !T x # c1\n- x # c0\n",
         "[\"x\",\"x\"]\n",
     )?;
+    // Equal-multiplicity prepend (`pool_count == result_count == 2`, not order-preserving) and
+    // no-`del` prepend (`pool_count=3 != result_count=4`) drop presentation rather than emitting
+    // tags/comments on the wrong elements.
     assert_yaml_and_roundtrip(
         swap_x,
         r#".a[0:] | . = ["x"] + .[0:1]"#,

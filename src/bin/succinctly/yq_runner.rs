@@ -203,6 +203,9 @@ use moved_writes::*;
 mod copied_presentation;
 use copied_presentation::*;
 
+mod built_document;
+use built_document::*;
+
 mod spellings;
 use spellings::*;
 
