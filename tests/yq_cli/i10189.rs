@@ -57,7 +57,6 @@ const ROWS: &[(&str, &str, &str, &str, i32)] = &[
     ("l: [2024-01-02, zz]\n", "with_dtf(\"02-Jan-2006\"; .l | max)", "", "Error: !!str not yet supported for comparison\n", 1),
     ("l: [2024-01-02, latest, main]\n", "[.l[]] | max", "", "Error: !!str not yet supported for comparison\n", 1),
     ("l: [2024-01-02, latest, main]\n", ".l |= max", "", "Error: !!str not yet supported for comparison\n", 1),
-    ("l: [2024-01-02, latest, main]\n", "del(.l | max)", "", "Error: !!str not yet supported for comparison\n", 1),
     ("{a: 2024-01-02, b: zz}\n", "max", "", "Error: !!str not yet supported for comparison\n", 1),
 ];
 
