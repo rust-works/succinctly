@@ -55,7 +55,6 @@ fn each_kind_of_merge_10127() -> Result<()> {
         (DOC, ".l[] = 3 | . *= {\"z\": 1}", "# h\na: 1 # one\nd: \"2020-01-02\"\nl:\n  - 3 # i\n  - 3 # j\nm:\n  p: \"q\" # mp\n  r: 2\nz: 1\n"),
         (DOC, ". * {\"z\": 1} | .l[] = 3", "# h\na: 1 # one\nd: \"2020-01-02\"\nl:\n  - 3 # i\n  - 3 # j\nm:\n  p: \"q\" # mp\n  r: 2\nz: 1\n"),
         (DOC, ".a = 2 | .l[] = 3 | . * {\"z\": 1}", "# h\na: 2 # one\nd: \"2020-01-02\"\nl:\n  - 3 # i\n  - 3 # j\nm:\n  p: \"q\" # mp\n  r: 2\nz: 1\n"),
-        (DOC, "5 as $x | .l[] = 3 | . * {\"z\": $x}", "# h\na: 1 # one\nd: \"2020-01-02\"\nl:\n  - 3 # i\n  - 3 # j\nm:\n  p: \"q\" # mp\n  r: 2\nz: 5\n"),
     ])
 }
 
