@@ -1242,10 +1242,15 @@ fn key_presentation_matches_anchor(
 ///
 /// `val` is the node's value, already found identical on both sides: one that carries its own text
 /// (`True`, `~`, `0x10`) was compared by it, and only the anchor's tree records it as a spelling.
+///
+/// `unrecorded_merge`: accept a copy with no merge record where the anchor's node has one (#10148).
+/// A merged member below its source is never given one (`to_owned_with_comments`), and the values
+/// are identical, so `<<: *anchor` still stands for what the copy holds.
 fn node_presentation_matches_anchor(
     val: &OwnedValue,
     y_node: &CommentTree,
     a_node: &CommentTree,
+    unrecorded_merge: bool,
 ) -> bool {
     let ym = y_node.meta();
     let am = a_node.meta();
@@ -1260,7 +1265,8 @@ fn node_presentation_matches_anchor(
             val,
             OwnedValue::SpelledScalar(..) | OwnedValue::NumberLiteral(..)
         ) || ym.spelling() == am.spelling())
-        && ym.merge_record() == am.merge_record()
+        && (ym.merge_record() == am.merge_record()
+            || (unrecorded_merge && ym.merge_record().is_none()))
 }
 
 /// Whether the entire subtree of merged field `key` in `y` matches the winning anchor's field
@@ -1269,18 +1275,20 @@ fn node_presentation_matches_anchor(
 /// Rejects folding whenever `y`'s field carries a `&anchor` declaration (value or key) or any
 /// comment/style/tag/spelling/merge difference from the anchor (e.g. `.y.r line_comment = "hi"` or
 /// `.y.r tag = "!custom"`), so folding never silently discards a metadata write (ADR-0018 Rule 4(b)).
+/// `unrecorded_merge` is [`node_presentation_matches_anchor`]'s, for every node of the subtree.
 pub(super) fn field_presentation_matches_anchor(
     val: &OwnedValue,
     y_parent: &CommentTree,
     a_parent: &CommentTree,
     key: &str,
+    unrecorded_merge: bool,
 ) -> bool {
     if !key_presentation_matches_anchor(y_parent, a_parent, key) {
         return false;
     }
     let mut stack = vec![(val, y_parent.field(key), a_parent.field(key))];
     while let Some((v, yn, an)) = stack.pop() {
-        if !node_presentation_matches_anchor(v, yn, an) {
+        if !node_presentation_matches_anchor(v, yn, an, unrecorded_merge) {
             return false;
         }
         if matches!(yn, CommentTree::Silent(_)) && matches!(an, CommentTree::Silent(_)) {
@@ -1725,7 +1733,7 @@ fn compute_validated_folded_keys<'v, 'c>(
             return MergeVerdict::Decline;
         };
         if actual_val.identical(expected_val) {
-            if !field_presentation_matches_anchor(actual_val, comments, anchor_tree, ak) {
+            if !field_presentation_matches_anchor(actual_val, comments, anchor_tree, ak, true) {
                 return MergeVerdict::Decline;
             }
             folded_keys.push(ak.to_string());
@@ -2161,7 +2169,8 @@ fn merges_resolved(value: &OwnedValue, tree: &CommentTree, depth: usize) -> Owne
 
 /// Paths of the mappings that write a copied `<<` entry as an alias (`<<: *name`, or a sequence
 /// of them), which a reader merges again (#8900): the copy a merge of an anchor that merges
-/// another one leaves in the pipeline, written out when the mapping does not fold.
+/// another one leaves in the pipeline, written out when the mapping does not fold. A member that a
+/// folded mapping leaves to its `<<` is not written, so nothing in it is either (#10148).
 fn copied_merge_paths(value: &OwnedValue, comments: &CommentTree) -> Vec<Vec<MetaPathStep>> {
     fn walk<'v>(
         value: &'v OwnedValue,
@@ -2181,7 +2190,18 @@ fn copied_merge_paths(value: &OwnedValue, comments: &CommentTree) -> Vec<Vec<Met
                 {
                     out.push(meta_path_of(path));
                 }
+                let folded: std::collections::BTreeSet<&str> = comments
+                    .meta()
+                    .merge_record()
+                    .and_then(|record| record.folded_keys.as_deref())
+                    .unwrap_or_default()
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
                 for (key, member) in map {
+                    if folded.contains(key) {
+                        continue;
+                    }
                     path.push(TreeStep::Key(key));
                     walk(member, comments.field(key), path, out, depth + 1);
                     path.pop();

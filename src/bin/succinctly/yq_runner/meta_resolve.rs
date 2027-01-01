@@ -2123,8 +2123,12 @@ impl SharedNodes {
                         owned_value_at(value, a),
                         comment_tree_at_path(tree, &tree_steps_of(a)),
                     ) {
+                        // #10148: a copy without its node's merge record does not follow. It would
+                        // take a line comment too, and those are placed before the merges fold, so
+                        // the comment would also be written after the folded mapping.
                         if am.get(k).is_some_and(|av| {
-                            mv.identical(av) && field_presentation_matches_anchor(mv, mt, at, k)
+                            mv.identical(av)
+                                && field_presentation_matches_anchor(mv, mt, at, k, false)
                         }) {
                             let item = (merge.0.clone(), a.to_vec(), k.to_string());
                             found.merged_followers.push(item);
