@@ -95,12 +95,12 @@ fn a_with_entries_in_an_update_selects_by_the_tag_of_the_node_10117() -> Result<
     Ok(())
 }
 
-/// yq raises for an alias, which the `del` of a dropped member would reach through to its anchor.
+/// yq raises for an alias, which the `del` of a dropped member would reach through to its anchor, so the body runs as written and raises as yq does.
 #[test]
 fn an_update_at_an_alias_does_not_write_to_its_anchor_10117() -> Result<()> {
     let input = "a: &k {x: !foo b, y: 1}\nc: *k\n";
     let filter = r#".c |= with_entries(select(.value | tag == "!foo")) | .a"#;
     let (output, code) = run_yq_stdin(filter, input, &["-o=json", "-I=0"])?;
-    assert_eq!((output.as_str(), code), ("{\"x\":\"b\",\"y\":1}\n", 0));
+    assert_eq!((output.as_str(), code), ("", 1));
     Ok(())
 }
