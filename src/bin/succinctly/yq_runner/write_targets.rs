@@ -679,7 +679,7 @@ impl LiteralKeys {
 
 /// Whether some mapping of `value` writes a key twice. The tree holds one entry per key's text for
 /// all of them, so a mark meant for one would quote the key of another (#8161).
-fn writes_a_key_twice(value: &OwnedValue) -> bool {
+pub(super) fn writes_a_key_twice(value: &OwnedValue) -> bool {
     match value {
         OwnedValue::Object(members) => {
             members.has_shadows() || members.values().any(writes_a_key_twice)

@@ -1,6 +1,7 @@
 //! #10162: renaming keys with `with_entries` in an update (`.l |= with_entries(.key |= "x" + .)`)
 //! dropped the tags, comments, quoting and flow style of the renamed entries, or gave one of them
-//! those of the entry whose key it took. Every expected value was captured from yq v4.53.3.
+//! those of the entry whose key it took. Every expected value was captured from yq
+//! v4.53.3, but for the plain row after a `sort_keys`.
 
 use anyhow::Result;
 
@@ -93,6 +94,25 @@ fn a_value_the_body_writes_too_is_the_new_one_10162() -> Result<()> {
             NESTED,
             ".l |= with_entries(.value |= with_entries(.key |= \"x\" + .))",
             "l:\n  a:\n    xn: 0x1 # c\n    xm: !T \"2\"\n  b: {xm: \"2\"} # k\n",
+        ),
+    ])
+}
+
+/// Entries of one key are told apart by their order, which the `sort_keys` changed: they stay plain,
+/// where yq keeps `# d` on the first and `!T` and `# c` on the second.
+#[test]
+fn a_rename_after_a_sort_mixes_up_no_entries_10162() -> Result<()> {
+    let doc = "l:\n  b: !T 1 # c\n  a: \"2\" # d\n";
+    check(&[
+        (
+            doc,
+            "sort_keys(.l) | .l |= with_entries(.key = \"k\")",
+            "l:\n  k: \"2\"\n  k: 1\n",
+        ),
+        (
+            doc,
+            "sort_keys(.l) | .l |= with_entries(.key |= \"x\" + .)",
+            "l:\n  xa: \"2\" # d\n  xb: !T 1 # c\n",
         ),
     ])
 }

@@ -292,7 +292,14 @@ pub(super) fn propagate_assign_copied_presentation(
     let mut cur_value: Option<OwnedValue> = track_values.then(|| pristine_value.clone());
     let mut cur_tree: Option<CommentTree> = (!lone && has_merge_stage).then(|| pristine.clone());
     for (stage, item) in stages.iter().enumerate() {
-        propagate_renamed_entries(&stages, stage, value, (pristine_value, pristine), tree);
+        propagate_renamed_entries(
+            expr,
+            &stages,
+            stage,
+            value,
+            (pristine_value, pristine),
+            tree,
+        );
         let (compound_op, path_expr, value_expr) = match item {
             CopyStage::Assign(path_expr, value_expr) => (None, *path_expr, *value_expr),
             CopyStage::AddSub(op, path_expr, value_expr) => (Some(*op), *path_expr, *value_expr),
@@ -1562,10 +1569,13 @@ fn propagate_rebuilt_copy(
 /// its own comments, tag and style.
 ///
 /// Only for a fixed `PATH` below the root that no other stage writes at, above or below, and in a
-/// document without an anchor, an alias or a `<<`, through which a node is in several places.
+/// document without an anchor, an alias or a `<<`, through which a node is in several places. Entries
+/// of one key are told apart by their order alone, which a `sort_keys` in `expr` may have changed:
+/// `stages` does not hold it.
 #[cold]
 #[inline(never)]
 fn propagate_renamed_entries(
+    expr: &Expr,
     stages: &[CopyStage<'_>],
     at: usize,
     value: &OwnedValue,
@@ -1614,6 +1624,8 @@ fn propagate_renamed_entries(
     };
     if !matches!(&built, OwnedValue::Object(entries) if !entries.is_empty())
         || !owned_value_at(value, &target).is_some_and(|now| values_align_eq(now, &built))
+        || (writes_a_key_twice(&built)
+            && jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::SortKeys(_))))
     {
         return;
     }
