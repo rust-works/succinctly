@@ -51960,6 +51960,49 @@ pub(crate) fn yq_run_reads_toml() -> bool {
     yq_encoder_prefs::with(|prefs| prefs.reads_toml)
 }
 
+/// The head comment blocks the `-p props` decoder wrote (#10165): the YAML text of a block, without
+/// indent or blank lines, to the comment yq's node holds, which has `# ` on the first line only.
+#[cfg(feature = "std")]
+static YQ_PROPS_COMMENTS: std::sync::RwLock<BTreeMap<String, String>> =
+    std::sync::RwLock::new(BTreeMap::new());
+
+/// Record that the props decoder wrote the comment `held` as the lines `written` (#10165). The first
+/// comment written as `written` is kept.
+pub fn register_yq_props_comment(written: String, held: &str) {
+    #[cfg(feature = "std")]
+    YQ_PROPS_COMMENTS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(written)
+        .or_insert_with(|| String::from(held));
+    #[cfg(not(feature = "std"))]
+    let _ = (written, held);
+}
+
+/// Forget the comments of [`register_yq_props_comment`], at the start of a run.
+pub fn clear_yq_props_comments() {
+    #[cfg(feature = "std")]
+    YQ_PROPS_COMMENTS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+}
+
+/// The head comment block `head` as yq's properties encoder reads it (#10165): what yq's node holds
+/// for a block the props decoder wrote, and `head` itself for any other.
+pub(crate) fn yq_props_head_comment(head: &str) -> Cow<'_, str> {
+    #[cfg(feature = "std")]
+    if head.contains('\n') {
+        let comments = YQ_PROPS_COMMENTS
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(held) = comments.get(head) {
+            return Cow::Owned(held.clone());
+        }
+    }
+    Cow::Borrowed(head)
+}
+
 /// The width `tostring` of a mapping or sequence is indented by: the run's `-I`, read as yq's
 /// encoder reads it (#9029).
 pub(crate) fn yq_tostring_indent() -> usize {
@@ -52185,7 +52228,7 @@ fn props_comments_of(
         comment.strip_prefix('#').unwrap_or(comment)
     }
     fn own(node: &super::encoder_comments::EncoderNodeComments, text: &mut String) {
-        text.push_str(strip_hash(&node.head));
+        text.push_str(strip_hash(&yq_props_head_comment(&node.head)));
         text.push_str(strip_hash(&node.line));
     }
     fn insert(out: &mut BTreeMap<String, String>, path: String, comment: String) {

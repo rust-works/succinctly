@@ -406,6 +406,7 @@ pub use encoder_comments::{
 };
 #[doc(hidden)]
 pub use eval::yq_cursor_no_match;
+pub use eval::{clear_yq_props_comments, register_yq_props_comment};
 pub use eval::{
     output_encoder_saw_truthy, reset_output_encoder_truthy, set_yq_header_preprocess,
     set_yq_node_match_rule, set_yq_slice_reads_node_tags, yq_owned_no_match, yq_result_no_match,

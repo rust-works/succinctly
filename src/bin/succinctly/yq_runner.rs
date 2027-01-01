@@ -706,6 +706,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     };
     CSV_SEPARATOR.store(csv_separator as u8, std::sync::atomic::Ordering::SeqCst); // #6925
                                                                                    // #6922: yq's `@props` and `@csv` operators read the same flags as `-o=props` and `-o=csv`.
+    jq::clear_yq_props_comments(); // #10165
     jq::set_yq_encoder_prefs(jq::YqEncoderPrefs {
         properties_separator: args.properties_separator.clone(),
         properties_array_brackets: args.properties_array_brackets,

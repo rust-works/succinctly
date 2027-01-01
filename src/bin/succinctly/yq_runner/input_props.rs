@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 
-use succinctly::jq::{go_quote_bytes, yq_match_key, yq_parse_int64};
+use succinctly::jq::{go_quote_bytes, register_yq_props_comment, yq_match_key, yq_parse_int64};
 use succinctly::yaml::{
     go_yaml_dom_scalar, go_yaml_explicit_key_scalar, go_yaml_key_is_simple,
     go_yaml_multiline_scalar,
@@ -1077,6 +1077,7 @@ fn render_comment(out: &mut Out, comment: &str, indent: &str) {
     if comment.is_empty() {
         return;
     }
+    register_block(comment);
     let comment = comment.strip_suffix('\n').unwrap_or(comment);
     for line in comment.split('\n') {
         if line.is_empty() {
@@ -1089,6 +1090,25 @@ fn render_comment(out: &mut Out, comment: &str, indent: &str) {
         }
         out.text.push_str(line);
         out.text.push('\n');
+    }
+}
+
+/// Hands `-o props` the comment yq holds for a block of several lines, which the text
+/// [`render_comment`] writes no longer tells: it has `# ` on every line (#10165).
+fn register_block(comment: &str) {
+    let written: Vec<String> = comment
+        .split('\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            if line.starts_with('#') {
+                line.to_owned()
+            } else {
+                format!("# {line}")
+            }
+        })
+        .collect();
+    if written.len() > 1 {
+        register_yq_props_comment(written.join("\n"), comment);
     }
 }
 

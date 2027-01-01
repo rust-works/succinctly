@@ -10786,7 +10786,8 @@ fn collect_props_comments<C: DocumentCursor>(
         comment.strip_prefix('#').unwrap_or(comment)
     }
     fn own_comment<C: DocumentCursor>(node: &C, text: &mut String) {
-        text.push_str(strip_hash(&node.head_comment_yq_raw().join("\n")));
+        let head = node.head_comment_yq_raw().join("\n");
+        text.push_str(strip_hash(&crate::jq::eval::yq_props_head_comment(&head)));
         if let Some(line) = joined_line_comments_raw(node) {
             text.push_str(strip_hash(&line));
         }
