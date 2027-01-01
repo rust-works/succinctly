@@ -3455,6 +3455,7 @@ pub(super) fn split_metadata_read_after_write<W: AsRef<[u64]> + Clone>(
 
 /// Whether `e`, apart from what is below it, answers the same over a document and over its own text
 /// read again. `line` and `column` do not, and a head or foot comment can move to another node.
+/// (`keys` parses as [`Builtin::KeysUnsorted`] in yq mode.)
 fn reads_alike_when_reindexed(e: &Expr) -> bool {
     match e {
         Expr::Identity
@@ -3481,7 +3482,7 @@ fn reads_alike_when_reindexed(e: &Expr) -> bool {
                 | Builtin::Key
                 | Builtin::PathNoArg
                 | Builtin::Length
-                | Builtin::Keys
+                | Builtin::KeysUnsorted
                 | Builtin::Select(_)
                 | Builtin::Map(_)
                 | Builtin::WithEntries(_)
