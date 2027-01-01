@@ -982,9 +982,10 @@ pub(super) fn writes_only_closed_values(rest: &Expr) -> bool {
 }
 
 /// [`writes_only_closed_values`], where a `|=` or a `=` may also write what it computes from the
-/// node alone ([`computed_from_node`]): `.x |= . + 1`, `.x = .y` (#10159). Not a `+=`, whose right
-/// side yq reads over every node of the navigation, and not for `ea`, which evaluates the right
-/// side of a `=` over every document.
+/// node alone ([`computed_from_node`]): `.x |= . + 1`, `.x = "a \(.y)"` (#10159). A `=` only where
+/// that is a text or a length ([`makes_text_or_length`]). Not a `+=`, whose right side yq reads
+/// over every node of the navigation, and not for `ea`, which evaluates the right side of a `=` over
+/// every document.
 fn writes_only_node_values(rest: &Expr) -> bool {
     writes_only(rest, true)
 }
@@ -995,8 +996,9 @@ fn writes_only(rest: &Expr, computed: bool) -> bool {
         Expr::Assign { path, value } => {
             value_writes = true;
             let from_node = || {
-                static_nav_steps(path)
-                    .is_some_and(|target| computed_from_node(value, Some(target.as_slice())))
+                makes_text_or_length(value)
+                    && static_nav_steps(path)
+                        .is_some_and(|target| computed_from_node(value, Some(target.as_slice())))
             };
             let allowed = is_closed_literal(value) || (computed && from_node());
             !allowed || is_the_node(path)
@@ -1073,6 +1075,18 @@ fn computed_from_node(value: &Expr, target: Option<&[TreeStep<'_>]>) -> bool {
                     _ => static_nav_steps(stage).is_some(),
                 })
         }),
+        _ => false,
+    }
+}
+
+/// Whether `value` is an interpolation, or ends in `tostring` or `length`. Any other read may hand on
+/// another node's plain date or `0b11` (`.a = .b`, `.a = .b + null`), which the write on the node
+/// alone prints in the quotes of an `a: "q"` it replaces, as a string.
+fn makes_text_or_length(value: &Expr) -> bool {
+    match value {
+        Expr::Paren(inner) => makes_text_or_length(inner),
+        Expr::Pipe(stages) => stages.last().is_some_and(makes_text_or_length),
+        Expr::StringInterpolation(_) | Expr::Builtin(Builtin::ToString | Builtin::Length) => true,
         _ => false,
     }
 }

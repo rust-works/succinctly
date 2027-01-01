@@ -58,18 +58,6 @@ const KEPT: &[(&str, &str, &[&str], &str)] = &[
         "a: TRUE\nb: \"12\" # s\n{a: \"true\", b: 'null'}\na: null\nb: \"\"\n",
     ),
     (
-        ".l[] | .c = .a + 1",
-        NUMBERS,
-        &[],
-        "a: 0x1F # c\nb: !Ref \"q\"\nc: 0x20 # c\n{a: 2, b: 'x', c: 3} # t\n",
-    ),
-    (
-        ".l[] | .a = .b",
-        NUMBERS,
-        &[],
-        "a: !Ref \"q\" # c\nb: !Ref \"q\"\n{a: 'x', b: 'x'} # t\n",
-    ),
-    (
         ".l[] | .a = \"\\(.b)-\\(.a + 1)\"",
         NUMBERS,
         &[],
@@ -86,6 +74,24 @@ const KEPT: &[(&str, &str, &[&str], &str)] = &[
         STRINGS,
         &[],
         "a: \" TRUE \" # c\nb: !T 'Cd' # d\n{a: 'NULL', b: l}\n",
+    ),
+    (
+        ".l[] | .a[0] = \"\\(.b.k)\"",
+        NESTED,
+        &[],
+        "a: [v, 'x'] # c\nb: {k: 'v'} # d\na:\n  - v # one\nb:\n  k: 'v' # kk\n",
+    ),
+    (
+        ".l[] | .a = \"\\(.b)\"",
+        "l:\n  - a: \"q\"\n    b: 2025-01-01 # d\n  - {a: 'q', b: 0b11}\n",
+        &[],
+        "a: \"2025-01-01\"\nb: 2025-01-01 # d\n{a: '0b11', b: 0b11}\n",
+    ),
+    (
+        ".l[] | .a |= .k",
+        "l:\n  - a: {k: 2025-01-01} # c\n    b: \"q\"\n  - {a: {k: 0b11}, b: 'x'}\n",
+        &[],
+        "a: 2025-01-01 # c\nb: \"q\"\n{a: 0b11, b: 'x'}\n",
     ),
     (
         ".l[] | .a |= (trim | downcase)",
@@ -112,12 +118,6 @@ const KEPT: &[(&str, &str, &[&str], &str)] = &[
         "a: \"TRUE\"\nb: \"12\" # s\n{a: \"true\", b: 'null'}\na: \"~\"\nb: \"\"\n",
     ),
     (
-        ".l[] | .a = .b",
-        LOOKALIKES,
-        &[],
-        "a: \"12\" # s\nb: \"12\" # s\n{a: \"null\", b: 'null'}\na: \"\"\nb: \"\"\n",
-    ),
-    (
         ".l[] | .a = \"\\(.b)\"",
         LOOKALIKES,
         &[],
@@ -140,20 +140,6 @@ const KEPT: &[(&str, &str, &[&str], &str)] = &[
         NESTED,
         &[],
         "a: [3s, 'xs'] # c\nb: {k: 'v'} # d\na:\n  - 1s # one\nb:\n  k: 'v' # kk\n",
-    ),
-    (
-        ".l[] | .a[0] = .b",
-        NESTED,
-        &[],
-        "a: [{k: 'v'} # d\n, 'x'] # c\nb: {k: 'v'} # d\na:\n  - k: 'v' # kk\n\
-         b: # one\n  k: 'v' # kk\n",
-    ),
-    (
-        ".l[] | .b.w = .b.k",
-        NESTED,
-        &[],
-        "a: [3, 'x'] # c\nb: {k: 'v', w: 'v'} # d\na:\n  - 1 # one\n\
-         b:\n  k: 'v' # kk\n  w: 'v' # kk\n",
     ),
     (
         ".l[] | .a |= . + [7]",
@@ -265,7 +251,9 @@ fn a_failing_update_reports_as_before_10159() -> Result<()> {
 
 /// What is not computed from the node alone, or would put a comment of it in another place, keeps
 /// this tool's earlier output: an array or object around a read, a case change of another node, two
-/// targets, the node's key, and a `=` that reads the node it writes into.
+/// targets, the node's key, a `=` that copies or adds to another node (a plain date or `0b11` of it
+/// stays plain, as in yq, and is not put in the quotes of the value it replaces), and a `=` that
+/// reads the node it writes into.
 #[test]
 fn the_right_sides_left_on_the_old_route_10159() -> Result<()> {
     for (filter, input, want) in [
@@ -290,6 +278,26 @@ fn the_right_sides_left_on_the_old_route_10159() -> Result<()> {
             "a: \"0x1F\"\nb: \"q\"\na: \"2\"\nb: x\n",
         ),
         (".l[] | .a = key", NUMBERS, "a: 0\nb: q\na: 1\nb: x\n"),
+        (
+            ".l[] | .a = .b",
+            "l:\n  - a: \"q\"\n    b: 2025-01-01 # d\n  - {a: 'q', b: 0b11}\n",
+            "a: 2025-01-01\nb: 2025-01-01\na: 0b11\nb: 0b11\n",
+        ),
+        (
+            ".l[] | .a = (.b)",
+            "l:\n  - a: \"q\"\n    b: 2025-01-01 # d\n  - {a: 'q', b: 0b11}\n",
+            "a: 2025-01-01\nb: 2025-01-01\na: 0b11\nb: 0b11\n",
+        ),
+        (
+            ".l[] | .a = null + .b",
+            "l:\n  - a: \"q\"\n    b: 2025-01-01 # d\n  - {a: 'q', b: 0b11}\n",
+            "a: 2025-01-01\nb: 2025-01-01\na: 0b11\nb: 0b11\n",
+        ),
+        (
+            ".l[] | .c.w = (.c | length)",
+            "l: [{c: {k: 'v'}}]\n",
+            "c:\n  k: v\n  w: 2\n",
+        ),
         (
             ".l[] | .c.w = .c",
             "l: [{c: {k: 'v'}}]\n",
