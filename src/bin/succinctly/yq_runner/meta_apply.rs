@@ -54,6 +54,35 @@ pub(super) fn dots_select_branch(target: &Expr) -> bool {
         })
 }
 
+/// Whether writing `value` to `slot` clears a comment: a comment slot and the literal `""`.
+fn clears_comments(slot: WritableSlot, value: &Expr) -> bool {
+    matches!(
+        slot,
+        WritableSlot::LineComment
+            | WritableSlot::HeadComment
+            | WritableSlot::FootComment
+            | WritableSlot::Comments
+    ) && matches!(strip_parens(value), Expr::Literal(Literal::String(text)) if text.is_empty())
+}
+
+/// The key nodes of each mapping among the nodes `found`, as `...` visits them (#2796).
+fn member_keys(
+    found: &[(Vec<MetaPathStep>, bool)],
+    current: &OwnedValue,
+) -> Vec<(Vec<MetaPathStep>, bool)> {
+    let mut keys = Vec::new();
+    for (path, _) in found {
+        if let Some(OwnedValue::Object(obj)) = owned_value_at(current, path) {
+            for key in obj.keys() {
+                let mut member = path.clone();
+                member.push(MetaPathStep::Key(key.to_owned()));
+                keys.push((member, true));
+            }
+        }
+    }
+    keys
+}
+
 type KeyStyles = BTreeMap<Vec<MetaPathStep>, (Option<Vec<String>>, bool)>;
 
 /// Resolve cursor `path` steps, keeping non-decimal integer keys and refusing ambiguity (#7069).
@@ -211,6 +240,11 @@ pub(super) fn resolve_one_meta_assign(
             .iter()
             .any(|b| values_under_dots(b).is_some() || dots_select_branch(b));
     let with_keys = bare_dots || restyles_keys;
+    // `(.a | ...) comments = ""`, `with(.a; ... comments = "")` and `(.b, ...) comments = ""` clear
+    // the keys below each `...` too, which hold the comments above and below an entry (#10176).
+    let clears_keys = !bare_dots
+        && clears_comments(slot, value)
+        && branches.iter().any(|b| values_under_dots(b).is_some());
     let mixed_keys = key_prefix.is_none()
         && branches.len() > 1
         && branches
@@ -261,7 +295,9 @@ pub(super) fn resolve_one_meta_assign(
             continue;
         }
         let branch_prefix = (!with_keys).then(|| branch.key_node_prefix()).flatten();
-        let under_dots = with_keys.then(|| values_under_dots(branch)).flatten();
+        let under_dots = (with_keys || clears_keys)
+            .then(|| values_under_dots(branch))
+            .flatten();
         let path_target = if let Some(values) = &under_dots {
             values.clone()
         } else if let Some(prefix) = &branch_prefix {
@@ -307,12 +343,20 @@ pub(super) fn resolve_one_meta_assign(
                 .filter(|path| !is_key || matches!(path.last(), Some(MetaPathStep::Key(_))))
                 .map(|path| (path, is_key)),
         );
-        if restyles_keys && under_dots.is_some() {
+        if (restyles_keys || clears_keys) && under_dots.is_some() {
+            if clears_keys {
+                let keys = member_keys(&paths[found_from..], current);
+                paths.extend(keys);
+            }
             if !form.positions.is_empty() {
                 let own = form
                     .positions
                     .own_nodes(paths.split_off(found_from), current);
                 paths.extend(own);
+            }
+            // `restyles_keys` and `clears_keys` name different slots, so never both.
+            if clears_keys {
+                continue;
             }
             for (path, _) in &paths[found_from..] {
                 if matches!(owned_value_at(current, path), Some(OwnedValue::Object(_))) {
@@ -332,16 +376,7 @@ pub(super) fn resolve_one_meta_assign(
             || !raise_meta_assign_without_target(slot, value, current, sink);
     }
     if bare_dots && !restyles_keys {
-        let mut keys = Vec::new();
-        for (path, _) in &paths {
-            if let Some(OwnedValue::Object(obj)) = owned_value_at(current, path) {
-                for key in obj.keys() {
-                    let mut member = path.clone();
-                    member.push(MetaPathStep::Key(key.to_owned()));
-                    keys.push((member, true));
-                }
-            }
-        }
+        let keys = member_keys(&paths, current);
         paths.extend(keys);
     }
 
@@ -366,6 +401,7 @@ pub(super) fn resolve_one_meta_assign(
     let plain_value_slot = form.own_nodes
         && !key_target
         && !with_keys
+        && !clears_keys
         && matches!(
             slot,
             WritableSlot::LineComment

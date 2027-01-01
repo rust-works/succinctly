@@ -7233,6 +7233,10 @@ ruled out), even though real yq supports every one of them:
   top-level outputs such as `(.a comments = ""), 1`) ignores a comment write as it always has.
   A comment after a sequence item's dash (`- # c\n  k: 1`) is lost on any DOM write here, a
   gap that predates this and that the fuzz skips.
+  Since [#10176](https://github.com/rust-works/succinctly/issues/10176) a `...` under a path, `with(.x; ... comments = "")`, `(.x | ...) head_comment = ""` or `(.y, (.x | ...)) comments = ""`, clears the comments of the keys below that path too, but not those of `x` itself, and stops at an alias and at what a `<<` brings in (`tests/yq_cli/i10176.rs`).
+  Before, the lines above and below the entries stayed without a word.
+  Still left without a word, where yq clears them: the comments of a `<<` key, the keys a `... | select(f)` picks as the target of a comment write, and the keys under a path where the right side is no literal `""` but gives one (`(.x | ...) comments = .missing`).
+  `with(.; ... comments = "")` is still refused.
 
 - **`...` as a value is the walk** ([#7069](https://github.com/rust-works/succinctly/issues/7069), `tests/yq_cli/i7069.rs`): the node, then each mapping key before its value and each sequence element, depth first, so `[...] | length` is 7 over `a:` / `  b: thing` / `  c: something` where `[..] | length` is 4, and `... | select(tag == "!!str")` names the keys too.
   It was a parse error outside a metadata assignment.
