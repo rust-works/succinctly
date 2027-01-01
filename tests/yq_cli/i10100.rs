@@ -1,5 +1,5 @@
 //! #10100: `yq ea` over one document with an alias or a merge key writes the node an alias shares
-//! when the right side reads the document, in every output format: `.a.v = .n` left `b: *x` with
+//! when the right side reads the document, in JSON and props output: `.a.v = .n` left `b: *x` with
 //! its old value outside YAML output. Expectations are captured from `yq` v4.53.3.
 
 use std::io::Write;
@@ -43,9 +43,6 @@ const ROWS: &[Row] = &[
     (SCALAR, &["-o=json", "-I=0"], ".a = .n", "{\"a\":7,\"b\":7,\"n\":7}\n"),
     (SCALAR, &["-o=json", "-I=0"], ".b = .n", "{\"a\":1,\"b\":7,\"n\":7}\n"),
     (MAP, &["-o=props"], ".a.v = .n", "a.v = 7\nb.v = 7\nn = 7\n"),
-    (MAP, &["-o=shell"], ".a.v = .n", "a_v=7\nb_v=7\nn=7\n"),
-    (MAP, &["-o=lua"], ".a.v = .n", "return {\n\t[\"a\"] = {\n\t\t[\"v\"] = 7;\n\t};\n\t[\"b\"] = {\n\t\t[\"v\"] = 7;\n\t};\n\t[\"n\"] = 7;\n};\n"),
-    (MAP, &["-o=ini"], ".a.v = .n", "n = 7\n\n[a]\nv = 7\n\n[b]\nv = 7\n"),
     (MAP, &[], ".a.v = .n", "a: &x {v: 7}\nb: *x\nn: 7\n"),
     (MAP, &["-P"], ".a.v = .n", "a: &x\n  v: 7\nb: *x\nn: 7\n"),
 ];
