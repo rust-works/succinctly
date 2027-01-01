@@ -1907,17 +1907,17 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
     }
 
     /// Whether `text`, this index's own, may hold a plain scalar that is read as a string and that
-    /// yq resolves to another type: a date (`2024-01-02`), a binary integer (`0b11`), or a signed
-    /// one with a base (`-0x1F`) (#10184). `false` is a proof that it holds none and `true` only
-    /// that it might: each spells a digit before a `-` or a `b`, or a sign before a `0`. Measured
-    /// once per index.
+    /// yq resolves to another type: a date (`2024-01-02`), a binary integer (`0b11`), an octal
+    /// one spelled `0O17`, or a signed one with a base (`-0x1F`) (#10184). `false` is a proof that
+    /// it holds none and `true` only that it might: each spells a digit before a `-`, a `b` or an
+    /// `O`, or a sign before a `0`. Measured once per index.
     #[must_use]
     pub fn may_hold_bare_text(&self, text: &[u8]) -> bool {
         *self.may_hold_bare_text.get_or_init(|| {
             text.windows(2).any(|pair| {
                 matches!(
                     pair,
-                    [b'0'..=b'9', b'-' | b'b' | b'B'] | [b'+' | b'-', b'0']
+                    [b'0'..=b'9', b'-' | b'b' | b'B' | b'O'] | [b'+' | b'-', b'0']
                 )
             })
         })

@@ -2025,6 +2025,7 @@ fn may_hold_bare_text_finds_each_spelling_10184() {
         ("a: 2024-01-02\n", true),
         ("a: 0b11\n", true),
         ("a: 0B11\n", true),
+        ("a: 0O17\n", true),
         ("a: -0x1F\n", true),
         ("a: +0o7\n", true),
         ("a: 12\nb:\n  - x\n  - 0x1F\n", false),

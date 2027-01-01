@@ -62,7 +62,8 @@ pub(super) fn encoded_tree_of<C: DocumentCursor>(
 }
 
 /// Whether `value` carries presentation other than the text of a plain scalar: a flow style or
-/// sequence tag of its own, a key's handle, or the handle of a node whose lines may hold some.
+/// sequence tag of its own, a key's handle, or the handle of a node whose lines may hold some. A
+/// sum of arrays and a reshaped mapping name their source in `map_src` whatever its lines hold.
 #[cold]
 #[inline(never)]
 fn holds_marked_node<C: DocumentCursor>(value: &OwnedValue, root: &C, depth: usize) -> bool {
@@ -78,7 +79,7 @@ fn holds_marked_node<C: DocumentCursor>(value: &OwnedValue, root: &C, depth: usi
     if let Some(src) = value.source() {
         if src.flow
             || src.tagged_seq
-            || src.map_src.is_some()
+            || src.map_src.is_some_and(|(src, _)| marked(src))
             || src.node.is_some_and(marked)
             || src
                 .entry_meta(len)
