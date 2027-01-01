@@ -65,11 +65,15 @@ pub(super) struct EvalAllRun {
 /// Left to [`finish`] regardless: JSON-sourced input (no comment or anchor to keep, and the plain
 /// route spells `1e19` where `--eval-all` gives `1e+19`, #2902).
 ///
-/// `filter_expr` is the filter as written, without an `-o` encoder. `split_for_enc` is set when
-/// `--split-exp` encodes to a format that writes comments or reads a scalar's spelling.
+/// `filter_expr` is the filter as written, without the `-o` encoder where that encoder's route
+/// follows the filter (#9259). `encoded_doc_write` is set when an `-o` encoder, whichever it is,
+/// prints a filter that [`eval_all_single_doc_write_per_document`] admits, without `-i` (#10100).
+/// `split_for_enc` is set when `--split-exp` encodes to a format that writes comments or reads a
+/// scalar's spelling.
 pub(super) fn gather_and_evaluate(
     input: EvalAllInput<'_>,
     filter_expr: &Expr,
+    encoded_doc_write: bool,
     split_for_enc: bool,
     sink: &mut ErrorSink,
 ) -> Result<EvalAllRun> {
@@ -145,8 +149,19 @@ pub(super) fn gather_and_evaluate(
             run.document_count = Some(all_docs.len());
             // #10100: whether a document read has an alias or a merge key. The list route answers a
             // write whose right side reads the document without these tables, so the aliases of a
-            // node it writes keep their old value, in every output format.
-            let shares_nodes = !alias_tables.is_empty();
+            // node it writes keep their old value, in every output format. Not where the right side
+            // climbs (`parent`, and `root`, which is `parent(-1)`): yq counts the key the write
+            // creates in the parent of an alias, as the list route does and the document route
+            // does not.
+            let shares_nodes = !alias_tables.is_empty()
+                && !jq::walk::contains_builtin(filter_expr, |b| {
+                    matches!(b, Builtin::Parent | Builtin::ParentN(_))
+                });
+            let encoded_doc_write = encoded_doc_write
+                && is_yaml
+                && shares_nodes
+                && all_docs.len() == 1
+                && args.document.is_none();
             let resolved_expr = resolve_eval_all_fold_write_targets(&all_docs, expr);
             let expr = resolved_expr.as_ref().unwrap_or(expr);
             let filter_expr = match resolved_expr.as_ref() {
@@ -257,7 +272,7 @@ pub(super) fn gather_and_evaluate(
                 );
                 let results = query_result_to_owned_values(query_result, sink);
                 run.result_origins = origins;
-                if per_document_by_list
+                if (per_document_by_list || encoded_doc_write)
                     && !(args.output_format == OutputFormat::Json
                         && run.presented.as_ref().is_some_and(|p| p.direct_yaml)
                         && !holds_write(filter_expr))

@@ -1080,8 +1080,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // #7036: `--split-exp` encodes each result after naming it, in `write_split_result`.
     let mut split_encoder: Option<YqOutputEncoder> = None;
     // #9259: the `-o` encoders whose route under `--eval-all` follows the filter as written, so that
-    // it keeps comments. `xml` and `toml` write comments too but keep the list route: the document
-    // route prints a marker line's comment for them where yq prints none.
+    // it keeps comments. `xml` and `toml` write comments too but are not named: the document route
+    // prints a marker line's comment for them where yq prints none. Under every encoder,
+    // `encoded_doc_write` below reroutes one shape, whose list answer leaves an alias stale.
     let encoder_piped = args.split_exp.is_none()
         && matches!(
             output_encoder,
@@ -1091,6 +1092,14 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                     | YqOutputEncoder::Lua(_)
             )
         );
+    // #10100: asked before the encoder is piped on, whose stage the gate does not admit. Of every
+    // encoder, where `encoder_piped` names three: it reroutes only a run over one document. Not
+    // under `-i`, where the list route refuses an input the document route would write over.
+    let encoded_doc_write = args.eval_all
+        && !args.inplace
+        && args.split_exp.is_none()
+        && output_encoder.is_some()
+        && eval_all_single_doc_write_per_document(&program.expr);
     if let Some(format) = output_encoder {
         if args.split_exp.is_some() {
             split_encoder = Some(format);
@@ -1252,8 +1261,13 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         split_expr: split_expr.as_ref(),
         eval_all_origins,
     };
-    let mut eval_all =
-        run_eval_all::gather_and_evaluate(eval_all_input, filter_expr, split_for_enc, &mut sink)?;
+    let mut eval_all = run_eval_all::gather_and_evaluate(
+        eval_all_input,
+        filter_expr,
+        encoded_doc_write,
+        split_for_enc,
+        &mut sink,
+    )?;
     if let Some(rewritten) = eval_all.rewritten_expr.take() {
         program.expr = rewritten;
     }

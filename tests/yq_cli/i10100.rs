@@ -42,6 +42,9 @@ const ROWS: &[Row] = &[
     (MERGE, &["-o=json", "-I=0"], ".b.v = .n", "{\"a\":{\"v\":7,\"w\":2},\"b\":{\"v\":7,\"w\":3},\"n\":7}\n"),
     (SCALAR, &["-o=json", "-I=0"], ".a = .n", "{\"a\":7,\"b\":7,\"n\":7}\n"),
     (SCALAR, &["-o=json", "-I=0"], ".b = .n", "{\"a\":1,\"b\":7,\"n\":7}\n"),
+    // `parent` and `root` stay on the list route, which counts the created `c` as yq does.
+    (MAP, &["-o=json", "-I=0"], ".c = (.b | parent | length)", "{\"a\":{\"v\":1},\"b\":{\"v\":1},\"n\":7,\"c\":4}\n"),
+    (MAP, &["-o=json", "-I=0"], ".c = (.b | root | length)", "{\"a\":{\"v\":1},\"b\":{\"v\":1},\"n\":7,\"c\":4}\n"),
     (MAP, &["-o=props"], ".a.v = .n", "a.v = 7\nb.v = 7\nn = 7\n"),
     (MAP, &[], ".a.v = .n", "a: &x {v: 7}\nb: *x\nn: 7\n"),
     (MAP, &["-P"], ".a.v = .n", "a: &x\n  v: 7\nb: *x\nn: 7\n"),
