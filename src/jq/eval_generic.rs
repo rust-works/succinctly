@@ -28174,8 +28174,18 @@ fn fold_pipe_stages<S: EvalSemantics, V: DocumentValue>(
             GenericResult::One(v) => eval_single::<S, _>(expr, v, optional, None),
             GenericResult::OneCursor(c) => {
                 let v = c.value();
-                eval_yq_stage_for_descent::<S, V>(expr, stages.get(j + 1), &v, optional, Some(c))
-                    .unwrap_or_else(|| eval_single::<S, _>(expr, v, optional, Some(c)))
+                let next = stages.get(j + 1);
+                let out = eval_yq_stage_for_descent::<S, V>(expr, next, &v, optional, Some(c))
+                    .unwrap_or_else(|| eval_single::<S, _>(expr, v, optional, Some(c)));
+                // #10171: `.m.missing[1:] | not`. A pipe's first stage is asked the same by
+                // [`yq_try_stamped_owned_pipe`].
+                if S::TAG == EvalTag::Yq && matches!(out, GenericResult::Owned(OwnedValue::Null)) {
+                    let rest = &stages[j + 1..];
+                    if let Some(done) = yq_slice_of_missing_member::<V>(expr, rest, optional) {
+                        return done;
+                    }
+                }
+                out
             }
             GenericResult::Many(vs) => {
                 let mut results = Vec::new();
