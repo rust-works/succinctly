@@ -26,12 +26,12 @@ fn is_decoder(stage: &Expr) -> bool {
     }
 }
 
-/// Whether `stage` encodes a node to a text that ends with a line break.
+/// Whether `stage` encodes a node to a text that ends with a line break (`to_json(0)` adds none).
 fn is_encoder(stage: &Expr) -> bool {
     matches!(
         stage,
         Expr::Format(
-            FormatType::Yaml | FormatType::YqYaml(_) | FormatType::YqJson(_) | FormatType::Props
+            FormatType::Yaml | FormatType::YqYaml(_) | FormatType::YqJson(1..) | FormatType::Props
         ) | Expr::Builtin(Builtin::ToJson | Builtin::TextCodec(TextCodec::ToXml(_)))
     )
 }
@@ -71,21 +71,24 @@ fn keeps_path(stage: &Expr) -> bool {
 }
 
 /// How many of `stages`, which start with a decoder, lead up to the last encoder of its node; 0
-/// with none. A stage with a decoder of its own may replace what yq noted for the node.
+/// with none. A stage with a decoder of its own may replace what yq noted for the node, and a
+/// `document_index` in the body of a binding is not the one an `--eval-all` assignment reads.
 fn reencoded_len(stages: &[Expr]) -> usize {
+    let mut stops = |e: &Expr| is_decoder(e) || matches!(e, Expr::Builtin(Builtin::DocumentIndex));
     let mut len = 0;
     for (at, stage) in stages.iter().enumerate().skip(1) {
         if is_encoder(unwrap_paren(stage)) {
             len = at + 1;
-        } else if !keeps_path(stage) || any_subexpr(stage, &mut is_decoder) {
+        } else if !keeps_path(stage) || any_subexpr(stage, &mut stops) {
             break;
         }
     }
     len
 }
 
-/// `if ($text | tostring | endswith("\n")) or endswith("\n\n") or length < 2 then . else
-/// rtrimstr("\n") end`: yq keeps a text that ends with several line breaks, or is only one.
+/// `if ($text | tostring | endswith("\n")) or endswith("\n\n") or . == "\n" then . else
+/// rtrimstr("\n") end`: yq keeps a text that ends with several line breaks, or is only one. Not
+/// `length`, which reads an alias as its name and so has an update run again at each alias (#8519).
 fn chomp() -> Expr {
     let text = |text: &str| Box::new(Expr::Literal(Literal::String(text.into())));
     let ends_with = |end: &str| Expr::Builtin(Builtin::Endswith(text(end)));
@@ -94,15 +97,15 @@ fn chomp() -> Expr {
         Expr::Builtin(Builtin::ToString),
         ends_with("\n"),
     ]);
-    let short = Expr::Compare {
-        op: CompareOp::Lt,
-        left: Box::new(Expr::Builtin(Builtin::Length)),
-        right: Box::new(Expr::Literal(Literal::Int(2))),
+    let only_break = Expr::Compare {
+        op: CompareOp::Eq,
+        left: Box::new(Expr::Identity),
+        right: text("\n"),
     };
     Expr::If {
         cond: Box::new(Expr::Or(
             Box::new(source_ends),
-            Box::new(Expr::Or(Box::new(ends_with("\n\n")), Box::new(short))),
+            Box::new(Expr::Or(Box::new(ends_with("\n\n")), Box::new(only_break))),
         )),
         then_branch: Box::new(Expr::Identity),
         else_branch: Box::new(Expr::Builtin(Builtin::Rtrimstr(text("\n")))),

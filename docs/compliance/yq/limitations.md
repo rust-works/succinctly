@@ -10161,7 +10161,7 @@ What differs:
   - in a program that ends with `to_yaml` or `@yaml` (`.y | from_yaml | to_yaml`), where the decoded node keeps its style, tags and integer keys, which the rewrite would lose;
   - over the document itself (`. | from_yaml | to_json` and `. |= (from_yaml | to_yaml)` over a string document), and over a node that is not reached by a path (`"a: 1" | from_yaml | to_json`);
   - in an operand, the right side of `+=`, a condition, a string interpolation or the source of a binding (`(.y | from_yaml | to_yaml) + "x"`);
-  - behind any other stage that yq answers at the decoded path: a binding (`from_yaml | . as $v | to_yaml`), `//` or a string function;
+  - behind any other stage that yq answers at the decoded path: a binding (`from_yaml | . as $v | to_yaml`), `//`, a string function, `to_json(0)` or a stage that reads `document_index`;
   - for an encoder inside another stage (`from_yaml | (to_yaml, to_json)`, `from_yaml | .b = (. | to_yaml)`).
 
   Under `--eval-all` over several files yq mixes up the texts at the same path of each (`.y | from_yaml | to_json` takes the last file's for all), and this reads each node's own.

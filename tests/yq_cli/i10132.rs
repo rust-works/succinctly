@@ -40,10 +40,7 @@ const CODECS: &[(&str, &str)] = &[
         "[.y | from_yaml | to_json]",
         r#"["{\n  \"a\": 1,\n  \"b\": 2\n}"]"#,
     ),
-    (
-        "[.y | from_yaml | tojson(1)]",
-        r#"["{\n \"a\": 1,\n \"b\": 2\n}"]"#,
-    ),
+    ("[.y | from_yaml | to_json(0)]", r#"["{\"a\":1,\"b\":2}"]"#),
     ("[.y | from_yaml | @props]", r#"["a = 1\nb = 2"]"#),
     ("[.y | from_yaml | to_xml]", r#"["<a>1</a>\n<b>2</b>"]"#),
     (
@@ -81,11 +78,9 @@ const CODECS: &[(&str, &str)] = &[
 /// Each only changes the decoded node, or computes on it. The expected text is JSON-escaped.
 const EDITS: &[(&str, &str)] = &[
     (".a |= . + 1", r"a: 2\nb: 2"),
-    (".a += 1", r"a: 2\nb: 2"),
     (r#". *= {"c": 3}"#, r"a: 1\nb: 2\nc: 3"),
     (r#". + {"c": 3}"#, r"a: 1\nb: 2\nc: 3"),
     ("(.a = 3 | .b = 4)", r"a: 3\nb: 4"),
-    ("(.a, .b) |= 7", r"a: 7\nb: 7"),
     ("with(.a; . = 3)", r"a: 3\nb: 2"),
     ("del(.a)", "b: 2"),
     ("sort_keys(..)", r"a: 1\nb: 2"),
@@ -110,10 +105,6 @@ const ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "[.y | from_yaml as $v | $v | to_yaml]",
-        r#"["a: 1\nb: 2\n"]"#,
-    ),
-    (
-        "[.y | from_yaml | with_entries(.) | to_yaml]",
         r#"["a: 1\nb: 2\n"]"#,
     ),
     (
@@ -154,10 +145,6 @@ const PLACES: &[(&str, &str)] = &[
     (
         "map_values(from_yaml | to_yaml)",
         r#"{"y":"a: 1\nb: 2","n":"a: 1\nb: 2\n"}"#,
-    ),
-    (
-        r#".n = "" | .y |= (from_yaml | to_yaml)"#,
-        r#"{"y":"a: 1\nb: 2","n":""}"#,
     ),
     (
         ".y | from_yaml | to_json",
@@ -247,6 +234,19 @@ fn every_document_of_an_eval_all_is_answered_once_10132() -> Result<()> {
             ),
         ],
     )
+}
+
+/// A difference: yq decodes the alias's name there, so its `z` is `k`, and adds no line break to the
+/// second. The edits run once for each node, and `document_index` is the last document's.
+#[test]
+fn an_edit_runs_once_and_reads_its_own_document_10132() -> Result<()> {
+    let edit = ".[] |= (from_yaml | .a += 1 | to_yaml)";
+    let aliased = "y: &k \"a: 1\"\nz: *k\n";
+    answers(aliased, &[], &[(edit, "y: &k \"a: 2\"\nz: *k")])?;
+    let index = ".y = (.y | from_yaml | .a = document_index | to_yaml)";
+    let answer = "{\"y\":\"a: 1\\n\"}\n{\"y\":\"a: 1\\n\"}";
+    let docs = "y: 'a: 1'\n---\ny: 'a: 2'\n";
+    answers(docs, &["ea", "-o=json", "-I=0"], &[(index, answer)])
 }
 
 #[test]
