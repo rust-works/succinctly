@@ -605,6 +605,9 @@ pub use inner_writes::{hoist as yq_hoist_inner_writes, writes_inside as yq_write
 // an earlier write replaced lands in the detached copy.
 mod detached_targets;
 
+// #10126: a yq `|=` whose targets stand one under another runs them last to first.
+mod nested_update;
+
 mod changed_ancestor;
 
 // #9395: the right side of a yq `=` or `op=`, read again where an earlier target changed it.
@@ -72043,8 +72046,8 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // level. These writes address nodes by path, and an outer rename invalidates the path an inner
     // update was recorded under (it then wrote `b: null` at the old name), so the deepest are written
     // first, which leaves a parent's paths intact. Equal depths keep their order, and a path
-    // expression with no descent in it keeps the order it was named in (`(.a, .a.b) |= f`). A descent
-    // reached through a user `def` or another builtin is not recognised here.
+    // expression with no descent in it goes to [`update_targets_at_once`] below (`(.a, .a.b) |= f`).
+    // A descent reached through a user `def` or another builtin is not recognised here.
     let descends = S::TAG == EvalTag::Yq
         && targeted.len() > 1
         && any_subexpr(path_expr, &mut |e| {
@@ -72138,17 +72141,20 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // this flag.
     let scalar_noop = ScalarNoop::from(scalar_slice_noop).for_mode::<S>();
 
-    if S::TAG == EvalTag::Yq
-        && paths.len() > 1
-        && target_was_alias.contains(&true)
-        && alt_vivify_paths.is_empty()
-        && !yq_may_have_noop_write_target(path_expr)
-        && !any_subexpr(path_expr, &mut |e| {
-            matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
-        })
-    {
+    if S::TAG == EvalTag::Yq && paths.len() > 1 && alt_vivify_paths.is_empty() {
         let named = (target_aliases.as_slice(), target_was_alias.as_slice());
-        match delete_descents_of_targets(&result, &paths, named, filter_expr, scalar_noop) {
+        // #10126: not for a filter that reads where it stands, a descent (written deepest first
+        // above) or a `?`.
+        let reorder = !(reads_position || reads_pos_meta || descends || optional);
+        match update_targets_at_once(
+            &result,
+            &paths,
+            path_expr,
+            named,
+            filter_expr,
+            scalar_noop,
+            reorder,
+        ) {
             Ok(Some(done)) => return QueryResult::Owned(done),
             Ok(None) => {}
             Err(escape) => return escape.into(),
@@ -74651,6 +74657,35 @@ fn own_test(step: &Expr) -> Option<(bool, &Expr)> {
     let literal = unwrap_paren(right);
     (matches!(op, CompareOp::Eq | CompareOp::Ne) && matches!(literal, Expr::Literal(_)))
         .then_some((by_tag, literal))
+}
+
+/// A yq update that one target at a time answers wrongly: a `del` at an alias
+/// ([`delete_descents_of_targets`]) and, where `reorder`, targets that stand one under another
+/// (#10126). `None` keeps the caller's loop. Out of line to keep that frame small (ADR-0025).
+#[inline(never)]
+fn update_targets_at_once(
+    doc: &OwnedValue,
+    targets: &[Expr],
+    path_expr: &Expr,
+    named: (&[Option<Expr>], &[bool]),
+    body: &Expr,
+    scalar_noop: ScalarNoop,
+    reorder: bool,
+) -> Result<Option<OwnedValue>, EvalEscape> {
+    let at_alias = named.1.contains(&true);
+    if !(at_alias || reorder)
+        || yq_may_have_noop_write_target(path_expr)
+        || any_subexpr(path_expr, &mut |e| {
+            matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
+        })
+    {
+        return Ok(None);
+    }
+    if at_alias {
+        delete_descents_of_targets(doc, targets, named, body, scalar_noop)
+    } else {
+        nested_update::run_last_to_first(doc, targets, path_expr, body, scalar_noop)
+    }
 }
 
 /// `P |= del(.. | select(..))` over several targets of which one is an alias, as one `del` on the

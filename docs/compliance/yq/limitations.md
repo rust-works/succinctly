@@ -3174,13 +3174,19 @@ Not reproduced:
   Without `--jq-extensions`, `//=` is refused earlier still, as an operator yq lacks (#6981), and the key-target refusal is the one with the flag.
   They used to be a silent no-op, which discarded the write (ADR-0018 rule 4(b)); a refusal keeps the write from vanishing.
 
-### `|=` over a descent writes deepest first; a comma of nested paths keeps its named order (#6087)
+### `|=` over nested targets runs them last to first (#6087, #10126)
 
 yq updates the nodes a descent selects, so an outer node's update cannot move an inner one out of reach.
 `succinctly yq` addresses them by path, so for an update whose path expression contains `..`, `recurse` or `recurse(f)` and resolves to several paths, the paths are written deepest first (equal depths keep their order).
 `(.. | select(tag == "!!map")) |= with_entries(.key |= "KEY_" + .)` then renames every level, as yq does.
+Targets that nest without a descent in the path expression (`(.a, .a.b) |= {"w": .}`, `(.. | select(kind == "seq")) |= .[1:]`) are found and created first, then updated from the last to the first, as in yq ([#10126](https://github.com/rust-works/succinctly/issues/10126)).
+A target under one that was already replaced is updated in the old, detached node, which raises what yq raises and is otherwise lost: `(.a.b, .a) |= {"w": .}` over `a: {b: 1}` is `a: {w: {b: 1}}`.
+Still different, each of them written in the order the targets are named (two of them pinned in `tests/yq_cli/i10126.rs`):
+- a container named after its members where the filter may answer the node it was given, or is not one known to answer another (`select(f)`, `f | select(g)`, `reduce`, `. + 1`): `(.d.b, .d) |= (select(.x != 5) | .b)` over `d: {b: {x: 1}}` is `d: null` here and `d: {x: 1}` in yq;
+- a filter with a `del`, `sort_keys` or `explode` in it (`(.l, .l[0]) |= del(.[0])` over `l: [[1, 2], [3, 4]]` is `l: [[4]]` here and `l: [[3, 4]]` in yq), a metadata assignment, a read of `key`, `path`, `parent` or a node's position or comments, an effect, or a call of a function of the program's own;
+- a document with an alias anywhere, a target path with a slice, and a `with`, which yq runs first to last.
+
 Still different:
-- a comma of nested paths, which is not a descent: `(.a, .a.b) |= {"w": .}` over `a: {b: 1}` is `a: {w: {b: 1}, b: {w: null}}` here and `a: {w: {b: {w: 1}}}` in yq, and the reverse order, `(.a.b, .a) |= {"w": .}`, differs from yq the other way (`tests/yq_cli/i6087.rs`);
 - a descent reached through a user `def` or a builtin other than `..`, `recurse` and `recurse(f)`, which keeps document order;
 - jq mode keeps document order: jq's `_modify` resolves its paths first and updates in order, so the same program answers differently there by design.
 
@@ -3244,10 +3250,7 @@ A document with an alias into the replaced node (`(.m, .m.a.v) = 5` over `m: {a:
 Within the shape, still different:
 - a path that writes the node it reads (`(.d, .d.b.x) = .d`) is yq's self-reference, which yq answers with a copy of the node holding an empty copy of itself (`d: {b: {x: {b: {x: {}}}}}`); here the inner write lands in the detached copy and leaves `d` unchanged.
 
-`|=` is not on this route: it writes its targets in the order they are named, as before, where yq updates them last to first and drops a write under a node it replaced.
-`(.d, .d.b) |= .b` over `d: {b: {x: 1}}` is `d: {x: 1, b: null}` here and `d: null` in yq, and `(.d, .d[]) |= {"z": 1}` is `d: {z: {z: 1}}` here and `d: {z: 1}` in yq.
-Reversing the write order alone would not be enough: writing by path, an equal new value does not show that the node was replaced, so with the outer node updated first the write under it would be kept.
-`(.m.x, .m) |= {"x": 1}` over `m: {x: 1}` is `m: {x: 1}` in yq and here, and would become `m: {x: {x: 1}}`.
+`|=` has a route of its own, which runs its targets last to first ([above](#-over-nested-targets-runs-them-last-to-first-6087-10126)).
 
 ### A write inside an expression is kept where it can be made first (#9407, #9447)
 
@@ -5071,7 +5074,7 @@ Some updates keep the first failing target's error, because their targets cannot
 - a document with an anchor and an alias (`(.a, .b) |= error(.)` over `a: &x 1` / `b: *x` raises `1` here and the alias's name `x` in yq), and, since an alias is not seen under `--eval-all`, any targets that stand under two equal non-empty containers, which may be one aliased node yq names as the anchor's (`(.[0].x, .[1].x) |= error(path | join("."))` over `[{x: 1}, {x: 1}]` raises `0.x` here and `1.x` in yq);
 - a left or right side with an effect or a call of a function of the program's own;
 - a left side with an index from the end of an array the left side pads (`(.c[-1], .c[3]) |= error(key)` over `c: [1, 2, 3]` raises `2` here and `3` in yq), which yq counts against the array as it pads it, or creates, and any index from the end under `--eval-all`, where yq's order of targets spans the documents (`(.c[0], .c[-1]) |= error(.)` over `c: [1, 2, 3]` raises `1` here and `3` in yq);
-- a target before one of its own parents in the left side (`(.c[0], .c) |= f`), whose node yq writes after the parent's write replaced it;
+- a target before one of its own parents in the left side (`(.c[0], .c) |= f`), whose node yq writes after the parent's write replaced it, where the update keeps its named order ([#10126](https://github.com/rust-works/succinctly/issues/10126));
 - a right side with a metadata assignment or nested more than three update levels deep (`[[[[[1]]]], [[[[2]]]]]` under five nested `.[] |= ...` raises `1` here and `2` in yq).
 Pinned by `tests/yq_cli/i8209.rs` and `tests/yq_cli/i8233.rs`.
 Its last document now raises first, so a missing key in the message answers `null` there (above): `.r |= error(.b)` over `r: str` / `r: {b: 4}` / `r: null` raises `null` here and `aborted` in yq, which main also raised, at the first document.

@@ -86,17 +86,15 @@ fn a_descent_update_reaches_every_level_as_in_yq() -> Result<()> {
     Ok(())
 }
 
-/// A path set that is not from a descent keeps the order it was named in; only a descent is written
-/// deepest first. Known gap, pinned so a change is deliberate: yq answers `a: {w: {b: {w: 1}}}` for
-/// `(.a, .a.b) |= {"w": .}`.
+/// A comma of nested paths, which is no descent, runs last to first since #10126.
 #[test]
-fn a_comma_of_nested_paths_keeps_its_named_order_gap_6087() -> Result<()> {
+fn a_comma_of_nested_paths_runs_last_to_first_6087() -> Result<()> {
     let (out, code) = run_yq_stdin(
         r#"(.a, .a.b) |= {"w": .}"#,
         "a:\n  b: 1\n",
         &["-o=json", "-I=0"],
     )?;
     assert_eq!(code, 0);
-    assert_eq!(out.trim_end(), r#"{"a":{"w":{"b":1},"b":{"w":null}}}"#);
+    assert_eq!(out.trim_end(), r#"{"a":{"w":{"b":{"w":1}}}}"#);
     Ok(())
 }

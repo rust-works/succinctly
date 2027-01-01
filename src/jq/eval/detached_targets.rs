@@ -18,8 +18,8 @@
 //! the value changes. Only the `=` and `op=`/`//=` write loops take this route, and only for the
 //! nestings [`nests_safely`] accepts (one level, plain fields and non-negative indexes the input
 //! resolves, the outer path present in the input, each target named once); the caller adds the
-//! conditions on the path expression (`yq_detach_safe`). Every other set of paths, and every `|=`,
-//! keeps the write loop as it was.
+//! conditions on the path expression (`yq_detach_safe`). Every other set of paths
+//! keeps the write loop as it was. A `|=` has its own route ([`super::nested_update`]).
 //!
 //! A `=` whose right side answers the same whatever its targets become needs no copy at all: a
 //! write to a detached node can neither raise nor be seen, so [`drop_lost`] takes such targets off
