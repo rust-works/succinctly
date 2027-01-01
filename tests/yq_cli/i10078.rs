@@ -129,6 +129,12 @@ fn still_runs_as_written_10078() -> Result<()> {
         ("k: 1\nl:\n  - 3\n  - 1\nm:\n  c: 1\n  b: 2\n", ". = .m | (.[] as $x ireduce (0; $x)) = 5", "c: 1\nb: 2"),
         ("m: &p {c: 1}\nn: {x: *p}\n", ".z = 1 | (.. as $x ireduce (0; $x)) = 5", "m: &p {c: 1}\nn: {x: *p}\nz: 1"),
         ("a: x\nk: 0\n", ".z = 1 | ((.a as $x ireduce (.; .k)), (.a as $x ireduce (.; $x | select(line == 1)))) = 5", "a: x\nk: 0\nz: 1"),
+        // A merge key in the document, and a write in the condition of a `select`.
+        ("k: 1\nc: 7\nj:\n  <<: &p {c: 1}\n  d: 6\n", "select(.k == 1) | (.k as $x ireduce (.; .j.c)) = 5", "k: 1\nc: 7\nj:\n  c: 1\n  d: 6"),
+        ("k: 1\nc: 7\nj:\n  <<: &p {c: 1}\n  d: 6\n", ".z = 1 | (.k as $x ireduce (.; .j.c)) = 5", "k: 1\nc: 7\nj:\n  c: 1\n  d: 6\nz: 1"),
+        ("p: &p {c: 1}\nj:\n  <<: *p\n  d: 6\nk: 1\n", ".z = 1 | (.k as $x ireduce (.; .j.c)) |= 5", "p: &p {c: 1}\nj:\n  !!merge <<: *p\n  d: 6\nk: 1\nz: 1"),
+        ("a: x\nk: 0\n", "select((.k = 3) | .k == 3) | (.a as $x ireduce (.; .k)) = 5", "a: x\nk: 3"),
+        ("a: x\nk: 0\n", "select(del(.a)) | (.a as $x ireduce (.; .k)) = 5", "k: 0"),
     ])
 }
 
@@ -145,6 +151,11 @@ fn still_refused_10078() -> Result<()> {
         ("k: 1\nl:\n  - 3\n  - 1\nm:\n  c: 1\n  b: 2\n", r#"{"a": .k, "b": .l} | del((.[] as $x ireduce (0; $x)))"#),
         ("k: 1\nl:\n  - 3\n  - 1\nm:\n  c: 1\n  b: 2\n", ".m | keys | del((.[] as $x ireduce (0; $x)))"),
         ("k: 1\nl:\n  - 3\n  - 1\nm:\n  c: 1\n  b: 2\n", ".l | sort | del((.[0] as $x ireduce (.; .[0])))"),
+        ("k: 1\nc: 7\nj:\n  <<: &p {c: 1}\n  d: 6\n", "select(.k == 1) | del((.k as $x ireduce (.; .j.c)))"),
+        ("k: 1\nc: 7\nj:\n  <<: &p {c: 1}\n  d: 6\n", ".z = 1 | del((.k as $x ireduce (.; .j.c)))"),
+        ("k:\n  a: 1\n  b: 2\nz: 0\n", ".k | del((.a as $x ireduce (.; $x | parent | .b)))"),
+        ("a: x\nk: 0\n", ".z = 1 | del((.a as $x ireduce (.; $x | parent | .k)))"),
+        ("k:\n  a: 1\n  b: 2\nz: 0\n", ".z = 1 | del((.k.a as $x ireduce (.; $x | parent)))"),
     ];
     for (doc, filter) in rows {
         let (out, err, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;

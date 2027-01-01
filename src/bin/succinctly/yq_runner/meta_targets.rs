@@ -864,7 +864,8 @@ pub(super) fn resolve_fold_write_targets<W: AsRef<[u64]> + Clone>(
             )
         })
     };
-    let src = FoldSource::Cursor(cursor.is_container(), &eval, &exists);
+    let merges = || succinctly::yaml::may_hold_merge_keys(cursor);
+    let src = FoldSource::Cursor(cursor.is_container(), &eval, &exists, &merges);
     resolve_fold_write_targets_in(&src, expr)
 }
 
@@ -894,6 +895,7 @@ enum FoldSource<'a> {
         bool,
         &'a dyn Fn(&Expr) -> Option<Vec<OwnedValue>>,
         &'a dyn Fn(&[OwnedValue]) -> bool,
+        &'a dyn Fn() -> bool,
     ),
     /// What the stages `prefix` leave of `src` (#10078): the one `value` they answer, whose path
     /// in `src` is `base`.
@@ -906,10 +908,18 @@ enum FoldSource<'a> {
 }
 
 impl FoldSource<'_> {
+    fn may_hold_merge_keys(&self) -> bool {
+        match self {
+            Self::Cursor(.., merges) => merges(),
+            Self::Later { src, .. } => src.may_hold_merge_keys(),
+            Self::Owned(_) | Self::EvalAll(_) => false,
+        }
+    }
+
     fn eval(&self, q: &Expr) -> Option<Vec<OwnedValue>> {
         match self {
             Self::Owned(v) => evaluate_input_quiet(v, q),
-            Self::Cursor(_, eval, _) => eval(q),
+            Self::Cursor(_, eval, ..) => eval(q),
             Self::Later { src, prefix, .. } => {
                 let mut stages = prefix.to_vec();
                 stages.push(q.clone());
@@ -1029,7 +1039,8 @@ fn resolve_later_fold_writes(cursor: &FoldSource<'_>, stages: &mut [Expr]) -> bo
 ///
 /// `None`, to run as written, unless each stage of `prefix` leaves the nodes below its answer their
 /// places ([`keeps_places`]), and `prefix` can be run once more and answers exactly one node: yq
-/// folds the whole list of nodes at once, which one path per node does not say.
+/// folds the whole list of nodes at once, which one path per node does not say. Nor on a document
+/// that may hold a merge key: the path of a merged member names a key that may be another node's.
 fn resolve_later_fold_write(
     cursor: &FoldSource<'_>,
     prefix: &[Expr],
@@ -1043,6 +1054,7 @@ fn resolve_later_fold_write(
         || !prefix
             .iter()
             .all(|stage| keeps_places(stage) && repeats(stage))
+        || cursor.may_hold_merge_keys()
     {
         return None;
     }
@@ -1091,7 +1103,8 @@ fn keeps_places(stage: &Expr) -> bool {
         }
     }
     match strip_parens(stage) {
-        Expr::Identity | Expr::Iterate | Expr::Builtin(Builtin::Select(_)) => true,
+        Expr::Identity | Expr::Iterate => true,
+        Expr::Builtin(Builtin::Select(condition)) => !holds_write(condition),
         Expr::Pipe(stages) => stages.iter().all(keeps_places),
         Expr::Assign { path, value }
         | Expr::CompoundAssign { path, value, .. }
@@ -1224,8 +1237,13 @@ fn resolve_fold_target(
     if matches!(strip_parens(effective_init), Expr::Literal(_)) && cursor.eval(source)?.is_empty() {
         return no_node();
     }
-    // So does a `del` whose source reads a key that is not there.
+    // So does a `del` whose source reads a key that is not there, or that climbs with `parent`.
     if let (2, FoldSource::Later { value, .. }) = (role, cursor) {
+        if jq::walk::contains_builtin(target, |b| {
+            matches!(b, Builtin::Parent | Builtin::ParentN(_))
+        }) {
+            return None;
+        }
         let read = probe_fold_targets(cursor, source)?;
         let is_there = |(_, path): &ProbedTarget| {
             path.as_array()
@@ -1256,7 +1274,7 @@ fn resolve_fold_target(
             return None; // patchcov: coverage tolerate-line reason="unreachable: navigation_for matched Array"
         };
         let missing = match cursor {
-            FoldSource::Cursor(_, _, exists) => first_missing(&steps, *exists),
+            FoldSource::Cursor(_, _, exists, _) => first_missing(&steps, *exists),
             FoldSource::Owned(d) | FoldSource::Later { value: d, .. } => {
                 first_missing(&steps, &|s| steps_exist_on_owned(d, s))
             }
