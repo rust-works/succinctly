@@ -130,6 +130,40 @@ fn beside_other_writes() -> Result<()> {
     ])
 }
 
+/// Not followed: the node the variable names and a target are both written by other stages. The
+/// target keeps its own tag and quoting, as in yq.
+#[test]
+fn a_target_written_before_keeps_its_own_tag_and_quoting() -> Result<()> {
+    const P: &str = "p:\n  - y: 'o'\n  - y: !T \"o\"\n";
+    const WANT: &str = "p:\n  - y: 'X'\n  - y: !T \"X\"\n";
+    for (filter, r, rest) in [
+        (
+            r#".r as $d | . *= {"z": 4} | .p[].y = $d"#,
+            "r: X\n",
+            "z: 4\n",
+        ),
+        (
+            r#".r as $d | .r = 1 | .p[1].y = "q" | .p[].y = $d"#,
+            "r: 1\n",
+            "",
+        ),
+        (
+            r#".r as $d | .p[1].y = "q" | .p[].y = $d | .r = 1"#,
+            "r: 1\n",
+            "",
+        ),
+        (
+            r#".r as $d | .r = 1 | .c = $d | .p[1].y = "q" | .p[].y = .c"#,
+            "r: 1\n",
+            "c: X\n",
+        ),
+    ] {
+        let (out, code) = run_yq_stdin(filter, &format!("r: X\n{P}"), &[])?;
+        assert_eq!((out, code), (format!("{r}{WANT}{rest}"), 0), "{filter}");
+    }
+    Ok(())
+}
+
 /// Not followed: the first target holds the node the variable names.
 #[test]
 fn a_target_around_the_source_keeps_its_value() -> Result<()> {

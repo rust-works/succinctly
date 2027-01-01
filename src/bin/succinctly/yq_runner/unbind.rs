@@ -1131,6 +1131,10 @@ pub(super) struct UnbindState<'a, 'e> {
     /// Whether a stage wrote below an alias in `pristine_copies`, which the evaluator does to its
     /// anchor: `cur_doc` and `mutated_paths` say nothing of that, so the chain is given up (#9135).
     pub(super) wrote_through_copy: bool,
+    /// Whether a stage was followed by [`Self::resolve_iterated_target`]. The chain is then given up,
+    /// as it was before #10149, where a deferred copy has a target written before it: that copy does
+    /// not know what the target was, and would take its tag, quoting and block style away.
+    pub(super) names_iterated: bool,
 }
 
 impl<'e> UnbindState<'_, 'e> {
@@ -2398,6 +2402,7 @@ impl<'e> UnbindState<'_, 'e> {
             fixed
         } else if compound_op.is_none() {
             iterated = Some(path_expr);
+            self.names_iterated = true;
             self.resolve_iterated_target(path_expr, value_expr)?
         } else {
             return None;
@@ -2781,6 +2786,7 @@ fn unbound_assign_chain(
         pending_unlinked_copies: Vec::new(),
         alias_copies: Vec::new(),
         wrote_through_copy: false,
+        names_iterated: false,
     };
     state.walk(expr)?;
     if state.wrote_through_copy {
@@ -2796,6 +2802,10 @@ fn unbound_assign_chain(
         if wrote_below_linked || !state.is_pristine(&copy.source) {
             state.pristine_copies.push(copy);
         }
+    }
+    let written_before = |copy: &PristineVarCopy| !copy.old_from_pristine;
+    if state.names_iterated && state.pristine_copies.iter().any(written_before) {
+        return None;
     }
     let out_expr = match state.out_stages.len() {
         0 => Expr::Identity,
