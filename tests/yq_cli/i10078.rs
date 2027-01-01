@@ -133,8 +133,8 @@ fn still_runs_as_written_10078() -> Result<()> {
         ("k: 1\nc: 7\nj:\n  <<: &p {c: 1}\n  d: 6\n", "select(.k == 1) | (.k as $x ireduce (.; .j.c)) = 5", "k: 1\nc: 7\nj:\n  c: 1\n  d: 6"),
         ("k: 1\nc: 7\nj:\n  <<: &p {c: 1}\n  d: 6\n", ".z = 1 | (.k as $x ireduce (.; .j.c)) = 5", "k: 1\nc: 7\nj:\n  c: 1\n  d: 6\nz: 1"),
         ("p: &p {c: 1}\nj:\n  <<: *p\n  d: 6\nk: 1\n", ".z = 1 | (.k as $x ireduce (.; .j.c)) |= 5", "p: &p {c: 1}\nj:\n  !!merge <<: *p\n  d: 6\nk: 1\nz: 1"),
-        ("a: x\nk: 0\n", "select((.k = 3) | .k == 3) | (.a as $x ireduce (.; .k)) = 5", "a: x\nk: 3"),
-        ("a: x\nk: 0\n", "select(del(.a)) | (.a as $x ireduce (.; .k)) = 5", "k: 0"),
+        ("a: x\nk: 0\n", "select((.k = 3) | .k == 3) | (.a as $x ireduce (.; .k)) = 5", "a: x\nk: 5"),
+        ("a: x\nk: 0\n", "select(del(.a)) | (.a as $x ireduce (.; .k)) = 5", "k: 5"),
     ])
 }
 

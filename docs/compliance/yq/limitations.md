@@ -1873,7 +1873,6 @@ Such a target still runs as written, so its write is dropped and its `del` fails
 
 - an earlier stage is anything else, such as a construction (`{"a": .k}`, `.m = {"c": .k}`), `keys`, `sort`, `map(..)`, `with_entries(..)`, `. + {..}` or a write to `.` itself, since the place of a node below a built one is not kept;
 - the document may hold a merge key (`<<`), whose members have the path of another node;
-- the condition of an earlier `select` holds a write (`select((.k = 3) | .k == 3)`);
 - several nodes reach the write (`.l[] | (..) = 5`), or the run is `--eval-all`;
 - the write stands in a `with` body or another nested filter (`.z = 1 | with(.; (..) = 5)`);
 - an earlier stage holds `now`, `shuffle`, `system`, `debug` or another effect, which a second run would repeat;
