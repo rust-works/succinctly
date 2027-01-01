@@ -47,12 +47,14 @@ pub(super) fn supported(expr: &Expr) -> bool {
         // A spelled integer key (`.m[0x1]`, #7999) or literal bracket key (`.m[~]`, #4136).
         Expr::IndexExpr { .. } => expr.static_bracket_target().is_some_and(supported),
         Expr::Paren(inner) => supported(inner),
-        // #8140: the value writes of a split comma target may go past a slice.
+        // #8140: the value writes of a split comma target may go past a slice, and (#10119) that of a
+        // split `...` target goes through a `..`.
         Expr::Pipe(parts) => {
             built_collection_write_pipe(parts)
                 || parts.iter().enumerate().all(|(i, part)| {
                     supported(part)
-                        || (sliced_write(part) && parts.iter().any(split_rename))
+                        || ((sliced_write(part) || descended_write(part))
+                            && parts.iter().any(split_rename))
                         || (literal_fan_out(part).is_some() && parts.iter().any(root_merge))
                         || (entry_selection(part) && after_entry_list(parts, i))
                         || (key_listing_seq_op(part)
@@ -1252,6 +1254,25 @@ fn sliced_write(expr: &Expr) -> bool {
             path,
             filter: value,
         } => sliced_path(path) && is_closed_literal(value),
+        _ => false,
+    }
+}
+
+/// The value write of a split `...` target (#10119): `PATH = LITERAL` or `PATH |= LITERAL`, `PATH` a
+/// [`rename_target`] that goes through a `..`.
+fn descended_write(expr: &Expr) -> bool {
+    match expr {
+        Expr::Assign { path, value }
+        | Expr::Update {
+            path,
+            filter: value,
+        } => {
+            is_closed_literal(value)
+                && rename_target(path)
+                && succinctly::jq::walk::any_subexpr(path, &mut |e| {
+                    matches!(e, Expr::RecursiveDescent)
+                })
+        }
         _ => false,
     }
 }
@@ -5083,7 +5104,12 @@ fn trace_at_depth(
                 // Not every such stage still reads a list (`to_entries | from_entries |
                 // sort_by(.)` sorts the mapping): the ordinary replay answers those.
                 let listed = after_entry_list(parts, i);
-                let selected = if listed && entry_selection(part) {
+                let selected = if descended_write(part) && parts.iter().any(split_rename) {
+                    // #10119: each node the write reaches is written where it stands.
+                    let result = evaluated(part, &pair.0)?;
+                    let tree = reconcile_presentation(&pair.0, &pair.1, &result, &[]);
+                    Some((result, tree))
+                } else if listed && entry_selection(part) {
                     // `sort_by` over a list of key strings finds no entry's `key` to place.
                     selected_entries(part, &pair).or_else(|| reorder_listed_keys(part, &pair))
                 } else if after_key_listing(parts, i) {

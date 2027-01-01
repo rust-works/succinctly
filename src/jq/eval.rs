@@ -81628,6 +81628,8 @@ type RenameGroup = (Vec<Expr>, Vec<(String, NewKey)>);
 fn rename_members(root: &mut OwnedValue, renames: &[(Expr, NewKey)]) -> Result<(), EvalError> {
     // The renames of each parent mapping, in the order the parents first appear.
     let mut groups: Vec<RenameGroup> = Vec::new();
+    // Where each parent's group is, by its text: a `..` can name a member of every record (#10119).
+    let mut group_at: BTreeMap<String, usize> = BTreeMap::new();
     for (path, new_key) in renames {
         let mut components = Vec::new();
         push_path_components(&mut components, path);
@@ -81637,11 +81639,11 @@ fn rename_members(root: &mut OwnedValue, renames: &[(Expr, NewKey)]) -> Result<(
         let Expr::Field(old_key) = unwrap_path_component(last).0 else {
             continue;
         };
-        let pair = (old_key.clone(), new_key.clone());
-        match groups.iter_mut().find(|(known, _)| known == parents) {
-            Some((_, pairs)) => pairs.push(pair),
-            None => groups.push((parents.to_vec(), vec![pair])),
-        }
+        let at = *group_at.entry(format!("{parents:?}")).or_insert_with(|| {
+            groups.push((parents.to_vec(), Vec::new()));
+            groups.len() - 1
+        });
+        groups[at].1.push((old_key.clone(), new_key.clone()));
     }
     for (parents, pairs) in groups {
         let Some(map) = mapping_at_mut(root, &parents) else {
