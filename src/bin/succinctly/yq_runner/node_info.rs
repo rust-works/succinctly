@@ -220,7 +220,7 @@ fn of_node<W: AsRef<[u64]> + Clone>(
         anchor: node.anchor().unwrap_or_default().to_string(),
         // Without the file's header, which yq sets aside before it parses.
         head_comment: DocumentCursor::head_comment_yq_raw(&node).join("\n"),
-        line_comment: DocumentCursor::line_comment_raw(&node).unwrap_or_default(),
+        line_comment: DocumentCursor::joined_line_comments_raw(&node).unwrap_or_default(),
         foot_comment: DocumentCursor::foot_comment_raw(&node).join("\n"),
         line: DocumentCursor::line(&node),
         column: DocumentCursor::column(&node),

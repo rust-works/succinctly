@@ -122,20 +122,12 @@ pub struct NodeComments {
     pub foot: Vec<(u32, u32)>,
 }
 
-/// What a comment on the line of a flow collection's comma is, when it follows an element and
-/// that line is not the element's own (#6334).
+/// What a comment on the line of a flow collection's comma is, when it follows an element (#6334).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CommaLine {
-    /// The comma is on the element's line (or the comment is not on the comma's): a comment on
-    /// that line is the element's line comment.
+    /// The element's line comment (or the comment is not on a comma's line). Where the comma starts
+    /// a line below an element that has a line comment already, it is a further line of that (#9970).
     Own,
-    /// The comma starts a line and the element has a line comment already: yq reads the comment
-    /// as the head of what follows.
-    Head,
-    /// The comma starts a line after an element that has a line comment already, and that is a single
-    /// pair in a flow sequence or has its foot above the comma: yq appends the comment to that line
-    /// comment.
-    Append,
     /// Comments on lines of their own came before the comma: yq defers a comment on the comma's
     /// line to the next value (or closing collection) while dropping the own-line comments before
     /// a trailing comma.
@@ -152,15 +144,6 @@ enum FlowOwner {
     /// After an empty value (`a: ,`, or `a:` at the end of its line), whose token yq has none of to
     /// hang the comment on: it goes to the next value read, or to the collection that closes first.
     NextValue,
-}
-
-impl FlowOwner {
-    fn node(self) -> Option<usize> {
-        match self {
-            Self::Node(bp) => Some(bp),
-            Self::Nobody | Self::NextValue => None,
-        }
-    }
 }
 
 /// An open block sequence, as [`Parser::seq_frames`] tracks it (#1079).
@@ -8917,8 +8900,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// element `owner` names, is that element's own line comment (#6334): `[a, # c` / `  b]`.
     /// A comment on a line of its own is held for the element that follows it, or for the
     /// collection's last element when the closing bracket does (`take_flow_head`,
-    /// `give_flow_foot`). What a comment on the line of a comma that starts its own line is depends
-    /// on `on_comma_line`.
+    /// `give_flow_foot`). What a comment on the line of a comma is depends on `on_comma_line`.
     ///
     /// Returns how many of the held comments are the foot of what the cursor starts after, for
     /// [`Self::give_flow_run_foot`]: those of the block directly under it, when a blank line ends
@@ -8969,7 +8951,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     let start = self.pos;
                     let blank_above = core::mem::take(&mut breaks) >= 2;
                     match (owner, on_comma_line) {
-                        (FlowOwner::Node(bp), CommaLine::Own | CommaLine::Append) if same_line => {
+                        (FlowOwner::Node(bp), CommaLine::Own) if same_line => {
                             self.maybe_capture_line_comment(bp);
                             self.skip_to_eol();
                         }
@@ -8983,7 +8965,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                         _ => {
                             self.skip_to_eol();
                             let range = (start as u32, self.pos as u32);
-                            if !same_line || (on_comma_line == CommaLine::Head) {
+                            if !same_line {
                                 let held = self.flow_own_comments.len();
                                 if blank_above && held > already_held {
                                     if !in_first_block || !self.flow_run_is_foot(owner, from) {
@@ -9066,23 +9048,14 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         given
     }
 
-    /// What a comment on the line of the comma at `comma_pos` is, after the element at `owner` that
-    /// ended at `element_end` (#6334): the element's line comment, unless own-line comments came
-    /// before the comma (deferred to the next value or closing collection, like [`FlowOwner::NextValue`]),
-    /// or the comma starts a line of its own and the element has a line comment already (the head
-    /// of what follows, or appended after a single pair in a flow sequence).
-    fn comma_line(&self, owner: Option<usize>, element_end: usize, comma_pos: usize) -> CommaLine {
-        if !self.flow_own_comments.is_empty() {
-            return CommaLine::Drop;
-        }
-        let starts_line = self.slice_contains_any_break(element_end.min(comma_pos), comma_pos);
-        // Looked up for a comma that starts a line only, which keeps the map off the common path.
-        if starts_line
-            && owner.is_some_and(|bp| self.comments.get(&bp).is_some_and(|c| !c.line.is_empty()))
-        {
-            CommaLine::Head
-        } else {
+    /// What a comment on the line of the comma at the cursor is (#6334): the line comment of the
+    /// element before it, unless own-line comments came before the comma (deferred to the next value
+    /// or closing collection, like [`FlowOwner::NextValue`]).
+    fn comma_line(&self) -> CommaLine {
+        if self.flow_own_comments.is_empty() {
             CommaLine::Own
+        } else {
+            CommaLine::Drop
         }
     }
 
@@ -9769,12 +9742,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let mut first = true;
         // What a comment on the line the cursor is on belongs to (#6334).
         let mut prev_element = FlowOwner::Nobody;
-        // The last element read and where it ended, for a foot comment and for a comma that starts
-        // a line (#6334).
+        // The last element read, for a foot comment (#6334).
         let mut last_element: Option<usize> = None;
-        let mut element_end = self.pos;
-        // Whether that element is a single pair.
-        let mut after_pair = false;
         // Whether a trailing comma followed own-line comments, leaving any own-line comments
         // after the comma to become the closing collection's foot (#6334).
         let mut dropped_trailing_comma = false;
@@ -9804,15 +9773,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     );
                 }
                 let comma_pos = self.pos;
-                let on_comma_line = self.comma_line(prev_element.node(), element_end, comma_pos);
-                // yq appends a later comma-line comment to a single pair's own comment inside its
-                // braces, and to that of any element whose foot is above the comma (#6334).
-                let on_comma_line =
-                    if on_comma_line == CommaLine::Head && (after_pair || below_foot) {
-                        CommaLine::Append
-                    } else {
-                        on_comma_line
-                    };
+                let on_comma_line = self.comma_line();
                 self.advance(); // Skip `,`
                 let own_before_comma = self.flow_own_comments.len();
                 let run =
@@ -9864,7 +9825,6 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             let is_mapping_entry = is_explicit_key || self.looks_like_flow_mapping_entry();
             // A single pair is a mapping of its own, whose key owns the comments (#6334).
             let marked_bp = element_bp + usize::from(is_mapping_entry);
-            after_pair = is_mapping_entry;
             self.take_flow_head(marked_bp);
             last_element = Some(marked_bp);
             if self.json_strict && is_mapping_entry {
@@ -9896,7 +9856,6 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 self.take_flow_nested_foot(element_bp, element_bp);
                 FlowOwner::Node(element_bp)
             };
-            element_end = self.pos;
             let run = self.skip_flow_whitespace_noting_line_comment(prev_element, CommaLine::Own);
             below_foot = self.give_flow_run_foot(run, last_element) || below_key_foot;
         }
@@ -10181,9 +10140,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let mut first = true;
         // What a comment on the line the cursor is on belongs to (#6334).
         let mut prev_value = FlowOwner::Nobody;
-        // The last entry's key and where the entry ended, as in a flow sequence (#6334).
+        // The last entry's key, as in a flow sequence (#6334).
         let mut last_key: Option<usize> = None;
-        let mut entry_end = self.pos;
         let mut dropped_trailing_comma = false;
         while self.peek() != Some(b'}') {
             if self.peek().is_none() {
@@ -10206,13 +10164,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                         self.err_unexpected_char(self.pos, "expected ',' or '}' in flow mapping")
                     );
                 }
-                let on_comma_line = self.comma_line(prev_value.node(), entry_end, self.pos);
-                // As in a flow sequence (#6334).
-                let on_comma_line = if on_comma_line == CommaLine::Head && below_foot {
-                    CommaLine::Append
-                } else {
-                    on_comma_line
-                };
+                let on_comma_line = self.comma_line();
                 self.advance(); // Skip `,`
                 let own_before_comma = self.flow_own_comments.len();
                 let run = self.skip_flow_whitespace_noting_line_comment(prev_value, on_comma_line);
@@ -10354,7 +10306,6 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 ));
             }
 
-            entry_end = self.pos;
             let run = self.skip_flow_whitespace_noting_line_comment(prev_value, CommaLine::Own);
             below_foot = self.give_flow_run_foot(run, last_key) || below_key_foot;
         }

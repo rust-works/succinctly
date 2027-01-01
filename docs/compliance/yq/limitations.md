@@ -9386,6 +9386,7 @@ documents x 8 filters, and #7230's random fuzz of 3,483 documents and writes. St
   A blank line between the last of those and the bracket is kept in `foot_comment`, and before a comment below the bracket that joins the same foot (`# d` / blank / `]` / `# e`), as in yq.
   In a CRLF file each of those comments has a blank line below it, as go-yaml reads it.
   A key with no value and an explicit `? key` take the comments below them the same way, and a comment on the line of a comma that follows such a foot joins the element's own line comment (`[a # l` / `# c` / blank / `, # m`).
+  So does one on the line of a comma that starts a line of its own directly below the element's line comment (`[[1] # l` / `, # m` / `b]`): `line_comment` answers both lines, and `b` gets no head comment, as in yq (#9970).
   A blank line right after a comma or colon on a line of its own is not kept, as in yq.
   Comments directly below the opening bracket and above a blank line belong to nothing, and are dropped, as in yq.
   None of this applies, in yq or here, to comments after a `:`, or below an element on the first line of the input (yq's own header lines not counted), where all of them stay together.

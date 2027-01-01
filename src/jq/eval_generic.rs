@@ -7874,7 +7874,7 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
             let style = kept_style(&target, VALUE_STYLE_STRING);
             let tag = target.explicit_tag_of_non_alias().map(str::to_string);
             let flow_comment = (style == "flow")
-                .then(|| target.line_comment_raw())
+                .then(|| joined_line_comments_raw(&target))
                 .flatten();
             if !style.is_empty() || tag.is_some() || flow_comment.is_some() {
                 own_meta.note_alias_target(style, tag, flow_comment);
@@ -10787,7 +10787,7 @@ fn collect_props_comments<C: DocumentCursor>(
     }
     fn own_comment<C: DocumentCursor>(node: &C, text: &mut String) {
         text.push_str(strip_hash(&node.head_comment_yq_raw().join("\n")));
-        if let Some(line) = node.line_comment_raw() {
+        if let Some(line) = joined_line_comments_raw(node) {
             text.push_str(strip_hash(&line));
         }
     }
@@ -11515,9 +11515,14 @@ fn yq_node_yaml_text<S: EvalSemantics, C: DocumentCursor>(
         Some(name) => {
             text.push('*');
             text.push_str(name);
-            if let Some(comment) = cursor.line_comment_raw() {
-                text.push(' ');
-                text.push_str(&comment);
+            // A further line stands below an empty one, as after any node at column 0 (#9970).
+            for (i, comment) in cursor.line_comments_raw().iter().enumerate() {
+                text.push_str(match i {
+                    0 => " ",
+                    1 => "\n\n",
+                    _ => "\n",
+                });
+                text.push_str(comment);
             }
         }
         // #8662: a scalar is written as the value of a `key:` is.
