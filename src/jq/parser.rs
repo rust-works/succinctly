@@ -43,7 +43,8 @@ use super::eval::{
     yq_parse_int64, yq_settle_parent_steps, EvalError, EvalSemantics, JqSemantics, YqSemantics,
 };
 use super::eval_generic::{
-    ireduce_node_read_tuple, yq_body_style, yq_has_flat_built_once_stage, yq_once_wrapper_body,
+    ireduce_node_read_tuple, strip_parens, yq_body_style, yq_has_flat_built_once_stage,
+    yq_once_wrapper_body,
 };
 use super::expr::{
     ArithOp, ArithSettleMemo, AssignOp, Builtin, CompareOp, Expr, FormatType, FuncDefBound, Import,
@@ -232,11 +233,125 @@ fn ireduce_update_builds(update: &Expr) -> bool {
     }
 }
 
+/// Which text encoders right after the loop variable are taken at its node (#10076).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IreduceTexts {
+    /// None: the fold may stand for a node of the document.
+    Left,
+    /// `$name | to_yaml`.
+    OfNode,
+    /// That, and `$name.b | to_yaml` ([`ireduce_path_text`]).
+    OfPath,
+}
+
+/// Whether `expr` evaluates every part of itself over its own context at each step, so taking a
+/// `$name.b | to_yaml` of it before the fold raises no error the step would not (#10076). A pipe
+/// reads variables in its first stage alone: a later one may run over an empty context, where
+/// `$bound | .[]` yields nothing and yq's `$name` still answers.
+fn ireduce_part_is_eager(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identity | Expr::Literal(_) | Expr::Var(_) => true,
+        Expr::Paren(inner) | Expr::Array(inner) => ireduce_part_is_eager(inner),
+        Expr::Comma(items) => items.iter().all(ireduce_part_is_eager),
+        Expr::Arithmetic {
+            op: ArithOp::Add,
+            left,
+            right,
+            ..
+        } => ireduce_part_is_eager(left) && ireduce_part_is_eager(right),
+        Expr::StringInterpolation(parts) => parts.iter().all(|part| match part {
+            StringPart::Literal(_) => true,
+            StringPart::Expr(slot) => ireduce_part_is_eager(slot),
+        }),
+        Expr::Object(entries) => entries.iter().all(|entry| {
+            // A key that answers nothing leaves its value unevaluated; an interpolation is one.
+            let key = match &entry.key {
+                ObjectKey::Expr(key) => {
+                    let key = strip_parens(key);
+                    matches!(key, Expr::StringInterpolation(_)) && ireduce_part_is_eager(key)
+                }
+                ObjectKey::Literal(_) | ObjectKey::Bare => true,
+            };
+            key && ireduce_part_is_eager(&entry.value)
+        }),
+        Expr::Pipe(stages) => stages.split_first().is_some_and(|(head, rest)| {
+            let mut flat: Vec<&Expr> = Vec::new();
+            for stage in rest {
+                flatten_ireduce_pipe(stage, &mut flat);
+            }
+            ireduce_part_is_eager(head)
+                && flat.iter().all(|stage| {
+                    is_ireduce_path_step(stage)
+                        || stage.is_yq_node_text()
+                        || matches!(
+                            stage,
+                            Expr::Builtin(
+                                Builtin::Tag
+                                    | Builtin::Length
+                                    | Builtin::Upcase
+                                    | Builtin::Downcase
+                                    | Builtin::Trim
+                            )
+                        )
+                })
+        }),
+        step => is_ireduce_path_step(step),
+    }
+}
+
+/// Whether an `ireduce` update is `. + ...` with every part eager ([`ireduce_part_is_eager`]): its
+/// state is then never empty, and neither is the context any part of it reads (#10076).
+fn ireduce_update_extends_its_state(update: &Expr) -> bool {
+    fn starts_at_state(expr: &Expr) -> bool {
+        match expr {
+            Expr::Paren(inner) => starts_at_state(inner),
+            Expr::Arithmetic { left, .. } => starts_at_state(left),
+            other => other.is_identity(),
+        }
+    }
+    starts_at_state(update) && ireduce_part_is_eager(update)
+}
+
+/// A step of `$name.b`, `$name[0]` or `$name[]`, whose key is part of the program.
+fn is_ireduce_path_step(stage: &Expr) -> bool {
+    matches!(
+        stage.yq_dotless_bracket().unwrap_or(stage),
+        Expr::Field(_) | Expr::Index { .. } | Expr::Iterate
+    )
+}
+
+/// The `PATH | to_yaml` right after a loop variable, as the READ that answers its texts, and the
+/// number of stages it takes (#10076). It is `([] + [PATH | to_yaml]) | .[]`, because an operand of
+/// `+` is where the update reads it: there an absent key yields nothing, and elsewhere `null`.
+fn ireduce_path_text(tail: &[&Expr]) -> Option<(Expr, usize)> {
+    let steps = tail
+        .iter()
+        .take_while(|stage| is_ireduce_path_step(stage))
+        .count();
+    let text = tail.get(steps).filter(|stage| stage.is_yq_node_text())?;
+    if steps == 0 {
+        return None;
+    }
+    let mut stages: Vec<Expr> = tail[..steps]
+        .iter()
+        .map(|stage| stage.yq_dotless_bracket().unwrap_or(stage).clone())
+        .collect();
+    stages.push((*text).clone());
+    let texts = Expr::arithmetic(
+        ArithOp::Add,
+        Expr::Array(Box::new(Expr::Comma(Vec::new()))),
+        Expr::Array(Box::new(Expr::pipe(stages))),
+    );
+    let read = Expr::pipe(vec![Expr::Paren(Box::new(texts)), Expr::Iterate]);
+    Some((read, steps + 1))
+}
+
 /// Replace each `$name | ... | READ` chain in `update` with `$bound | .[]` (#6088, #9483), and each
 /// `$name | to_yaml` ([`Expr::is_yq_node_text`]) with `$bound` alone (#10076).
 ///
 /// The text is a plain `$bound` because yq answers `$name` over an empty context
-/// (`select(false) | "\($x)"`), where a `.[]` stage would yield nothing.
+/// (`select(false) | "\($x)"`), where a `.[]` stage would yield nothing. The text of a path under
+/// it may be no text, so it is `$bound | .[]`, and is taken in no update that could meet one.
 ///
 /// Captures up through the last hoistable node-reading stage ([`is_node_read`]) and appends the
 /// chain to `reads` the first time it is met. A read that outputs nothing (`key` of a root) then
@@ -245,7 +360,7 @@ fn replace_node_reads(
     update: &Expr,
     name: &str,
     bound_in_update: &BTreeSet<String>,
-    texts: bool,
+    texts: IreduceTexts,
     reads: &mut Vec<(Expr, String)>,
 ) -> Expr {
     if let Expr::If {
@@ -307,12 +422,20 @@ fn replace_node_reads(
             let text_at = |at: usize| -> Option<&Expr> {
                 flat.get(at)
                     .copied()
-                    .filter(|e| texts && e.is_yq_node_text())
+                    .filter(|e| texts != IreduceTexts::Left && e.is_yq_node_text())
+            };
+            // Only the head of a pipe: see `ireduce_part_is_eager`.
+            let path_text = match flat[0] {
+                Expr::Var(v) if v == name && texts == IreduceTexts::OfPath => {
+                    ireduce_path_text(&flat[1..])
+                }
+                _ => None,
             };
             let has_read = flat.iter().enumerate().any(|(i, s)| {
                 matches!(s, Expr::Var(v) if v == name)
                     && (find_ireduce_read_end(&flat[i + 1..], name, bound_in_update).is_some()
-                        || text_at(i + 1).is_some())
+                        || text_at(i + 1).is_some()
+                        || (i == 0 && path_text.is_some()))
             });
             if has_read {
                 let mut out: Vec<Expr> = Vec::new();
@@ -335,6 +458,12 @@ fn replace_node_reads(
                             if let Some(text) = text_at(i + 1) {
                                 out.push(ireduce_read_var(text.clone(), name, reads));
                                 i += 2;
+                                continue;
+                            }
+                            if let (0, Some((read, taken))) = (i, &path_text) {
+                                out.push(ireduce_read_var(read.clone(), name, reads));
+                                out.push(Expr::Iterate);
+                                i = taken + 1;
                                 continue;
                             }
                         }
@@ -370,8 +499,10 @@ fn replace_node_reads(
 ///
 /// The text is taken only where the fold's result is a value the fold builds: over a literal or
 /// empty INIT, by an update that ends in one ([`ireduce_update_builds`]) and reads `$v` nowhere
-/// else. Any other fold may stand for a node of the document (the target of a write, a copy that
-/// keeps its comments), and the passes that follow that node know it by the fold as written.
+/// else. The text of a path under it (`$v.b | to_yaml`) is taken where the update also extends its
+/// state ([`ireduce_update_extends_its_state`]). Any other fold may stand for a node of the document
+/// (the target of a write, a copy that keeps its comments), and the passes that follow that node
+/// know it by the fold as written.
 #[inline(never)] // one rare call site (`ireduce`): out of line, so it does not grow the parser's inlined body (#6088)
 fn bind_ireduce_node_reads(
     source: Expr,
@@ -387,14 +518,26 @@ fn bind_ireduce_node_reads(
     if bound_in_update.contains(name) {
         return (source, patterns, update);
     }
-    let texts = ireduce_init_is_built(init) && ireduce_update_builds(&update);
+    let texts = if !(ireduce_init_is_built(init) && ireduce_update_builds(&update)) {
+        IreduceTexts::Left
+    } else if ireduce_update_extends_its_state(&update) {
+        IreduceTexts::OfPath
+    } else {
+        IreduceTexts::OfNode
+    };
     let mut reads: Vec<(Expr, String)> = Vec::new();
     let mut replaced = replace_node_reads(&update, name, &bound_in_update, texts, &mut reads);
-    if reads.iter().any(|(read, _)| read.is_yq_node_text())
+    if texts != IreduceTexts::Left
         && any_subexpr(&replaced, &mut |e| matches!(e, Expr::Var(v) if v == name))
     {
         reads.clear();
-        replaced = replace_node_reads(&update, name, &bound_in_update, false, &mut reads);
+        replaced = replace_node_reads(
+            &update,
+            name,
+            &bound_in_update,
+            IreduceTexts::Left,
+            &mut reads,
+        );
     }
     if reads.is_empty() {
         return (source, patterns, update);
