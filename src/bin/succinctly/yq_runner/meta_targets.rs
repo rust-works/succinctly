@@ -850,11 +850,27 @@ pub(super) fn resolve_fold_write_targets<W: AsRef<[u64]> + Clone>(
     if !jq::walk::any_subexpr(expr, &mut |e| matches!(e, Expr::Reduce { .. })) {
         return None;
     }
-    let eval = |q: &Expr| {
+    let run = |q: &Expr| -> Option<Vec<OwnedValue>> {
         let mut s = ErrorSink::silent();
         let r = CoreRoute::inner(None);
         let res = evaluate_yaml_cursor_core(cursor, q, &mut s, false, false, false, r).ok()?;
         (!s.hit()).then(|| res.into_iter().map(|(v, _)| v).collect())
+    };
+    // The paths of a fold name each key as the document spells it (#10114), but for one that an
+    // UPDATE selects by its value in `path`, which stays that value.
+    let eval = |q: &Expr| match q {
+        Expr::Pipe(stages)
+            if matches!(
+                &stages[..],
+                [Expr::Reduce { .. }, Expr::Builtin(Builtin::PathNoArg)]
+            ) =>
+        {
+            match spelled_key_paths(&run, q, false)? {
+                Ok(paths) => Some(paths),
+                Err(UnspelledPaths) => run(q),
+            }
+        }
+        _ => run(q),
     };
     let exists = |s: &[OwnedValue]| {
         navigation_for(&OwnedValue::Array(s.to_vec().into())).is_some_and(|n| {
@@ -1907,7 +1923,16 @@ fn answered_key_paths<W: AsRef<[u64]> + Clone>(
     query: &Expr,
     last_only: bool,
 ) -> Option<Result<Vec<OwnedValue>, UnspelledPaths>> {
-    let (paths, met) = jq::key_spelling::noting(|| query_answers(cursor, query));
+    spelled_key_paths(&|query| query_answers(cursor, query), query, last_only)
+}
+
+/// [`answered_key_paths`] of a `query` that `answers` runs.
+fn spelled_key_paths(
+    answers: &dyn Fn(&Expr) -> Option<Vec<OwnedValue>>,
+    query: &Expr,
+    last_only: bool,
+) -> Option<Result<Vec<OwnedValue>, UnspelledPaths>> {
+    let (paths, met) = jq::key_spelling::noting(|| answers(query));
     let paths = paths?;
     // The path of a key node (`...`) ends in the text of its value.
     let lists_keys = !met.is_empty()
@@ -1933,7 +1958,7 @@ fn answered_key_paths<W: AsRef<[u64]> + Clone>(
     if !respelled {
         return Some(Ok(paths));
     }
-    let spelled = jq::key_spelling::keeping(|| query_answers(cursor, query));
+    let spelled = jq::key_spelling::keeping(|| answers(query));
     let mut spelled = spelled.unwrap_or_default().into_iter();
     let found: Option<Vec<OwnedValue>> = paths
         .iter()
