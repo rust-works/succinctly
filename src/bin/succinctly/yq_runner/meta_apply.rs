@@ -1454,6 +1454,12 @@ fn type_by_tag(
     }
     let typed = match (reader, &*value) {
         (TagReader::Keeps, _) => None,
+        // `-r` prints a scalar result's own text, whatever its tag: `0x1F`, and no error for `zz`.
+        (TagReader::Json, _)
+            if path.is_empty() && RAW_SCALARS.load(std::sync::atomic::Ordering::SeqCst) =>
+        {
+            None
+        }
         (TagReader::Json, scalar) => {
             let text = match scalar {
                 OwnedValue::String(text) => Some(text.to_string()),

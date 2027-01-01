@@ -698,9 +698,30 @@ fn keep_last_tags(writes: &mut Vec<ResolvedMetaWrite>) {
 /// it (#10097), where that is a core tag and every stage after the write keeps the node's value
 /// ([`keeps_values_at`]): yq gives a node written later the tag of what is written.
 ///
+/// In a document whose nodes are `shared`, a later stage can write the node through another path
+/// (`.b.p = "ok"` or `.b.p tag = "!!str"`, with `b` an alias of the mapping), so only comments and
+/// styles may follow there.
+///
 /// Only for the writes of `stages` themselves, not those in a binding's body. `starts` is the length
 /// of `out` before each stage; it is short where a stage failed to evaluate.
-fn type_by_last_tags(stages: &[&Expr], starts: &[usize], out: &mut Vec<ResolvedMetaWrite>) {
+fn type_by_last_tags(
+    stages: &[&Expr],
+    starts: &[usize],
+    shared: bool,
+    out: &mut Vec<ResolvedMetaWrite>,
+) {
+    let keeps = |stage: &Expr, path: &[MetaPathStep]| match stage {
+        Expr::MetaAssign { slot, .. } if shared => matches!(
+            slot,
+            MetaSlot::LineComment
+                | MetaSlot::HeadComment
+                | MetaSlot::FootComment
+                | MetaSlot::Comments
+                | MetaSlot::Style
+        ),
+        _ if shared => is_value_identity_stage(stage),
+        _ => keeps_values_at(stage, path),
+    };
     if YAML_OUTPUT.load(std::sync::atomic::Ordering::SeqCst) || starts.len() != stages.len() {
         return;
     }
@@ -726,7 +747,7 @@ fn type_by_last_tags(stages: &[&Expr], starts: &[usize], out: &mut Vec<ResolvedM
             Expr::MetaAssign { .. } | Expr::Assign { .. }
         ) && stages[after..]
             .iter()
-            .all(|stage| keeps_values_at(stage, &write.path))
+            .all(|stage| keeps(stage, &write.path))
         {
             typed.push(ResolvedMetaWrite {
                 batch: out.len(),
@@ -1094,7 +1115,7 @@ fn resolve_pipeline_writes(
         }
     }
     if top {
-        type_by_last_tags(stages, &starts, out);
+        type_by_last_tags(stages, &starts, nodes.shared, out);
     }
     true
 }

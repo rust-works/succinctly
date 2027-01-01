@@ -834,6 +834,11 @@ pub(super) static CSV_SEPARATOR: std::sync::atomic::AtomicU8 =
 pub(super) static WRAP_SCALARS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// `-r` (`--unwrapScalar`) given as true: a scalar result is printed as its own text, which yq's JSON
+/// encoder then never reads (#10097). Set once from the flags.
+pub(super) static RAW_SCALARS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Temporarily enables [`WRAP_SCALARS`] (matching `--unwrapScalar=false`) for a single in-place
 /// re-render and restores the previous flag on drop (#8520).
 pub(super) struct WrapScalarsGuard(pub(super) bool);
