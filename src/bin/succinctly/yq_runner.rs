@@ -543,10 +543,13 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
 
     // `-j` is real yq's deprecated `--tojson` (#1731): cobra prints the warning while parsing
     // flags, so before everything else (`--version` included), and the alias is applied after
-    // flag parsing, so it wins over `-o` whichever came first.
-    if args.tojson {
+    // flag parsing, so it wins over `-o` whichever came first. `-j=false` warns too and leaves
+    // `-o` alone (#10180).
+    if let Some(tojson) = args.tojson {
         eprintln!("Flag --tojson has been deprecated, please use -o=json instead");
-        args.output_format = OutputFormat::Json;
+        if tojson {
+            args.output_format = OutputFormat::Json;
+        }
     }
 
     // #7025: `--split-exp-file` is `--split-exp` read from a file. It wins over `--split-exp`, and an
