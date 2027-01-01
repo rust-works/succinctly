@@ -10148,14 +10148,20 @@ These rows differ:
 - `--front-matter` with an explicit `-p xml` is refused (`--front-matter and --input-format xml are incompatible`), where yq decodes the front matter as XML.
 - yq's warning that `-o auto` defaults to YAML when `-p xml` is explicit is not written.
 
-### `from_props`, `from_csv`, `from_tsv`, `from_xml`, `to_xml`, `load_props` and `load_xml` — a round trip keeps its trailing newline ([#6998](https://github.com/rust-works/succinctly/issues/6998))
+### `from_props`, `from_csv`, `from_tsv`, `from_xml`, `to_xml`, `load_props` and `load_xml` ([#6998](https://github.com/rust-works/succinctly/issues/6998))
 
 The operators are the decoders and encoder of `-p props|csv|tsv|xml` and `-o xml` applied to a string or a file, so they carry those formats' rows (`-p xml`, `-o=xml`, `-p props`, `-p csv and -p tsv`).
 Every row of `tests/yq_cli/i6998.rs` was captured from yq v4.53.3.
 What differs:
 
-- yq's encode operators remove the trailing line break when the same path was decoded earlier in the pipe from text that had none (`"<a>1</a>" | from_xml | to_xml` is `<a>1</a>`, `"a: 1" | from_yaml | to_yaml` is `a: 1`), and this keeps it (`<a>1</a>\n`).
-  The rule is yq's `encodeOperator`, over every codec pair, and it is not implemented for `from_yaml` and `from_json` either.
+- yq's encode operators remove the trailing line break when the same path was decoded earlier in the pipe from text that had none (`"a: 1" | from_yaml | to_yaml` is `a: 1`), over every codec pair.
+  `succinctly yq` does too ([#10132](https://github.com/rust-works/succinctly/issues/10132)) where the encoder follows the decoder in one pipe and each stage between them answers the decoded node: a write, arithmetic with `.` on the left, `select`, `del`, `sort_keys`, `pick`, `omit`, `map_values`, `to_entries`, `sort`, `sort_by`, `reverse`, `unique`, `unique_by`, `flatten` or `length`.
+  The line break stays, where yq removes it:
+  - behind any other stage that yq answers at the decoded path: a binding (`from_yaml | . as $v | to_yaml`), `//`, a string function, or a literal or a new collection where the decoded text is no node of the document (`"a: 1" | from_yaml | {"b": .} | to_yaml`);
+  - for an encoder inside another stage (`from_yaml | (to_yaml, to_json)`, `from_yaml | .b = (. | to_yaml)`);
+  - anywhere in a program that uses `key`, or `...` other than to write a literal to all it names (`... comments=""`), since yq decodes a mapping key at a path of its own.
+
+  Under `--eval-all` over several files yq mixes up the texts at the same path of each (`.y | from_yaml | to_yaml` takes the last file's for all), and this reads each node's own.
 - A `to_xml` result of a `null` from `from_xml` is `<a>null</a>`, where yq's empty node writes `<a></a>`; `-o xml` of a run that read `-p xml` writes the empty element (`-p xml`, above).
 - `load_csv` and `load_tsv` are not yq operators and stay undefined.
 
