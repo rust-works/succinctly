@@ -1640,40 +1640,23 @@ fn test_flow_pair_value_on_the_next_line_4106() -> Result<()> {
     Ok(())
 }
 
-/// #2018: yq's `fromjson` runs its argument through go-yaml's quoted-scalar scanner, which rejects any
-/// `\u` escape that encodes a surrogate -- a lone high, a lone low and a valid pair alike -- naming where
-/// the quoted scalar starts and where the escape's first hex digit is. The JSON text reaches `fromjson`
-/// as data (a YAML block scalar with an explicit indent, so leading blanks survive), since a lone
-/// surrogate cannot be written in the filter itself. Messages
-/// captured from yq v4.53.3.
+/// #2018: yq's `fromjson` is `from_yaml` (#10175), whose scanner rejects any `\u` escape that
+/// encodes a surrogate -- a lone high, a lone low and a valid pair alike. The JSON text reaches
+/// `fromjson` as data (a YAML block scalar with an explicit indent, so leading blanks survive),
+/// since a lone surrogate cannot be written in the filter itself. yq v4.53.3 rejects every row;
+/// its message names the escape differently.
 #[test]
 fn test_fromjson_rejects_every_surrogate_escape_like_go_yaml_2018() -> Result<()> {
-    for (json, at) in [
-        (r#""x\ud83d\ude00y""#, "line 1: line 1, column 5"),
-        (r#""x\ud83d""#, "line 1: line 1, column 5"),
-        (r#""x\ude00""#, "line 1: line 1, column 5"),
-        (r#""\ud83d""#, "line 1: line 1, column 4"),
-        (r#""\ud83d\u0041""#, "line 1: line 1, column 4"),
-        (r#"["\ud83d\ude00"]"#, "line 1, column 2: line 1, column 5"),
-        (r#"  "x\ud83d""#, "line 1, column 3: line 1, column 7"),
-        (r#"{"k":"\ud83d"}"#, "line 1, column 6: line 1, column 9"),
-        (r#"{"\ud800": 1}"#, "line 1, column 2: line 1, column 5"),
-        // go-yaml counts characters, not bytes.
-        (r#"["é\ud83d"]"#, "line 1, column 2: line 1, column 6"),
-        (
-            r#"[ "😀", "\ud83d"]"#,
-            "line 1, column 8: line 1, column 11",
-        ),
-        // A `\n` starts a new line for both positions.
-        (
-            "{\n \"k\": \"\\ud83d\"\n}",
-            "line 2, column 7: line 2, column 10",
-        ),
-        (
-            "[\n  1,\n    \"ab\\ud83d\"]",
-            "line 3, column 5: line 3, column 10",
-        ),
-        ("\"a\nb\\ud83d\"", "line 1: line 2, column 4"),
+    for json in [
+        r#""x\ud83d\ude00y""#,
+        r#""x\ud83d""#,
+        r#""x\ude00""#,
+        r#""\ud83d\u0041""#,
+        r#"["\ud83d\ude00"]"#,
+        r#"{"k":"\ud83d"}"#,
+        r#"{"\ud800": 1}"#,
+        "{\n \"k\": \"\\ud83d\"\n}",
+        "\"a\nb\\ud83d\"",
     ] {
         let doc = format!(
             "|2-\n{}\n",
@@ -1686,9 +1669,7 @@ fn test_fromjson_rejects_every_surrogate_escape_like_go_yaml_2018() -> Result<()
             run_yq_stdin_with_stderr("fromjson", &doc, &["-o=json", "-I=0"])?;
         assert_eq!((stdout.as_str(), code), ("", 1), "{json:?}: {stderr:?}");
         assert!(
-            stderr.contains(&format!(
-                "yaml: while scanning a quoted scalar at {at}: found invalid Unicode character escape code"
-            )),
+            stderr.contains("found unknown escape character"),
             "{json:?}: {stderr:?}"
         );
     }
@@ -42891,19 +42872,10 @@ fn test_abs_agrees_with_yq_modes_own_null_ordering_3041() -> Result<()> {
     Ok(())
 }
 
-/// #2008 (code review): `fromjson`'s former shared decoder
-/// (`parse_json_string_value` in `eval.rs`) was used in both jq and yq
-/// modes. #2008's low-surrogate fix initially applied jq's leniency
-/// (substitute U+FFFD) unconditionally, which broke `succinctly yq`'s own
-/// fidelity: real yq's `fromjson` doesn't use jq's JSON string grammar at
-/// all, it decodes through go-yaml's quoted-scalar scanner, which rejects
-/// *any* `\u` escape encoding a surrogate codepoint outright -- lone or even
-/// validly paired (confirmed live against yq v4.53.3). This pins that
-/// `succinctly yq`'s `fromjson` keeps rejecting a lone low surrogate
-/// (ADR-0018: mode decides, never format), unlike jq mode's
+/// #2008 (code review): jq mode substitutes U+FFFD for a lone low surrogate; yq mode must not.
+/// Real yq's `fromjson` is its YAML decoder (#10175), which rejects every surrogate escape
+/// (confirmed live against yq v4.53.3). The jq-mode half is
 /// `test_fromjson_low_surrogate_substitutes_replacement_character_2008`.
-/// #3032 moved jq-mode `fromjson` to the shared validator and JSON cursor;
-/// yq mode still uses this decoder.
 #[test]
 fn test_yq_fromjson_low_surrogate_still_rejected_2008() -> Result<()> {
     let (_stdout, stderr, code) =
@@ -42911,13 +42883,12 @@ fn test_yq_fromjson_low_surrogate_still_rejected_2008() -> Result<()> {
     assert_ne!(code, 0, "stderr: {stderr}");
 
     // A valid surrogate pair used to be the unaffected control here; real yq rejects it
-    // too, and #2018 made `succinctly yq` do the same (see
-    // `test_fromjson_rejects_every_surrogate_escape_like_go_yaml_2018` for the wording).
+    // too, and so does `succinctly yq` (#2018, #10175).
     let (out, stderr, code) =
         run_yq_stdin_with_stderr(r#""\"\\ud83d\\ude00\"" | fromjson"#, "", &["-n"])?;
     assert_eq!((out.as_str(), code), ("", 1), "stderr: {stderr}");
     assert!(
-        stderr.contains("found invalid Unicode character escape code"),
+        stderr.contains("found unknown escape character"),
         "stderr: {stderr}"
     );
 
@@ -46475,7 +46446,7 @@ fn test_owned_identity_rules_match_yq_2416() -> Result<()> {
 /// `first(f)` (#2377), its node-valued variables (`.a.b as $x | $x | key`,
 /// `docs/compliance/yq/limitations.md`), a comma over an absent branch in
 /// yq's context-list model (`(.c[0], .c[5]) | key`, #2451), and the
-/// jq-modeled `fromjson`/`min`/`max`/`sort`/`to_entries` type errors on
+/// jq-modeled `min`/`max`/`sort`/`to_entries` type errors on
 /// inputs real yq accepts (`docs/compliance/yq/limitations.md`).
 #[test]
 fn test_walk_residue_rows_match_yq_2416() -> Result<()> {
@@ -62649,128 +62620,58 @@ fn test_fromjson_accepts_raw_control_character_in_yq_mode_2878() -> Result<()> {
     Ok(())
 }
 
-/// #3032 moved jq-mode `fromjson` off this hand-rolled recursive-descent
-/// parser (`parse_json_value` and friends in `eval.rs`) onto the shared
-/// validator/`JsonIndex` path. Before that, jq-mode's own extensive
-/// `fromjson`/`tonumber` test suite exercised this parser's branches for
-/// free; now it's reachable only through yq mode, and yq's own `fromjson`
-/// coverage here was thin (surrogates and the raw-control-character case
-/// above, nothing else) -- a PR review coverage report on #3032 caught the
-/// resulting drop. These tests restore direct coverage of the literal,
-/// whitespace, container, number and string-escape branches, now that
-/// nothing else exercises them.
+/// #10175: yq mode's `fromjson` is `from_yaml`, so what is not JSON is read as YAML. Every
+/// output and refusal is a live yq v4.53.3 capture.
 #[test]
-fn test_yq_fromjson_literals_null_true_false_3032() -> Result<()> {
-    for (json, expected) in [("null", "null"), ("true", "true"), ("false", "false")] {
+fn test_yq_fromjson_decodes_as_from_yaml_10175() -> Result<()> {
+    for (json, expected) in [
+        ("null", "null"),
+        ("true", "true"),
+        ("false", "false"),
+        ("   null   ", "null"),
+        ("nul", "nul"),
+        ("1 2", "1 2"),
+        ("[]", "[]"),
+        ("{}", "{}"),
+        ("[1,2,3]", "[1, 2, 3]"),
+        ("[1 2]", "[1 2]"),
+        ("{\\\"a\\\":1}", "{\"a\": 1}"),
+        ("{\\\"a\\\":1 2}", "{\"a\": 1 2}"),
+        ("-5", "-5"),
+        ("1e+5", "1e+5"),
+        ("1e10", "1e10"),
+        ("99999999999999999999", "99999999999999999999"),
+        ("-a", "-a"),
+        ("1.", "1."),
+        ("1e", "1e"),
+    ] {
         let filter = format!("\"{json}\" | fromjson");
         let (out, code) = run_yq_stdin(&filter, "", &["-n"])?;
-        assert_eq!(code, 0, "{filter}");
-        assert_eq!(out.trim(), expected, "{filter}");
+        assert_eq!((out.trim(), code), (expected, 0), "{filter}");
     }
 
-    // Truncated/misspelled literals fall through the `starts_with` checks
-    // into each literal arm's own error.
-    for json in ["nul", "tru", "fals"] {
-        let filter = format!("\"{json}\" | fromjson");
-        let (_out, code) = run_yq_stdin(&filter, "", &["-n"])?;
-        assert_ne!(code, 0, "{filter} should be rejected");
-    }
-    Ok(())
-}
-
-#[test]
-fn test_yq_fromjson_whitespace_and_incomplete_input_3032() -> Result<()> {
-    // Leading/trailing whitespace around a value is skipped on both ends.
-    let (out, code) = run_yq_stdin(r#""   null   " | fromjson"#, "", &["-n"])?;
-    assert_eq!(code, 0);
-    assert_eq!(out.trim(), "null");
-
-    // Whitespace-only and empty input never reach a value at all.
-    for filter in [r#""   " | fromjson"#, r#""" | fromjson"#] {
-        let (_out, code) = run_yq_stdin(filter, "", &["-n"])?;
-        assert_ne!(code, 0, "{filter} should be rejected");
-    }
-
-    // A second value after the first is trailing content, not a second
-    // document -- `fromjson` must consume the whole string.
-    let (_out, code) = run_yq_stdin(r#""1 2" | fromjson"#, "", &["-n"])?;
-    assert_ne!(code, 0, "trailing content after a value should be rejected");
-    Ok(())
-}
-
-#[test]
-fn test_yq_fromjson_containers_3032() -> Result<()> {
-    let ok_cases = [
-        (r#""[]" | fromjson"#, "[]"),
-        (r#""{}" | fromjson"#, "{}"),
-        (r#""[1,2,3]" | fromjson"#, "- 1\n- 2\n- 3"),
-        (r#""{\"a\":1}" | fromjson"#, "a: 1"),
-    ];
-    for (filter, expected) in ok_cases {
+    // Empty input, an unterminated collection, a missing colon and JSON's `\/` are refused.
+    for filter in [
+        r#""" | fromjson"#,
+        r#""[1,2" | fromjson"#,
+        r#""{\"a\":1" | fromjson"#,
+        r#""{\"a\" 1}" | fromjson"#,
+        r#""\"a\\/b\"" | fromjson"#,
+    ] {
         let (out, code) = run_yq_stdin(filter, "", &["-n"])?;
-        assert_eq!(code, 0, "{filter}");
-        assert_eq!(out.trim(), expected, "{filter}");
-    }
-
-    // Missing closing delimiter, missing separator, and a missing colon
-    // between an object's key and value all raise rather than panic.
-    let err_cases = [
-        r#""[1,2" | fromjson"#,        // unterminated array
-        r#""[1 2]" | fromjson"#,       // expected ',' or ']'
-        r#""{\"a\":1" | fromjson"#,    // unterminated object
-        r#""{\"a\" 1}" | fromjson"#,   // expected ':'
-        r#""{\"a\":1 2}" | fromjson"#, // expected ',' or '}'
-    ];
-    for filter in err_cases {
-        let (_out, code) = run_yq_stdin(filter, "", &["-n"])?;
-        assert_ne!(code, 0, "{filter} should be rejected");
-    }
-    Ok(())
-}
-
-#[test]
-fn test_yq_fromjson_number_formats_3032() -> Result<()> {
-    let ok_cases = [
-        (r#""0" | fromjson"#, "0"),
-        (r#""123" | fromjson"#, "123"),
-        (r#""-5" | fromjson"#, "-5"),
-        (r#""1e+5" | fromjson"#, "100000"),
-        (r#""1e10" | fromjson"#, "1e+10"),
-        // Too large for i64: falls back to the float path.
-        (r#""99999999999999999999" | fromjson"#, "1e+20"),
-    ];
-    for (filter, expected) in ok_cases {
-        let (out, code) = run_yq_stdin(filter, "", &["-n"])?;
-        assert_eq!(code, 0, "{filter}");
-        assert_eq!(out.trim(), expected, "{filter}");
-    }
-
-    // A lone minus, a decimal point with no fractional digit, and an
-    // exponent marker with no exponent digit are each incomplete numbers.
-    let err_cases = [
-        r#""-a" | fromjson"#,
-        r#""1." | fromjson"#,
-        r#""1e" | fromjson"#,
-    ];
-    for filter in err_cases {
-        let (_out, code) = run_yq_stdin(filter, "", &["-n"])?;
-        assert_ne!(code, 0, "{filter} should be rejected");
+        assert_eq!((out.as_str(), code), ("", 1), "{filter}");
     }
     Ok(())
 }
 
 #[test]
 fn test_yq_fromjson_standard_string_escapes_3032() -> Result<()> {
-    // JSON text `"a\nb\tc\rd\be\ff\/g\\h\"i"`, embedded in a yq string
-    // literal. yq collapses backslash pairs twice (#7102), so a run of two
-    // reads as the one backslash before `n`, three as `\"`, and eight as
-    // the JSON `\\`; a lone `\"` is the bare quote that opens and closes
-    // the JSON string. (yq's own `fromjson` rejects the `\/` here, which
-    // this one reads: the test is about what `fromjson` decodes.)
-    let filter = r#""\"a\\nb\\tc\\rd\\be\\ff\\/g\\\\\\\\h\\\"i\"" | fromjson"#;
+    // JSON text `"a\nb\tc\rd\be\ff\\g\"h"`, embedded in a yq string literal; yq collapses
+    // backslash pairs twice (#7102).
+    let filter = r#""\"a\\nb\\tc\\rd\\be\\ff\\\\\\\\g\\\"h\"" | fromjson"#;
     let (out, code) = run_yq_stdin(filter, "", &["-n"])?;
     assert_eq!(code, 0, "stdout: {out:?}");
-    assert_eq!(out.trim_end_matches('\n'), "a\nb\tc\rd\x08e\x0Cf/g\\h\"i");
+    assert_eq!(out.trim_end_matches('\n'), "a\nb\tc\rd\x08e\x0Cf\\g\"h");
     Ok(())
 }
 
