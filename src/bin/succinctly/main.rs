@@ -1375,7 +1375,7 @@ pub enum FrontMatterMode {
 /// and would need their own oracle verification before adding an
 /// `overrides_with_all` last-wins group, not attempted here.
 ///
-/// Every boolean flag of yq's own also takes a value after `=` only, as [`parse_go_bool`]
+/// Every boolean flag of yq's own also takes a value after `=` only, as `parse_go_bool`
 /// reads it (#10180): `-P=false`, and in a short cluster `-PN=false` is `-P -N=false`.
 /// `-V`, `--build-configuration` and the flags yq lacks take none.
 #[derive(Debug, Parser)]
