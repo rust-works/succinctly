@@ -3947,7 +3947,10 @@ pub(super) static ONE_COPY: std::sync::atomic::AtomicBool =
 
 /// Whether `expr` is one copy or one `*` merge of nodes as the document, the environment or the
 /// filter's own literals spell them, and nothing else: `.a = .b`, `.a = env(X)`, `.a *= .b`,
-/// `.a * .b`, `select(fi == 0) * select(fi == 1)` or `. as $i ireduce ({}; . * $i)`.
+/// `.a * .b`, `select(fi == 0) * select(fi == 1)` or `. as $i ireduce ({}; . * $i)`. The targets of
+/// one `=` from a read may be picked as it runs (`.a[].b = .c`, `(.a[] | select(.b == 1)) = .c`), and
+/// so may the read (`.a = (.b // .c)`): each target still takes one node of the document, and a
+/// literal that `//` falls back to is marked as a string.
 pub(super) fn is_one_copy(expr: &Expr) -> bool {
     fn literal(expr: &Expr) -> bool {
         is_closed_literal(expr)
@@ -3984,7 +3987,27 @@ pub(super) fn is_one_copy(expr: &Expr) -> bool {
             _ => None,
         }
     }
+    // A target `expand_iterated_targets` can name: navigation, `.[]` and a `select` that only reads.
+    fn target(expr: &Expr) -> bool {
+        match expr {
+            Expr::Paren(inner) | Expr::Optional(inner) => target(inner),
+            Expr::Pipe(stages) => stages.iter().all(target),
+            Expr::Comma(items) => items.iter().all(target),
+            Expr::Iterate => true,
+            Expr::Builtin(Builtin::Select(test)) => is_pure_target_expr(test),
+            step => static_nav_steps(step).is_some(),
+        }
+    }
+    fn read(expr: &Expr) -> bool {
+        match strip_parens(expr) {
+            Expr::Alternative(left, right) => {
+                (read(left) || literal(left)) && (read(right) || literal(right))
+            }
+            nav => static_nav_steps(nav).is_some(),
+        }
+    }
     match strip_parens(expr) {
+        Expr::Assign { path, value } if target(path) && read(value) => true,
         Expr::Assign { path, value }
         | Expr::CompoundAssign {
             op: AssignOp::Mul(_),
