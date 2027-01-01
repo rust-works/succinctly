@@ -17872,7 +17872,10 @@ pub(crate) fn yq_spelled_elements_builtin<S: EvalSemantics>(
             .map(|item| (yq_dedup_key::<S>(Some(&item), false), item));
         return Some(Ok(OwnedValue::array_from(yq_first_of_each_key(keyed))));
     }
-    Some(yq_extremum_index(&items, matches!(builtin, Builtin::Max)).map(|at| items.swap_remove(at)))
+    Some(
+        yq_extremum_index(&items, matches!(builtin, Builtin::Max), &|_| false)
+            .map(|at| items.swap_remove(at)),
+    )
 }
 
 /// yq mode only (#2799): keep the first element of each distinct key, in input order -- yq's
@@ -47094,9 +47097,15 @@ fn yq_extremum_tag(value: &OwnedValue) -> &'static str {
 /// cannot be subtracted from <kind>` when the running pick is the container), and two scalars of
 /// different kinds, or two booleans, are refused with the *later* element's tag
 /// (`!!str not yet supported for comparison`). Captured from yq v4.53.3. The winner's index.
+///
+/// `is_str` says whether the element at an index is known to be a `!!str` node (#10189), which a
+/// value does not say of a date: yq compares a quoted one as text with a string that is no date, and
+/// refuses a plain one. It is asked of a pick that reads as a date only, and a caller that holds no
+/// node answers `false`, which keeps the refusal.
 pub(crate) fn yq_extremum_index<T: core::borrow::Borrow<OwnedValue>>(
     items: &[T],
     want_max: bool,
+    is_str: &dyn Fn(usize) -> bool,
 ) -> Result<usize, EvalError> {
     let refused = |element: &OwnedValue| {
         EvalError::new(format!(
@@ -47137,7 +47146,8 @@ pub(crate) fn yq_extremum_index<T: core::borrow::Borrow<OwnedValue>>(
         let ordering = match (pick, element) {
             // #7058: a timestamp element reads both as times: the instants compare, and a pick
             // that is no timestamp raises the error reading it as one gives (`[plain, 2001-12-14]`).
-            // A timestamp pick against a string that is none is refused with that string's tag.
+            // A timestamp pick against a string that is none is refused with that string's tag,
+            // unless the pick is a string of the document (#10189).
             // Two other strings compare bytewise.
             (OwnedValue::String(a), OwnedValue::String(b)) => {
                 if super::yq_datetime::is_timestamp(b) {
@@ -47150,7 +47160,7 @@ pub(crate) fn yq_extremum_index<T: core::borrow::Borrow<OwnedValue>>(
                             ))
                         }
                     }
-                } else if super::yq_datetime::is_timestamp(a) {
+                } else if super::yq_datetime::is_timestamp(a) && !is_str(best) {
                     return Err(refused(element));
                 } else {
                     a.as_bytes().cmp(b.as_bytes())
@@ -47201,7 +47211,7 @@ fn yq_extremum_result<'a, W: Clone + AsRef<[u64]>>(
     want_max: bool,
     optional: bool,
 ) -> QueryResult<'a, W> {
-    match yq_extremum_index(&items, want_max) {
+    match yq_extremum_index(&items, want_max, &|_| false) {
         Ok(at) => QueryResult::Owned(items.swap_remove(at)),
         Err(e) => suppress_or_raise(e, optional),
     }
@@ -156652,7 +156662,7 @@ fn yq_del_walk_extremum(
         }
         let picked = {
             let values: Vec<&OwnedValue> = items.iter().map(|item| item.value(view)).collect();
-            yq_extremum_index(&values, want_max)
+            yq_extremum_index(&values, want_max, &|_| false)
         };
         match picked {
             Ok(at) => out.push(items.swap_remove(at)),
