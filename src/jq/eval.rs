@@ -51431,8 +51431,9 @@ fn yq_csv_field(field: &str, comma: char) -> String {
 
 /// yq's `@csv`/`@tsv` (#6131): Go's `encoding/csv` over the node. A scalar is its text, an array
 /// of scalars one record, an array of arrays one record each, and an array of flat objects a
-/// header record of the first object's keys then one record each. The trailing newlines are
-/// trimmed. A `null` is spelled `null` (yq keeps the source spelling, `~` included).
+/// header record of the first object's keys then one record each. With `line_ends` (the output
+/// formats) the text ends its line; without it (the operators) trailing newlines are trimmed.
+/// A `null` is spelled `null` (yq keeps the source spelling, `~` included).
 fn format_yq_csv<S: EvalSemantics>(
     value: &OwnedValue,
     comma: char,
@@ -51478,6 +51479,9 @@ fn format_yq_csv<S: EvalSemantics>(
             let mut text = scalar::<S>(scalar_input).unwrap_or_default();
             if line_ends {
                 text.push('\n');
+            } else {
+                // The operator chomps a scalar's own trailing newlines, as it does a record's (#10190).
+                text.truncate(text.trim_end_matches('\n').len());
             }
             return Ok(text);
         }

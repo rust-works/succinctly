@@ -9798,6 +9798,7 @@ Still different: a fold over nothing whose INIT is absent or reads a key (`(sele
 
 yq's `@csv` and `@tsv` are Go's `encoding/csv` over the node, and a field is the node's text.
 `succinctly yq` encodes the same way (minimal quoting, arrays of arrays and of flat objects, a scalar input as its text, yq's error lines), pinned by `tests/yq_cli/i6131.rs`.
+From the `@csv` and `@tsv` operators, a scalar input's trailing newlines are dropped, as yq drops them; `-o=csv` and `-o=tsv` keep them ([#10190](https://github.com/rust-works/succinctly/issues/10190)).
 A document's `null` element is written as it was spelled (`~` for `[~, a]`) since ADR-0028 P2, and a number keeps its source text (`1.50`, `0x1f`, `1_0`).
 
 ## `eval(expr)` ([#6081](https://github.com/rust-works/succinctly/issues/6081))
