@@ -1558,7 +1558,7 @@ fn resolve_flat_update<W: AsRef<[u64]> + Clone>(
     // The null nodes by their paths, so the write does not iterate the others again; a missing
     // one has no path, and is found by the selection instead.
     let select_null = Expr::pipe(vec![flat.updated.clone(), by_tag(jq::CompareOp::Eq)]);
-    let paths = answers(&[&select_null], Builtin::PathNoArg)?;
+    let paths = key_paths(cursor, &[&select_null])?;
     let literal: Option<Vec<Expr>> = paths
         .iter()
         .map(|at| match navigation_for(at)? {
@@ -1851,15 +1851,28 @@ fn cursor_answers<W: AsRef<[u64]> + Clone>(
     prefix: &[&Expr],
     ask: Builtin,
 ) -> Option<Vec<OwnedValue>> {
-    let stages = prefix
+    query_answers(cursor, &question(prefix, ask))
+}
+
+/// `prefix | ask`.
+fn question(prefix: &[&Expr], ask: Builtin) -> Expr {
+    let stages: Vec<Expr> = prefix
         .iter()
         .map(|stage| (*stage).clone())
         .chain([Expr::Builtin(ask)])
-        .collect::<Vec<_>>();
+        .collect();
+    Expr::Pipe(stages.into())
+}
+
+/// What `query` answers on the document, `None` where it raises an error.
+fn query_answers<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    query: &Expr,
+) -> Option<Vec<OwnedValue>> {
     let mut scratch = ErrorSink::default();
     let results = evaluate_yaml_cursor_core(
         cursor,
-        &Expr::Pipe(stages.into()),
+        query,
         &mut scratch,
         false,
         false,
@@ -1868,6 +1881,58 @@ fn cursor_answers<W: AsRef<[u64]> + Clone>(
     )
     .ok()?;
     (!scratch.hit()).then(|| results.into_iter().map(|(value, _)| value).collect())
+}
+
+/// The path of each node `prefix` answers, for a write to go to: see [`answered_key_paths`].
+fn key_paths<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    prefix: &[&Expr],
+) -> Option<Vec<OwnedValue>> {
+    answered_key_paths(cursor, &question(prefix, Builtin::PathNoArg))
+}
+
+/// The paths `query` answers, each key as the document spells it (#10106): a `path` writes `0x1F`
+/// as `31`, and a write there adds that key.
+///
+/// The keys are spelled in a second run, made only where the first met such a key. A condition that
+/// reads `path` can select otherwise in it, so the nodes are those of the first, in its order;
+/// `None` where the second does not hold them.
+fn answered_key_paths<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    query: &Expr,
+) -> Option<Vec<OwnedValue>> {
+    let (paths, respelled) = jq::key_spelling::noting(|| query_answers(cursor, query));
+    let paths = paths?;
+    if !respelled {
+        return Some(paths);
+    }
+    let mut spelled = jq::key_spelling::keeping(|| query_answers(cursor, query))?.into_iter();
+    paths
+        .iter()
+        .map(|path| spelled.find(|spelled| is_path_spelled(path, spelled)))
+        .collect()
+}
+
+/// Whether `spelled` is `path` with the integer keys as the document writes them.
+fn is_path_spelled(path: &OwnedValue, spelled: &OwnedValue) -> bool {
+    let (Some(path), Some(spelled)) = (path.as_array(), spelled.as_array()) else {
+        return false;
+    };
+    path.len() == spelled.len()
+        && path.iter().zip(spelled.iter()).all(|(step, text)| {
+            let OwnedValue::String(text) = text else {
+                return step == text;
+            };
+            let value = jq::yq_parse_int64(text.as_str());
+            match step {
+                OwnedValue::Int(idx) => value == Some(*idx),
+                // The path of a key node (`...`) ends in the text of its value.
+                OwnedValue::String(step) => {
+                    step == text || value.is_some_and(|value| value.to_string() == step.as_str())
+                }
+                _ => false,
+            }
+        })
 }
 
 pub(super) fn is_null(tag: &OwnedValue) -> bool {
@@ -2099,7 +2164,7 @@ fn resolve_update_map_metadata<W: AsRef<[u64]> + Clone>(
     {
         return None;
     }
-    let paths = cursor_answers(cursor, &[&updated], Builtin::PathNoArg)?;
+    let paths = key_paths(cursor, &[&updated])?;
     let lines = cursor_answers(cursor, &[&updated], Builtin::Line)?;
     let values = {
         let mut scratch = ErrorSink::default();
@@ -2151,11 +2216,7 @@ fn resolve_update_map_metadata<W: AsRef<[u64]> + Clone>(
                 continue;
             }
         };
-        let selected = cursor_answers(
-            cursor,
-            &[&node_nav, &Expr::Iterate, &selection],
-            Builtin::PathNoArg,
-        )?;
+        let selected = key_paths(cursor, &[&node_nav, &Expr::Iterate, &selection])?;
         if let Some(len) = seq_len.filter(|_| transform.is_none() && !cursor.index().has_aliases())
         {
             let kept: BTreeSet<i64> = selected
@@ -2631,23 +2692,9 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
             } // patchcov: coverage tolerate-line reason="unreachable: resolve_metadata_write_targets_in pushes only FuncDef nodes into defs"
             def
         });
-        let mut scratch = ErrorSink::default();
-        let results = evaluate_yaml_cursor_core(
-            cursor,
-            &query,
-            &mut scratch,
-            false,
-            false,
-            false,
-            CoreRoute::inner(None),
-        )
-        .ok()?;
-        if scratch.hit() {
-            return None;
-        }
-        results
+        answered_key_paths(cursor, &query)?
             .iter()
-            .map(|(path, _)| navigation_for(path))
+            .map(navigation_for)
             .collect()
     };
     let unresolved = "the selection could not be resolved on the document";

@@ -166,6 +166,8 @@ pub(crate) use json_fast::{
     PLAIN_END_MAX_DEPTH,
 };
 mod key_index;
+#[doc(hidden)]
+pub mod key_spelling;
 mod lazy;
 mod local_zone;
 mod locale_time;

@@ -71820,7 +71820,12 @@ fn yq_path_component<C: DocumentCursor>(display: Cow<'_, str>, key_cursor: &C) -
             .is_some()
     {
         if let Some(n) = crate::jq::eval::yq_parse_int64(&display) {
-            return OwnedValue::Int(n);
+            // #10106: a write resolved to paths asks for the key's own text.
+            if !(crate::jq::key_spelling::is_respelled(&display)
+                && crate::jq::key_spelling::keeps_respelled())
+            {
+                return OwnedValue::Int(n);
+            }
         }
     }
     OwnedValue::String(display.into())
