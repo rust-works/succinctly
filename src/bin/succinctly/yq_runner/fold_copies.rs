@@ -112,7 +112,8 @@ fn fold_copy(expr: &Expr) -> Option<FoldCopy<'_>> {
 /// no comment, quoting, anchor or flow style left. `None` unless `SRC` is fixed steps and `.[]`, and
 /// `WRITES` are writes that each answer the document once ([`write_in_place`]).
 ///
-/// Not for `--eval-all`, where a fold runs over the whole document list and an update does not.
+/// Not for `--eval-all`, where a fold runs over the whole document list and an update does not, nor
+/// for every document: [`super::select_bodies::for_document`] chooses.
 #[cold]
 #[inline(never)]
 pub(super) fn as_document_update(program: &Expr) -> Option<Expr> {
@@ -214,8 +215,8 @@ fn write_in_place(write: &Expr, var: &str, lone: bool) -> Option<(Vec<PathStep>,
         _ => return None,
     };
     let mut steps = Vec::new();
-    // Not a key that matches others (`.["a*"]`) or reads as another type than a string: a date
-    // written to `.z.1` is quoted in an update.
+    // Not a key that matches others (`.["a*"]`) or reads as another type than a string, as `<<` does
+    // too: a date written to `.z.1` is quoted in an update.
     let fixed = static_path_steps(path, &mut steps)
         && steps.iter().all(|step| match step {
             PathStep::Key(key) => !key.contains(['*', '?']) && !key_reads_as_non_string(key),
@@ -312,10 +313,11 @@ fn is_new(expr: &Expr, var: &str) -> bool {
     }
 }
 
+/// Whether the key of every entry is a literal, and none a merge key.
 fn has_literal_keys(entries: &[ObjectEntry]) -> bool {
     entries
         .iter()
-        .all(|entry| matches!(entry.key, ObjectKey::Literal(_)))
+        .all(|entry| matches!(&entry.key, ObjectKey::Literal(key) if key != "<<"))
 }
 
 /// The source of a `with` binding of several values, which the parser folds over boxes (#7094):

@@ -1,7 +1,8 @@
 //! #10118: a whole program that is a fold over the document (`.l[] as $x ireduce (.; .k = $x)`)
 //! printed the document without its comments, quoting, anchors and flow style, and did not reach an
-//! alias of a node it wrote. Every expected value was captured from yq v4.53.3, but for those of
-//! `other_folds_print_as_before_10118`, which pins what the folds still left as written do.
+//! alias of a node it wrote. Every expected value was captured from yq v4.53.3, but for the YAML of
+//! `a_merge_key_keeps_the_fold_as_written_10118` and `other_folds_print_as_before_10118`, which pin
+//! what the folds still left as written print.
 
 use crate::{run_yq_file, run_yq_stdin_with_stderr};
 use anyhow::Result;
@@ -12,6 +13,8 @@ const ALIASED: &str = "# h\nl: [p, \"q\"] # ll\nz: &z {p: 1}\ny: *z\n";
 const MARKED: &str = "# top\nl:\n  - a # one\n  - 'b' # two\nz: {p: \"1\", r: [1, 2]} # zc\n\n# above k\nk: \"old\" # kc\ns: [0]\n";
 const NESTED: &str = "l:\n  - n: \"a\" # na\n  - n: b\nz:\n  p: 0x1F # hex\n";
 const TAGGED: &str = "l: [!!str 5, x]\nz: !t {p: !!int \"3\"}\nk: !foo v\n";
+const MERGED: &str =
+    "a: &a {p: 1, j: 5} # c\nz: {k: 3, <<: *a, p: 9}\nl: []\n---\nz: [\"q\"] # d\nl: []\n";
 const TWO: &str = "# h\nl: [\"a\"]\nz: {p: \"1\"}\n---\n# h2\nl: ['b', c]\nz: {p: 2} # c\n";
 
 fn check(args: &[&str], rows: &[(&str, &str, &str)]) -> Result<()> {
@@ -88,6 +91,33 @@ fn a_fold_written_in_place_10118() -> Result<()> {
     Ok(())
 }
 
+/// A file with a merge key keeps the fold as written, for every document of it: an update iterates
+/// the mapping that holds the key in another order. The values are yq's, which also keeps the
+/// presentation.
+#[test]
+#[rustfmt::skip]
+fn a_merge_key_keeps_the_fold_as_written_10118() -> Result<()> {
+    check(&["-o=json", "-I0"], &[
+        (MERGED, ".z[] as $x ireduce (.; .t = $x)", "{\"a\":{\"p\":1,\"j\":5},\"z\":{\"k\":3,\"j\":5,\"p\":9},\"l\":[],\"t\":5}\n{\"z\":[\"q\"],\"l\":[],\"t\":\"q\"}\n"),
+        (MERGED, ".z[] as $x ireduce (.; .l += [$x])", "{\"a\":{\"p\":1,\"j\":5},\"z\":{\"k\":3,\"j\":5,\"p\":9},\"l\":[3,9,5]}\n{\"z\":[\"q\"],\"l\":[\"q\"]}\n"),
+    ])?;
+    check(&[], &[
+        (MERGED, ".z[] as $x ireduce (.; .l += [$x])", "a:\n  p: 1\n  j: 5\nz:\n  k: 3\n  j: 5\n  p: 9\nl:\n  - 3\n  - 9\n  - 5\n---\nz:\n  - q\nl:\n  - q\n"),
+    ])
+}
+
+/// The fold prints the same behind an `-o` encoder, and over JSON, which has nothing to keep.
+#[test]
+#[rustfmt::skip]
+fn a_fold_over_or_into_another_format_10118() -> Result<()> {
+    check(&["-o=props"], &[
+        ("# h\nl: [1, 2] # ll\nz: {p: 1}\n", ".l[] as $x ireduce (.; .z.p = $x)", "# h\nl.0 = 1\nl.1 = 2\nz.p = 2\n"),
+    ])?;
+    check(&["-p=json"], &[
+        ("{\"z\": [1.50, \"a\"], \"l\": []}\n{\"z\": [\"b\"], \"l\": [1]}\n", ".z[] as $x ireduce (.; .l += [$x])", "z:\n  - 1.5\n  - a\nl:\n  - 1.5\n  - a\n---\nz:\n  - b\nl:\n  - 1\n  - b\n"),
+    ])
+}
+
 /// A write that may move or rebuild the items of a sequence, that reads more than the loop variable,
 /// or that is not one path of the document, and a fold beside other stages.
 #[test]
@@ -109,6 +139,10 @@ fn other_folds_print_as_before_10118() -> Result<()> {
         (ALIASED, ".l[] as $x ireduce (.; .k += {(.l[0]): 1})", "l:\n  - p\n  - q\nz:\n  p: 1\ny:\n  p: 1\nk:\n  p: 1\n"),
         (ALIASED, ".l[] as $x ireduce (.; .k |= . - $x.p)", "l:\n  - p\n  - q\nz:\n  p: 1\ny:\n  p: 1\nk: null\n"),
         (ALIASED, ".l[] as $x ireduce (.; .k += $z + 1)", "l:\n  - p\n  - q\nz:\n  p: 1\ny:\n  p: 1\nk: 2\n"),
+        (ALIASED, ".l[] as $x ireduce (.; .[\"<<\"] = $x)", "l:\n  - p\n  - q\nz:\n  p: 1\ny:\n  p: 1\n\"<<\": q\n"),
+        (ALIASED, ".l[] as $x ireduce (.; .z[\"<<\"] = 2)", "l:\n  - p\n  - q\nz:\n  p: 1\n  \"<<\": 2\ny:\n  p: 1\n"),
+        (ALIASED, ".l[] as $x ireduce (.; .z += {\"<<\": 3})", "l:\n  - p\n  - q\nz:\n  p: 1\n  \"<<\": 3\ny:\n  p: 1\n"),
+        (ALIASED, ".l[] as $x ireduce (.; .k += [{\"<<\": $x}])", "l:\n  - p\n  - q\nz:\n  p: 1\ny:\n  p: 1\nk:\n  - \"<<\": p\n  - \"<<\": q\n"),
         (ALIASED, ".l[] as $x ireduce (.; .)", "l:\n  - p\n  - q\nz:\n  p: 1\ny:\n  p: 1\n"),
         (ALIASED, ".l[] as $x ireduce (.; .l = [] | .l[0] += 1)", "l:\n  - 1\nz:\n  p: 1\ny:\n  p: 1\n"),
         (ALIASED, "(.l[] | select(. == \"q\")) as $x ireduce (.; .k = 1)", "l:\n  - p\n  - q\nz:\n  p: 1\ny:\n  p: 1\nk: 1\n"),

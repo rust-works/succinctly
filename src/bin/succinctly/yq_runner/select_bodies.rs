@@ -4,7 +4,10 @@
 //! `|=` body that writes metadata behind a `select` stages, as yq answers unless positions share a
 //! node: not over an alias or a merge key, written or read, or in `ea`. The other (#8132) renames a
 //! node's own key in a body that would drop the rename: not over a merge key, or in `ea`, and only
-//! where every rename is a stage of the program ([`renames_in_stages`]).
+//! where every rename is a stage of the program ([`renames_in_stages`]). A third (#10118) writes a
+//! fold over the document as the update it is ([`fold_copies::as_document_update`]), which keeps
+//! the document's presentation: not over a merge key, whose mapping the update iterates in another
+//! order than yq, over JSON, or in `ea`.
 
 use super::*;
 use std::cell::RefCell;
@@ -16,14 +19,23 @@ struct Readings {
     by_stages: Option<Expr>,
     /// Own keys renamed.
     own_keys: Option<Expr>,
+    /// A fold over the document as an update of it.
+    in_place: Option<Expr>,
 }
 
 thread_local! {
     static READINGS: RefCell<Option<Readings>> = const { RefCell::new(None) };
 }
 
-/// Read `filter`, whose program runs as `program`, in the other ways too.
-pub(super) fn set(filter: &str, extensions: bool, vars: &[(&str, &OwnedValue)], program: &Expr) {
+/// Read `filter`, whose program runs as `program`, in the other ways too. `in_place` is the one
+/// reading made from the program itself.
+pub(super) fn set(
+    filter: &str,
+    extensions: bool,
+    vars: &[(&str, &OwnedValue)],
+    program: &Expr,
+    in_place: Option<Expr>,
+) {
     let finish = |parsed: std::result::Result<jq::Program, jq::ParseError>| {
         let parsed = parsed.ok()?;
         let parsed = union_of_writes_in_turn(&parsed.expr).unwrap_or(parsed.expr);
@@ -52,10 +64,11 @@ pub(super) fn set(filter: &str, extensions: bool, vars: &[(&str, &OwnedValue)], 
             .is_some_and(|plain| plain == *program)
         });
     READINGS.set(
-        (by_stages.is_some() || own_keys.is_some()).then(|| Readings {
+        (by_stages.is_some() || own_keys.is_some() || in_place.is_some()).then(|| Readings {
             program: program.clone(),
             by_stages,
             own_keys,
+            in_place,
         }),
     );
 }
@@ -88,7 +101,11 @@ pub(super) fn for_document<W: AsRef<[u64]> + Clone>(
             .by_stages
             .as_ref()
             .filter(|_| !cursor.index().has_aliases());
-        let read = by_stages.or(readings.own_keys.as_ref())?;
+        let in_place = readings
+            .in_place
+            .as_ref()
+            .filter(|_| !cursor.index().is_json_sourced());
+        let read = by_stages.or(readings.own_keys.as_ref()).or(in_place)?;
         match expr {
             // The `-o` encoder is piped on.
             Expr::Pipe(stages) if stages.len() == 2 && stages[0] == readings.program => {
