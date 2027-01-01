@@ -327,9 +327,11 @@ succinctly yq 'explode(.)' file.yaml
 succinctly yq 'explode(.spec.template)' file.yaml
 ```
 
-`explode(f)` takes any path (#5483). `.a | explode(.)` is refused (a metadata write behind a
-navigation), and an alias outside `f` that named an anchor `f` cleared is written as its value, not as
-a `*name` with no anchor, which yq writes and cannot read back.
+`explode(f)` takes any path (#5483). Behind a navigation (`.a | explode(.)`) it runs too, except in a
+document with an alias where the navigation is not a static path to one node that is there, or where a
+mapping merges several sources or a source that merges itself (#10142). An alias outside `f` that
+named an anchor `f` cleared is written as its value, not as a `*name` with no anchor, which yq writes
+and cannot read back.
 
 ### Multi-Document Support
 

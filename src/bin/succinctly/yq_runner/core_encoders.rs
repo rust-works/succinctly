@@ -351,7 +351,7 @@ fn split_static_nav_explode(expr: &Expr) -> Option<(Expr, &Expr)> {
 ///
 /// `None` unless `NAV` leads to one node of the document and each of the three is a static path
 /// (`PATH` may be `.`). One with a `<<` step is left alone: the document `explode` leaves no longer
-/// has that key to navigate to.
+/// has that key to navigate to. So is a document whose merges [`merges_are_plain`] refuses.
 pub(super) fn explode_before_navigation<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
     expr: &Expr,
@@ -384,6 +384,7 @@ pub(super) fn explode_before_navigation<W: AsRef<[u64]> + Clone>(
         || through_merge_key
         || ![nav, path, tail].into_iter().all(all_static_nav)
         || !aliases_expand_within_bounds(&cursor)
+        || !merges_are_plain(cursor)
         || !matches!(
             eval_with_cursor_using::<YqSemantics, _>(&pipe_of(nav), cursor),
             GenericResult::OneCursor(_)
@@ -400,6 +401,30 @@ pub(super) fn explode_before_navigation<W: AsRef<[u64]> + Clone>(
     };
     let after = nav.iter().chain(tail).map(|stage| (*stage).clone());
     Some(Expr::Pipe(std::iter::once(explode).chain(after).collect()))
+}
+
+/// Whether each mapping of the document merges one source at most, which merges nothing itself
+/// (#10142).
+///
+/// Only then is a merged member one value: yq's navigation finds the last source of `<<: [*a, *b]`
+/// that has the key and its rendering the first, and its `explode` leaves a `<<` inside a source
+/// unexpanded, where the document written here has the rendered value alone.
+fn merges_are_plain<W: AsRef<[u64]> + Clone>(cursor: YamlCursor<'_, W>) -> bool {
+    if tags_a_merge_key(cursor.text()) {
+        return false;
+    }
+    let (_, mappings) = succinctly::yaml::collect_merge_info(cursor);
+    mappings.iter().all(|mapping| {
+        let mut sources = mapping.slots.iter().flat_map(|slot| match slot {
+            jq::MergedSlot::Merge(sources) => sources.as_slice(),
+            jq::MergedSlot::Own(_) => &[],
+        });
+        let merges_itself =
+            |source: &jq::MergedSource| source.keys.iter().any(|key| key.as_str() == "<<");
+        mapping.list_alias.is_none()
+            && !sources.next().is_some_and(merges_itself)
+            && sources.next().is_none()
+    })
 }
 
 /// The `evaluate_yaml_cursor_in_document` expression to run for the prefix `inner` of a YAML

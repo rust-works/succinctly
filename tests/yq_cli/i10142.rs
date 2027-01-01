@@ -22,6 +22,16 @@ const ALIAS: &str = "a: &x {p: {k: 1}}\nb: *x\nn: &n \"1\"\ns: *n\n";
 /// A merge, comments beside anchors and aliases, and both collection styles.
 const BLOCK: &str = "# top\na: &x\n  p: 1 # one\n  q: \"s\"\nb: # lb\n  <<: *x\n  z: 2\nc:\n  - *x\n  - 7\nd:\n  i: *x # ix\n  j: {m: *x}\n";
 
+/// A merge source that merges another.
+const NESTED: &str = "z: &z {p: 0}\na: &x {p: 1, <<: *z}\nd: {<<: *x}\n";
+
+/// Two merge sources with the same key, in one `<<`, and in two.
+const LIST: &str = "y: &y {p: 0}\na: &x {p: 1}\nd: {<<: [*y, *x]}\n";
+const TWO_KEYS: &str = "y: &y {p: 0}\na: &x {p: 1}\nd: {<<: *y, <<: *x}\n";
+
+/// A merge source whose merge key is one by its tag alone.
+const TAGGED: &str = "z: &z {p: 0}\na: &x {p: 1, !!merge m: *z}\nd: {<<: *x}\n";
+
 #[rustfmt::skip]
 const AS_YQ: &[Row] = &[
     (ISSUE, &[], ".d | explode(.)", "{q: {p: 1}}\n"),
@@ -53,11 +63,13 @@ const AS_YQ: &[Row] = &[
 
 /// Written as the values they stand for where yq leaves an alias or an anchor (`limitations.md`):
 /// `{k: &w 1, l: *w}`, `{q: *x, r: {p: 1}}` and `*x`, whose node has the `n` that the path made.
+/// The last is `{k: 1}` in yq, which drops what a merge written in place holds.
 #[rustfmt::skip]
 const RESOLVED: &[Row] = &[
     ("a: &x {k: &w 1, l: *w}\nb: *x\n", &[], ".b | explode(.)", "{k: 1, l: 1}\n"),
     ("a: &x {p: 1}\nd: {q: *x, r: *x}\n", &[], ".d | explode(.r)", "{q: {p: 1}, r: {p: 1}}\n"),
     ("a: &x {p: 1}\nb: *x\n", &[], ".b | explode(.n)", "{p: 1, n: null}\n"),
+    ("a: &x {p: 1}\nd: {k: 1, <<: {r: *x}}\n", &[], ".d | explode(.)", "{k: 1, r: {p: 1}}\n"),
 ];
 
 #[test]
@@ -74,7 +86,10 @@ fn explode_behind_a_static_navigation_10142() -> Result<()> {
 }
 
 /// Still refused: a navigation that is no path to one existing node, one through a `<<` key, and
-/// one that a stage other than a static navigation follows.
+/// one that a stage other than a static navigation follows. So is a document with a mapping that
+/// merges several sources or one that merges itself, whose merged member is not one value in yq:
+/// `.d.p | explode(.)` is `0` over `NESTED` and `TAGGED`, where `.d | explode(.) | .p` prints `1`
+/// and then `0`, and over `LIST` the two are `1` and `0`.
 #[test]
 fn explode_behind_another_navigation_is_still_refused_10142() -> Result<()> {
     for (input, filter) in [
@@ -82,6 +97,13 @@ fn explode_behind_another_navigation_is_still_refused_10142() -> Result<()> {
         (ISSUE, ".zz | explode(.)"),
         (ISSUE, ".d | explode(.) | .q = 5"),
         ("a: &x {p: 1}\nb: {<<: *x}\n", ".b[\"<<\"] | explode(.)"),
+        (NESTED, ".d.p | explode(.)"),
+        (NESTED, ".d | explode(.)"),
+        (NESTED, ".d | explode(.) | .p"),
+        (LIST, ".d.p | explode(.)"),
+        (LIST, ".d | explode(.p) | .p"),
+        (TWO_KEYS, ".d.p | explode(.)"),
+        (TAGGED, ".d.p | explode(.)"),
     ] {
         let (out, err, code) = run_yq_stdin_with_stderr(filter, input, &[])?;
         assert_eq!((out.as_str(), code), ("", 1), "{filter}: {err}");
