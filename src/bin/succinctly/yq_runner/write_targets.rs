@@ -1672,9 +1672,10 @@ pub(super) fn collect_write_targets_with_aliases_and_int_keys(
     resolve_stage_order(out)
 }
 
-/// The target of `select(C).P |= f` and its other spellings (`(select(C) | .P) |= f`,
-/// `(.P | select(C)) |= f`), which [`collect_write_targets`] does not read, where `P` is a static
-/// path to a sequence of `doc` and `f` only drops or reorders its items (#10079).
+/// The targets of `select(C).P |= f` and its other spellings (`(select(C) | .P) |= f`,
+/// `(.P | select(C)) |= f`), and of `(.P, .Q) |= f`, which [`collect_write_targets`] does not read,
+/// where each of them is a static path to a sequence of `doc`, or to a node the write creates, and
+/// `f` only drops or reorders the items of a sequence (#10079).
 ///
 /// Whether `C` held is not asked: where it did not, the sequence is as it was, and an item is then
 /// matched with itself. That is also why no other `f` is read here, nor an [`ArrayWriteShape`] given,
@@ -1682,33 +1683,89 @@ pub(super) fn collect_write_targets_with_aliases_and_int_keys(
 /// a target drops even where nothing was written.
 #[cold]
 #[inline(never)]
-pub(super) fn selected_sequence_target(expr: &Expr, doc: &OwnedValue) -> Option<WriteTarget> {
-    fn walk(path: &Expr, selects: &mut bool, out: &mut Vec<PathStep>) -> bool {
+pub(super) fn moved_sequence_targets(expr: &Expr, doc: &OwnedValue) -> Option<Vec<WriteTarget>> {
+    /// Carries each of `paths` on through `path`. `unread` is set where it has a `select` or a `,`.
+    fn walk(path: &Expr, unread: &mut bool, paths: &mut Vec<Vec<PathStep>>) -> bool {
         match path {
-            Expr::Paren(inner) | Expr::Optional(inner) => walk(inner, selects, out),
-            Expr::Pipe(stages) => stages.iter().all(|s| walk(s, selects, out)),
+            Expr::Paren(inner) | Expr::Optional(inner) => walk(inner, unread, paths),
+            Expr::Pipe(stages) => stages.iter().all(|s| walk(s, unread, paths)),
             Expr::Builtin(Builtin::Select(cond)) => {
-                *selects = true;
+                *unread = true;
                 !holds_a_write(cond)
                     && !jq::walk::any_subexpr(cond, &mut |e| matches!(e, Expr::MetaAssign { .. }))
             }
-            other => static_path_steps(other, out),
+            Expr::Comma(branches) => {
+                *unread = true;
+                let from = std::mem::take(paths);
+                branches.iter().all(|branch| {
+                    let mut named = from.clone();
+                    let read = walk(branch, unread, &mut named);
+                    paths.append(&mut named);
+                    read
+                })
+            }
+            // `.["a", "b"]`, `.s[0, 1]`.
+            Expr::IndexExpr { target, key } if matches!(strip_parens(key), Expr::Comma(_)) => {
+                *unread = true;
+                let mut keys = Vec::new();
+                if !walk(target, unread, paths) || !push_static_comma_keys(key, &mut keys) {
+                    return false;
+                }
+                for from in std::mem::take(paths) {
+                    for key in &keys {
+                        let mut named = from.clone();
+                        named.push(key.clone());
+                        paths.push(named);
+                    }
+                }
+                true
+            }
+            other => {
+                let mut steps = Vec::new();
+                let read = static_path_steps(other, &mut steps);
+                paths.iter_mut().for_each(|p| p.extend_from_slice(&steps));
+                read
+            }
         }
     }
     let Expr::Update { path, filter } = strip_parens(expr) else {
         return None;
     };
-    let mut selects = false;
-    let mut steps = Vec::new();
-    if !walk(path, &mut selects, &mut steps)
-        || !selects
-        || !drops_or_sorts_items(filter)
-        || !matches!(read_owned_at(doc, &steps), Some(OwnedValue::Array(_)))
+    let mut unread = false;
+    let mut paths = vec![Vec::new()];
+    if !drops_or_sorts_items(filter) || !walk(path, &mut unread, &mut paths) || !unread {
+        return None;
+    }
+    let is_sequence =
+        |steps: &[PathStep]| matches!(read_owned_at(doc, steps), Some(OwnedValue::Array(_)));
+    // A node that is not there yet has no items to match: a key its mapping lacks, or one below a
+    // `null`.
+    let is_created = |steps: &[PathStep]| {
+        let mut node = doc;
+        for step in steps {
+            match read_owned_at(node, std::slice::from_ref(step)) {
+                Some(next) => node = next,
+                None if matches!((node, step), (OwnedValue::Object(_), PathStep::Key(_))) => {
+                    return true;
+                }
+                None => break,
+            }
+        }
+        node.is_null()
+    };
+    // Items inside items that move are not told apart, and a slot counted from the end may be one of
+    // another path.
+    let named: std::collections::HashSet<&[PathStep]> = paths.iter().map(Vec::as_slice).collect();
+    let nests = |steps: &[PathStep]| (0..steps.len()).any(|n| named.contains(&steps[..n]));
+    let from_end = |step: &PathStep| matches!(step, PathStep::Index(slot) if *slot < 0);
+    if !paths.iter().any(|p| is_sequence(p))
+        || !paths.iter().all(|p| is_sequence(p) || is_created(p))
+        || paths.len() > 1 && paths.iter().any(|p| nests(p) || p.iter().any(from_end))
     {
         return None;
     }
-    Some(WriteTarget {
-        path: steps,
+    let target = |path| WriteTarget {
+        path,
         kind: WriteKind::Set,
         fresh: false,
         copies: false,
@@ -1716,7 +1773,8 @@ pub(super) fn selected_sequence_target(expr: &Expr, doc: &OwnedValue) -> Option<
         array_shape: ArrayWriteShape::None,
         literal_keys: None,
         spelled_keys: Vec::new(),
-    })
+    };
+    Some(paths.into_iter().map(target).collect())
 }
 
 /// Turn every [`PathStep::Spelled`] of `targets` into the step it names in `doc`, the document the

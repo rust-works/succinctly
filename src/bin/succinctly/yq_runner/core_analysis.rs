@@ -610,12 +610,12 @@ impl<'e> WriteAnalysis<'e> {
                     )
                 })
                 .or_else(|| {
-                    // #10079: a `select` on the way to a sequence whose items the update moves.
+                    // #10079: a `select` or `,` on the way to sequences whose items the update
+                    // moves.
                     if has_aliases || !merged_mappings.is_empty() {
                         return None;
                     }
-                    let target = selected_sequence_target(rewrites.analysed(), pristine)?;
-                    Some(vec![target])
+                    moved_sequence_targets(rewrites.analysed(), pristine)
                 })
             })
             .unwrap_or_default();
