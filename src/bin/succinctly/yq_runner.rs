@@ -1091,6 +1091,12 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                     | YqOutputEncoder::Lua(_)
             )
         );
+    // #10100: asked before the encoder is piped on, whose stage the gate does not admit. Of every
+    // encoder, where `encoder_piped` names three: it reroutes only a run over one document.
+    let encoded_doc_write = args.eval_all
+        && args.split_exp.is_none()
+        && output_encoder.is_some()
+        && eval_all_single_doc_write_per_document(&program.expr);
     if let Some(format) = output_encoder {
         if args.split_exp.is_some() {
             split_encoder = Some(format);
@@ -1252,8 +1258,13 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         split_expr: split_expr.as_ref(),
         eval_all_origins,
     };
-    let mut eval_all =
-        run_eval_all::gather_and_evaluate(eval_all_input, filter_expr, split_for_enc, &mut sink)?;
+    let mut eval_all = run_eval_all::gather_and_evaluate(
+        eval_all_input,
+        filter_expr,
+        encoded_doc_write,
+        split_for_enc,
+        &mut sink,
+    )?;
     if let Some(rewritten) = eval_all.rewritten_expr.take() {
         program.expr = rewritten;
     }
