@@ -60,6 +60,29 @@ fn a_filter_reads_the_nodes_line_10085() -> Result<()> {
     Ok(())
 }
 
+/// A right side that reads what an earlier target of the same write changed is read again for the
+/// next one, also where it reads its own position too.
+#[test]
+#[rustfmt::skip]
+fn a_later_target_reads_the_list_an_earlier_one_left_10085() -> Result<()> {
+    let list = "- a\n- b\n- 3\n";
+    let counts = "- - 1\n  - 2\n- - 1\n  - 1\n- - 1\n  - 0\n";
+    for (doc, filter, want) in [
+        (list, r#".[] = [line, (map(select(tag == "!!str")) | length)]"#, counts),
+        (list, r#".[] = [line, (filter(tag == "!!str") | length)]"#, counts),
+        (list, r#".[] = [path, (map(select(tag == "!!str")) | length)]"#, "- - []\n  - 2\n- - []\n  - 1\n- - []\n  - 0\n"),
+        (list, r#"(.[0], .[1]) = [line, (map(select(tag == "!!str")) | length)]"#, "- - 1\n  - 2\n- - 1\n  - 1\n- 3\n"),
+        (list, r#"[.[] = [line, (map(select(tag == "!!str")) | length)]]"#, "- - - 1\n    - 2\n  - - 1\n    - 1\n  - - 1\n    - 0\n"),
+        (list, r#".. = [line, map(select(tag == "!Sub"))]"#, "- 1\n- []\n"),
+        ("{a: x, b: y}\n", r#".[] = [line, (map(select(tag == "!!str")) | length)]"#, "{a: [1, 2], b: [1, 1]}\n"),
+        // One target, read once.
+        (list, r#". = [line, (map(select(tag == "!!str")) | length)]"#, "- 1\n- 2\n"),
+    ] {
+        check(doc, filter, want)?;
+    }
+    Ok(())
+}
+
 /// Equal values under different tags cannot be told apart once written, and an alias has a tag of
 /// its own, so these documents still read the tags off the values. Not yq's output.
 #[test]
