@@ -692,6 +692,20 @@ pub(super) fn resolve_metadata_write_targets<W: AsRef<[u64]> + Clone>(
     resolve_metadata_write_targets_in(cursor, expr, &[])
 }
 
+/// `parts` as one pipe, with the stages of a part that is a pipe among the others: a stage after a
+/// pipe in a pipe reads no node metadata (`(del(.b) | .m |= .) | .q = (.m | line_comment)`), where
+/// one after its last stage does (#10117).
+fn pipe_spliced(parts: impl IntoIterator<Item = Expr>) -> Expr {
+    let mut stages = Vec::new();
+    for part in parts {
+        match part {
+            Expr::Pipe(inner) => stages.extend(inner.iter().cloned()),
+            stage => stages.push(stage),
+        }
+    }
+    Expr::pipe(stages)
+}
+
 /// [`resolve_metadata_write_targets`] below `defs`, outermost first (#8054, #9297).
 fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
@@ -736,7 +750,7 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
         Expr::Pipe(stages) => match &stages[..] {
             [Expr::Identity, rest @ ..] if !rest.is_empty() => {
                 resolve_metadata_write_targets_in(cursor, &Expr::pipe(rest.to_vec()), defs)
-                    .map(|rest| Expr::Pipe(vec![Expr::Identity, rest].into()))
+                    .map(|rest| pipe_spliced([Expr::Identity, rest]))
             }
             _ => {
                 if let Some(resolved) = resolve_del_after_writes(cursor, stages, defs) {
@@ -744,9 +758,8 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
                 }
                 let first = stages.first()?;
                 let first = resolve_metadata_write_targets_in(cursor, first, defs)?;
-                let mut stages: Vec<Expr> = stages.iter().cloned().collect();
-                stages[0] = first;
-                Some(Expr::Pipe(stages.into()))
+                let rest = stages.iter().skip(1).cloned();
+                Some(pipe_spliced(std::iter::once(first).chain(rest)))
             }
         },
         write => {
@@ -2379,8 +2392,9 @@ fn extract_update_entries(write: &Expr) -> Option<(Expr, Vec<&Expr>, Vec<&Expr>)
 /// - every updated node is a mapping of the document or a scalar, is there, is no alias (yq raises
 ///   for one), and is listed once; `with_entries` numbers the items of a sequence, which a `del`
 ///   would move;
-/// - a path names each dropped member: yq deletes no integer key, a collection key has no name in
-///   a path, and of a key written twice it has one path for both.
+/// - a path names each dropped member: yq deletes no integer key, nor one whose text is an integer
+///   under another tag than `!!str` (`!!int "5"`), a collection key has no name in a path, and of a
+///   key written twice it has one path for both.
 #[cold]
 #[inline(never)]
 fn resolve_update_entries_by_tag<W: AsRef<[u64]> + Clone>(
@@ -2417,18 +2431,25 @@ fn resolve_update_entries_by_tag<W: AsRef<[u64]> + Clone>(
     let to_entries = Expr::Builtin(Builtin::ToEntries);
     let entries = [&updated, &to_entries, &Expr::Iterate, &kept];
     let kept = cursor_answers(cursor, &entries, Builtin::Length)?;
+    let key = Expr::Field("key".into());
+    let keys = [&updated, &to_entries, &Expr::Iterate, &key];
+    let key_tags = cursor_answers(cursor, &keys, Builtin::Tag)?;
     let members = [&updated, &Expr::Iterate];
     let names = cursor_answers(cursor, &members, Builtin::PathNoArg)?;
     let paths = key_paths(cursor, &members)?;
-    if kept.len() != names.len() || names.len() != paths.len() {
+    if [kept.len(), key_tags.len(), paths.len()] != [names.len(); 3] {
         return None;
     }
     let mut dropped = Vec::new();
-    for ((kept, name), path) in kept.iter().zip(&names).zip(&paths) {
+    for (((kept, tag), name), path) in kept.iter().zip(&key_tags).zip(&names).zip(&paths) {
+        let is_text = matches!(tag, OwnedValue::String(tag) if tag == "!!str");
         match kept {
             OwnedValue::Int(1) => {}
             OwnedValue::Int(0) => match name.as_array()?.last()? {
-                OwnedValue::String(key) if !key.as_str().is_empty() => {
+                OwnedValue::String(key)
+                    if !key.as_str().is_empty()
+                        && (is_text || jq::yq_parse_int64(key.as_str()).is_none()) =>
+                {
                     dropped.push(navigation_for(path)?);
                 }
                 _ => return None,

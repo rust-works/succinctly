@@ -27,6 +27,7 @@ const SELECTED: &[Row] = &[
     ("m: {a: 2026-01-01, b: 2, c: \"2026-01-01\"}\n", r#".m |= with_entries(select(.value | tag == "!!timestamp"))"#, "m: {a: 2026-01-01}\n"),
     ("# head\nm:\n  # ha\n  a: !foo b # la\n  # hc\n  c: \"d\" # lc\n  e: !x {p: 1}\n  0x1F: !foo z\n  l: [1, 2]\nz: 1 # lz\n", r#".m |= with_entries(select(.value | tag == "!foo"))"#, "# head\nm:\n  # ha\n  a: !foo b # la\n  0x1F: !foo z\nz: 1 # lz\n"),
     ("m: {\"a*\": 1, ab: !foo 2, \"5\": 3, \"a.b\": 4, z: 1}\n", r#".m |= with_entries(select(.value | tag == "!foo"))"#, "m: {ab: !foo 2}\n"),
+    ("m: {!!str 6: 3, a: !foo 2}\n", r#".m |= with_entries(select(.value | tag == "!foo"))"#, "m: {a: !foo 2}\n"),
     ("m: {? [a, b] : !foo 1, c: 2, d: !foo 3}\n", r#".m |= with_entries(select(.value | tag == "!foo"))"#, "m: {? [a, b] : !foo 1, d: !foo 3}\n"),
     ("a: !foo b\nc: d\n---\na: 1\ne: !foo f\n", r#". |= with_entries(select(.value | tag == "!foo"))"#, "a: !foo b\n---\ne: !foo f\n"),
 ];
@@ -59,6 +60,16 @@ const WRITTEN: &[Row] = &[
     ("m: {a: !foo b, c: \"d\", e: f}\n", r#"[.m |= with_entries(select(.value | tag == "!foo"))]"#, "- m: {a: !foo b}\n"),
 ];
 
+/// A later stage reads the metadata of the nodes, the updated one included.
+#[rustfmt::skip]
+const READ_AFTER: &[Row] = &[
+    ("# top\nm: {i: 3, b: {p: 1}} # lm\nz: !foo 1\n", r#".m |= with_entries(select(.value | tag != "!!map")) | .q = (.m | line_comment)"#, "# top\nm: {i: 3} # lm\nz: !foo 1\nq: lm\n"),
+    ("# top\nm: {i: 3, b: {p: 1}} # lm\nz: !foo 1\n", r#". | .m |= with_entries(select(.value | tag != "!!map")) | .q = (.m | line_comment)"#, "# top\nm: {i: 3} # lm\nz: !foo 1\nq: lm\n"),
+    ("m: {a: !foo \"b\", c: d} # lm\nz: \"q\" # lz\n", r#".m |= with_entries(select(.value | tag == "!foo")) | .q = (.z | line_comment)"#, "m: {a: !foo \"b\"} # lm\nz: \"q\" # lz\nq: lz\n"),
+    ("m: {a: !foo \"b\", c: d} # lm\nz: \"q\" # lz\n", r#".m |= with_entries(select(.value | tag == "!foo")) | .m | line_comment"#, "lm\n"),
+    ("m: {a: !foo \"b\", c: d} # lm\nz: \"q\" # lz\n", r#". | .m |= with_entries(select(.value | tag == "!foo")) | .z | line"#, "2\n"),
+];
+
 /// These were right as they stood and still are: nothing to drop, nothing there, and a list of outputs
 /// for an entry that is not kept.
 #[rustfmt::skip]
@@ -74,7 +85,7 @@ const UNCHANGED: &[Row] = &[
 #[test]
 fn a_with_entries_in_an_update_selects_by_the_tag_of_the_node_10117() -> Result<()> {
     let mut wrong = Vec::new();
-    for (input, filter, want) in [SELECTED, PLACES, WRITTEN, UNCHANGED].concat() {
+    for (input, filter, want) in [SELECTED, PLACES, WRITTEN, READ_AFTER, UNCHANGED].concat() {
         let (output, code) = run_yq_stdin(filter, input, &[])?;
         if (output.as_str(), code) != (want, 0) {
             wrong.push(format!("{filter} over {input:?}: {output:?}, yq {want:?}"));
