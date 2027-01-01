@@ -53,6 +53,7 @@ pub(super) fn supported(expr: &Expr) -> bool {
                 || parts.iter().enumerate().all(|(i, part)| {
                     supported(part)
                         || (sliced_write(part) && parts.iter().any(split_rename))
+                        || (literal_fan_out(part).is_some() && parts.iter().any(root_merge))
                         || (entry_selection(part) && after_entry_list(parts, i))
                         || (key_listing_seq_op(part)
                             && (after_key_listing(parts, i) || after_entry_list(parts, i)))
@@ -1274,6 +1275,44 @@ fn static_path(expr: &Expr) -> bool {
         Expr::Paren(inner) => static_path(inner),
         _ => false,
     }
+}
+
+/// The path and the literal of a `=` or `|=` that writes a closed literal to the nodes a `.[]`, a
+/// `,` or a pure `select` on the way names (`.l[] = 3`, `(.l[] | select(. == 1)) |= 3`, #10127).
+/// `None` for a static path.
+fn literal_fan_out(expr: &Expr) -> Option<(&Expr, &Expr)> {
+    fn readable(path: &Expr) -> bool {
+        match path {
+            Expr::Paren(inner) => readable(inner),
+            Expr::Pipe(stages) => stages.iter().all(readable),
+            Expr::Comma(branches) => branches.iter().all(readable),
+            Expr::Iterate => true,
+            Expr::Builtin(Builtin::Select(cond)) => pure_condition(cond),
+            other => static_path(other),
+        }
+    }
+    let (Expr::Assign {
+        path,
+        value: literal,
+    }
+    | Expr::Update {
+        path,
+        filter: literal,
+    }) = unwrap_paren_expr(expr)
+    else {
+        return None;
+    };
+    (is_closed_literal(literal) && !static_path(path) && readable(path))
+        .then_some((path.as_ref(), literal.as_ref()))
+}
+
+/// Whether `stage` is a `+` or `*` with the document on the left (`. * {"z": 1}`).
+fn root_merge(stage: &Expr) -> bool {
+    matches!(
+        unwrap_paren_expr(stage),
+        Expr::Arithmetic { op: ArithOp::Add | ArithOp::Mul(_), left, .. }
+            if matches!(unwrap_paren_expr(left), Expr::Identity)
+    )
 }
 
 /// Whether `expr` is `. style = "flow"`.
@@ -3469,6 +3508,7 @@ pub(super) fn as_mapping_entry(position: usize, value: &OwnedValue, tree: &mut C
 /// of its pipe (#6906). The replay hands `omit` the tree of its input, and for a node below the root
 /// that tree carries the document's trailing comment, which yq does not print there
 /// (`.b | omit(["x"])` over a document with a foot comment); the plain route is right for those.
+/// A write below the root in front answers the document still (`.a = 2 | omit(["a"])`, #10127).
 fn omit_is_rooted(expr: &Expr) -> bool {
     let holds_omit = |e: &Expr| {
         succinctly::jq::walk::any_subexpr(e, &mut |e| matches!(e, Expr::Builtin(Builtin::Omit(_))))
@@ -3476,9 +3516,12 @@ fn omit_is_rooted(expr: &Expr) -> bool {
     match expr {
         Expr::Builtin(Builtin::Omit(_)) => true,
         Expr::Paren(inner) => omit_is_rooted(inner),
-        Expr::Pipe(parts) => parts
-            .split_first()
-            .is_some_and(|(first, rest)| omit_is_rooted(first) && !rest.iter().any(holds_omit)),
+        Expr::Pipe(parts) => {
+            let mut stages = parts
+                .iter()
+                .skip_while(|&stage| writes_below_root(stage) && !holds_omit(stage));
+            stages.next().is_none_or(omit_is_rooted) && !stages.any(holds_omit)
+        }
         other => !holds_omit(other),
     }
 }
@@ -3570,6 +3613,16 @@ fn is_write_stage(expr: &Expr) -> bool {
             | Expr::CompoundAssign { .. }
             | Expr::MetaAssign { .. }
     )
+}
+
+/// Whether `stage` is a write to a static path below the root.
+fn writes_below_root(stage: &Expr) -> bool {
+    match unwrap_paren_expr(stage) {
+        Expr::Assign { path, .. }
+        | Expr::Update { path, .. }
+        | Expr::CompoundAssign { path, .. } => static_path(path) && steps_below_root(path),
+        _ => false,
+    }
 }
 
 /// Whether `path` is a `sort_keys` target replayed here: `.` or `..` (#9171).
@@ -4991,6 +5044,13 @@ fn trace_at_depth(
                         continue;
                     }
                 }
+                // #10127: a write through an alias or a `<<` may reach a node its path does not name.
+                if literal_fan_out(part).is_some()
+                    && !built_collection_write_pipe(parts)
+                    && (super::holds_alias_mark(&pair.1) || super::holds_merge_record(&pair.1))
+                {
+                    return None;
+                }
                 let groups = loaded_groups.as_deref().unwrap_or(active_groups);
                 // Not every such stage still reads a list (`to_entries | from_entries |
                 // sort_by(.)` sorts the mapping): the ordinary replay answers those.
@@ -5685,6 +5745,34 @@ fn sort_keys_mapping(
     }
 }
 
+/// The nodes a [`literal_fan_out`] through a `select` writes, which [`collect_write_targets`] does
+/// not read (#10127).
+#[cold]
+#[inline(never)]
+fn selected_targets(
+    expr: &Expr,
+    (value, tree): &ResultWithComments,
+) -> Option<Vec<super::WriteTarget>> {
+    let (path, literal) = literal_fan_out(expr)?;
+    let paths = super::expand_iterated_targets(path, value, Some(tree), false)?;
+    let literal_keys = super::LiteralKeys::of(literal, super::KeyWrite::Replace);
+    Some(
+        paths
+            .into_iter()
+            .map(|path| super::WriteTarget {
+                path,
+                kind: super::WriteKind::Set,
+                fresh: true,
+                copies: false,
+                stage: 0,
+                array_shape: super::ArrayWriteShape::None,
+                literal_keys: literal_keys.clone(),
+                spelled_keys: Vec::new(),
+            })
+            .collect(),
+    )
+}
+
 /// Replay a write (`=`, `|=`, `del`, or field compound assignment) via `reconcile_presentation`,
 /// followed by copied-node, appended-copy, alias-mark, and spelling propagation so non-literal RHS
 /// reads keep source presentation without misattributing anchors or mutated values (#9171).
@@ -5705,10 +5793,11 @@ fn reconcile_write_pair(
         }
     }
     let targets = if active_groups.is_empty() {
-        collect_write_targets(expr, Some(value))?
+        collect_write_targets(expr, Some(value))
     } else {
-        super::collect_write_targets_with_aliases(expr, Some(value), active_groups)?
-    };
+        super::collect_write_targets_with_aliases(expr, Some(value), active_groups)
+    }
+    .or_else(|| selected_targets(expr, input))?;
     let mut meta = reconcile_presentation(value, tree, &result, &targets);
     if !matches!(unwrap_paren_expr(expr), Expr::Builtin(Builtin::Del(_))) {
         super::propagate_assign_copied_presentation(expr, &result, value, tree, &mut meta);
@@ -5721,6 +5810,12 @@ fn reconcile_write_pair(
             &mut meta,
         );
         super::propagate_assign_spellings(expr, expr, &result, value, tree, &mut meta);
+    }
+    // #10127: a string key the literal spells is quoted in each node it is written to.
+    if literal_fan_out(expr).is_some() {
+        super::mark_string_keys(value, &result, &mut meta, &targets, || {
+            super::holds_alias_mark(tree) || super::holds_merge_record(tree)
+        });
     }
     Some((result, meta))
 }
