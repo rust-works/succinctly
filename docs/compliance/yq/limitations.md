@@ -1868,6 +1868,17 @@ A path refusal that a later INIT output raises here, where yq's INIT yields a va
 An INIT that reads its position (`parent`, `key`, `path`) and yields nothing as a path here is not taken for an empty one, so its fold answers as before: `del(.a as $x ireduce ((.a.b | parent); error("u")))` over `{"a": {"b": 1}}` is `Error: u` in yq and leaves the document unchanged here.
 Since [#8057](https://github.com/rust-works/succinctly/issues/8057), a YAML or `-p=json` fold target (including `--eval-all` and `-i`) whose provenance stays on document nodes resolves up front to plain or origin-scoped path navigations before write and presentation passes run, so over `[1, 2]` `del(.[] as $x ireduce (0; $x))` and `del(.[] as $x ireduce (select(false); $x))` are `[1]` as in yq, and `=`, `|=`, `+=`, missing-key `=` inside UPDATE, and metadata writes match yq v4.53.3.
 Computed values (`. + 1`, literals, `[.]`), array-index or multi-item `$x` missing-node side effects inside UPDATE, and folds carrying `error`/`break`/`def` calls remain outside that rewrite.
+Since [#10078](https://github.com/rust-works/succinctly/issues/10078) a fold target behind other stages of its pipe is resolved too, on the one node those stages answer: `.z = 1 | (.a as $x ireduce (.; .k)) = 5` writes `k`, as in yq, where the write was dropped and a `del` failed with `Invalid path expression`.
+Such a target still runs as written, so its write is dropped and its `del` fails, in these cases:
+
+- several nodes reach the write (`.l[] | (..) = 5`), or the run is `--eval-all`;
+- the write stands in a `with` body or another nested filter (`.z = 1 | with(.; (..) = 5)`);
+- an earlier stage holds `now`, `shuffle`, `system`, `debug` or another effect, which a second run would repeat;
+- the target reads the style, tag, comment, anchor or line of a node;
+- the fold leaves the node the earlier stages answer, through `parent` or through an alias that is that node (`.k | (.p as $x ireduce (.; .p)) = 5` over `k: *p`);
+- the node's key holds `*` or `?`, or is an integer spelled another way (`0x1F`) below a navigation.
+
+A key that only the fold's source reads (`.z = 1 | (.a as $x ireduce (.; .k)) = 5` with no `a`) is not added as `a: null`, which yq does in any stage.
 An `error` behind a stage of UPDATE that yields nothing fires in yq and not here, as on the right side of `|=` ([#8002](https://github.com/rust-works/succinctly/issues/8002)): `1 as $x ireduce (0; (select($x == 2) | error("u")), .)` is `Error: u` in yq and `0` here.
 A literal behind such a stage is not answered either while the list holds one accumulator, so the step drops it: `.[] as $x ireduce (select(false); select(false) | 1)` over `[1, 2]` is `1` in yq and prints nothing here, since the first node's step runs over the empty list and answers `1` and the second's runs over that one accumulator ([#8035](https://github.com/rust-works/succinctly/issues/8035)).
 The answer here therefore alternates with the length of the source: over `[1, 2, 3]` the third node's step runs over the empty list again, and both tools print `1`, by coincidence.
