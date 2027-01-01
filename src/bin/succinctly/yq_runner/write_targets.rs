@@ -1723,7 +1723,9 @@ pub(super) fn moved_sequence_targets(expr: &Expr, doc: &OwnedValue) -> Option<Ve
             other => {
                 let mut steps = Vec::new();
                 let read = static_path_steps(other, &mut steps);
-                paths.iter_mut().for_each(|p| p.extend_from_slice(&steps));
+                for p in paths.iter_mut() {
+                    p.extend_from_slice(&steps);
+                }
                 read
             }
         }
