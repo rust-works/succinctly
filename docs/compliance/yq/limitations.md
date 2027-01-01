@@ -8218,9 +8218,16 @@ yq answers `did not find expected '-' indicator` there, and `succinctly yq` read
 
 Four known gaps this write shares with every other write form, none specific to #798:
 
-- **No read-after-write within one pipe.** The `line_comment`/`style`/`anchor` GET-forms
-  still read the original YAML cursor, never the write pass's `CommentTree`, so `.a anchor
-  = "z" | .a | anchor` returns `""` where real yq returns `"z"` (live-verified). A written
+- **Read-after-write within one pipe is partial.** The `line_comment`/`style`/`anchor` GET-forms
+  read the YAML cursor, never the write pass's `CommentTree`, so after a write they answer `""` where real yq answers the metadata.
+  After metadata writes that each set one existing scalar by a static path, the written document is read again and they answer as yq does ([#10131](https://github.com/rust-works/succinctly/issues/10131), `tests/yq_cli/i10131.rs`): `.a anchor = "z" | .a | anchor` is `"z"`.
+  That covers a `line_comment` of one line, a `style` of `double` or `single` on an untagged, printable string, and an alphanumeric `anchor`.
+  The rest of the pipe may navigate, iterate, compare, collect, and use `select`, `map`, `with_entries`, `keys`, `key`, `path`, `length` and `tag`.
+  Elsewhere they still answer `""`, so a `select` by them can drop every node, and `-i` then writes that.
+  That is so after a write to a mapping, a sequence, a missing node or several nodes (`(.a, .c) line_comment = "z"`), another style or a style on a number, a `|=` form, a `tag`, head or foot comment write, and a metadata write after a value write (`.c = 4 | .a line_comment = "z" | .a | line_comment`).
+  It is so as well where the rest reads `line`, `column` or a head or foot comment, binds a variable or writes again, in a document with an alias or a merge key, in JSON input, under `--eval-all`, and for an output format other than YAML and JSON.
+  The entries of a `with_entries` are printed as they are without a write before it, which can leave out their comments and quotes.
+  A written
   root `line_comment` never renders in either tool, but on succinctly's side that is the
   block-container rule below at work (`. line_comment = "q"` on `[1, 2]`, a flow root,
   does render `[1, 2] # q` in both).

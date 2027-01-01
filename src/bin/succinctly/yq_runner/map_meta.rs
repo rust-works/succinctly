@@ -1202,6 +1202,16 @@ pub(super) fn evaluate_staged_metadata_write<W: AsRef<[u64]> + Clone>(
             }
         }
     }
+    if let Some((writes, reads)) = split_metadata_read_after_write(cursor, expr) {
+        let _pause = PauseDomOrigins::enter();
+        // A write that is refused here ran on without its metadata before, and still does.
+        let mut scratch = ErrorSink::silent();
+        let docs =
+            evaluate_yaml_cursor_in_document(cursor, &writes, &mut scratch, true, false, false)?;
+        if scratch.report_count() == 0 && docs.len() == 1 {
+            return eval_tail_over_docs(docs, &reads, sink, flags, reports_start).map(Some);
+        }
+    }
     let Some((prefix, tail)) = split_staged_metadata_write(expr) else {
         return Ok(None);
     };
