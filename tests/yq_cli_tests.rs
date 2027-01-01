@@ -20983,18 +20983,12 @@ mod meta_assign_798 {
         Ok(())
     }
 
-    /// Known gap (documented in `docs/compliance/yq/limitations.md`'s #798
-    /// entry): this write pass has no read-after-write model, so a GET-form
-    /// builtin later in the *same* pipe still reads the original YAML
-    /// cursor, not the write this pass resolved -- unlike real yq, which
-    /// live-verified returns `"z"` here. Pinning the current (wrong, but
-    /// intentional-for-PR1) output so a future fix updates this test
-    /// deliberately instead of silently.
+    /// #10131: a GET-form builtin later in the same pipe reads the write.
     #[test]
-    fn anchor_assign_is_not_yet_readable_back_within_the_same_pipe() -> Result<()> {
+    fn anchor_assign_is_readable_back_within_the_same_pipe() -> Result<()> {
         let (out, code) = run_yq_stdin(".a anchor = \"z\" | .a | anchor", "a: 1\n", &[])?;
         assert_eq!(code, 0);
-        assert_eq!(out.trim(), "");
+        assert_eq!(out.trim(), "z");
         Ok(())
     }
 

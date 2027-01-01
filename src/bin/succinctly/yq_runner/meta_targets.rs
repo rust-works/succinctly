@@ -3421,6 +3421,128 @@ pub(super) fn split_staged_metadata_write(expr: &Expr) -> Option<(Expr, Expr)> {
     Some((pipe_of(&stages[..at]), pipe_of(&stages[at..])))
 }
 
+/// Split `WRITES | READS` where the writes set the metadata of one scalar each and the rest reads a line
+/// comment, a style or an anchor and writes nothing (#10131): the evaluator hands a later stage none
+/// of it, so the written document is read again. `None` also where that would not read as yq's own
+/// nodes do ([`sets_metadata_of_one_scalar`]), in a document with an alias or a merge key, and in
+/// another format than YAML.
+#[cold]
+#[inline(never)]
+pub(super) fn split_metadata_read_after_write<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    expr: &Expr,
+) -> Option<(Expr, Expr)> {
+    let mut stages = Vec::new();
+    flatten_plain_pipe(expr, &mut stages);
+    let at = stages
+        .iter()
+        .position(|stage| !matches!(strip_parens(stage), Expr::MetaAssign { .. }))
+        .filter(|at| *at > 0)?;
+    let (writes, reads) = stages.split_at(at);
+    let reads = pipe_of(reads);
+    let splits = jq::walk::contains_builtin(&reads, |b| {
+        matches!(b, Builtin::LineComment | Builtin::Style | Builtin::Anchor)
+    }) && !jq::walk::any_subexpr(&reads, &mut |e| !reads_alike_when_reindexed(e))
+        && transcoded_input().is_none()
+        && !cursor.index().is_json_sourced()
+        && !cursor.index().has_aliases()
+        && !succinctly::yaml::may_hold_merge_keys(cursor)
+        && writes
+            .iter()
+            .all(|write| sets_metadata_of_one_scalar(cursor, write));
+    splits.then(|| (pipe_of(writes), reads))
+}
+
+/// Whether `e`, apart from what is below it, answers the same over a document and over its own text
+/// read again. `line` and `column` do not, and a head or foot comment can move to another node.
+/// (`keys` parses as [`Builtin::KeysUnsorted`] in yq mode.)
+fn reads_alike_when_reindexed(e: &Expr) -> bool {
+    match e {
+        Expr::Identity
+        | Expr::Field(_)
+        | Expr::Index { .. }
+        | Expr::Iterate
+        | Expr::RecursiveDescent
+        | Expr::Literal(_)
+        | Expr::Paren(_)
+        | Expr::Optional(_)
+        | Expr::Pipe(_)
+        | Expr::Comma(_)
+        | Expr::Array(_)
+        | Expr::Compare { .. }
+        | Expr::And(..)
+        | Expr::Or(..)
+        | Expr::Not => true,
+        Expr::Builtin(b) => matches!(
+            b,
+            Builtin::LineComment
+                | Builtin::Style
+                | Builtin::Anchor
+                | Builtin::Tag
+                | Builtin::Key
+                | Builtin::PathNoArg
+                | Builtin::Length
+                | Builtin::KeysUnsorted
+                | Builtin::Select(_)
+                | Builtin::Map(_)
+                | Builtin::WithEntries(_)
+        ),
+        _ => false,
+    }
+}
+
+/// Whether `write` is `PATH SLOT = "text"` on one scalar of the document, and prints as YAML that reads
+/// back with that metadata and no other change: a line comment of one line, `double` or `single` on a
+/// printable string without a tag (a quoted `1` would read as a string), or a plain anchor name.
+fn sets_metadata_of_one_scalar<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    write: &Expr,
+) -> bool {
+    let Expr::MetaAssign {
+        target,
+        slot,
+        value,
+        is_update: false,
+    } = strip_parens(write)
+    else {
+        return false;
+    };
+    let Expr::Literal(Literal::String(text)) = strip_parens(value) else {
+        return false;
+    };
+    let text: &str = text.as_ref();
+    if static_nav_steps(target).is_none_or(|steps| steps.is_empty()) {
+        return false;
+    }
+    let GenericResult::OneCursor(node) = eval_with_cursor_using::<YqSemantics, _>(target, cursor)
+    else {
+        return false;
+    };
+    if matches!(node.value(), YamlValue::Mapping(_) | YamlValue::Sequence(_)) {
+        return false;
+    }
+    match slot {
+        MetaSlot::LineComment => {
+            !text.contains(char::is_control) && text.trim() == text && !text.starts_with('#')
+        }
+        MetaSlot::Style => {
+            let printable = |s: &str| s.bytes().all(|b| matches!(b, b' '..=b'~'));
+            matches!(text, "double" | "single")
+                && DocumentCursor::explicit_tag(&node).is_none()
+                && matches!(
+                    generic_to_owned_cursor::<YqSemantics, _>(&node),
+                    Ok(OwnedValue::String(s)) if printable(s.as_ref())
+                )
+                && matches!(
+                    cursor_answers(cursor, &[target.as_ref()], Builtin::Tag).as_deref(),
+                    Some([OwnedValue::String(tag)]) if tag == "!!str"
+                )
+        }
+        MetaSlot::Anchor => !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric()),
+        _ => false,
+    }
+}
+
 /// Whether `expr` contains a `map(...)` whose body holds a non-`KeyName` metadata write (#7069).
 pub(super) fn has_map_meta_assign(expr: &Expr) -> bool {
     jq::walk::any_subexpr_outside_omit_keys(
