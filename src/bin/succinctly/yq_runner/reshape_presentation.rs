@@ -3975,8 +3975,20 @@ fn writes_loaded_nodes(expr: &Expr) -> bool {
     }
 }
 
-/// Replay a program that [`writes_loaded_nodes`]. `None`, the plain route, where any of its writes
-/// is not followed.
+/// [`writes_loaded_nodes`] for a program that may write whole documents too (`PATH = load("f.yaml")`,
+/// #10153). Nothing reads the written node afterwards: the comments around its key are the entry's,
+/// which a later `.x` or `map(.)` would take for the node's.
+fn writes_loaded_documents(expr: &Expr) -> bool {
+    match expr {
+        Expr::Assign { value, .. } => {
+            literal_load_document_name(value).is_some() || loaded_navigation(value).is_some()
+        }
+        Expr::Pipe(parts) => !parts.is_empty() && parts.iter().all(writes_loaded_documents),
+        _ => false,
+    }
+}
+
+/// Replay a program that [`writes_loaded_documents`]. `None` where any of its writes is not followed.
 #[cold]
 #[inline(never)]
 fn trace_loaded_writes(expr: &Expr, input: &ResultWithComments) -> Option<ResultWithComments> {
@@ -3988,11 +4000,35 @@ fn trace_loaded_writes(expr: &Expr, input: &ResultWithComments) -> Option<Result
     }
 }
 
-/// The node a [`loaded_navigation`] reads, as it stands in the file but for what is said of its key:
-/// the comments above and below the entry (yq keeps those on the key node, which is not read).
-/// `None` for an absent node, for a sequence item with comments around it, which yq prints
-/// elsewhere, and for a block collection with a line comment.
+/// Whether comment lines stand above or below the node of `meta`.
+fn has_comments_around(meta: &NodeMeta) -> bool {
+    [
+        meta.head_comment(),
+        meta.foot_comment(),
+        meta.value_head(),
+        meta.value_foot(),
+    ]
+    .iter()
+    .any(|lines| !lines.is_empty())
+}
+
+/// Whether `node`, which reads as `value`, is a block collection with a line comment.
+fn is_commented_block(value: &OwnedValue, node: &CommentTree) -> bool {
+    matches!(value, OwnedValue::Object(_) | OwnedValue::Array(_))
+        && node.style() != "flow"
+        && node.meta().comment.is_some()
+}
+
+/// The document a `load("f.yaml")` reads, or the node a [`loaded_navigation`] does, as it stands in
+/// the file but for what is said of its key: the comments above and below the entry (yq keeps those
+/// on the key node, which is not read). `None` for an absent node, for a document or a sequence item
+/// with comments around it, which yq prints elsewhere, and for a block collection with a line comment.
 fn navigated_node(read: &Expr, depth: usize) -> Option<ResultWithComments> {
+    if let Some(name) = literal_load_document_name(read) {
+        let (value, node) = super::load_document_pair(name)?;
+        return (!has_comments_around(node.meta()) && !is_commented_block(&value, &node))
+            .then_some((value, node));
+    }
     let (name, steps) = loaded_navigation(read)?;
     let (&last, before) = steps.split_last()?;
     let mut at = super::load_document_pair(name)?;
@@ -4009,27 +4045,18 @@ fn navigated_node(read: &Expr, depth: usize) -> Option<ResultWithComments> {
         (value, node)
     } else {
         let (value, node) = trace_at_depth(last, &at, &[], depth + 1)?;
-        let meta = node.meta();
-        let around = [
-            meta.head_comment(),
-            meta.foot_comment(),
-            meta.value_head(),
-            meta.value_foot(),
-        ];
-        if value.is_null() || around.iter().any(|lines| !lines.is_empty()) {
+        if value.is_null() || has_comments_around(node.meta()) {
             return None;
         }
         (value, node)
     };
-    let in_block =
-        matches!(value, OwnedValue::Object(_) | OwnedValue::Array(_)) && node.style() != "flow";
-    (!in_block || node.meta().comment.is_none()).then_some((value, node))
+    (!is_commented_block(&value, &node)).then_some((value, node))
 }
 
-/// Replay `PATH = load("f.yaml").a` (#10138): the node read keeps its presentation where it is
-/// written. `None` for any other write, and where [`navigated_written`] does not follow yq. Nor is a
-/// document with a merge key followed, or a path below its root in one with an alias: the write may
-/// reach a node that `PATH` does not name.
+/// Replay `PATH = load("f.yaml").a` (#10138) or `PATH = load("f.yaml")` (#10153): the node read keeps
+/// its presentation where it is written. `None` for any other write, and where [`navigated_written`]
+/// does not follow yq. Nor is a document with a merge key followed, or a path below its root in one
+/// with an alias: the write may reach a node that `PATH` does not name.
 fn trace_navigated_write(
     expr: &Expr,
     input: &ResultWithComments,
@@ -4038,7 +4065,9 @@ fn trace_navigated_write(
     let Expr::Assign { path, value: read } = expr else {
         return None;
     };
-    loaded_navigation(read)?;
+    if literal_load_document_name(read).is_none() {
+        loaded_navigation(read)?;
+    }
     let names = field_chain(path)?;
     let (value, tree) = input;
     if super::holds_merge_record(tree) || (names.len() > 1 && super::holds_alias_mark(tree)) {
@@ -4553,6 +4582,12 @@ pub(super) fn trace_with_aliases(
 ) -> Option<ResultWithComments> {
     if writes_loaded_nodes(expr) {
         return trace_loaded_writes(expr, input);
+    }
+    // #10153: a whole document that is not followed still has the replay of any other write below.
+    if writes_loaded_documents(expr) {
+        if let Some(pair) = trace_loaded_writes(expr, input) {
+            return Some(pair);
+        }
     }
     trace_at_depth(expr, input, groups, 0)
 }
