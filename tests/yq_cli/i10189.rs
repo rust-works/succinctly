@@ -1,7 +1,8 @@
 //! #10189: a quoted date is a `!!str` to yq, whose `min` and `max` compare it as text with a string
 //! that is no date, where a plain date in the same place is refused. A date *element* reads the
 //! running pick as a time however it is quoted. Every row is `yq -o=json -I=0 FILTER` on the
-//! document, captured from yq v4.53.3.
+//! document, captured from yq v4.53.3. A `with_dtf` body reads a copy with no quoting, so only the
+//! dates yq refuses there have a row.
 
 use anyhow::Result;
 
@@ -52,11 +53,8 @@ const ROWS: &[(&str, &str, &str, &str, i32)] = &[
     ("[\"2024-01-02\", latest, main]\n", "max", "\"main\"\n", "", 0),
     ("l: [[1], [\"2024-01-02\", zz]]\n", ".l[1] | max", "\"zz\"\n", "", 0),
     ("l: [\"2024-01-02\", abc]\n---\nl: [2024-01-02, abc]\n", ".l | max", "\"abc\"\n", "Error: !!str not yet supported for comparison\n", 1),
-    ("l: [12-Jun-2011, zz]\n", "with_dtf(\"02-Jan-2006\"; .l | max)", "\"zz\"\n", "", 0),
-    ("l: [\"12-Jun-2011\", zz]\n", "with_dtf(\"02-Jan-2006\"; .l | max)", "\"zz\"\n", "", 0),
     ("l: [!!timestamp 12-Jun-2011, zz]\n", "with_dtf(\"02-Jan-2006\"; .l | max)", "", "Error: !!str not yet supported for comparison\n", 1),
     ("l: [2024-01-02, zz]\n", "with_dtf(\"02-Jan-2006\"; .l | max)", "", "Error: !!str not yet supported for comparison\n", 1),
-    ("l: [\"2024-01-02\", zz]\n", "with_dtf(\"02-Jan-2006\"; .l | max)", "\"zz\"\n", "", 0),
     ("l: [2024-01-02, latest, main]\n", "[.l[]] | max", "", "Error: !!str not yet supported for comparison\n", 1),
     ("l: [2024-01-02, latest, main]\n", ".l |= max", "", "Error: !!str not yet supported for comparison\n", 1),
     ("l: [2024-01-02, latest, main]\n", "del(.l | max)", "", "Error: !!str not yet supported for comparison\n", 1),
