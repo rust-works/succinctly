@@ -74299,28 +74299,16 @@ fn path_context_resolve_constants<S: EvalSemantics>(
         // `[line, map(line)]` after a write, #4712), prefetch through the owned identity pipe so
         // each member reads from the position tree.
         Expr::Builtin(
-            Builtin::Map(f)
-            | Builtin::MapValues(f)
-            | Builtin::SortBy(f)
-            | Builtin::GroupBy(f)
-            | Builtin::UniqueBy(f),
-        ) => {
-            if let Some(prefetch) = at.prefetch.filter(|_| {
-                S::TAG == EvalTag::Yq
-                    && at.allow_map_prefetch
-                    && at.jq_meta.is_some()
-                    && at
-                        .resolving
-                        .is_none_or(|p| !core::ptr::eq(p, core::ptr::from_ref::<Expr>(expr)))
-                    && expr_reads_any_node_metadata(f)
-                    && !crate::jq::walk::any_subexpr(f, &mut |n| matches!(n, Expr::Var(_)))
-                    && owned_identity_pipe_supported(owned_identity_body_stages(f))
-            }) {
-                prefetched_literal(prefetch(expr)?)
-            } else {
-                expr.clone()
-            }
-        }
+            Builtin::Map(_)
+            | Builtin::Filter(_)
+            | Builtin::MapValues(_)
+            | Builtin::SortBy(_)
+            | Builtin::GroupBy(_)
+            | Builtin::UniqueBy(_),
+        ) => match (at.prefetch, member_stage_to_prefetch::<S>(expr, at)) {
+            (Some(prefetch), Some(stage)) => prefetched_literal(prefetch(stage)?),
+            _ => expr.clone(),
+        },
         Expr::Builtin(Builtin::WithEntries(_)) => expr.clone(),
         // A definition is a transparent construct with no rewriter arm of
         // its own: evaluated at the position through the prefetch hook,
@@ -74873,6 +74861,43 @@ fn prefetch_whole_consumer(at: &PathContextAt<'_>, expr: &Expr) -> Result<Expr, 
         .prefetch
         .expect("both callers' guards require a prefetch hook");
     Ok(prefetched_literal(prefetch(expr)?))
+}
+
+/// The stage to prefetch for `expr`, a `map`, a `filter` or a by-key builtin inside the stage being
+/// resolved, where its body reads its member's own node in yq mode (#4712). `None` leaves `expr` as
+/// written.
+///
+/// `map` and `filter` also count `tag`, `kind` and `type` as such reads, so that
+/// `. = map(select(tag == "!Sub"))` sees the nodes' tags (#10085). The others read those off the
+/// value: `map_values` would make a mapping's keys strings here.
+#[inline(never)]
+fn member_stage_to_prefetch<'e, S: EvalSemantics>(
+    expr: &'e Expr,
+    at: &PathContextAt<'_>,
+) -> Option<&'e Expr> {
+    if S::TAG != EvalTag::Yq || !at.allow_map_prefetch || at.jq_meta.is_none() {
+        return None;
+    }
+    let Expr::Builtin(builtin) = expr else {
+        return None;
+    };
+    let (stage, body, reads) = match builtin {
+        // Held as the array it stands for, `[.[] | select(f)]`, which is prefetched in its place.
+        Builtin::Filter(array) => (&**array, array, expr_reads_any_yq_node_getter(array)),
+        Builtin::Map(f) => (expr, f, expr_reads_any_yq_node_getter(f)),
+        Builtin::MapValues(f) | Builtin::SortBy(f) | Builtin::GroupBy(f) | Builtin::UniqueBy(f) => {
+            (expr, f, expr_reads_any_node_metadata(f))
+        }
+        _ => return None,
+    };
+    let is_the_stage = at
+        .resolving
+        .is_some_and(|p| core::ptr::eq(p, core::ptr::from_ref::<Expr>(stage)));
+    (reads
+        && !is_the_stage
+        && !crate::jq::walk::any_subexpr(body, &mut |n| matches!(n, Expr::Var(_)))
+        && owned_identity_pipe_supported(owned_identity_body_stages(body)))
+    .then_some(stage)
 }
 
 /// The literal of a prefetched sub-expression's outputs: `empty` for none,
