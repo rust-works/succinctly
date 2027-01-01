@@ -12239,7 +12239,11 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
     }
 
     fn yq_leading_content(&self) -> Option<String> {
-        if !self.is_first_document_content() || self.index.after_bom() {
+        // As `props_leading_content`: an input with no document (and `-n`) has no leading block (#10194).
+        if !self.is_first_document_content()
+            || self.index.after_bom()
+            || self.index.synthesized_empty()
+        {
             return None;
         }
         let mut out = String::new();

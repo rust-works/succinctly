@@ -403,7 +403,7 @@ pub(super) fn build_yq_source_with_controls(
     controls_no_head: bool,
 ) -> Result<YamlIndex<Vec<u64>>, succinctly::yaml::YamlError> {
     // #8162: yq's `null` from an empty XML input has no header either (`-o=xml` writes nothing for
-    // it, where it writes `<!--` / `-->` for the header of an empty YAML input). Nor has the empty
+    // it, where it writes `<!--` / `-->` for the header of a blank YAML input). Nor has the empty
     // document of a CSV or TSV run that read no record (#10170): a line break is a text their
     // transcode never writes.
     let no_head = had_bom || is_xml_null_document(bytes) || (reads_a_table() && bytes == b"\n");
