@@ -1773,6 +1773,9 @@ struct FlatUpdate {
     inner: Expr,
     /// `Q`, the target of `W`.
     target: Expr,
+    /// `Q` is a `..` that selects by tag ([`descends_by_tag`]), which can answer the node it starts
+    /// at: the write is the flat one only where [`selects_only_below`] says so.
+    descends: bool,
 }
 
 /// `flat` as the flat write, `del(PATH | Q)` for `PATH |= del(Q)`, resolved on the cursor; `None`
@@ -1783,7 +1786,8 @@ struct FlatUpdate {
 /// - where one updated node holds another, or a `del` would reach one list item from two of them;
 /// - where the target reaches a missing node or iterates a null, which yq's traversal creates and
 ///   the flat write does not;
-/// - where no updated node is there to select on.
+/// - where no updated node is there to select on;
+/// - for a `..` that selects by tag, where it may select an updated node ([`selects_only_below`]).
 ///
 /// `|=` also creates an updated node that is null or missing, so where some are and others are
 /// not, the flat write covers the others and `W` then runs as written over those alone, which
@@ -1799,6 +1803,9 @@ fn resolve_flat_update<W: AsRef<[u64]> + Clone>(
         Expr::Builtin(Builtin::Del(_)) | Expr::Assign { .. }
     );
     if succinctly::yaml::may_hold_merge_keys(cursor) || (updates && cursor.index().has_aliases()) {
+        return None;
+    }
+    if flat.descends && !selects_only_below(cursor, flat)? {
         return None;
     }
     let answers = |prefix: &[&Expr], ask: Builtin| cursor_answers(cursor, prefix, ask);
@@ -1885,6 +1892,27 @@ fn resolve_flat_update<W: AsRef<[u64]> + Clone>(
         filter: Box::new(flat.inner.clone()),
     };
     Some(Expr::Pipe(vec![resolved, created].into()))
+}
+
+/// Whether the `..` of `flat` selects nothing but nodes below the updated ones (#10155): each of those
+/// is a mapping or a sequence, is listed once, and is not itself selected, as one tagged `!foo` is by
+/// `.. | select(tag == "!foo")`. Never in a document with an alias.
+fn selects_only_below<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    flat: &FlatUpdate,
+) -> Option<bool> {
+    if cursor.index().has_aliases() {
+        return Some(false);
+    }
+    let kinds = cursor_answers(cursor, &[&flat.updated], Builtin::Kind)?;
+    let is = |kind: &OwnedValue, name: &str| matches!(kind, OwnedValue::String(k) if k == name);
+    if !kinds.iter().all(|kind| is(kind, "map") || is(kind, "seq")) {
+        return Some(false);
+    }
+    let updated = cursor_answers(cursor, &[&flat.updated], Builtin::PathNoArg)?;
+    let selected = cursor_answers(cursor, &[&flat.updated, &flat.target], Builtin::PathNoArg)?;
+    let (starts, selected) = (path_keys(&updated), path_keys(&selected));
+    Some(starts.len() == updated.len() && starts.is_disjoint(&selected))
 }
 
 /// `PATH |= (select(C) | f)`, whose `C` compares only the `tag` or `type` of the node or of a key
@@ -2358,7 +2386,8 @@ fn strip_optional(stage: &Expr) -> &Expr {
 ///
 /// `None` where that is not the same write: a `PATH` that does more than step (a selection, `..`, a
 /// slice), or a `Q` that can answer the node it starts at ([`may_yield_its_input`]), climbs with
-/// `parent`, or does more than navigate and filter.
+/// `parent`, or does more than navigate and filter. A `del(Q)` or `Q = v` whose `Q` is a `..` that
+/// selects by tag is taken too (#10155), for [`resolve_flat_update`] to ask the document about.
 fn flatten_update_write(write: &Expr) -> Option<FlatUpdate> {
     let Expr::Update { path, filter } = strip_parens(write) else {
         return None;
@@ -2397,11 +2426,30 @@ fn flatten_update_write(write: &Expr) -> Option<FlatUpdate> {
         && !jq::walk::contains_builtin(target, |b| {
             matches!(b, Builtin::Parent | Builtin::ParentN(_))
         });
-    stays_below.then(|| FlatUpdate {
+    let descends = !stays_below
+        && matches!(inner, Expr::Builtin(Builtin::Del(_)) | Expr::Assign { .. })
+        && descends_by_tag(target);
+    (stays_below || descends).then(|| FlatUpdate {
         updated: (**path).clone(),
         inner: inner.clone(),
         target: (**target).clone(),
+        descends,
     })
+}
+
+/// Whether `target` is `.. | select(C)`, with any number of `select`s that each do nothing but compare
+/// the `tag` or `type` of their own node with a literal.
+fn descends_by_tag(target: &Expr) -> bool {
+    let mut stages = Vec::new();
+    flatten_plain_pipe(target, &mut stages);
+    let compares_its_tag = |stage: &&Expr| {
+        matches!(strip_parens(stage), Expr::Builtin(Builtin::Select(cond))
+            if compares_tags_only(cond)
+                && !jq::walk::any_subexpr(cond, &mut |e| matches!(e, Expr::Field(_))))
+    };
+    stages.len() > 1
+        && matches!(strip_parens(stages[0]), Expr::RecursiveDescent)
+        && stages[1..].iter().all(compares_its_tag)
 }
 
 /// Whether `expr` builds its value from literals alone.
@@ -3391,7 +3439,9 @@ pub(super) fn stage_needs_cursor_metadata(stage: &Expr) -> bool {
         }
         other => {
             written_target(other).is_some_and(|t| needs(&t))
-                || flatten_update_write(other).is_some_and(|f| needs(&f.target))
+                // A `..` stays as written after an earlier stage (#10155): a string that stage wrote
+                // can read as a timestamp once the document is read again.
+                || flatten_update_write(other).is_some_and(|f| !f.descends && needs(&f.target))
                 || extract_update_map_metadata(other).is_some_and(|(_, s, _, _)| needs(&s))
         }
     }
