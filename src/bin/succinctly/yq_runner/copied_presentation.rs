@@ -255,6 +255,7 @@ pub(super) fn propagate_assign_copied_presentation(
     if has_merge_write(expr) {
         propagate_merge_write_keys(expr, value, pristine_value, pristine, tree);
     }
+    propagate_added_reads(expr, value, pristine_value, pristine, tree);
     // Every step below reads from and writes to the document root, as in
     // [`propagate_assign_spellings`].
     let Some(stages) = collect_copy_chain(expr) else {
@@ -2171,6 +2172,213 @@ fn unflow_merged_mappings(value: &OwnedValue, tree: &mut CommentTree) {
         if let Some(member) = members.get(key.as_str()) {
             unflow_merged_mappings(member, node);
         }
+    }
+}
+
+/// The right side of `PATH += right` or `PATH = PATH + right`.
+fn added_operand<'e>(stage: &'e Expr, doc: &OwnedValue) -> Option<&'e Expr> {
+    match strip_parens(stage) {
+        Expr::CompoundAssign {
+            op: AssignOp::Add,
+            value,
+            ..
+        } => Some(value.as_ref()),
+        Expr::Assign { path, value } => match strip_parens(value) {
+            Expr::Arithmetic {
+                op: ArithOp::Add,
+                left,
+                right,
+                ..
+            } if same_static_node(path, left, doc) => Some(right.as_ref()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The mapping of `doc` at `steps` and its node, unless it is read through an alias or a `<<` merge.
+pub(super) fn mapping_read_at<'d>(
+    steps: &[TreeStep<'_>],
+    doc: &'d OwnedValue,
+    tree: &'d CommentTree,
+) -> Option<(&'d OwnedValue, &'d CommentTree)> {
+    let read = owned_value_at(doc, &meta_path_of(steps))?;
+    (matches!(read, OwnedValue::Object(_)) && reached_directly(tree, steps))
+        .then(|| (read, tree_node_at(tree, steps)))
+}
+
+/// Give the entries that a write adds from a mapping of the document (`.a += .b`, `.a = .a + .b`)
+/// the presentation of their nodes ([`propagate_added_entries`], #10145).
+///
+/// A stage is passed over where another one writes its target, where an earlier one writes what it
+/// reads, and where it has several targets and one of them overlaps the read, which yq reads again
+/// for each.
+#[cold]
+#[inline(never)]
+fn propagate_added_reads(
+    expr: &Expr,
+    value: &OwnedValue,
+    pristine_value: &OwnedValue,
+    pristine: &CommentTree,
+    tree: &mut CommentTree,
+) {
+    let mut stages = Vec::new();
+    flatten_pipe_stages(expr, &mut stages);
+    let mut reads = Vec::new();
+    for (idx, stage) in stages.iter().enumerate() {
+        let Some(right) = added_operand(stage, pristine_value) else {
+            continue;
+        };
+        let resolved = resolve_static_steps(right, pristine_value, true);
+        let Some(steps) = static_nav_steps(resolved.as_ref().unwrap_or(right)) else {
+            continue;
+        };
+        if let Some(read) = mapping_read_at(&steps, pristine_value, pristine) {
+            reads.push((idx, meta_path_of(&steps), read));
+        }
+    }
+    if reads.is_empty() {
+        return;
+    }
+    let Some(targets): Option<Vec<_>> = stages
+        .iter()
+        .map(|stage| static_stage_targets(stage, pristine_value, pristine))
+        .collect()
+    else {
+        return;
+    };
+    for (idx, path, read) in reads {
+        let cur = &targets[idx];
+        let writes_read =
+            |written: &[Vec<MetaPathStep>]| written.iter().any(|at| meta_paths_overlap(at, &path));
+        let clash = targets.iter().enumerate().any(|(other, written)| {
+            other != idx
+                && (target_sets_overlap(cur, written) || (other < idx && writes_read(written)))
+        });
+        if clash || (cur.len() > 1 && writes_read(cur)) {
+            continue;
+        }
+        for at in cur.iter().filter(|at| **at != path) {
+            let steps = meta_path_to_tree_steps(at);
+            propagate_added_entries(&steps, value, pristine_value, read, tree);
+        }
+    }
+}
+
+/// Give each entry that `+` takes from `added`, a mapping whose node is `nodes`, into the mapping at
+/// `steps` the comment, quoting, tag and style of its node (#10145). `value` is the document after
+/// the write and `before` the one it found.
+///
+/// yq's `+` is shallow. An entry whose key is new comes with its key: the key's quoting, tag and
+/// comments. Any other keeps its key with the comments around it and takes the new node whole, so
+/// nothing of the old value stays. In a flow mapping the comments are left out: yq breaks the line
+/// inside the braces for them.
+///
+/// Left alone are a target that is reached through an alias or holds a `<<` merge or two entries of
+/// one key text (#8161), and an entry whose old or new node says something a copy would lose
+/// ([`says_what_a_copy_loses`]) or holds a mis-tagged scalar.
+#[cold]
+#[inline(never)]
+pub(super) fn propagate_added_entries(
+    steps: &[TreeStep<'_>],
+    value: &OwnedValue,
+    before: &OwnedValue,
+    (added, nodes): (&OwnedValue, &CommentTree),
+    tree: &mut CommentTree,
+) {
+    let at = meta_path_of(steps);
+    let (
+        Some(OwnedValue::Object(members)),
+        Some(OwnedValue::Object(held)),
+        OwnedValue::Object(added),
+    ) = (
+        owned_value_at(value, &at),
+        owned_value_at(before, &at),
+        added,
+    )
+    else {
+        return;
+    };
+    if members.has_shadows()
+        || held.has_shadows()
+        || added.has_shadows()
+        || !reached_directly(tree, steps)
+    {
+        return;
+    }
+    let in_flow = (0..=steps.len()).any(|depth| {
+        comment_tree_at_path(tree, &steps[..depth]).is_some_and(|around| around.style() == "flow")
+    });
+    let mut nodes = std::borrow::Cow::Borrowed(nodes);
+    if in_flow {
+        drop_tree_comments(nodes.to_mut());
+    }
+    let Some(target) = comment_tree_at_path_or_create_mut(tree, steps) else {
+        return; // patchcov: coverage tolerate-line reason="unreachable: the value at the target is there (checked above), and the lookup grows a tree that stops short of it (#10145)"
+    };
+    if matches!(target, CommentTree::Leaf(_) | CommentTree::Silent(_)) {
+        *target = CommentTree::object(target.take_meta(), IndexMap::new(), IndexMap::new());
+    }
+    let CommentTree::Object(_, fields, keys) = target else {
+        return; // patchcov: coverage tolerate-line reason="unreachable: a mapping never has the tree of a sequence (#10145)"
+    };
+    for (key, new) in added {
+        let node = nodes.field(key);
+        let Some(entry) = members.get(key).filter(|entry| *entry == new) else {
+            continue;
+        };
+        let replaces = held.contains_key(key);
+        let key_meta = nodes.key_meta(key);
+        if (!replaces && key_meta.is_none() && node.says_nothing())
+            || key == "<<"
+            || nodes.key_anchor(key).is_some()
+            || nodes.key_alias(key).is_some()
+            || says_what_a_copy_loses(node)
+            || tree_has_any_mistagged_spelling(node)
+            || fields.get(key).is_some_and(says_what_a_copy_loses)
+        {
+            continue;
+        }
+        let mut copy = node.clone();
+        fit_copy_to_value(&mut copy, entry);
+        if replaces {
+            let old = (fields.get(key)).map_or_else(NodeMeta::empty, |old| old.meta().clone());
+            let (head, foot) = (old.head_comment().to_vec(), old.foot_comment().to_vec());
+            let meta = copy.meta().with_head_foot_of(head, foot, &old);
+            copy.set_meta(meta);
+        } else if let Some(meta) = key_meta {
+            *keys.entry_or_default(key.to_owned()) = meta.clone();
+        }
+        fields.insert(key.to_owned(), copy);
+    }
+}
+
+/// Drop every comment in `tree`, on its nodes and keys and on lines of their own.
+fn drop_tree_comments(tree: &mut CommentTree) {
+    if !tree.meta().is_empty() {
+        let mut quiet = tree
+            .meta()
+            .with_head_foot(Vec::new(), Vec::new())
+            .with_value_head(Vec::new())
+            .with_value_foot(Vec::new());
+        quiet.comment = None;
+        tree.set_meta(quiet);
+    }
+    let commented: Vec<String> = match &*tree {
+        CommentTree::Object(_, _, keys) => keys
+            .iter()
+            .filter(|(key, _)| tree.key_comment(key).is_some())
+            .map(|(key, _)| key.clone())
+            .collect(),
+        _ => Vec::new(),
+    };
+    for key in &commented {
+        tree.clear_key_comment(key);
+    }
+    match tree {
+        CommentTree::Leaf(_) | CommentTree::Silent(_) => {}
+        CommentTree::Array(_, items) => items.iter_mut().for_each(drop_tree_comments),
+        CommentTree::Object(_, fields, _) => fields.values_mut().for_each(drop_tree_comments),
     }
 }
 

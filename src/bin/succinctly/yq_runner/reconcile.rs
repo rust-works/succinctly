@@ -1663,9 +1663,26 @@ pub(super) fn reconcile_presentation_by_stage(
             })
             .unwrap_or_else(|| tree.clone())
         });
+        // The mapping that `+=` adds to one that is there, as this stage reads it (#10145).
+        let brought = match stage {
+            ChainStage::AddSubCopy(path, AssignOp::Add, source, _) if path != source => {
+                resolved_tree_steps(&value, source)
+                    .filter(|_| matches!(read_owned_at(&value, path), Some(OwnedValue::Object(_))))
+                    .and_then(|steps| {
+                        let (read, node) = mapping_read_at(&steps, &value, &tree)?;
+                        Some((read.clone(), node.clone()))
+                    })
+            }
+            _ => None,
+        };
         reconcile_stage_in_place(&value, &mut tree, &next, &targets, path);
         // Each stage is one write over the document it finds, which is what this asks for.
         mark_string_keys(&value, &next, &mut tree, &targets, || true);
+        if let Some((read, node)) = &brought {
+            if let Some(steps) = path.and_then(|path| resolved_tree_steps(&value, path)) {
+                propagate_added_entries(&steps, &next, &value, (read, node), &mut tree);
+            } // patchcov: coverage tolerate-line reason="unreachable: the target held a mapping when `brought` was read (#10145)"
+        }
         let copied_target = if let (Some(expr), Some(before)) = (copy, before) {
             propagate_assign_copied_presentation(expr, &next, &value, &before, &mut tree)
         } else {
