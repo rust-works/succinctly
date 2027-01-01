@@ -7,7 +7,8 @@
 //! where every rename is a stage of the program ([`renames_in_stages`]). A third (#10118) writes a
 //! fold over the document as the update it is ([`fold_copies::as_document_update`]), which keeps
 //! the document's presentation: not over a merge key, whose mapping the update iterates in another
-//! order than yq, over JSON, or in `ea`.
+//! order than yq, over JSON, or in `ea`. A fourth (#10119) renames the keys that a write through
+//! `...` selects ([`DescentKeyWrite`]).
 
 use super::*;
 use std::cell::RefCell;
@@ -21,6 +22,163 @@ struct Readings {
     own_keys: Option<Expr>,
     /// A fold over the document as an update of it.
     in_place: Option<Expr>,
+    /// The keys `...` selects renamed.
+    descent_keys: Option<DescentKeyWrite>,
+}
+
+/// `(... | select(. == "OLD")) = "NEW"`, which yq writes to the values and to the mapping keys that
+/// are `OLD`, and the program itself to the values only (#10119).
+struct DescentKeyWrite {
+    /// The names of `X` and `Y` in `(.X.Y | ... | select(..))`.
+    prefix: Vec<String>,
+    old: String,
+    new: String,
+    /// The rename of the keys and then the write of the values.
+    read: Expr,
+}
+
+impl DescentKeyWrite {
+    /// `program` read as the rename of the keys and the write of the values, where it is such a write
+    /// and nothing else. `select(is_key and . == "OLD")` is the rename alone.
+    ///
+    /// `OLD` is a name that is a string wherever it stands, and not a pattern, so that a key and a
+    /// value compare with it by their text.
+    fn of(program: &Expr) -> Option<Self> {
+        let (path, value, is_update) = match strip_parens(program) {
+            Expr::Assign { path, value } => (path, value, false),
+            Expr::Update { path, filter } => (path, filter, true),
+            _ => return None,
+        };
+        let Expr::Literal(Literal::String(new)) = strip_parens(value) else {
+            return None;
+        };
+        let mut stages = Vec::new();
+        flat_stages(path, &mut stages);
+        let [steps @ .., Expr::RecursiveDescentWithKeys, Expr::Builtin(Builtin::Select(cond))] =
+            stages.as_slice()
+        else {
+            return None;
+        };
+        let (keys_only, test) = match strip_parens(cond) {
+            Expr::And(l, r) => match (strip_parens(l), strip_parens(r)) {
+                (Expr::Builtin(Builtin::IsKey), test) | (test, Expr::Builtin(Builtin::IsKey)) => {
+                    (true, test)
+                }
+                _ => return None,
+            },
+            test => (false, test),
+        };
+        let Expr::Compare {
+            op: jq::CompareOp::Eq,
+            left,
+            right,
+        } = test
+        else {
+            return None;
+        };
+        let (Expr::Identity, Expr::Literal(Literal::String(old))) =
+            (strip_parens(left), strip_parens(right))
+        else {
+            return None;
+        };
+        let is_name = |text: &str| !text.contains(['*', '?']) && text != "<<";
+        let prefix = steps
+            .iter()
+            .map(|step| match step {
+                Expr::Field(name) if is_name(name) => Some(name.clone()),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let (old, new) = (old.to_string(), new.to_string());
+        let reads_as_a_string = old.starts_with(|c: char| c.is_alphabetic() || c == '_')
+            && !["true", "false", "null"].contains(&old.to_lowercase().as_str());
+        // `..` names the node it starts at too, whose own key `...` does not visit.
+        if !reads_as_a_string
+            || !is_name(&old)
+            || new == "<<"
+            || old == new
+            || prefix.last() == Some(&old)
+        {
+            return None;
+        }
+        let selected = |of: Expr| {
+            let mut stages: Vec<Expr> = steps.iter().map(|&step| step.clone()).collect();
+            stages.push(Expr::RecursiveDescent);
+            stages.push(Expr::Builtin(Builtin::Select(Box::new(Expr::Compare {
+                op: jq::CompareOp::Eq,
+                left: Box::new(of),
+                right: right.clone(),
+            }))));
+            Expr::pipe(stages)
+        };
+        // The bare comma marks a rename that is half of a write (`Expr::is_split_key_rename`).
+        let keys = Expr::Comma(vec![selected(Expr::Builtin(Builtin::Key))]);
+        let rename = Expr::MetaAssign {
+            target: Box::new(Expr::Pipe(vec![keys, Expr::Builtin(Builtin::Key)].into())),
+            slot: MetaSlot::KeyName,
+            value: value.clone(),
+            is_update,
+        };
+        let read = if keys_only {
+            rename
+        } else {
+            let path = Box::new(selected(Expr::Identity));
+            let write = if is_update {
+                Expr::Update {
+                    path,
+                    filter: value.clone(),
+                }
+            } else {
+                Expr::Assign {
+                    path,
+                    value: value.clone(),
+                }
+            };
+            Expr::pipe(vec![rename, write])
+        };
+        Some(Self {
+            prefix,
+            old,
+            new,
+            read,
+        })
+    }
+
+    /// Whether `doc` has such a key, and every one can be renamed: a mapping here holds no key twice,
+    /// so one that has both names, or a document that repeats a key, keeps the keys as they are.
+    fn renames_in(&self, doc: &OwnedValue) -> bool {
+        fn mappings(root: &OwnedValue) -> Vec<&ObjectMap> {
+            let (mut found, mut nodes) = (Vec::new(), vec![root]);
+            while let Some(node) = nodes.pop() {
+                match node {
+                    OwnedValue::Object(map) => {
+                        found.push(map);
+                        nodes.extend(map.iter().map(|(_, value)| value));
+                    }
+                    OwnedValue::Array(items) => nodes.extend(items.iter()),
+                    _ => {}
+                }
+            }
+            found
+        }
+        let mut node = doc;
+        for name in &self.prefix {
+            node = match node {
+                OwnedValue::Object(map) => match map.get(name.as_str()) {
+                    Some(next) => next,
+                    None => return false,
+                },
+                _ => return false,
+            };
+        }
+        let mut renamed = mappings(node);
+        renamed.retain(|map| map.contains_key(self.old.as_str()));
+        !renamed.is_empty()
+            && !renamed
+                .iter()
+                .any(|map| map.contains_key(self.new.as_str()))
+            && !mappings(doc).iter().any(|map| map.has_shadows())
+    }
 }
 
 thread_local! {
@@ -63,13 +221,16 @@ pub(super) fn set(
             ))
             .is_some_and(|plain| plain == *program)
         });
+    let descent_keys = DescentKeyWrite::of(program);
     READINGS.set(
-        (by_stages.is_some() || own_keys.is_some() || in_place.is_some()).then(|| Readings {
-            program: program.clone(),
-            by_stages,
-            own_keys,
-            in_place,
-        }),
+        (by_stages.is_some() || own_keys.is_some() || in_place.is_some() || descent_keys.is_some())
+            .then(|| Readings {
+                program: program.clone(),
+                by_stages,
+                own_keys,
+                in_place,
+                descent_keys,
+            }),
     );
 }
 
@@ -105,7 +266,16 @@ pub(super) fn for_document<W: AsRef<[u64]> + Clone>(
             .in_place
             .as_ref()
             .filter(|_| !cursor.index().is_json_sourced());
-        let read = by_stages.or(readings.own_keys.as_ref()).or(in_place)?;
+        let read = by_stages
+            .or(readings.own_keys.as_ref())
+            .or(in_place)
+            .or_else(|| {
+                let write = readings.descent_keys.as_ref()?;
+                let doc = (!cursor.index().has_aliases())
+                    .then(|| generic_to_owned_cursor::<YqSemantics, _>(&cursor).ok())
+                    .flatten()?;
+                write.renames_in(&doc).then_some(&write.read)
+            })?;
         match expr {
             // The `-o` encoder is piped on.
             Expr::Pipe(stages) if stages.len() == 2 && stages[0] == readings.program => {
