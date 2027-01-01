@@ -29,7 +29,7 @@ use succinctly::jq::{
 };
 use succinctly::jq::{
     ArithOp, AssignOp, Builtin, EvalError, KeyNote, KeyNotes, Literal, LoadKind, MergeFlags,
-    MetaSlot, ObjectEntry, ObjectKey, MAX_VALUE_TREE_DEPTH,
+    MetaSlot, ObjectEntry, ObjectKey, StringPart, MAX_VALUE_TREE_DEPTH,
 };
 
 /// Whether yq's key listing folds a repeated key into one (it does not: both are listed).
@@ -120,9 +120,37 @@ pub(super) fn supported(expr: &Expr) -> bool {
                     }
                     path => rename_target(path),
                 })
-                && supported(value)
+                && new_name_supported(value)
         }
         Expr::Update { path, filter } => static_path(path) && supported(filter),
+        _ => false,
+    }
+}
+
+/// Whether the replay may run `expr` as the new name of a key rename: anything [`supported`], and
+/// the string builtins yq has for building a name out of the old one (#10120). Each reads only its
+/// input and closed or equally pure arguments.
+fn new_name_supported(expr: &Expr) -> bool {
+    if supported(expr) {
+        return true;
+    }
+    match expr {
+        Expr::Paren(inner) => new_name_supported(inner),
+        Expr::Pipe(parts) => parts.iter().all(new_name_supported),
+        Expr::Arithmetic {
+            op, left, right, ..
+        } => plain_op(op) && new_name_supported(left) && new_name_supported(right),
+        // `ToString` is what yq's `\(..)` slot ends in (#6092).
+        Expr::Builtin(Builtin::Upcase | Builtin::Downcase | Builtin::ToString)
+        | Expr::Format(_) => true,
+        Expr::Builtin(Builtin::Split(sep) | Builtin::Join(sep)) => is_closed_literal(sep),
+        Expr::Builtin(Builtin::Sub(re, replacement)) => {
+            is_closed_literal(re) && new_name_supported(replacement)
+        }
+        Expr::StringInterpolation(parts) => parts.iter().all(|part| match part {
+            StringPart::Literal(_) => true,
+            StringPart::Expr(inner) => new_name_supported(inner),
+        }),
         _ => false,
     }
 }
@@ -6166,7 +6194,7 @@ pub(super) fn eval_all_rename_trees(
         return None;
     };
     let name_known = if *is_update {
-        supported(rhs) && !mentions_env(rhs)
+        new_name_supported(rhs) && !mentions_env(rhs)
     } else {
         is_closed_literal(rhs)
     };
