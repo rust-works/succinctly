@@ -84,10 +84,10 @@ fn test_explode_dot_matches_yq_5483() -> Result<()> {
 }
 
 #[test]
-fn test_explode_inside_a_navigation_is_refused_not_answered_wrongly_5483() -> Result<()> {
-    // `.b | explode(.)` is the write behind a navigation, which the metadata write refuses.
+fn test_explode_behind_a_navigation_to_an_alias_5483() -> Result<()> {
+    // The write behind a navigation, refused here until #10142.
     let (out, code) = run_yq_stdin(".b | explode(.)", "a: &x\n  p: 1\nb: *x\n", &[])?;
-    assert_eq!((out.as_str(), code), ("", 1));
+    assert_eq!((out.as_str(), code), ("p: 1\n", 0));
     Ok(())
 }
 

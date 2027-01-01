@@ -477,6 +477,18 @@ pub(super) fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
         }
         return Ok(vec![(auth_value, CommentTree::empty())]);
     }
+    if need_comments && cursor.index().has_aliases() {
+        if let Some(moved) = explode_before_navigation(cursor, expr) {
+            return evaluate_yaml_cursor_in_document(
+                cursor,
+                &moved,
+                sink,
+                need_comments,
+                strip_style,
+                sort_keys,
+            );
+        }
+    }
     let staged_flags = AliasEvalFlags {
         need_comments,
         strip_style,
