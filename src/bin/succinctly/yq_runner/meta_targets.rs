@@ -692,6 +692,20 @@ pub(super) fn resolve_metadata_write_targets<W: AsRef<[u64]> + Clone>(
     resolve_metadata_write_targets_in(cursor, expr, &[])
 }
 
+/// `parts` as one pipe, with the stages of a part that is a pipe among the others: a stage after a
+/// pipe in a pipe reads no node metadata (`(del(.b) | .m |= .) | .q = (.m | line_comment)`), where
+/// one after its last stage does (#10117).
+fn pipe_spliced(parts: impl IntoIterator<Item = Expr>) -> Expr {
+    let mut stages = Vec::new();
+    for part in parts {
+        match part {
+            Expr::Pipe(inner) => stages.extend(inner.iter().cloned()),
+            stage => stages.push(stage),
+        }
+    }
+    Expr::pipe(stages)
+}
+
 /// [`resolve_metadata_write_targets`] below `defs`, outermost first (#8054, #9297).
 fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
@@ -736,7 +750,7 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
         Expr::Pipe(stages) => match &stages[..] {
             [Expr::Identity, rest @ ..] if !rest.is_empty() => {
                 resolve_metadata_write_targets_in(cursor, &Expr::pipe(rest.to_vec()), defs)
-                    .map(|rest| Expr::Pipe(vec![Expr::Identity, rest].into()))
+                    .map(|rest| pipe_spliced([Expr::Identity, rest]))
             }
             _ => {
                 if let Some(resolved) = resolve_del_after_writes(cursor, stages, defs) {
@@ -744,9 +758,8 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
                 }
                 let first = stages.first()?;
                 let first = resolve_metadata_write_targets_in(cursor, first, defs)?;
-                let mut stages: Vec<Expr> = stages.iter().cloned().collect();
-                stages[0] = first;
-                Some(Expr::Pipe(stages.into()))
+                let rest = stages.iter().skip(1).cloned();
+                Some(pipe_spliced(std::iter::once(first).chain(rest)))
             }
         },
         write => {
@@ -758,6 +771,10 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
                 return Some(resolved);
             }
             if let Some(resolved) = resolve_update_map_metadata(cursor, write) {
+                return Some(resolved);
+            }
+            // `.x |= with_entries(select(.value | tag == "!foo"))` (#10117).
+            if let Some(resolved) = resolve_update_entries_by_tag(cursor, write) {
                 return Some(resolved);
             }
             // `.x |= (select(tag == "!foo") | f)` is `(.x | select(tag == "!foo")) |= f` (#10061).
@@ -2559,6 +2576,160 @@ fn resolve_update_map_metadata<W: AsRef<[u64]> + Clone>(
     } else {
         Expr::pipe(out)
     })
+}
+
+/// `(PATH, [select(C), ..], [f, ..])` of `PATH |= with_entries(select(C) | f)`, or of the same body
+/// between `to_entries` and `from_entries`, where a `C` reads a `tag` or a `type` (#10117).
+///
+/// `None` where `f` can answer something for an entry the `select` drops
+/// ([`answers_nothing_for_nothing`]), and where a `C` has an effect or asks for more than the nodes
+/// of its entry.
+fn extract_update_entries(write: &Expr) -> Option<(Expr, Vec<&Expr>, Vec<&Expr>)> {
+    use Builtin as B;
+    let Expr::Update { path, filter } = strip_parens(write) else {
+        return None;
+    };
+    let steps_only = is_pure_navigation(path)
+        && !jq::walk::any_subexpr(path, &mut |e| {
+            matches!(
+                e,
+                Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys | Expr::Slice { .. }
+            )
+        });
+    if !steps_only {
+        return None;
+    }
+    if let Some((updated, selects, body)) = extract_update_entries(filter) {
+        return Some((Expr::pipe(vec![(**path).clone(), updated]), selects, body));
+    }
+    let mut stages = Vec::new();
+    flatten_plain_pipe(strip_parens(filter), &mut stages);
+    let entry_body = match stages[..] {
+        [Expr::Builtin(B::WithEntries(body))]
+        | [Expr::Builtin(B::ToEntries), Expr::Builtin(B::Map(body)), Expr::Builtin(B::FromEntries)] => {
+            body
+        }
+        _ => return None,
+    };
+    let mut selects = Vec::new();
+    flatten_plain_pipe(entry_body, &mut selects);
+    let at = selects
+        .iter()
+        .take_while(|stage| matches!(strip_parens(stage), Expr::Builtin(B::Select(_))))
+        .count();
+    let body = selects.split_off(at);
+    let by_tag = selects
+        .iter()
+        .any(|select| jq::walk::contains_builtin(select, |b| matches!(b, B::Tag | B::Type)));
+    let asks_for_more = selects.iter().any(|select| {
+        condition_has_effect(select)
+            || jq::walk::any_subexpr(select, &mut |e| {
+                matches!(
+                    e,
+                    Expr::Builtin(
+                        B::Parent
+                            | B::ParentN(_)
+                            | B::Key
+                            | B::PathNoArg
+                            | B::EvalExpr(..)
+                            | B::Load(..)
+                    ) | Expr::FuncCall { .. }
+                        | Expr::DefCall { .. }
+                )
+            })
+    });
+    (by_tag && !asks_for_more && body.iter().all(|stage| answers_nothing_for_nothing(stage)))
+        .then(|| ((**path).clone(), selects, body))
+}
+
+/// `PATH |= with_entries(select(C) | f)`, whose `C` reads a `tag`, as the `del` of the members it
+/// drops and `PATH |= with_entries(f)` over the others (#10117): the body runs over owned values,
+/// which answer the tag of a plain scalar for `!foo x`.
+///
+/// `None`, where the body runs as written, unless the two are one write in yq:
+///
+/// - every updated node is a mapping of the document or a scalar, is there, is no alias (yq raises
+///   for one), and is listed once; `with_entries` numbers the items of a sequence, which a `del`
+///   would move;
+/// - a path names each dropped member: yq deletes no integer key, nor one whose text is an integer
+///   under another tag than `!!str` (`!!int "5"`), a collection key has no name in a path, and of a
+///   key written twice it has one path for both.
+#[cold]
+#[inline(never)]
+fn resolve_update_entries_by_tag<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    write: &Expr,
+) -> Option<Expr> {
+    let (updated, selects, body) = extract_update_entries(write)?;
+    let index = cursor.index();
+    let tagged = index.has_explicit_tags()
+        || (!index.has_aliases()
+            && selects
+                .iter()
+                .any(|select| compares_a_timestamp_tag(select))
+            && holds_timestamp(cursor));
+    if !tagged || succinctly::yaml::may_hold_merge_keys(cursor) {
+        return None;
+    }
+    let of_updated = |ask: Builtin| cursor_answers(cursor, &[&updated], ask);
+    let kinds = of_updated(Builtin::Kind)?;
+    let own = kinds
+        .iter()
+        .all(|kind| matches!(kind, OwnedValue::String(kind) if matches!(kind.as_str(), "map" | "scalar")));
+    let (lines, columns) = (of_updated(Builtin::Line)?, of_updated(Builtin::Column)?);
+    let mut seen = BTreeSet::new();
+    // A missing node is on no line, and a node reached twice is on one line and column.
+    let listed_once = lines.iter().zip(&columns).all(|(line, column)| {
+        !matches!(line, OwnedValue::Int(0)) && seen.insert((line.as_i64(), column.as_i64()))
+    });
+    if !own || !listed_once || holds_one_another(&of_updated(Builtin::PathNoArg)?) {
+        return None;
+    }
+    // One answer for each entry, in order: how many times the `select`s keep it.
+    let kept = Expr::Array(Box::new(pipe_of(&selects)));
+    let to_entries = Expr::Builtin(Builtin::ToEntries);
+    let entries = [&updated, &to_entries, &Expr::Iterate, &kept];
+    let kept = cursor_answers(cursor, &entries, Builtin::Length)?;
+    let key = Expr::Field("key".into());
+    let keys = [&updated, &to_entries, &Expr::Iterate, &key];
+    let key_tags = cursor_answers(cursor, &keys, Builtin::Tag)?;
+    let members = [&updated, &Expr::Iterate];
+    let names = cursor_answers(cursor, &members, Builtin::PathNoArg)?;
+    let paths = key_paths(cursor, &members)?;
+    if [kept.len(), key_tags.len(), paths.len()] != [names.len(); 3] {
+        return None;
+    }
+    let mut dropped = Vec::new();
+    for (((kept, tag), name), path) in kept.iter().zip(&key_tags).zip(&names).zip(&paths) {
+        let is_text = matches!(tag, OwnedValue::String(tag) if tag == "!!str");
+        match kept {
+            OwnedValue::Int(1) => {}
+            OwnedValue::Int(0) => match name.as_array()?.last()? {
+                OwnedValue::String(key)
+                    if !key.as_str().is_empty()
+                        && (is_text || jq::yq_parse_int64(key.as_str()).is_none()) =>
+                {
+                    dropped.push(navigation_for(path)?);
+                }
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    let body = if body.is_empty() {
+        Expr::Identity
+    } else {
+        pipe_of(&body)
+    };
+    let written = Expr::Update {
+        path: Box::new(updated),
+        filter: Box::new(Expr::Builtin(Builtin::WithEntries(Box::new(body)))),
+    };
+    if dropped.is_empty() {
+        return Some(written);
+    }
+    let del = Expr::Builtin(Builtin::Del(Box::new(Expr::comma(dropped))));
+    Some(Expr::Pipe(vec![del, written].into()))
 }
 
 /// One write target that selects nodes by node metadata, resolved on the cursor (#5479, #8020,
