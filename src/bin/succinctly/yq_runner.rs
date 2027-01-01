@@ -692,6 +692,8 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     args.raw_output = args.unwrap_scalar == Some(true);
     RAW_SCALARS.store(args.raw_output, std::sync::atomic::Ordering::SeqCst);
 
+    jq::clear_yq_props_comments(); // #10165
+
     // #6850: `-o=props|shell|csv|tsv|base64|uri` is the run's results through that format's
     // encoder, printed raw. The program is wrapped below, once it is parsed; from here on the run
     // is a YAML-output run with `-r`.

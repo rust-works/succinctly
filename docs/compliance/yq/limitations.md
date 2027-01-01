@@ -10114,7 +10114,10 @@ These rows differ:
 - Blank lines that end a comment block are dropped, and two or more inside one are one, as yq itself reads the YAML it prints for them; yq's props decoder keeps them in the node.
 - `--front-matter` with an explicit `-p props` is refused, where yq decodes the front matter as props; on a file picked by its extension the front matter is read as YAML.
 - An index that would pad the sequences of one document past 2^24 elements is refused (`Cannot grow array to N elements`), where yq allocates some 545 bytes for every padded `null` until it runs out of memory, and the `${key}` check stops once it has substituted 16 MiB, where yq would expand a chain that doubles at each link without end.
-- `-o props` writes no comment, as for any input (the `-o props` section above).
+- `-o props` writes a comment block as yq does ([#10165](https://github.com/rust-works/succinctly/issues/10165)), except as follows.
+  In the file's leading block, a later line written `# # x` is `# x` in that output and `# # x` in yq.
+  Blocks that give the same YAML text (a later line `x` in one and `# x` in another, or a comment from another source spelled alike) are all written as the first one the props decoder read.
+  A `#` line with no text is a blank line in the YAML text, which can give the lines above it to the previous key, so they are not written where yq writes them; a block with one line of text can also lose its empty lines.
 - The first property's comment opens the YAML text, so it is read as the document's head comment, where yq assigns it to that key: `del(.a)` on `# top` / `a=1` keeps `# top` here and drops it in yq, and `. | head_comment` is `top` here and empty in yq.
 - A key printed in the `? ` explicit-key form (over 128 bytes) whose value is a mapping loses the comment above that mapping's first key.
 - A key glob that a comment renames into two keys spelled alike (`abc=1`, `abd=2`, `# c`, `ab*=9`) prints as yq does, but a lookup reads both keys here (`.["ab*"]` is `9` in yq and `9` twice here), where yq matches one key per spelling.
