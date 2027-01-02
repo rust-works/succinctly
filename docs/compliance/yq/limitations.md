@@ -5363,6 +5363,7 @@ Other shapes still differ, as before #8039.
 A read of `key` or `path` after a write in the update's own filter is the target's, as in yq (#9335): `.b |= (.x = 1 | key)` writes `"b"`.
 A read after `parent` answers at the ancestor, as in yq (#9343): `.m.n |= (parent | key)` writes `"m"`.
 `key` in an update's filter or a `with` body is the number where the member's key is one, as in yq ([#10196](https://github.com/rust-works/succinctly/issues/10196)): `.ports[] |= .port = key` over `ports: {80: {n: http}}` writes `port: 80`, and `.m[] |= key + 1` adds.
+An ordering comparison of a number `key` with `path[-1]` in such a filter errors, because `path` still spells the key as a string (#10196).
 A boolean or `null` key is still its text there (`.m[] |= key` over `m: {true: 1}` writes `"true"`, yq `true`), a collection key is `""`, a key tagged `!!int` or `!!float` is a string, and so is a number key that the update creates (`.m[99] |= key` writes `"99"`, yq `99`).
 A `key` after `parent` (`.m[].n |= (parent | key)`), one in a nested update of the node itself (`with(.m[]; . |= key)`, `.m[] | . |= key`) and one in a filter that also reads `key` after a navigation (`.m[] |= [key, (.n | key)]`) still read the text of a number key where yq reads the number (#10196).
 A filter that reads its own `key` beside one of the first two (`.m[] |= (.x = key | . |= [key, .x])`, `.m[] |= {"k": key, "p": (parent | key)}`) reads the text for both.
