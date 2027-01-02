@@ -878,9 +878,18 @@ fn yq_del_walk_subexpr_binary_parent_and_errors_8825() -> Result<()> {
             r#"{"a":["bad"],"b":2}"#,
             "del(.a | select((.[0] | to_number) == 1))",
         ),
-        (r#"{"a":{"b":1},"c":2}"#, r#"del(.a.b | parent("bad"))"#),
-        (r#"{"a":{"b":1},"c":2}"#, "del(.a.b | parent(-0.5))"),
-    ])
+    ])?;
+
+    // `parent(f)` needs `--jq-extensions` (#10289).
+    for filter in [r#"del(.a.b | parent("bad"))"#, "del(.a.b | parent(-0.5))"] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(
+            filter,
+            r#"{"a":{"b":1},"c":2}"#,
+            &["-o=json", "-I=0", "--jq-extensions"],
+        )?;
+        assert_eq!((stdout.as_str(), code), ("", 1), "{filter}: {stderr}");
+    }
+    Ok(())
 }
 
 /// `--jq-extensions` shapes inside `yq_del_walk_*` and fallback (`empty`, `if`, `def`, and
