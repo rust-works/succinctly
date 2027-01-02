@@ -98,7 +98,7 @@ fn a_refused_parent_leaves_the_file_alone_10289() -> Result<()> {
     let text = "items:\n- a: 1\n";
     let mut file = NamedTempFile::new()?;
     file.write_all(text.as_bytes())?;
-    let (_, code) = run_yq_files(
+    let (_, _, code) = run_yq_files(
         ".items[] | select(false) | parent(1.5)",
         &[file.path()],
         &["-i"],

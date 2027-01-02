@@ -743,7 +743,7 @@ tree-structural rules (see [jq Language Reference](jq-language.md#where-a-value-
 for `succinctly jq`'s unified D2-b rule).
 
 Two related extensions, both placed by the same model: `parent(n)` accepts a *computed*
-`n` (real yq accepts only a literal -- `parent(0+1)` is `bad expression` in v4.53.3), one hop
+`n` under `--jq-extensions` (real yq accepts only a literal -- `parent(0+1)` is `bad expression` in v4.53.3, and so it is here without the flag, #10289), one hop
 per output of `n`, and `..` carries path context to every node it reaches (`[.. | key]` is
 `["a","b","e","c",0,1,...]` in real yq; succinctly matched it only from spine 2416's walk
 residue on, #2428).
