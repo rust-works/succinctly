@@ -49,6 +49,8 @@ fn split_exp_names_written_and_missing_nodes_by_their_place_10259() -> Result<()
         (&["--split-exp=key"], ".m[] | . |= .v", "m.yml", &[("x.yml", "1\n"), ("y.yml", "2\n")]),
         (&["--split-exp=key"], ".m[] | .v = .w[]", "b.yml", &[("x.yml", "v: 2\nw:\n  - 1\n  - 2\n"), ("y.yml", "v: 2\nw: []\n")]),
         (&["--split-exp=key"], ".m[] | .v = 3 | .z = 4 | del(.w)", "m.yml", &[("x.yml", "v: 3\nz: 4\n"), ("y.yml", "v: 3\nz: 4\n")]),
+        // yq passes a node with a parent on from `del(.)`.
+        (&["--split-exp=key"], ".m[] | .v = 3 | del(.)", "m.yml", &[("x.yml", "v: 3\nw: [1, 2]\n"), ("y.yml", "v: 3\nw: []\n")]),
         (&["--split-exp=key"], ".m[] | select(.v == 2) | .v = 3", "m.yml", &[("y.yml", "v: 3\nw: []\n")]),
         (&["--split-exp=key"], ".m.x | (.v = 3)", "m.yml", &[("x.yml", "v: 3\nw: [1, 2]\n")]),
         (&["--split-exp=\"a_\" + key"], ".m[] | .v = 3", "m.yml", &[("a_x.yml", "v: 3\nw: [1, 2]\n"), ("a_y.yml", "v: 3\nw: []\n")]),

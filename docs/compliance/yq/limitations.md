@@ -10534,7 +10534,7 @@ The name is the first value the expression produces, read as its scalar text, wi
   Over `a: x`, `yq --split-exp=.zz .` writes `zz: null` into `null.yml`, where `succinctly yq` leaves the split output unchanged so a read-only name expression cannot corrupt written data.
 - **The place of a result the filter wrote or computed is known only behind a navigation** ([#10259](https://github.com/rust-works/succinctly/issues/10259)).
   `key`, `path` and `parent | key` name the files of `.m[] | .v = 3` and of `.items[].spec`, with a `spec` missing, as yq does.
-  The stages after the navigation (`.a`, `.[0]`, `.[]`, `select`) have to be writes at or below the node (`=`, `|=`, `+=`, `with`, `del(.a)`, `style =` and the like), and the name may only join the place with literals.
+  The stages after the navigation (`.a`, `.[0]`, `.[]`, `select`) have to be writes at or below the node (`=`, `|=`, `+=`, `with`, `del(.a)`, `del(.)`, `style =` and the like), and the name may only join the place with literals.
   For any other filter or name such a result still has no place, so its `key` is empty: a navigation after the write (`.m[] = 3 | .m[]`), `sort_keys`, a comma, `$index` or a field of the parent in the name of a written result (`parent | .name`), and every filter under `ea`.
 - **`split_doc` numbers the results for `di` in the name only when it is the filter's last stage, and without `ea` only in a run over one file that holds one document** ([#10205](https://github.com/rust-works/succinctly/issues/10205)).
   yq counts from 0 in each document, so `yq --split-exp=di split_doc` over `7` / `---` / `8` leaves one file, `0.yml` with `8`.

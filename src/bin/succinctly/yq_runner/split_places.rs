@@ -98,7 +98,8 @@ fn keeps_node(stage: &Expr) -> bool {
             value,
             ..
         } => *slot != MetaSlot::KeyName && stays_below(target) && writes_below(value),
-        // `del(.)` removes the node itself.
+        // The parser reads `del(.)` of a navigated node as `.`, since yq passes that node on. One left
+        // here removes the node itself.
         Expr::Builtin(Builtin::Del(path)) => {
             let mut steps = Vec::new();
             flatten_plain_pipe(path, &mut steps);
@@ -186,13 +187,15 @@ mod tests {
     fn place_names_are_refused_where_they_could_be_wrong_10259() {
         assert!(is_named(".m[] | .v = 3", "key"));
         assert!(is_named(".m[].v", "parent | .n"));
+        // yq passes the node on, at its place.
+        assert!(is_named(".m[] | del(.)", "key"));
+        assert!(is_named(".m[] | .v = 3 | del(.)", "key"));
         for filter in [
             ".",
             ".v = 3",
             ".m[] = 3 | .m[]",
             ".m[] | .v = 3 | .v",
             ".m[] | .v = 3 | select(.v == 3)",
-            ".m[] | del(.)",
             ".m[] | del(parent | .x)",
             ".m[] | .v = (parent | .x = 1)",
             ".m[] | (key = \"q\")",
