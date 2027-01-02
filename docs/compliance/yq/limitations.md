@@ -5362,6 +5362,9 @@ A sum whose left operand reads a key that is not there stands at its right opera
 Other shapes still differ, as before #8039.
 A read of `key` or `path` after a write in the update's own filter is the target's, as in yq (#9335): `.b |= (.x = 1 | key)` writes `"b"`.
 A read after `parent` answers at the ancestor, as in yq (#9343): `.m.n |= (parent | key)` writes `"m"`.
+`key` in an update's filter or a `with` body is the number where the member's key is one, as in yq ([#10196](https://github.com/rust-works/succinctly/issues/10196)): `.ports[] |= .port = key` over `ports: {80: {n: http}}` writes `port: 80`, and `.m[] |= key + 1` adds.
+A boolean or `null` key is still its text there (`.m[] |= key` over `m: {true: 1}` writes `"true"`, yq `true`), a collection key is `""`, a key tagged `!!int` is a string, and so is a number key that the update creates (`.m[99] |= key` writes `"99"`, yq `99`).
+`path` in such a filter still spells a number key as a string (`.m[] |= path` over `m: {80: 1}` writes `["m","80"]`, yq `["m",80]`).
 A climb to a node the update has changed by then reads nothing, where yq reads the new value: past the node a stage before it wrote to, or past the target where there are several (`.c |= (.n = 9 | .n | parent | parent | .c.n)` leaves `c: {n: 9}`, where yq writes `c: 9`).
 Asking only where that node stands or what children it has is answered (`.l[] |= (.n = 9 | .m = (parent | length))`), and so is a `parent` on the right side of a write in the body of one target, read from the document (`.c |= (.n = 9 | .m = (parent | .c.n))` writes `m: 9`).
 Two targets that share a node can leave the alias as a copy: `(.b, .m) |= (. = . | .n += 1 | .new = key)` over `m: &m {n: 1}` / `b: *m` prints a `b` of its own, where yq keeps `b: *m` (the answer differed before #9335 too).
