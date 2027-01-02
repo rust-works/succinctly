@@ -20609,6 +20609,97 @@ mod update_pos {
         push_tree(tree, prefix, meta)
     }
 
+    /// Whether an update in `expr`, whose body reads `tag`, `kind` or `type` and no other metadata,
+    /// needs the nodes of the document for it (#10244): the value alone answers `!!str` for
+    /// `!Ref A` and for a plain date, so `.R |= unique_by(tag)` dropped nodes.
+    ///
+    /// Only where the nodes answer as yq does. One update that is not such makes the whole `expr`
+    /// read the value: one whose targets can hold one another (`..`, `(.a, .a[0])`), and, in a
+    /// document with an alias, one with several targets, a write in its body, or a read of a node
+    /// that is not a member a `map` or a by-key builtin visits.
+    #[cold]
+    #[inline(never)]
+    fn wants_node_tags<C: DocumentCursor>(expr: &Expr, cursor: &C) -> bool {
+        use crate::jq::walk::any_subexpr;
+        let aliases = cursor.document_has_aliases();
+        let mut wants = false;
+        let refused = any_subexpr(expr, &mut |e| {
+            let Expr::Update { path, filter } = e else {
+                return false;
+            };
+            if !super::expr_reads_value_meta_mask(filter, 0, true) {
+                return false;
+            }
+            if !super::is_navigation(path)
+                || (aliases && any_subexpr(path, &mut |p| matches!(p, Expr::Iterate)))
+            {
+                return true;
+            }
+            // `with(.a; . |= f)`: the inner update is asked in its turn.
+            if matches!(strip_parens(filter), Expr::Update { .. }) {
+                return false;
+            }
+            if aliases && (!reads_member_tags(filter) || writes_a_node(filter)) {
+                return true;
+            }
+            wants = true;
+            false
+        });
+        wants && !refused && (cursor.word_keys_may_have_notes() || holds_timestamp(cursor, 0))
+    }
+
+    fn writes_a_node(filter: &Expr) -> bool {
+        super::stage_may_write_pos(filter)
+            || crate::jq::walk::any_subexpr(filter, &mut |e| matches!(e, Expr::MetaAssign { .. }))
+    }
+
+    /// Whether `filter` has a `map` or a by-key builtin that asks a member itself for its tag, with
+    /// no pipe in between: an alias's `tag` is `""`, and that of a value made from it is not.
+    fn reads_member_tags(filter: &Expr) -> bool {
+        use crate::jq::walk::any_subexpr;
+        any_subexpr(filter, &mut |e| {
+            let Expr::Builtin(
+                Builtin::Map(f)
+                | Builtin::MapValues(f)
+                | Builtin::SortBy(f)
+                | Builtin::GroupBy(f)
+                | Builtin::UniqueBy(f),
+            ) = e
+            else {
+                return false;
+            };
+            super::expr_reads_value_meta_mask(f, 0, true)
+                && !any_subexpr(f, &mut |e| matches!(e, Expr::Pipe(_)))
+        })
+    }
+
+    /// Whether a value at or below `cursor` is a plain timestamp, which yq tags `!!timestamp`.
+    fn holds_timestamp<C: DocumentCursor>(cursor: &C, depth: usize) -> bool {
+        if depth >= MAX_NESTING_DEPTH {
+            return false; // patchcov: coverage tolerate-line reason="defensive: the same depth cap as build_tree's"
+        }
+        let value = cursor.value();
+        if let Some(mut fields) = value.as_object() {
+            while let Some((_, member, next)) = fields.uncons_cursors() {
+                if holds_timestamp(&member, depth + 1) {
+                    return true;
+                }
+                fields = next;
+            }
+            false
+        } else if let Some(mut items) = value.as_array() {
+            while let Some((item, next)) = items.uncons_cursor() {
+                if holds_timestamp(&item, depth + 1) {
+                    return true;
+                }
+                items = next;
+            }
+            false
+        } else {
+            super::plain_timestamp(cursor, &value)
+        }
+    }
+
     #[cold]
     #[inline(never)]
     pub(crate) fn enter_bridge<C: DocumentCursor>(
@@ -20628,10 +20719,10 @@ mod update_pos {
                 );
             let wants_meta = sourced
                 && super::expr_reads_any_node_metadata(expr)
-                && crate::jq::walk::any_subexpr(
+                && (crate::jq::walk::any_subexpr(
                     expr,
                     &mut |e| matches!(e, Expr::Update { filter, .. } if super::expr_reads_value_meta_mask(filter, super::META_ALL_GETTERS & !super::META_POS, false)),
-                );
+                ) || wants_node_tags(expr, c));
             if wants_pos || wants_meta {
                 let mut root = *c;
                 if climb_to_root {
