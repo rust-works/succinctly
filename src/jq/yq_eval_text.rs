@@ -5,7 +5,8 @@
 //! turns an expression into postfix order and only checks that the operators find their operands
 //! (`1 2 +` is `3`, `.a | min().b` runs). Two refusals of yq v4.53.3 are certain from the tokens:
 //! brackets that do not pair up, and operators that outnumber their operands (`.a +`, `| .a`).
-//! Anything else is left to the evaluation.
+//! Anything else is left to the evaluation, as is a text with a token that may hold a bracket or an
+//! operator: an escape, a comment, a tab (`.a<TAB>+` is one key) or an `env(..)` (`env(A()` runs).
 
 use alloc::string::String;
 
@@ -14,8 +15,7 @@ pub(super) const BAD_EXPRESSION: &str = "bad expression, please check expression
 
 /// Whether yq refuses to parse `text`; `false` also when that is not certain.
 pub(super) fn yq_refuses(text: &str) -> bool {
-    // An escape or a comment moves the end of a string or of the text.
-    if text.contains(['\\', '#']) {
+    if text.contains(['\\', '#', '\t']) || text.contains("env(") {
         return false;
     }
     let Some(text) = with_strings_emptied(text) else {
@@ -26,7 +26,7 @@ pub(super) fn yq_refuses(text: &str) -> bool {
         return true;
     }
     let (mut operands, mut operators) = (0usize, 0usize);
-    for word in text.split([' ', '\t', '\n']).filter(|w| !w.is_empty()) {
+    for word in text.split([' ', '\n']).filter(|w| !w.is_empty()) {
         if BINARY_OPERATORS.contains(&word) {
             operators += 1;
         } else if is_operand(word) {
@@ -47,9 +47,7 @@ fn with_strings_emptied(text: &str) -> Option<String> {
     let mut rest = text;
     while let Some(at) = rest.find('"') {
         plain.push_str(&rest[..at]);
-        if !plain.is_empty()
-            && !plain.ends_with([' ', '\t', '\n', '(', '[', '{', ',', ':', ';', '|'])
-        {
+        if !plain.is_empty() && !plain.ends_with([' ', '\n', '(', '[', '{', ',', ':', ';', '|']) {
             return None;
         }
         let quoted = &rest[at + 1..];
@@ -113,7 +111,7 @@ mod tests {
             "$x and",
             "-1 *",
             "\"s\" //",
-            "\"a b\"\t,\n",
+            "\"a b\" ,\n",
             "(",
             ")",
             "[1",
@@ -135,10 +133,15 @@ mod tests {
             "\"s\"2 +",
             "# (",
             "\"\\\"(\"",
+            ".a\t+",
+            "env(A()",
+            "env(A[)",
+            "strenv(A])",
             ".a[]",
             ".a[0].b",
             "$x",
             // yq refuses these, and the tokens alone do not make it certain.
+            "\"a b\"\t,\n",
             "1 2",
             ".a .b +",
             ".a | . +",

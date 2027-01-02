@@ -9964,7 +9964,7 @@ These differ:
   yq says `bad expression - probably missing close bracket on (` or reports the lexer's message; both fail with exit 1.
 - **Not every text yq refuses raises over an empty stream ([#10290](https://github.com/rust-works/succinctly/issues/10290)).**
   yq parses the text before it looks at its input, so `.q[] | eval(".a +")` over `q: []` raises in both tools.
-  Here that covers a literal text whose brackets do not pair up, or one of plain paths, scalars and operators with an operand missing.
+  Here that covers a literal text whose brackets do not pair up, or one of plain paths, scalars and operators with an operand missing, unless it holds an escape, a comment, a tab or an `env(..)`.
   Any other text yq refuses (an unknown name as in `eval("zzz")`, `eval("1 2")`, `eval("select(.a ==)")`) and a computed one (`eval(".a" + " +")`) still answer nothing there.
   This parser refuses some texts yq accepts (`1 2 +`, `.a | min().b`), so its own refusal is not evidence of yq's.
 - **`is_key` is evaluated at runtime since [#8585](https://github.com/rust-works/succinctly/issues/8585).**
