@@ -8,7 +8,9 @@
 //! fold over the document as the update it is ([`fold_copies::as_document_update`]), which keeps
 //! the document's presentation: not over a merge key, whose mapping the update iterates in another
 //! order than yq, over JSON, or in `ea`. A fourth (#10119) renames the keys that a write through
-//! `...` selects ([`DescentKeyWrite`]).
+//! `...` selects ([`DescentKeyWrite`]). A fifth (#10128) makes a merge of the document that has
+//! metadata writes behind it as the write it is ([`merge_then_metadata`]): only over a document that
+//! the two readings answer alike ([`keeps_its_nodes_when_merged`]).
 
 use super::*;
 use std::cell::RefCell;
@@ -20,7 +22,7 @@ struct Readings {
     by_stages: Option<Expr>,
     /// Own keys renamed.
     own_keys: Option<Expr>,
-    /// A fold over the document as an update of it.
+    /// A fold over the document, or a merge of it, as an update of it.
     in_place: Option<Expr>,
     /// The keys `...` selects renamed.
     descent_keys: Option<DescentKeyWrite>,
@@ -181,6 +183,111 @@ impl DescentKeyWrite {
     }
 }
 
+/// `. *= {..} | WRITES` for a `program` that is `. * {..} | WRITES`, `WRITES` being writes of comments
+/// beside a value, style or anchors (#10128).
+///
+/// yq writes both to the nodes that the merge kept. Here `.` after a merge that is no write is a built
+/// value, so the document lost every comment, tag and quote, and the writes their targets.
+///
+/// For `*`, `*+`, `*?` and `*+?` of a literal. A sequence in it is taken only where `+` appends it:
+/// `*=` leaves the comments of the items it replaces. The writes name their nodes by navigation alone
+/// and set a literal, since a position or the metadata of a merged node reads differently. `tag`,
+/// `head_comment`, `foot_comment` and `comments` are still refused. Nor is a `style` write taken behind
+/// an `explode`: with another before it, the quotes that one gave a number would make it a string.
+#[cold]
+#[inline(never)]
+pub(super) fn merge_then_metadata(program: &Expr) -> Option<Expr> {
+    /// Whether `expr` is one value made of literals, unlike `{"a": (1, 2)}`, which is two.
+    fn is_one_literal(expr: &Expr, arrays: bool) -> bool {
+        match strip_parens(expr) {
+            Expr::Literal(_) => true,
+            Expr::Negate(inner) => is_one_literal(inner, arrays),
+            Expr::Array(_) => arrays && is_closed_literal(expr),
+            Expr::Object(entries) => entries.iter().all(|entry| {
+                matches!(entry.key, ObjectKey::Literal(_)) && is_one_literal(&entry.value, arrays)
+            }),
+            _ => false,
+        }
+    }
+    fn writes_slot(write: &Expr, of: MetaSlot) -> bool {
+        matches!(strip_parens(write), Expr::MetaAssign { slot, .. } if *slot == of)
+    }
+    let Expr::Pipe(stages) = program else {
+        return None;
+    };
+    let (merge, writes) = stages.split_first()?;
+    let Expr::Arithmetic {
+        op: ArithOp::Mul(flags),
+        left,
+        right,
+        ..
+    } = strip_parens(merge)
+    else {
+        return None;
+    };
+    let taken = !(flags.only_new || flags.deep_merge_arrays || flags.clobber_tags)
+        && matches!(strip_parens(left), Expr::Identity)
+        && matches!(strip_parens(right), Expr::Object(_))
+        && is_one_literal(right, flags.append_arrays);
+    let only_metadata = writes.iter().all(|write| match strip_parens(write) {
+        Expr::MetaAssign {
+            target,
+            slot: MetaSlot::LineComment | MetaSlot::Style | MetaSlot::Anchor | MetaSlot::Explode,
+            value,
+            ..
+        } => {
+            matches!(**value, Expr::Literal(_))
+                && is_pure_navigation(target)
+                && !jq::walk::any_subexpr(target, &mut |e| {
+                    matches!(e, Expr::RecursiveDescentWithKeys)
+                })
+        }
+        _ => false,
+    });
+    let restyles_exploded = writes
+        .iter()
+        .skip_while(|write| !writes_slot(write, MetaSlot::Explode))
+        .any(|write| writes_slot(write, MetaSlot::Style));
+    if !taken || !only_metadata || restyles_exploded || writes.is_empty() {
+        return None;
+    }
+    let mut read = vec![Expr::CompoundAssign {
+        op: AssignOp::Mul(*flags),
+        path: Box::new(Expr::Identity),
+        value: right.clone(),
+    }];
+    read.extend(writes.iter().cloned());
+    Some(Expr::pipe(read))
+}
+
+/// Whether `*=` leaves the nodes of `cursor`'s document as yq's `*` does: one with no anchor, which
+/// yq drops from a node it merges into and `*=` keeps, and no tag of YAML's own (`!!set`, `!!str`),
+/// which yq rewrites with the type. [`for_document`] has ruled out a merge key.
+fn keeps_its_nodes_when_merged<W: AsRef<[u64]> + Clone>(cursor: YamlCursor<'_, W>) -> bool {
+    let index = cursor.index();
+    if index.has_anchors() {
+        return false;
+    }
+    if !index.has_explicit_tags() {
+        return true;
+    }
+    let mut pending = vec![cursor];
+    while let Some(node) = pending.pop() {
+        if index
+            .get_tag(node.bp_position())
+            .is_some_and(|tag| tag.starts_with("!!") || tag.starts_with("!<"))
+        {
+            return false;
+        }
+        let mut child = node.first_child();
+        while let Some(at) = child {
+            child = at.next_sibling();
+            pending.push(at);
+        }
+    }
+    true
+}
+
 thread_local! {
     static READINGS: RefCell<Option<Readings>> = const { RefCell::new(None) };
 }
@@ -265,7 +372,11 @@ pub(super) fn for_document<W: AsRef<[u64]> + Clone>(
         let in_place = readings
             .in_place
             .as_ref()
-            .filter(|_| !cursor.index().is_json_sourced());
+            .filter(|_| !cursor.index().is_json_sourced())
+            .filter(|read| {
+                // A fold's reading is one update, a merge's a pipe.
+                !matches!(read, Expr::Pipe(_)) || keeps_its_nodes_when_merged(cursor)
+            });
         let read = by_stages
             .or(readings.own_keys.as_ref())
             .or(in_place)
