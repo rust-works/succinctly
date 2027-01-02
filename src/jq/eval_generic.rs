@@ -11261,6 +11261,30 @@ pub(crate) fn respelled_by_tree(value: &OwnedValue, tree: &CommentTree) -> Optio
     Some(respelled)
 }
 
+/// `-o=base64` and `-o=uri` refuse a node whose tag is not `!!str`, as `@base64` and `@uri` do
+/// (#10274). An explicit tag is the node's own wherever it is read; one resolved from the text (a
+/// plain date) is trusted only on a node of the input, since a text the run wrote, and the bridge
+/// text of a value, can hold a quoted string unquoted.
+fn yq_output_encoder_refusal<V: DocumentValue>(
+    encoder: &YqOutputEncoder,
+    value: &V,
+    node: &V::Cursor,
+) -> Option<EvalError> {
+    let op = match encoder {
+        YqOutputEncoder::Base64 => YqStringOp::Base64,
+        YqOutputEncoder::Uri => YqStringOp::Uri,
+        _ => return None,
+    };
+    let target = node.alias_target_cursor();
+    if target.as_ref().unwrap_or(node).explicit_tag().is_none()
+        && (node.is_rewritten() || node.materializes_members_one_to_one())
+    {
+        return None;
+    }
+    let tag = yq_string_input_tag(op, value, Some(*node))?;
+    Some(EvalError::output_encoder(op.refusal(&tag)))
+}
+
 /// [`to_owned_with_cursor`] for the value an output format is about to encode: for an encoder that prints a
 /// node's own text, the spelling the nodes were written with (#7204).
 fn owned_for_format<V: DocumentValue, S: EvalSemantics>(
@@ -11278,6 +11302,9 @@ fn owned_for_format<V: DocumentValue, S: EvalSemantics>(
         // YAML's prints an alias's target.
         if S::TAG == EvalTag::Yq {
             set_output_encoder_node(node);
+            if let Some(err) = yq_output_encoder_refusal::<V>(encoder, value, node) {
+                return Err(err);
+            }
         } // patchcov: coverage tolerate-line reason="llvm-cov line-attribution artifact, not unreachable: the call above is credited (every `-e -o props` row of tests/yq_cli/i8181.rs runs it in yq mode); this closing brace is the jq instantiation's, whose `S::TAG == EvalTag::Yq` is constant false, so it is never itself credited a hit"
         if yq_encoder_reads_spelling(encoder) {
             let mut owned = to_owned_cursor::<S, _>(node)?;
