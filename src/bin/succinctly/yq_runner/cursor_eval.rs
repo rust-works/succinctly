@@ -1075,8 +1075,10 @@ fn climbs(nav: &Expr) -> bool {
 fn writes_once_in_place(rest: &Expr) -> bool {
     let is_static = |path: &Expr| static_nav_steps(path).is_some();
     match strip_parens(rest) {
-        write if writes_one_scalar(write) => true,
-        Expr::Update { path, filter } => is_static(path) && writes_one_scalar(strip_parens(filter)),
+        write if writes_one_scalar(write, false) => true,
+        Expr::Update { path, filter } => {
+            is_static(path) && writes_one_scalar(strip_parens(filter), true)
+        }
         Expr::CompoundAssign {
             op: AssignOp::Add | AssignOp::Sub,
             path,
@@ -1102,8 +1104,9 @@ fn writes_once_in_place(rest: &Expr) -> bool {
     }
 }
 
-/// Whether `write` is a `=`, `|=`, `+=` or `-=` of a scalar literal at a static path.
-fn writes_one_scalar(write: &Expr) -> bool {
+/// Whether `write` is a `=`, `|=`, `+=` or `-=` of a scalar literal at a static path, or `in_with`
+/// at the node itself (`with(.n; . = 3)`), which is no static path.
+fn writes_one_scalar(write: &Expr, in_with: bool) -> bool {
     match write {
         Expr::Assign { path, value }
         | Expr::Update {
@@ -1114,7 +1117,11 @@ fn writes_one_scalar(write: &Expr) -> bool {
             op: AssignOp::Add | AssignOp::Sub,
             path,
             value,
-        } => static_nav_steps(path).is_some() && is_scalar_literal(value),
+        } => {
+            (static_nav_steps(path).is_some()
+                || (in_with && matches!(strip_parens(path), Expr::Identity)))
+                && is_scalar_literal(value)
+        }
         _ => false,
     }
 }

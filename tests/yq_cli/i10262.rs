@@ -40,7 +40,6 @@ const KEPT: &[(&str, &str, &str)] = &[
     (DOCS, ".b | parent | .s line_comment = \"hi\"", "# a\nb: {c: 1} # q\nn: !t 1\ns: 'q' # hi\n---\n# b\nb: {c: 2}\nn: \"1\" # z\ns: w # hi\n"),
     (TOP, ".b | parent | with(.n; . = 3)", "# top\n\nb: {c: {d: !foo x}} # q\nn: !bar 3\ns: 'q'\nl: [1, {a: \"z\"}] # l\n# foot\n"),
     (TOP, ".b | parent | .b |= (.c = 3)", "# top\n\nb: {c: 3} # q\nn: !bar 1\ns: 'q'\nl: [1, {a: \"z\"}] # l\n# foot\n"),
-    (TOP, ".b | parent | . = \"x\"", "# top\n\nx\n"),
     (TAGGED, ".b | parent | .l += [\"5\"]", "b: {c: !x 1, e: {c: \"5\"}}\nl: [!x 2, \"5\", \"5\"] # l\n"),
     (TAGGED, ".b | parent | del(.b.c)", "b: {e: {c: \"5\"}}\nl: [!x 2, \"5\"] # l\n"),
     (TOP, ".b | parent | .n |= 3", "# top\n\nb: {c: {d: !foo x}} # q\nn: !bar 3\ns: 'q'\nl: [1, {a: \"z\"}] # l\n# foot\n"),
@@ -161,6 +160,7 @@ fn any_other_write_stays_on_the_old_route_10262() -> Result<()> {
             ".b | parent | with(.l; .[0] = 4 | .[2] = 7)",
             "b: 1\nl:\n  - 4\n  - 2\n  - 7\n",
         ),
+        (TOP, ".b | parent | . = \"x\"", "x\n"),
         (
             ITEMS,
             ".b | parent | .b = 3 | .l[0] = 4",
