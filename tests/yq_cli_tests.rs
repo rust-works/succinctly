@@ -38837,27 +38837,6 @@ fn test_yq_regex_pattern_coercion_scalar_1443() -> Result<()> {
     Ok(())
 }
 
-/// #1443 known gap: a *container* (array/object) pattern still errors in
-/// succinctly, but real yq doesn't error there either -- live-verified
-/// against v4.53.3: `sub([1];"X";"g")` on `"a1c"` is `"a1c"` unchanged
-/// (no match, no error), and `sub({};"X";"g")` on `"a{}c"` is `"ac"`
-/// (matches literally, same as a scalar pattern). This issue's own repro
-/// was scoped to scalars (numbers); nailing down exactly how real yq
-/// stringifies a container pattern needs more live verification than this
-/// fix attempts -- see the exclusion's own doc comment on
-/// `resolve_regex_args`/`yq_sub_arity3_empty_replace`. Pinned here as
-/// succinctly's current (imperfect) behavior, not real yq's.
-#[test]
-fn test_yq_regex_pattern_coercion_container_known_gap_1443() -> Result<()> {
-    let (out, code) = run_yq_stdin("sub([1];\"X\";\"g\")", "a1c", &["-o", "json"])?;
-    assert_ne!(code, 0, "out={out}");
-
-    let (out, code) = run_yq_stdin("sub({};\"X\";\"g\")", "a1c", &["-o", "json"])?;
-    assert_ne!(code, 0, "out={out}");
-
-    Ok(())
-}
-
 /// #1443's own pattern-coercion fix is now moot for `split` specifically
 /// (superseded by #1439, not just "still not erroring"): once arity
 /// reaches 2, yq mode never evaluates the pattern at all, so a numeric
@@ -38940,22 +38919,6 @@ fn test_yq_regex_flag_grammar_precedes_pattern_type_check_1426() -> Result<()> {
     let (_out, err, code) = run_yq_stdin_with_stderr("test(1;\"z\")", "abc", &["-o", "json"])?;
     assert_ne!(code, 0);
     assert!(err.contains("unrecognised match params 'z'"), "err={err}");
-    Ok(())
-}
-
-/// #1426 (code review): a non-scalar (`Array`/`Object`) flags value is
-/// deliberately left out of the new yq stringify-and-validate rule --
-/// real yq's own behavior for it doesn't fit that model (`test("abc";
-/// ["g"])` returns `true` in real yq, ruling out "stringify and
-/// grammar-check" the way the scalar case works), so it must fall
-/// through unchanged to the pre-existing, jq-oriented type-mismatch
-/// error rather than being newly rejected or newly accepted by this fix.
-#[test]
-fn test_yq_regex_flag_grammar_container_flags_falls_through_unchanged_1426() -> Result<()> {
-    let (_out, err, code) =
-        run_yq_stdin_with_stderr("test(\"abc\";{\"a\":1})", "abc", &["-o", "json"])?;
-    assert_ne!(code, 0);
-    assert!(err.contains("is not a string"), "err={err}");
     Ok(())
 }
 

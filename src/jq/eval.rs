@@ -57494,6 +57494,21 @@ fn validate_regex_flags(raw_flags: Option<OwnedValue>) -> Result<Option<String>,
     }
 }
 
+/// What yq mode reads for a regex pattern or flags argument (#10271): it takes the text of the
+/// node it is given, which is empty for a sequence or a map, except a map written `{}`, whose
+/// text is `{}`. So `test(["^z"])` matches everything. jq mode passes the value through.
+///
+/// A `{}` that reaches the argument some other way (`({}) as $p | test($p)`) is read as empty,
+/// as a document's own empty map is; yq reads some of those as `{}`.
+fn yq_regex_arg<S: EvalSemantics>(expr: &Expr, value: OwnedValue) -> OwnedValue {
+    if S::TAG != EvalTag::Yq || !is_owned_container(&value) {
+        return value;
+    }
+    let written_empty_map =
+        matches!(unwrap_paren_shared(expr), Expr::Object(entries) if entries.is_empty());
+    OwnedValue::String(if written_empty_map { "{}" } else { "" }.into())
+}
+
 /// Builtin: test(re) - test if string matches (substring fallback without regex feature)
 #[cfg(not(feature = "regex"))]
 fn builtin_test<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
@@ -57518,6 +57533,8 @@ fn builtin_test<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // 1.7.1: `"abc" | test(["a","i"])` is `true` in both this fallback and
             // the regex-enabled path (the `i` flag happens not to change the
             // outcome for this particular pattern/input pair).
+            // #10271: yq mode turns a container into its text first, so nothing is unpacked.
+            let raw_pattern = yq_regex_arg::<S>(re_expr, raw_pattern);
             let (raw_pattern, raw_flags, array_unpacked) = unpack_bare_array_pattern(raw_pattern);
             // #5309: the input is read before the pattern and its unpacked flags, except that
             // the bare form's `not a string or array` refusal (a jq-level `def`) comes first.
@@ -59560,7 +59577,8 @@ fn resolve_regex_args<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // additionally unpacks a non-empty array pattern via the shared
     // `unpack_bare_array_pattern` helper (also used by the non-regex
     // `builtin_test` fallback, #956) — see its own doc comment for the
-    // exact boundary. Does not apply to `sub` (confirmed live:
+    // exact boundary. yq mode never gets here with an array: `yq_regex_arg` has
+    // already read it as text (#10271). Does not apply to `sub` (confirmed live:
     // `sub(["a","i"];"b")` is a plain non-string-pattern error, no
     // unpacking) or when a flags argument is present (`test(["a","i"];
     // "x")` is likewise a plain error — the two ways of supplying flags
@@ -59589,22 +59607,9 @@ fn resolve_regex_args<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // own pre-existing `validate_regex_flags` below, by contrast, treats
     // `null` as "no flags" and rejects every other non-string type
     // outright for jq-mode reasons unrelated to this check, so it can't be
-    // reused here. `Array`/`Object` are deliberately excluded: live-probing
-    // `test("abc";["g"])` returns `true` in real yq (no error at all),
-    // ruling out "stringify and grammar-check" for containers -- their
-    // real behavior is unconfirmed, so left alone rather than guessed at.
-    //
-    // Excluded when `array_unpacked`: `test(["abc","i"])`'s flags slot
-    // came from unpacking the *pattern* array, not a real flags argument,
-    // and real yq's own array-unpack support for `test`/`match`/`capture`
-    // is a no-op that always succeeds regardless of what the unpacked
-    // flags element contains, live-verified (`test(["abc","i"])` and even
-    // `test(["nomatch","i"])` both return truthy in real yq) -- validating
-    // it here would newly *reject* a call real yq accepts.
-    if S::TAG == EvalTag::Yq
-        && matches!(family, RegexArgFamily::TestMatchCapture)
-        && !array_unpacked
-    {
+    // reused here. A container is a string by now (`yq_regex_arg`, #10271),
+    // so nothing reaches the `Array`/`Object` arm in yq mode.
+    if S::TAG == EvalTag::Yq && matches!(family, RegexArgFamily::TestMatchCapture) {
         if let Some(f) = &raw_flags {
             let flags_str = match f {
                 OwnedValue::String(_)
@@ -59652,14 +59657,8 @@ fn resolve_regex_args<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // `"a1c"`, `sub(1;"X")` => `"aXc"`, `match(true)`/`capture(null)`
         // behave the same way. jq mode is unaffected -- real jq 1.7.1
         // errors on all of these, matching its general strict-typing
-        // philosophy elsewhere. `Array`/`Object` are deliberately
-        // excluded (via `is_owned_container`), mirroring the same
-        // exclusion in the flags-coercion check above: this fix's own
-        // live probes showed a container pattern doesn't simply error in
-        // yq either, but nailing down its exact stringification rule
-        // needs more verification than #1443 itself scoped (its repro
-        // was numbers) -- left to fall through to the existing
-        // unpack-or-error handling below rather than guessed at.
+        // philosophy elsewhere. A container is already text by now
+        // (`yq_regex_arg`, #10271).
         v if S::TAG == EvalTag::Yq
             && !is_owned_container(&v)
             && !matches!(v, OwnedValue::String(_)) =>
@@ -59716,8 +59715,13 @@ fn fanout_regex_pattern_and_flags<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
     let fanout = ArgFanout::yq_text_arg::<S>();
     let flags_present = flags_expr.is_some();
     let bad_input = regex_non_string_input::<W, S>(&value);
-    let mut run =
-        |raw_pattern: OwnedValue, raw_flags: Option<OwnedValue>| match resolve_regex_args::<W, S>(
+    let mut run = |raw_pattern: OwnedValue, raw_flags: Option<OwnedValue>| {
+        // #10271: yq mode reads a container argument as text before anything else sees it.
+        let raw_pattern = yq_regex_arg::<S>(re_expr, raw_pattern);
+        let raw_flags = raw_flags
+            .zip(flags_expr)
+            .map(|(flags, expr)| yq_regex_arg::<S>(expr, flags));
+        match resolve_regex_args::<W, S>(
             raw_pattern,
             raw_flags,
             flags_present,
@@ -59726,7 +59730,8 @@ fn fanout_regex_pattern_and_flags<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
         ) {
             Ok((pattern, flags)) => body(&pattern, flags.as_deref()),
             Err(e) => QueryResult::Error(e),
-        };
+        }
+    };
 
     match (family, flags_expr) {
         // Bare form: one generator argument, so no nesting question arises.
@@ -61216,7 +61221,7 @@ fn yq_sub_arity3_empty_replace<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // is simply discarded rather than validated.
             // yq keeps its own order (see `regex_non_string_input`), and this path is yq's.
             let pattern = match resolve_regex_args::<W, S>(
-                raw_pattern,
+                yq_regex_arg::<S>(re_expr, raw_pattern),
                 None,
                 false,
                 RegexArgFamily::Sub,
