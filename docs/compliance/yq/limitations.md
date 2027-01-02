@@ -3638,16 +3638,11 @@ Deliberately **not** extended to:
   valid or garbage — the same reasoning as `sub` immediately above.
 - `gsub`/`scan`/`splits` (not real yq builtins at all, per #1436 — flag validation is moot
   for a call real yq would reject before ever reaching it).
-- The array-unpack form (`test(["abc","i"])`, no explicit flags argument) — real yq's own
-  array-unpack support for these three builtins is a no-op that always succeeds regardless
-  of the unpacked flags element's content, live-verified even for a flag character (`i`)
-  the explicit 2-arg form correctly rejects.
-- A non-scalar (`Array`/`Object`) flags value (`test("abc";["g"])`) — real yq returns
-  `true` here with no error at all, ruling out "stringify and grammar-check" the way the
-  scalar case works; its actual behavior for a container flags value is unconfirmed and
-  left as a known, undocumented-elsewhere gap rather than guessed at.
 
-### Regex pattern coercion — scalars fixed, containers still open
+A sequence or map as the flags value is read as no flags, except a map written `{}`, whose text `{}` is refused as unrecognised match params
+([#10271](https://github.com/rust-works/succinctly/issues/10271), as for a pattern, below).
+
+### Regex pattern coercion — scalars and containers
 
 **Fixed by [#1443](https://github.com/rust-works/succinctly/issues/1443):** real yq
 silently coerces a non-string *pattern* argument to its string representation and
@@ -3679,16 +3674,20 @@ apply to in yq mode any more, the same way #1439 also mooted the flags-grammar
 question for `split` above. jq mode's own `split/2` is unaffected either way — it
 never went through this coercion (strict typing, matching real jq).
 
-Deliberately **not** extended to a container (`Array`/`Object`) pattern — this fix's
-own live probes showed real yq doesn't simply error there either, but its exact
-stringification rule is a separate, unverified question:
+**Containers ([#10271](https://github.com/rust-works/succinctly/issues/10271)):** yq reads a sequence or map pattern as the empty pattern, which matches everything, and does not unpack jq's `[re, flags]` array.
+A map written `{}` is the text `{}` instead.
+`succinctly yq` does the same in `test`/`match`/`capture`/`sub`; jq mode is unchanged.
 
 ```bash
-$ echo '"a1c"' | yq            'sub([1];"X";"g")'   # "a1c" (no match, no error)
-$ echo '"a1c"' | succinctly yq 'sub([1];"X";"g")'   # Error: array ([1]) is not a string -- unchanged, known gap
-$ echo '"a{}c"' | yq            'sub({};"X";"g")'   # "ac" (coerces to "{}", also compiled as an ordinary regex)
-$ echo '"a{}c"' | succinctly yq 'sub({};"X";"g")'   # Error: object ({}) is not a string -- unchanged, known gap
+$ echo '"abc"' | yq            'test(["^z"])'     # true
+$ echo '"abc"' | succinctly yq 'test(["^z"])'     # was: false (unpacked as a pattern); now: true
+$ echo '"a1c"' | yq            'sub([1];"X")'     # "XaX1XcX" (every match of the empty pattern)
+$ echo '"a{}c"' | yq           'sub({};"X")'      # "aXc" (the literal text "{}")
 ```
+
+One gap remains for an empty map that is not written `{}` at the call.
+`succinctly yq` reads it as the empty pattern (or as no flags), which is yq's answer for a document's own empty map.
+yq reads some constructed ones as the text `{}`, such as `({}) as $p | test($p)` and `test({} * {})`.
 
 ### Presentation metadata lost on one whole output route
 
