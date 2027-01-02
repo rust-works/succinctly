@@ -1658,6 +1658,31 @@ fn is_plain_path(path: &Expr) -> bool {
     }
 }
 
+/// Whether a path of plain steps (`.a`, `.b[]`, `.["k"]`) names only nodes below its input: `false`
+/// for `.` and for a bare slice, which yq deletes as the node it slices. `None` for any other path.
+fn yq_plain_path_below_input(path: &Expr) -> Option<bool> {
+    match path {
+        Expr::Identity | Expr::Slice { .. } => Some(false),
+        Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => Some(true),
+        Expr::IndexExpr { target, key } if matches!(**key, Expr::Literal(_)) => {
+            yq_plain_path_below_input(target).map(|_| true)
+        }
+        Expr::Optional(inner) => yq_plain_path_below_input(inner),
+        Expr::Pipe(stages) => stages.iter().try_fold(false, |below, stage| {
+            Some(yq_plain_path_below_input(stage)? || below)
+        }),
+        _ => None,
+    }
+}
+
+/// What [`Parser::skip_yq_literal`] read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum YqLiteral {
+    Null,
+    Scalar,
+    Collection,
+}
+
 /// Whether a static bracket is `[]` or `[]?`, which yq's dotless traversal already splats (#8053).
 fn yq_bracket_iterates(bracket: &Expr) -> bool {
     match bracket {
@@ -16283,10 +16308,10 @@ impl<'a> Parser<'a> {
             let mut arg = self.parse_required_single_arg(keyword_start);
             let yq = self.mode == ParserMode::Yq;
             // A user's `def del` reads its argument back off the builtin (#2036), so its call
-            // keeps the suffix outside.
+            // keeps the suffix and the operators outside.
             if yq && !self.shadowable_defs.contains("del") {
                 if let Ok(Some(path)) = arg {
-                    arg = self.parse_yq_del_suffix(path).map(Some);
+                    arg = self.parse_yq_del_rest(path).map(Some);
                 }
             }
             self.keep_bracket_keys = outer;
@@ -17894,6 +17919,146 @@ impl<'a> Parser<'a> {
                 ..
             } => Ok(Expr::Literal(Literal::Float(f))),
             other => Err(other),
+        }
+    }
+
+    /// #10266: yq reads the operators after `del(X)` as part of what it deletes too: `del` has
+    /// precedence 40, and its stack pops only a strictly higher one, so `del(X) + 1 == 2` is
+    /// `del((X) + 1 == 2)`, while `|`, `and`, `or` and `,` end the argument.
+    ///
+    /// Read so only for a plain path `X` below the input and arithmetic and comparison operators with
+    /// closed literals on their right. Over one input `X == LITERAL` names `X` whatever it answers, so
+    /// `==` and `!=` with scalars are dropped: the `del` keeps the shape that the evaluators look for.
+    /// Any other operator can fail on `X`'s type and has to stay, which hides the path from them in a
+    /// nested expression (`(.a | del(.k) + 1) as $x | .`), so it joins at the top level alone.
+    #[inline(never)]
+    fn parse_yq_del_rest(&mut self, path: Expr) -> Result<Expr, ParseError> {
+        let path = self.parse_yq_del_suffix(path)?;
+        if yq_plain_path_below_input(&path) != Some(true) {
+            return Ok(path);
+        }
+        let start = self.pos;
+        let (mut equality, mut joins, mut read_one) = (true, true, false);
+        let closed = loop {
+            match self.take_yq_arithmetic_op() {
+                Ok(Some(YqArithLink::Arith(_))) => equality = false,
+                Ok(None) => match self.take_comparison_op() {
+                    Some(CompareOp::Eq | CompareOp::Ne) => {}
+                    Some(_) => equality = false,
+                    None => break read_one,
+                },
+                _ => break false,
+            }
+            read_one = true;
+            match self.skip_yq_literal(0) {
+                Some(YqLiteral::Scalar) => {}
+                Some(YqLiteral::Null) => joins = false,
+                Some(YqLiteral::Collection) => equality = false,
+                None => break false,
+            }
+        };
+        let ends = closed
+            && match self.peek() {
+                None | Some(',' | ')' | ']' | '}' | ';') => true,
+                Some('|') => self.peek_str(2) != "|=",
+                _ => self.matches_keyword("and") || self.matches_keyword("or"),
+            };
+        if ends && equality {
+            return Ok(path);
+        }
+        self.pos = start;
+        if !(ends && joins && self.expr_depth == 1) {
+            return Ok(path);
+        }
+        let left = self.parse_yq_arithmetic_from(Expr::Paren(Box::new(path)))?;
+        match self.take_comparison_op() {
+            Some(op) => self.parse_yq_comparison_tail(left, op),
+            None => Ok(left),
+        }
+    }
+
+    /// Step over a literal: a number in yq's range, a string without escapes, `true`, `false`, `null`, or a
+    /// sequence or mapping of them that is not empty. `None` at anything else, with the cursor
+    /// anywhere.
+    fn skip_yq_literal(&mut self, depth: usize) -> Option<YqLiteral> {
+        if depth > 16 {
+            return None;
+        }
+        match self.peek()? {
+            '"' => {
+                self.next();
+                while self.peek()? != '"' {
+                    if self.peek() == Some('\\') {
+                        return None;
+                    }
+                    self.next();
+                }
+                self.next();
+                Some(YqLiteral::Scalar)
+            }
+            open @ ('[' | '{') => {
+                let close = if open == '[' { ']' } else { '}' };
+                loop {
+                    self.next();
+                    self.skip_ws();
+                    if open == '{' {
+                        // A mapping's key is a string: yq refuses a bare one.
+                        if self.peek() != Some('"') {
+                            return None;
+                        }
+                        self.skip_yq_literal(depth)?;
+                        self.skip_ws();
+                        if self.peek() != Some(':') {
+                            return None;
+                        }
+                        self.next();
+                        self.skip_ws();
+                    }
+                    self.skip_yq_literal(depth + 1)?;
+                    self.skip_ws();
+                    match self.peek()? {
+                        ',' => {}
+                        c if c == close => break,
+                        _ => return None,
+                    }
+                }
+                self.next();
+                Some(YqLiteral::Collection)
+            }
+            '-' | '0'..='9' => {
+                let start = self.pos;
+                self.next();
+                while self
+                    .peek()
+                    .is_some_and(|c| c == '.' || c.is_ascii_alphanumeric())
+                {
+                    self.next();
+                }
+                let text = &self.input[start..self.pos];
+                let digits = text.strip_prefix('-').unwrap_or(text);
+                // yq refuses an integer past 64 bits and a float past the largest finite one.
+                let in_range = if digits.bytes().all(|b| b.is_ascii_digit()) {
+                    text.parse::<i64>().is_ok()
+                } else {
+                    digits.starts_with(|c: char| c.is_ascii_digit())
+                        && digits.ends_with(|c: char| c.is_ascii_digit())
+                        && text.parse::<f64>().is_ok_and(f64::is_finite)
+                };
+                in_range.then_some(YqLiteral::Scalar)
+            }
+            _ => {
+                for (word, literal) in [
+                    ("true", YqLiteral::Scalar),
+                    ("false", YqLiteral::Scalar),
+                    ("null", YqLiteral::Null),
+                ] {
+                    if self.matches_keyword(word) {
+                        self.consume_keyword(word);
+                        return Some(literal);
+                    }
+                }
+                None
+            }
         }
     }
 
