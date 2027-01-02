@@ -635,7 +635,8 @@ impl WriteEffect {
 /// The owned value holds the merged members in place of the `<<`, so a write through such a path
 /// created a `"<<": null` that took the merge's place. A `<<` that merges nothing is an entry of the
 /// owned value, so a path that names it stays. Below one written in place a `path` can also start
-/// at the `<<` itself (`["k"]`), which names another node or none: that one is left out too.
+/// at the `<<` itself (`["k"]` for `.svc."<<".k`), which names another node or none. One that names
+/// the node it is the path of stays: a member of a `<<` of the root, or `.svc.k`.
 #[cold]
 #[inline(never)]
 fn leave_out_merge_values<W: AsRef<[u64]> + Clone>(
@@ -653,16 +654,20 @@ fn leave_out_merge_values<W: AsRef<[u64]> + Clone>(
         let at = positions
             .next()
             .and_then(|(line, column)| line.as_i64().zip(column.as_i64()));
-        match at.and_then(|at| merged.get(&at)) {
-            None => true,
-            Some(merges) => {
-                !merges
-                    && jq::walk::any_subexpr(
-                        path,
-                        &mut |step| matches!(step, Expr::Field(key) if key == "<<"),
-                    )
-            }
+        let Some((at, merges)) = at.and_then(|at| merged.get_key_value(&at)) else {
+            return true;
+        };
+        if jq::walk::any_subexpr(
+            path,
+            &mut |step| matches!(step, Expr::Field(key) if key == "<<"),
+        ) {
+            return !merges;
         }
+        matches!(
+            eval_with_cursor_using::<YqSemantics, _>(path, cursor),
+            GenericResult::OneCursor(node)
+                if *at == (DocumentCursor::line(&node) as i64, DocumentCursor::column(&node) as i64)
+        )
     });
 }
 

@@ -9,6 +9,8 @@ const LIST: &str =
     "a: &d {k: 1}\nb: &e {j: 2}\nsvc:\n  <<: [*d, *e]\n  image: nginx\n\"q\":\n  \"<<\": v\n";
 const INLINE: &str = "svc:\n  <<: {k: 1, j: {z: 2}}\n  image: nginx\nk: 7\n";
 const BLOCK: &str = "svc:\n  <<:\n    k: 1\n  image: x\nk: 5\n";
+const ROOT: &str = "<<: {k: 1, j: {z: 2}}\nb: 3\n";
+const ROOT_LIST: &str = "d: &d {k: 1}\n<<: [*d, {m: 1}]\nz: 2\n";
 const SCALAR: &str = "s: &s 5\nsvc:\n  <<: *s\n  image: nginx\nt:\n  <<: 7\nu:\n  <<: [1]\n";
 
 #[rustfmt::skip]
@@ -38,6 +40,17 @@ const HERE: &[(&str, &str, &str)] = &[
     (INLINE, r#"(.. | select(style == "")) |= ."#, "svc:\n  k: 1\n  j: {z: 2}\n  image: nginx\nk: 7\n"),
     // yq: `!!merge <<: !x` and `k: !x 1` below it. The root and the other `k` are not selected.
     (BLOCK, r#"(.. | select(line == 3)) tag="!x""#, "svc:\n  k: 1\n  image: x\nk: 5\n"),
+    // A member is written where its `path` names it: under the root, or by name and `kind`.
+    (ROOT, r#"(.. | select(style == "")) style="double""#, "k: \"1\"\nj: {z: \"2\"}\nb: \"3\"\n"),
+    (ROOT, r#"(.. | select(style == "flow")) style="""#, "k: 1\nj:\n  z: 2\nb: 3\n"),
+    ("<<:\n  k: 1\nz: 2\n", r#"(.k | select(style == "")) style="double""#, "k: \"1\"\nz: 2\n"),
+    ("<<:\n  k: 1\nz: 2\n", r#"(.. | select(line == 2)) tag="!x""#, "k: !x 1\nz: 2\n"),
+    ("<<: &x {k: 1}\nb: *x\n", r#"(.. | select(style == "")) style="double""#, "k: \"1\"\nb: {k: 1}\n"),
+    // The selected `k` is the merged one, not the mapping's own.
+    ("<<: {k: 1}\nk: \"2\"\n", r#"(.. | select(style == "")) style="single""#, "k: \"2\"\n"),
+    (ROOT_LIST, r#"(.. | select(style == "")) style="double""#, "d: &d {k: \"1\"}\nm: 1\nk: 1\nz: \"2\"\n"),
+    (INLINE, r#"(.svc.k | select(kind == "scalar")) style="double""#, "svc:\n  k: \"1\"\n  j: {z: 2}\n  image: nginx\nk: 7\n"),
+    (INLINE, r#"(.svc.k | select(style == "")) style="double""#, "svc:\n  k: 1\n  j: {z: 2}\n  image: nginx\nk: 7\n"),
     // A `<<` that merges nothing is an entry of its own, written as before.
     (SCALAR, r#"(.. | select(kind == "alias")) line_comment="c""#, "s: &s 5\nsvc:\n  <<: *s # c\n  image: nginx\nt:\n  <<: 7\nu:\n  <<: [1]\n"),
     (SCALAR, r#"(.. | select(kind == "scalar")) style="double""#, "s: &s \"5\"\nsvc:\n  <<: *s\n  image: \"nginx\"\nt:\n  <<: \"7\"\nu:\n  <<: [\"1\"]\n"),
