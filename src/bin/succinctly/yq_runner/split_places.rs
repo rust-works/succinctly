@@ -73,6 +73,7 @@ fn is_nav_stage(stage: &Expr) -> bool {
                             | Builtin::Debug
                             | Builtin::DebugMsg(_)
                             | Builtin::Stderr
+                            | Builtin::Shuffle
                     )
                 })
         }
@@ -197,6 +198,7 @@ mod tests {
             ".m[] | (key = \"q\")",
             ".m | sort_by(.v) | .[] | .v = 3",
             ".m[] | length",
+            ".m[] | select((.w | shuffle | .[0]) == 1) | .v = 3",
             "(.m, .n) | .v = 3",
         ] {
             assert!(!is_named(filter, "key"), "{filter}");

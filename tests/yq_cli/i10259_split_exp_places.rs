@@ -11,6 +11,10 @@ const FILES: &[(&str, &str)] = &[
         "m:\n  x:\n    v: 1\n    w: [1, 2]\n  y:\n    v: 2\n    w: []\n",
     ),
     (
+        "b.yml",
+        "m:\n  x:\n    v: 1\n    w:\n      - 1\n      - 2\n  y:\n    v: 2\n    w: []\n",
+    ),
+    (
         "i.yml",
         "items:\n  - name: p\n    spec:\n      r: 1\n  - name: q\n",
     ),
@@ -33,17 +37,17 @@ fn split_exp_names_written_and_missing_nodes_by_their_place_10259() -> Result<()
     #[rustfmt::skip]
     let rows: &[Row] = &[
         (&["--split-exp=key"], ".m[] | .v = 3", "m.yml", &[("x.yml", "v: 3\nw: [1, 2]\n"), ("y.yml", "v: 3\nw: []\n")]),
-        (&["--split-exp=key"], ".m[] | .v |= . + 1", "m.yml", &[("x.yml", "v: 2\nw: [1, 2]\n"), ("y.yml", "v: 3\nw: []\n")]),
+        (&["--split-exp=key"], ".m[] | .v |= . + 1", "b.yml", &[("x.yml", "v: 2\nw:\n  - 1\n  - 2\n"), ("y.yml", "v: 3\nw: []\n")]),
         (&["--split-exp=key"], ".m[] | .v += 5", "m.yml", &[("x.yml", "v: 6\nw: [1, 2]\n"), ("y.yml", "v: 7\nw: []\n")]),
         (&["--split-exp=key"], ".m[] | del(.v)", "m.yml", &[("x.yml", "w: [1, 2]\n"), ("y.yml", "w: []\n")]),
-        (&["--split-exp=key"], ".m[] | del(.w[] | select(. == 1))", "m.yml", &[("x.yml", "v: 1\nw: [2]\n"), ("y.yml", "v: 2\nw: []\n")]),
+        (&["--split-exp=key"], ".m[] | del(.w[] | select(. == 1))", "b.yml", &[("x.yml", "v: 1\nw:\n  - 2\n"), ("y.yml", "v: 2\nw: []\n")]),
         (&["--split-exp=key"], ".m[] | .v style = \"double\"", "m.yml", &[("x.yml", "v: \"1\"\nw: [1, 2]\n"), ("y.yml", "v: \"2\"\nw: []\n")]),
         (&["--split-exp=key"], ".m[] | .v line_comment = \"c\"", "m.yml", &[("x.yml", "v: 1 # c\nw: [1, 2]\n"), ("y.yml", "v: 2 # c\nw: []\n")]),
-        (&["--split-exp=key"], ".m[] | with(.v; . = 4)", "m.yml", &[("x.yml", "v: 4\nw: [1, 2]\n"), ("y.yml", "v: 4\nw: []\n")]),
+        (&["--split-exp=key"], ".m[] | with(.v; . = 4)", "b.yml", &[("x.yml", "v: 4\nw:\n  - 1\n  - 2\n"), ("y.yml", "v: 4\nw: []\n")]),
         (&["--split-exp=key"], ".m[] | with(.v; . = 4 | . style = \"double\")", "m.yml", &[("x.yml", "v: \"4\"\nw: [1, 2]\n"), ("y.yml", "v: \"4\"\nw: []\n")]),
         (&["--split-exp=key"], ".m[] | . = 3", "m.yml", &[("x.yml", "3\n"), ("y.yml", "3\n")]),
         (&["--split-exp=key"], ".m[] | . |= .v", "m.yml", &[("x.yml", "1\n"), ("y.yml", "2\n")]),
-        (&["--split-exp=key"], ".m[] | .v = .w[]", "m.yml", &[("x.yml", "v: 2\nw: [1, 2]\n"), ("y.yml", "v: 2\nw: []\n")]),
+        (&["--split-exp=key"], ".m[] | .v = .w[]", "b.yml", &[("x.yml", "v: 2\nw:\n  - 1\n  - 2\n"), ("y.yml", "v: 2\nw: []\n")]),
         (&["--split-exp=key"], ".m[] | .v = 3 | .z = 4 | del(.w)", "m.yml", &[("x.yml", "v: 3\nz: 4\n"), ("y.yml", "v: 3\nz: 4\n")]),
         (&["--split-exp=key"], ".m[] | select(.v == 2) | .v = 3", "m.yml", &[("y.yml", "v: 3\nw: []\n")]),
         (&["--split-exp=key"], ".m.x | (.v = 3)", "m.yml", &[("x.yml", "v: 3\nw: [1, 2]\n")]),
