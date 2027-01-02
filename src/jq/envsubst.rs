@@ -99,14 +99,20 @@ fn substitute(
                     i += 1;
                 }
             }
-            Some(&n) if is_alnum(n) => {
+            Some(&n) if is_name_char(n) => {
                 let len = chars[i + 1..]
                     .iter()
                     .take_while(|&&c| is_name_char(c))
                     .count();
                 let name: String = chars[i + 1..i + 1 + len].iter().collect();
-                out.push_str(&variable(&name, flags, lookup, errors));
-                i += 1 + len;
+                // A lone `$_` is text; `_` starts a longer name like any letter (#10293).
+                if name == "_" {
+                    out.push('$');
+                    i += 1;
+                } else {
+                    out.push_str(&variable(&name, flags, lookup, errors));
+                    i += 1 + len;
+                }
             }
             _ => {
                 out.push('$');
@@ -499,6 +505,11 @@ mod tests {
             ("${-}", "${-}"),
             ("${}", "${}"),
             ("$_", "$_"),
+            // #10293: a name may start with `_`.
+            ("$_a.b", ".b"),
+            ("$_1$__", ""),
+            ("$_- $_.a $_ x", "$_- $_.a $_ x"),
+            ("$_$FOO $_{A} $$_a", "$_bar $_{A} $_a"),
             ("${SP}", "a b"),
             // #10204: an operand is a lone variable or literal text.
             ("${MISSING:-$FOO}", "bar"),
