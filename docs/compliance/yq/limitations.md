@@ -8512,7 +8512,12 @@ matches. Only two shapes differ, both a lexer artifact in `a8m/envsubst`: a `${`
 that is not a name (`${${MISSING-d}...`, `${ =...`, `${:=...`), where yq's own answer depends on a nested
 brace scan this does not model (a `${-}`, `${@}`, `${.}` or `${}` standing alone is literal text, as in
 yq); and a lone `${_` (yq prints it literally, `${_U}` is a variable). `${FOO^^}`, `${FOO:1}`,
-`${FOO/a/b}` and `${FOO:?m}` are `$FOO` in yq, which is mirrored. An operand (`d` of `${X:-d}`) has its own `$Y` and `$$` substituted, as in yq; a nested `${` in an operand (`${X:-${Y}}`, which yq reads as `${Y` with a stray `}`) is left as written. `envsubst` reads the process
+`${FOO/a/b}` and `${FOO:?m}` are `$FOO` in yq, which is mirrored.
+An operand (`d` of `${X:-d}`) is substituted only when it is a lone `$Y`; from its first plain text on it is literal up to the `}`, so `${X:-/home/$Y}` is `/home/$Y` and `envsubst(nu)` does not ask for `Y` (#10204).
+The rest of yq's token stream there is mirrored too: `${X:-$Y.z}` is `.z`, the operator after a variable wins (`${X:-$Y+z}` is `${X+z}`), a single character between a variable and the `}` is lost (`${X:-a$Y/}` is `a$Y`), `${X:-${Y}}` is a variable named `{Y` and a stray `}`, and a line break before the `}` is `closing brace expected`.
+An operand holding a lone `$_` (`${X:-$_}`) makes yq loop forever; here the `$_` is text.
+A `${` followed by a blank or `#` and then no name (`${ }`, `${  FOO}`) is still read as a variable, where yq mostly prints it as written.
+`envsubst` reads the process
 environment, so it needs the `std` feature.
 
 ### `with`, `from_json` and `from_yaml` residuals (#4206)

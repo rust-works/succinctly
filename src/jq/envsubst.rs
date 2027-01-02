@@ -149,104 +149,130 @@ fn variable_error(name: &str, what: &str) -> String {
     message
 }
 
-/// The text of an operator's operand (`d` of `${X:-d}`): its own `$Y` and `$$` are substituted,
-/// as yq does, with the same flags. Only those two forms are modelled; any other `$` in it (a nested
-/// `${`, a trailing `$$`) is left as written.
-fn operand(
-    text: &str,
-    flags: EnvsubstFlags,
-    lookup: &dyn Fn(&str) -> Option<String>,
-    errors: &mut Vec<String>,
-) -> String {
-    if !text.contains('$') {
-        return String::from(text);
-    }
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < chars.len() {
-        let simple_name = chars.get(i + 1).is_some_and(|&n| is_alnum(n));
-        let escaped_text = chars.get(i + 1) == Some(&'$') && chars.get(i + 2).is_some();
-        if chars[i] == '$' && escaped_text {
-            out.push('$');
-            i += 2;
-        } else if chars[i] == '$' && simple_name {
-            let len = chars[i + 1..]
-                .iter()
-                .take_while(|&&c| is_name_char(c))
-                .count();
-            let name: String = chars[i + 1..i + 1 + len].iter().collect();
-            out.push_str(&variable(&name, flags, lookup, errors));
-            i += 1 + len;
-        } else {
-            out.push(chars[i]);
-            i += 1;
-        }
-    }
-    out
+/// What decides between a variable and its operand in `${X:-d}`.
+#[derive(Clone, Copy)]
+enum Operator {
+    /// `-` and `=`: the operand when the variable is unset.
+    Unset,
+    /// `:-` and `:=`: the operand when the variable is unset or empty.
+    Empty,
+    /// `+` and `:+`: the operand when the variable is set, else nothing.
+    Set,
 }
 
-/// The `${...}` after its `${`: how many characters it consumed (closing brace included) and
-/// what it stands for.
+/// The operator `text` starts with, and its length.
+fn operator_at(text: &[char]) -> Option<(usize, Operator)> {
+    let (len, symbol) = match text {
+        [':', symbol, ..] => (2, symbol),
+        [symbol, ..] => (1, symbol),
+        [] => return None,
+    };
+    match symbol {
+        '+' => Some((len, Operator::Set)),
+        '-' | '=' if len == 2 => Some((len, Operator::Empty)),
+        '-' | '=' => Some((len, Operator::Unset)),
+        _ => None,
+    }
+}
+
+/// The `d` of `${X:-d}`.
+enum Operand {
+    /// A lone `$Y`, by name.
+    Variable(String),
+    /// Anything else, as written: yq substitutes nothing in it.
+    Text(String),
+}
+
+/// What follows the name in a `${...}`, from `pos`: the position after the closing brace, the
+/// operator and the operand (#10204).
+///
+/// This is yq's token stream, oddities included. A `$Y` is a variable only until the first plain
+/// text, which then takes everything up to the `}` literally and replaces the variable
+/// (`${X:-$Y.z}` is `.z`). After a variable an operator may follow, which replaces the one before it
+/// (`${X:-$Y+z}` is `${X+z}`), or else one character (two after a `:`) is read as the start of the
+/// next token, and lost if the `}` comes first (`${X:-a$Y/}` is `a$Y`).
+fn operator_and_operand(
+    rest: &[char],
+    mut pos: usize,
+) -> Result<(usize, Option<Operator>, Option<Operand>), String> {
+    let mut operator = None;
+    let mut operand = None;
+    // Where the token being read and the one before it start.
+    let mut token = pos;
+    let mut previous = 0;
+    let mut after_variable = true;
+    loop {
+        let c = match rest.get(pos) {
+            None | Some('\n' | '\r') => return Err(String::from("closing brace expected")),
+            Some('}') => return Ok((pos + 1, operator, operand)),
+            Some(&c) => c,
+        };
+        if after_variable {
+            after_variable = false;
+            if let Some((len, found)) = operator_at(&rest[pos..]) {
+                pos += len;
+                if let Some(Operand::Text(text)) = &mut operand {
+                    text.extend(&rest[token..pos]);
+                } else {
+                    operator = Some(found);
+                }
+                previous = token;
+                token = pos;
+            } else {
+                pos += if c == ':' { 2 } else { 1 };
+            }
+            continue;
+        }
+        // The name of a nested `${Y` is a variable of its own, after the one its `$` was.
+        let nested = is_name_char(c) && rest[previous..].starts_with(&['$', '{']);
+        pos += 1;
+        if c == '$' || nested {
+            pos += rest[pos..].iter().take_while(|&&c| is_name_char(c)).count();
+        }
+        let text: String = rest[token..pos].iter().collect();
+        // yq never returns for most operands holding a lone `$_`: it is text here.
+        after_variable = (c == '$' || nested) && !matches!(text.as_str(), "_" | "$_");
+        operand = Some(match operand {
+            Some(Operand::Text(mut before)) => {
+                before.push_str(&text);
+                Operand::Text(before)
+            }
+            _ if after_variable => {
+                Operand::Variable(String::from(text.strip_prefix('$').unwrap_or(&text)))
+            }
+            _ => Operand::Text(text),
+        });
+        previous = token;
+        token = pos;
+    }
+}
+
+/// The `${...}` after its `${`, which a name's first character follows: how many characters it
+/// consumed (closing brace included) and what it stands for.
 fn braced(
     rest: &[char],
     flags: EnvsubstFlags,
     lookup: &dyn Fn(&str) -> Option<String>,
     errors: &mut Vec<String>,
 ) -> Result<(usize, String), String> {
-    let Some(close) = rest.iter().position(|&c| c == '}') else {
-        return Err(String::from("closing brace expected"));
-    };
-    let body: &[char] = &rest[..close];
-    let consumed = close + 1;
-    if body.is_empty() {
-        return Ok((consumed, String::from("${}")));
-    }
-    // The name is the run of identifier characters (a leading blank or `#` is part of it, as yq
-    // reads `${ FOO }` and `${#FOO}`); whatever follows that is not an operator is ignored, so
-    // `${FOO^^}` and `${FOO:1}` are `$FOO`.
-    let name_len = body
-        .iter()
-        .position(|&c| !(is_alnum(c) || matches!(c, '_' | ' ' | '#')))
-        .unwrap_or(body.len());
-    let name: String = body[..name_len]
-        .iter()
-        .collect::<String>()
-        .trim_end()
-        .into();
-    let operator: String = body[name_len..].iter().collect();
-    let value = lookup(&name);
-    let set = value.is_some();
-    let non_empty = value.as_deref().is_some_and(|v| !v.is_empty());
-    let out = if let Some(default) = operator
-        .strip_prefix(":-")
-        .or_else(|| operator.strip_prefix(":="))
-    {
-        if non_empty {
-            value.unwrap_or_default()
-        } else {
-            operand(default, flags, lookup, errors)
-        }
-    } else if let Some(default) = operator
-        .strip_prefix('-')
-        .or_else(|| operator.strip_prefix('='))
-    {
-        if set {
-            check(&name, value, flags, errors)
-        } else {
-            operand(default, flags, lookup, errors)
-        }
-    } else if let Some(alt) = operator
-        .strip_prefix(":+")
-        .or_else(|| operator.strip_prefix('+'))
-    {
-        if set {
-            operand(alt, flags, lookup, errors)
-        } else {
-            String::new()
-        }
-    } else {
-        check(&name, value, flags, errors)
+    // A leading blank or `#` is part of the name, as yq reads `${ FOO}` and `${#FOO}`. Whatever
+    // follows the name that is not an operator is ignored, so `${FOO^^}` and `${FOO:1}` are `$FOO`.
+    let rest_of_name = rest.iter().skip(1).take_while(|&&c| is_name_char(c));
+    let name_len = 1 + rest_of_name.count();
+    let name: String = rest[..name_len].iter().collect();
+    let name = name.trim_end();
+    let (consumed, operator, operand) = operator_and_operand(rest, name_len)?;
+    let value = lookup(name);
+    let out = match (operator, operand, value) {
+        (Some(Operator::Empty), Some(_), Some(value)) if !value.is_empty() => value,
+        (Some(Operator::Empty), Some(operand), _)
+        | (Some(Operator::Unset), Some(operand), None)
+        | (Some(Operator::Set), Some(operand), Some(_)) => match operand {
+            Operand::Variable(name) => variable(&name, flags, lookup, errors),
+            Operand::Text(text) => text,
+        },
+        (Some(Operator::Set), Some(_), None) => String::new(),
+        (_, _, value) => check(name, value, flags, errors),
     };
     Ok((consumed, out))
 }
@@ -291,6 +317,14 @@ mod tests {
             ("${}", "${}"),
             ("$_", "$_"),
             ("${SP}", "a b"),
+            // #10204: an operand is a lone variable or literal text.
+            ("${MISSING:-$FOO}", "bar"),
+            ("${MISSING:-/home/$FOO} t", "/home/$FOO t"),
+            ("${MISSING:-a$$b}", "a$$b"),
+            ("${MISSING:-$FOO.x}", ".x"),
+            ("${FOO:-$SP+x}", "x"),
+            ("${MISSING:-a$FOO/}", "a$FOO"),
+            ("${MISSING:-$_}", "$_"),
         ] {
             assert_eq!(run(input, none).as_deref(), Ok(expected), "{input:?}");
         }
