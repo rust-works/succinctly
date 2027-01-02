@@ -140,7 +140,12 @@ pub(super) fn forget_replaced_xml_comments(program: &Expr) {
         else {
             continue;
         };
-        let Some(steps) = static_nav_steps(path).filter(|_| is_closed_literal(value)) else {
+        // `.` has no steps of its own, which `static_nav_steps` declines.
+        let steps = match strip_parens(path) {
+            Expr::Identity => Some(Vec::new()),
+            path => static_nav_steps(path),
+        };
+        let Some(steps) = steps.filter(|_| is_closed_literal(value)) else {
             continue;
         };
         jq::edit_xml_decoder_comments(&mut |root| {
