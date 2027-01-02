@@ -901,7 +901,8 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
             let effect = WriteEffect::of(write);
             retarget_write(write, &mut |target| {
                 let resolved =
-                    cursor_metadata_target(cursor, target, defs, deleting, meta_slot, effect, None);
+                    cursor_metadata_target(cursor, target, defs, deleting, meta_slot, effect, None)
+                        .or_else(|| kept_items_target(cursor, target));
                 if resolved.is_none() && deleting {
                     return picked_item_target(cursor, target);
                 }
@@ -964,6 +965,148 @@ fn picked_item_target<W: AsRef<[u64]> + Clone>(
     named.push(Expr::index(*index));
     named.extend(rest.iter().map(|stage| (*stage).clone()));
     Some(Expr::pipe(named))
+}
+
+/// `(NAV - B)[i] | REST` and `(NAV - B)[] | REST` with each item the subtraction keeps named by its
+/// index in `NAV` (#10240): yq's `-` answers a list of the left side's own nodes, so a write through
+/// it lands on them. A comma is taken where every member is such a target or one existing node.
+///
+/// `None` where the evaluator could tell two items apart otherwise than yq (a tag, a timestamp, an
+/// alias in the list, a merge key), or where a member names no item: the target then runs as written.
+#[cold]
+#[inline(never)]
+fn kept_items_target<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    target: &Expr,
+) -> Option<Expr> {
+    if !jq::walk::any_subexpr(target, &mut |e| {
+        matches!(
+            e,
+            Expr::Arithmetic {
+                op: ArithOp::Sub,
+                ..
+            }
+        )
+    }) || cursor.index().has_explicit_tags()
+        || succinctly::yaml::may_hold_merge_keys(cursor)
+        || holds_timestamp(cursor)
+    {
+        return None;
+    }
+    let _quiet = QuietQueries::enter(true);
+    let members = match strip_parens(target) {
+        Expr::Comma(members) => members.as_slice(),
+        _ => std::slice::from_ref(target),
+    };
+    let mut items = Vec::new();
+    for member in members {
+        let mut stages = Vec::new();
+        flatten_plain_pipe(member, &mut stages);
+        if stages.iter().all(|stage| is_key_or_index(stage)) {
+            // A missing node is created as the comma is walked, which could change what is kept.
+            if !matches!(
+                eval_with_cursor_using::<YqSemantics, _>(member, cursor),
+                GenericResult::OneCursor(_)
+            ) {
+                return None;
+            }
+            items.push(member.clone());
+        } else {
+            items.extend(kept_items(cursor, &stages)?);
+        }
+    }
+    Some(match items.len() {
+        1 => items.remove(0),
+        _ => Expr::Paren(Box::new(Expr::Comma(items))),
+    })
+}
+
+/// The static path of each item `stages` names through a subtraction: see [`kept_items_target`].
+fn kept_items<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    stages: &[&Expr],
+) -> Option<Vec<Expr>> {
+    let (at, left, right) =
+        stages
+            .iter()
+            .enumerate()
+            .find_map(|(at, stage)| match strip_parens(stage) {
+                Expr::Arithmetic {
+                    op: ArithOp::Sub,
+                    left,
+                    right,
+                    ..
+                } => Some((at, left, right)),
+                _ => None,
+            })?;
+    let (step, rest) = stages[at + 1..].split_first()?;
+    let mut list = stages[..at].to_vec();
+    flatten_plain_pipe(left, &mut list);
+    let here = |stage: &&Expr| matches!(strip_parens(stage), Expr::Identity);
+    if !list
+        .iter()
+        .all(|stage| is_key_or_index(stage) || here(stage))
+        || !rest
+            .iter()
+            .all(|stage| is_key_or_index(stage) || matches!(strip_parens(stage), Expr::Iterate))
+    {
+        return None;
+    }
+    // The right side is run once more, so it may only build a value from literals and navigation.
+    let (mut plain, mut reads) = (true, false);
+    jq::walk::any_subexpr(right, &mut |e| {
+        match e {
+            Expr::Literal(_)
+            | Expr::Negate(_)
+            | Expr::Array(_)
+            | Expr::Object(_)
+            | Expr::Comma(_)
+            | Expr::Paren(_)
+            | Expr::Pipe(_)
+            | Expr::Builtin(Builtin::Empty) => {}
+            Expr::Identity | Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => reads = true,
+            _ => plain = false,
+        }
+        !plain
+    });
+    // yq compares an alias as a node of its own, equal to no value.
+    let descent = Expr::RecursiveDescent;
+    let mut below = list.clone();
+    below.push(&descent);
+    if !plain || (cursor.index().has_aliases() && (reads || names_an_alias(cursor, &below))) {
+        return None;
+    }
+    let value = |stages: &[&Expr]| -> Option<OwnedValue> {
+        let query = Expr::pipe(stages.iter().map(|stage| (*stage).clone()).collect());
+        let [value] = <[OwnedValue; 1]>::try_from(query_answers(cursor, &query)?).ok()?;
+        Some(value)
+    };
+    let mut removed = stages[..at].to_vec();
+    removed.push(right);
+    let kept = jq::yq_array_subtract_kept(&value(&list)?, &value(&removed)?)?;
+    // The evaluator's own answer has to hold as many items.
+    if !matches!(value(&stages[..=at])?, OwnedValue::Array(items) if items.len() == kept.len()) {
+        return None;
+    }
+    let named = match strip_parens(step) {
+        Expr::Iterate => kept.as_slice(),
+        Expr::Index { idx, key: None } => {
+            std::slice::from_ref(kept.get(resolve_index(*idx, kept.len())?)?)
+        }
+        _ => return None,
+    };
+    list.retain(|stage| !here(stage));
+    let targets: Vec<Expr> = named
+        .iter()
+        .filter_map(|item| i64::try_from(*item).ok())
+        .map(|item| {
+            let mut path: Vec<Expr> = list.iter().map(|stage| (*stage).clone()).collect();
+            path.push(Expr::index(item));
+            path.extend(rest.iter().map(|stage| (*stage).clone()));
+            Expr::pipe(path)
+        })
+        .collect();
+    (!targets.is_empty()).then_some(targets)
 }
 
 /// Resolve a yq `ireduce` fold used as a write/`del()` target to plain document path(s) up front

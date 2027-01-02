@@ -4011,6 +4011,12 @@ A built collection at the head of a write or `del()` (`([.a[]] | .[0]) = 1`, `[.
 Still refused where yq leaves the document unchanged: a computed key over a non-collection expression under `--eval-all`, where yq reads a computed container across the documents (`.a + .b` adds every document's `.a` to every one's `.b`).
 Pinned in `tests/yq_cli/i8012.rs` and `tests/yq_cli/i8454.rs`.
 
+An array subtraction is not such a value: yq's `-` answers a list of the left side's own nodes, so a write or `del()` that steps into it lands on them.
+Since [#10240](https://github.com/rust-works/succinctly/issues/10240) `(.a - [2])[0] = 9`, `(.a - .x)[] += 1`, `(.a - [2])[].k = 1` and `del((.a - [2])[])` write as yq does (`tests/yq_cli/i10240.rs`), where the write is the whole program or the first stage of its pipe, the left side is fields and indexes, and the right side is literals and navigation.
+`succinctly yq` still drops such a write, which yq makes, in a document with an explicit tag, a plain timestamp or a merge key, and where the list holds or is an alias or a document with an alias has a right side that reads the document.
+It drops it too in a later stage of the pipe, inside the body of a `with` or `|=`, as the path of a `with`, under `--eval-all`, and in a comma beside a member that names no existing node.
+A `select` or a list of indexes behind the subtraction (`(.a - [2] | .[] | select(. > 1)) = 9`, `(.a - [2])[0, 1] = 9`) is still refused, and `del((.a - [2])[0, 1])` still deletes nothing.
+
 ### `del()` with a field key against a scalar root: errors instead of no-op
 
 Deleting a field key from a scalar document raises `Cannot index <type> with string
