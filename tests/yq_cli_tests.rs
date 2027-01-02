@@ -61999,9 +61999,8 @@ mod typed_key_node_2785 {
             ("keys | map(tag)", TYPED, JSON, TAGS),
             ("[keys[] | tag]", TYPED, JSON, TAGS),
             ("to_entries | map(.key | tag)", TYPED, JSON, TAGS),
-            // YAML output: `[.[] | key]` keeps the key node's `~` (#5445);
-            // `keys`'s own streaming writer takes the gated route (`~` stays
-            // quoted, like the pre-existing `"2"`).
+            // YAML output: `[.[] | key]` keeps the key node's `~` (#5445), and
+            // so does `keys`'s own streaming writer (#10198); `"2"` stays quoted.
             (
                 "[.[] | key]",
                 TYPED,
@@ -62012,13 +62011,13 @@ mod typed_key_node_2785 {
                 "keys",
                 TYPED,
                 YAML,
-                "- 1\n- true\n- null\n- 1.5\n- \"2\"\n- \"~\"\n",
+                "- 1\n- true\n- null\n- 1.5\n- \"2\"\n- ~\n",
             ),
             (
                 "keys",
                 TYPED,
                 &["-I=0"],
-                "- 1\n- true\n- null\n- 1.5\n- \"2\"\n- \"~\"\n",
+                "- 1\n- true\n- null\n- 1.5\n- \"2\"\n- ~\n",
             ),
             (
                 "to_entries",

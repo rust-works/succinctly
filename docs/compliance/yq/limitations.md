@@ -733,7 +733,8 @@ A navigation that streams the node without its anchor (`.c`, `.[]`) prints `*a` 
 `.b = "q"` prints the key as `xy` as well: yq keeps `*a`, which reads back as the key `q`, but succinctly's key is the text it read and a write to the anchor does not reach it.
 An alias to a sequence or mapping used as a key is printed as the key's text too on a write or a DOM route, which is `''` here; a streamed read writes the collection (#8697).
 `keys` writes each key as its node ([#5469](https://github.com/rust-works/succinctly/issues/5469)): `- &k !!str key`, `- !!merge <<`, `- *a`, on the streaming route and on the DOM routes `-P`, `--arg` and `--sort-keys` take.
-Those DOM routes list each key with its own type since [#10064](https://github.com/rust-works/succinctly/issues/10064), a `~`, `True` or collection key included (`tests/yq_cli/i10064.rs`), where the streaming route still quotes `"~"` and `"True"` ([#9106](https://github.com/rust-works/succinctly/issues/9106)).
+Those DOM routes list each key with its own type since [#10064](https://github.com/rust-works/succinctly/issues/10064), a `~`, `True` or collection key included (`tests/yq_cli/i10064.rs`).
+The streaming route writes a plain YAML key that reads as another type (`2024-01-01`, `~`, `True`, `0b11`) as written too ([#10198](https://github.com/rust-works/succinctly/issues/10198)).
 There a collection key loses the quoting and comments inside it (`- [1, x]` for `? [1, "x"]`), and `-P keys` still lists every key as a string under `-o=lua`, `-o=kyaml`, `-o=sh` and `-o=shell`.
 So does a `keys` result built into a construction of reads (`[.c | keys]`, `{x: (.c | keys)}`, `[keys]`, `.c | keys + [.b]`), a construction followed by pure stages (`[.c | keys] | .[0]`, `{x: (.c | keys)} | .x`, `[.c | keys] | .[0] | map(.)`, `[.c | keys] | flatten`), or a write/assignment that reads a mapping's keys (`.c |= keys`, `.c = (.c | keys)`, `.d = (.c | keys)`, `. |= keys`, `. = keys`, `del(.b) | .c |= keys`), subject to the same anchor-soundness rule when an alias key's anchor is absent or deleted.
 A mapping with a `~` key, which `keys` lists as `"~"` where yq lists `null` ([#9106](https://github.com/rust-works/succinctly/issues/9106)), still leaves a construction bare, and a `keys` result taken through `-` (`[(.c | keys) - ["q"]]`) or written through a dynamic target (such as `(.. | select(tag == "!!map")) |= keys`) or past an earlier conflicting write still prints each key bare.
@@ -7891,7 +7892,9 @@ Three residuals, each captured live from v4.53.3:
   `with_entries`, a `select(key == ...)`/comparison read via a live cursor), so it never
   loses another member on `from_entries`/`with_entries` -- but it also never gains the
   type there: `keys`/`to_entries | map(.key)` print `"01"`/`"~"`/`"True"` rather than
-  `1`/`null`/`true`. **The gate only reaches eager materialization, not every cursor
+  `1`/`null`/`true`.
+  In YAML output, `keys` itself writes such a plain key as the document does ([#10198](https://github.com/rust-works/succinctly/issues/10198)).
+  **The gate only reaches eager materialization, not every cursor
   read**, so two different readers of the identical key now answer differently:
   `keys | map(tag)`/`[keys[] | tag]`/`[.[] | key | tag]`/`to_entries | map(.key | tag)` (a `tag` read straight off a still-live key cursor, not an already-materialized `OwnedValue`, #7062) answers the fully-resolved `!!null`/`!!int`/`!!bool` for a `01`/`~`/`True` key, matching yq.
   Likewise `[.[] | key]` (array construction
