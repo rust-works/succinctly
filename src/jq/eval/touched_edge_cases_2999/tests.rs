@@ -1804,6 +1804,7 @@ fn yq_object_with_an_empty_pair_is_collected_in_the_owned_evaluator_4193() {
         r#"{"a": ([3, 1] | sort_by(.)), "b": [.v[]], "c": {"d": 1}}"#,
         // One item of a comma that yields is enough.
         r#"{"a": (1, empty)}"#,
+        r#"{"a": [$x], "b": (1, $x)}"#,
     ] {
         assert_eq!(route(total), ObjectRoute::Fanout, "{total}");
     }
@@ -1829,6 +1830,10 @@ fn yq_object_with_an_empty_pair_is_collected_in_the_owned_evaluator_4193() {
         r#"{"a": (empty, empty)}"#,
         r#"{"a": try .k}"#,
         r#"{"n": (.v | length), "m": (.v | map(. + 1))}"#,
+        // A variable still in the program when it runs has no value in yq (#10255).
+        r#"{"a": $x, "b": 2}"#,
+        r#"{"a": ($x | length), "b": 2}"#,
+        r"{($x): 1}",
     ] {
         assert_eq!(
             route(maybe_empty),

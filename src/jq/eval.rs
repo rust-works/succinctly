@@ -22535,7 +22535,7 @@ pub(crate) fn yq_object_route<S: EvalSemantics>(
             ObjectKey::Expr(key) => Some(&**key),
         };
         for operand in key.into_iter().chain(core::iter::once(&entry.value)) {
-            all_total &= yields_at_least_one_value(operand);
+            all_total &= yields_at_least_one_value(operand, false);
             all_plain &= is_plain_navigation(operand);
         }
     }
@@ -80156,14 +80156,15 @@ pub(crate) fn yields_at_most_one_value(expr: &Expr) -> bool {
 ///
 /// Also refused on purpose: `select`, `empty`, `.[]`, `..`, `first`/`limit`, the type filters
 /// (`numbers`, `values`), anything under `?` or `try`, and every generator.
-pub(crate) fn yields_at_least_one_value(expr: &Expr) -> bool {
+///
+/// `vars_bound` says whether an [`Expr::Var`] has a value. In yq mode a binding with a value is
+/// substituted into its body (an [`Expr::TrackedVar`] or a literal) before the body runs, so a
+/// `Var` that is evaluated there is one whose `as` source yielded nothing, or that no `as` binds:
+/// it yields nothing (#10255), and [`yq_object_route`] passes `false`.
+pub(crate) fn yields_at_least_one_value(expr: &Expr, vars_bound: bool) -> bool {
     match expr {
-        // A `$x` no `as` binds yields nothing in yq (it is not an error there), which
-        // this cannot see: an operand is judged on its own, and a bound variable is the
-        // overwhelmingly common reading. Refusing it would send every construction that
-        // uses a variable down the slower fold for the sake of a typo.
+        Expr::Var(_) => vars_bound,
         Expr::Literal(_)
-        | Expr::Var(_)
         | Expr::TrackedVar(_)
         | Expr::Identity
         | Expr::Loc { .. }
@@ -80172,39 +80173,39 @@ pub(crate) fn yields_at_least_one_value(expr: &Expr) -> bool {
         | Expr::Format(_)
         // `[f]` collects every output of `f` into one array, empty included.
         | Expr::Array(_) => true,
-        Expr::Paren(inner) | Expr::Negate(inner) => yields_at_least_one_value(inner),
-        Expr::Pipe(stages) => stages.iter().all(yields_at_least_one_value),
-        Expr::Comma(items) => items.iter().any(yields_at_least_one_value),
+        Expr::Paren(inner) | Expr::Negate(inner) => yields_at_least_one_value(inner, vars_bound),
+        Expr::Pipe(stages) => stages.iter().all(|stage| yields_at_least_one_value(stage, vars_bound)),
+        Expr::Comma(items) => items.iter().any(|item| yields_at_least_one_value(item, vars_bound)),
         Expr::Arithmetic { left, right, .. }
         | Expr::Compare { left, right, .. }
         | Expr::And(left, right)
         | Expr::Or(left, right) => {
-            yields_at_least_one_value(left) && yields_at_least_one_value(right)
+            yields_at_least_one_value(left, vars_bound) && yields_at_least_one_value(right, vars_bound)
         }
-        Expr::Alternative(_, right) => yields_at_least_one_value(right),
+        Expr::Alternative(_, right) => yields_at_least_one_value(right, vars_bound),
         Expr::If {
             cond,
             then_branch,
             else_branch,
         } => {
-            yields_at_least_one_value(cond)
-                && yields_at_least_one_value(then_branch)
-                && yields_at_least_one_value(else_branch)
+            yields_at_least_one_value(cond, vars_bound)
+                && yields_at_least_one_value(then_branch, vars_bound)
+                && yields_at_least_one_value(else_branch, vars_bound)
         }
         Expr::StringInterpolation(parts) => parts.iter().all(|part| match part {
             StringPart::Literal(_) => true,
-            StringPart::Expr(inner) => yields_at_least_one_value(inner),
+            StringPart::Expr(inner) => yields_at_least_one_value(inner, vars_bound),
         }),
         // A nested construction is itself empty when one of its pairs is.
         Expr::Object(entries) => entries.iter().all(|entry| {
-            yields_at_least_one_value(&entry.value)
+            yields_at_least_one_value(&entry.value, vars_bound)
                 && match &entry.key {
                     ObjectKey::Literal(_) => true,
-                    ObjectKey::Expr(key) => yields_at_least_one_value(key),
+                    ObjectKey::Expr(key) => yields_at_least_one_value(key, vars_bound),
                     ObjectKey::Bare => false,
                 }
         }),
-        Expr::Builtin(builtin) => builtin_yields_at_least_one_value(builtin),
+        Expr::Builtin(builtin) => builtin_yields_at_least_one_value(builtin, vars_bound),
         _ => false,
     }
 }
@@ -80216,7 +80217,7 @@ pub(crate) fn yields_at_least_one_value(expr: &Expr) -> bool {
 ///
 /// `min`/`max` (an empty array, a scalar), `to_entries` and `split` (a `null`) are absent on
 /// purpose: yq answers nothing for those inputs and so does `succinctly yq` (#4236).
-fn builtin_yields_at_least_one_value(builtin: &Builtin) -> bool {
+fn builtin_yields_at_least_one_value(builtin: &Builtin, vars_bound: bool) -> bool {
     match builtin {
         Builtin::Type
         | Builtin::IsNull
@@ -80263,7 +80264,7 @@ fn builtin_yields_at_least_one_value(builtin: &Builtin) -> bool {
         | Builtin::Ltrimstr(arg)
         | Builtin::Rtrimstr(arg)
         | Builtin::Join(arg)
-        | Builtin::GetPath(arg) => yields_at_least_one_value(arg),
+        | Builtin::GetPath(arg) => yields_at_least_one_value(arg, vars_bound),
         _ => false,
     }
 }
@@ -96455,7 +96456,7 @@ fn yields_exactly_one_value(e: &Expr) -> bool {
         Expr::Object(entries) => entries.iter().all(|entry| {
             matches!(entry.key, ObjectKey::Literal(_)) && yields_exactly_one_value(&entry.value)
         }),
-        other => yields_at_most_one_value(other) && yields_at_least_one_value(other),
+        other => yields_at_most_one_value(other) && yields_at_least_one_value(other, true),
     }
 }
 
