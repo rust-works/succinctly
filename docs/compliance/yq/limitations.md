@@ -2715,7 +2715,7 @@ silently producing a truncated one.
 
 **`--inplace`, `--slurp` and `--eval-all` read it as a fallback ([#2883](https://github.com/rust-works/succinctly/issues/2883)).**
 Those routes read JSON with the strict reader first (`yq_runner::parse_input`'s `InputFormat::Json` arm), and only a value it refuses goes through the grammar above, so `-i '.x = 1'` rewrites `{"a":1 "b":2}` as yq does.
-What the strict reader accepts is read as before, which leaves two differences from yq there: `+1` and `.5` are accepted where yq refuses them.
+What the strict reader accepts is read as before, which leaves two differences from yq under `--slurp` and `--eval-all`: `+1` and `.5` are accepted where yq refuses them, as `--inplace` does since [#10226](https://github.com/rust-works/succinctly/issues/10226).
 Since [#9188](https://github.com/rust-works/succinctly/issues/9188) a leading byte-order mark, or any first byte no JSON value starts with, is refused on `--inplace`, `--slurp` and `--eval-all` as it is by yq.
 Only a value made of JSON's own tokens is retried: strings, `{}[],:`, blanks, `true`, `false`, `null` and numbers.
 So one holding a comment, an anchor, an alias, a tag, a `---` marker, a directive or a bare word keeps the refusal, as yq refuses it.
@@ -3717,13 +3717,10 @@ non-M2 branch still refuses such a file *outright*, before evaluating anything
 stops `-i 'to_entries | from_entries'` from writing a merged document. See the display-key
 collision section below for which routes raise and which keep both entries.
 
-A JSON-sourced `-i` file stays on the materializing route deliberately: a `YamlIndex` accepts
-`[1,]` as a flow sequence, so rerouting it would reopen the hole
-[#2276](https://github.com/rust-works/succinctly/issues/2276) closed, and JSON has no
-comments, anchors or block style to lose either way. The duplicate-key cost noted above is
-also unchanged by #1349 — `evaluate_yaml_cursor` still materializes each result into an
-`IndexMap`-backed `OwnedValue` before `output_value` writes it, so the cursor-native route
-preserves *presentation* but not duplicate keys.
+A JSON-sourced `-i` file goes through the cursor-native evaluator too since [#10226](https://github.com/rust-works/succinctly/issues/10226).
+It used to stay on the materializing route, where every document of a stream had `di` 0 (`del(select(di == 0))` over two documents emptied the file), `tag` read the wrong type and a metadata write (`.a line_comment = "x"`, `.a tag = "!!str"`) was dropped.
+The strict reader that [#2276](https://github.com/rust-works/succinctly/issues/2276) put in front of `-i` still reads the whole file first, so what it refuses (`[1,]`, nesting past 128) leaves the file as it was; that is a second parse of a JSON file, paid on `-i` only.
+A stream whose later value only the cursor route refuses (`{"a":1}` then `{"a":+1}`) is left as it was as well, as in yq, where stdout prints the values before it.
 
 ### An untracked path branch — resolved for `path()`/`=`/`|=`/compound-assigns, including trailing navigation; still open for `del()` of a container's child
 
@@ -5292,8 +5289,8 @@ Two consequences worth naming:
   to itself is a no-op: `.a = (7, .a)` is `.a = 7`, and `.a = (.b, .a)` is `.a = .b`.
   succinctly drops such a branch from the program when the left side is one static path and the branch spells the same path, optional (`?`), identity-pipe (`. | ...`) and parenthesized spellings included.
   The write then keeps the comments, tag, anchor and style that the assignment without the branch keeps.
-  This is done where a run evaluates a file, stdin or `-n` document by document, `--split-exp` and `-i` on YAML included.
-  It is not done under `--slurp`, `-R`, `-i` on JSON input or `--eval-all`, for a program given to `eval`, or in the library: there the branch is still read as the value before the write.
+  This is done where a run evaluates a file, stdin or `-n` document by document, `--split-exp` and `-i` included.
+  It is not done under `--slurp`, `-R` or `--eval-all`, for a program given to `eval`, or in the library: there the branch is still read as the value before the write.
   `--eval-all` over one document so answers `a: 1` for `.a = (7, .a)` on `a: 1`, where yq answers `a: 7`; over several documents yq writes another document's `.a`, and succinctly agrees.
   succinctly collects values and applies the last, so these still answer the pre-write value
   (on `a: 1`, `b: 5`, `l: [3, 4]`, against yq v4.53.3):

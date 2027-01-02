@@ -55252,10 +55252,8 @@ mod issue_1349_inplace_presentation {
         Ok(())
     }
 
-    /// The JSON carve-out: a JSON-sourced `-i` file stays on the
-    /// materializing route, so #2276's trailing-comma rejection still holds.
-    /// Rerouting it through a `YamlIndex` would accept `[1,]` as a flow
-    /// sequence and silently rewrite the file.
+    /// A JSON-sourced `-i` file goes through the cursor route since #10226, behind the strict
+    /// reader, so #2276's trailing-comma rejection still holds: the file is not rewritten.
     #[test]
     fn test_yq_inplace_json_source_still_rejects_trailing_comma_1349() -> Result<()> {
         let mut file = NamedTempFile::new()?;
@@ -55367,10 +55365,8 @@ mod issue_1349_inplace_presentation {
         Ok(())
     }
 
-    /// The JSON arm keeps its own `--doc` filtering and halt handling, which
-    /// #1349 moved rather than changed. Pinned because the move made them
-    /// newly-added lines with no coverage of their own, and because a JSON
-    /// `-i` file is exactly what must *not* drift onto the YAML route.
+    /// `--doc` filtering and halt handling of a JSON `-i` file, which shares the YAML route
+    /// since #10226.
     ///
     /// All three answers were byte-identical to the pre-#1349 binary; #8172
     /// keeps the file the `--doc 1` row used to truncate.
