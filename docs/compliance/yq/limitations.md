@@ -4876,16 +4876,15 @@ A `del()` argument, an assignment target (`=`, `|=`, the compound operators, `st
 Not matched, all as before: `del((A + B)[.k])` with a computed key, `del((A + B)[0] | select(.))` with the key piped into another stage, and a write through a whole-number key past 2^63 (`(A + B)[9.3e18] = 1`) fail with `Invalid path expression` where yq leaves the document alone.
 `(A + B)[.k]` over an array head with a mapping-valued key words its error differently.
 
-### A path step written after `del(...)` ([#10254](https://github.com/rust-works/succinctly/issues/10254)) — resolved for steps and operators ([#10266](https://github.com/rust-works/succinctly/issues/10266)); some operators remain
+### A path step written after `del(...)` ([#10254](https://github.com/rust-works/succinctly/issues/10254)) — resolved for steps and for operators with a literal operand ([#10266](https://github.com/rust-works/succinctly/issues/10266)); other operators remain
 
 yq reads the steps written after `del(X)` as part of what it deletes: `del(X).k`, `del(X)[0]`, `del(X)[]` and slices are `del((X).k)` and so on, and `succinctly yq` reads them the same way.
 `succinctly jq` keeps jq's reading, which applies the step to the result of the deletion.
-An arithmetic, `//` or comparison operator after `del(X)` joins the argument too, in both: `del(.a).k == 1` deletes `.a.k`, and `del(.c) + 1 == 2` is `del((.c) + 1 == 2)`, which deletes `.c`.
+An operator after `del(X)` joins the argument in yq too: `del(.a).k == 1` deletes `.a.k`, and `del(.c) + 1 == 2` is `del((.c) + 1 == 2)`, which deletes `.c`.
 `|`, `,`, `and` and `or` end the argument, and `(del(X)) == 1` compares the result.
-Not matched: where `X` may name the input itself (`del(.) == 1`, `del(..) + 1`, `del(select(.a)) == 1`, `del(.[1:]) == 1`) or is no path of plain steps (`del(.a | key) == "a"`, `del(.a | parent) == 1`), the operator still applies to the result of the deletion.
-`1 + del(X)`, an arithmetic or `//` operator with a `del` on its right, is an error in yq (`'+' expects 2 args but there is 1`) and is evaluated here.
-`del(.a) == del(.b)` and an assignment on the right (`del(.a) == (.z = 9)`) fail with `Invalid path expression` where yq makes both changes.
-In a `map` or `map_values` inside an update, a right side that answers the input (`.l |= map(del(.z) // .)`) deletes `.l` here, as `map(del(.z // .))` already did.
+`succinctly yq` reads `==` and `!=` the same way where `X` is a path of plain steps below the input (`.a`, `.b[0]`, `.["k"]`) and every right operand is a number, string, boolean or `null`.
+It reads `+ - * / %` and the other comparisons so at the top level of the filter, where the right operands may also be non-empty sequences and mappings of literals and may not be `null`.
+Not matched: everywhere else the operator still applies to the result of the deletion, as in `del(.a) == .b`, `del(.) == 1`, `del(.a, .b) == 1`, `del(.z) // .c`, `.a |= del(.k) + 1` and `[del(.a) + 1]`.
 After a step, an assignment (`del(.a).k = 1`) prints the document unchanged, as `del(.a.k) = 1` does here, where yq prints nothing.
 
 ### `//` maps per left output and keeps a falsy left value when the right side is empty — resolved ([#2817](https://github.com/rust-works/succinctly/issues/2817)); yq's auto-creating key lookup remains
