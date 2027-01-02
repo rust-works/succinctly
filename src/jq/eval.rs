@@ -48513,7 +48513,7 @@ fn yq_contains_reached<'v>(
         }
         Expr::Pipe(stages) => {
             let mut current = vec![input];
-            for stage in stages.iter() {
+            for stage in stages {
                 let mut next = Vec::new();
                 for node in current {
                     yq_contains_reached(stage, node, &mut next, missed)?;
