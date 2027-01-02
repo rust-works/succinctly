@@ -4157,12 +4157,20 @@ fn loaded_navigation(expr: &Expr) -> Option<(&str, Vec<&Expr>)> {
     (!steps.is_empty() && steps.iter().all(|step| static_path(step))).then_some((name, steps))
 }
 
-/// Whether `expr` is a `PATH = load("f.yaml").a` ([`loaded_navigation`]) or a pipe of nothing else.
-/// Beside another stage such a write alone does not ask for the replay: the plain route carries
-/// more of what the other stage copies (`.z = .w | .x = load("f.yaml").a`).
+/// Whether `expr` reads a `load` of a literal name, whole or a static path into it: nothing of its
+/// input, so `|=` writes what `=` writes (#10246).
+fn reads_literal_load(expr: &Expr) -> bool {
+    literal_load_document_name(expr).is_some() || loaded_navigation(expr).is_some()
+}
+
+/// Whether `expr` is a `PATH = load("f.yaml").a` ([`loaded_navigation`]), a `PATH |=` of either
+/// [literal load](reads_literal_load), or a pipe of nothing else. Beside another stage such a write
+/// alone does not ask for the replay: the plain route carries more of what the other stage copies
+/// (`.z = .w | .x = load("f.yaml").a`). A `|=` that is not followed takes the plain route.
 fn writes_loaded_nodes(expr: &Expr) -> bool {
     match expr {
         Expr::Assign { value, .. } => loaded_navigation(value).is_some(),
+        Expr::Update { filter, .. } => reads_literal_load(filter),
         Expr::Pipe(parts) => !parts.is_empty() && parts.iter().all(writes_loaded_nodes),
         _ => false,
     }
@@ -4173,8 +4181,8 @@ fn writes_loaded_nodes(expr: &Expr) -> bool {
 /// which a later `.x` or `map(.)` would take for the node's.
 fn writes_loaded_documents(expr: &Expr) -> bool {
     match expr {
-        Expr::Assign { value, .. } => {
-            literal_load_document_name(value).is_some() || loaded_navigation(value).is_some()
+        Expr::Assign { value, .. } | Expr::Update { filter: value, .. } => {
+            reads_literal_load(value)
         }
         Expr::Pipe(parts) => !parts.is_empty() && parts.iter().all(writes_loaded_documents),
         _ => false,
@@ -4246,8 +4254,8 @@ fn navigated_node(read: &Expr, depth: usize) -> Option<ResultWithComments> {
     (!is_commented_block(&value, &node)).then_some((value, node))
 }
 
-/// Replay `PATH = load("f.yaml").a` (#10138) or `PATH = load("f.yaml")` (#10153): the node read keeps
-/// its presentation where it is written. `None` for any other write, and where [`navigated_written`]
+/// Replay `PATH = load("f.yaml").a` (#10138) or `PATH = load("f.yaml")` (#10153), and the same
+/// writes with `|=` (#10246): the node read keeps its presentation where it is written. `None` for any other write, and where [`navigated_written`]
 /// does not follow yq. Nor is a document with a merge key followed, or a path below its root in one
 /// with an alias: the write may reach a node that `PATH` does not name.
 fn trace_navigated_write(
@@ -4255,11 +4263,11 @@ fn trace_navigated_write(
     input: &ResultWithComments,
     depth: usize,
 ) -> Option<ResultWithComments> {
-    let Expr::Assign { path, value: read } = expr else {
+    let (Expr::Assign { path, value: read } | Expr::Update { path, filter: read }) = expr else {
         return None;
     };
-    if literal_load_document_name(read).is_none() {
-        loaded_navigation(read)?;
+    if !reads_literal_load(read) {
+        return None;
     }
     let names = field_chain(path)?;
     let (value, tree) = input;
