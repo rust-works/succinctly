@@ -10657,6 +10657,12 @@ Where the value has been copied out of the document the alias or tag is gone and
 
 A non-root list or mapping tagged `!!null` is cut down to `null` before evaluation ([#3563](https://github.com/rust-works/succinctly/issues/3563)), so `a: !!null [1]` is falsy both directly (`.a | not` is `true`) and when copied (`[.a] | any` is `false`); a document's root tagged `!!null` (`!!null [1]`) is falsy only directly and keeps its content when copied.
 
+## `-c` does not reach a YAML encoder at an odd indent width ([#10238](https://github.com/rust-works/succinctly/issues/10238))
+
+`to_yaml(3)`, or `tostring` under `-I=3`, and the widths 5, 7 and 9 write the same text with `-c` as without it.
+From 10 up the encoders write at width 2, where `-c` applies.
+yq's `-c` writes a sequence two columns back there, which can put it left of its key: `[{"k": [1]}] | to_yaml(3)` is `- k:` / ` - 1`, which its own `from_yaml` refuses (ADR-0018 rule 4(a)).
+
 ## `-i -e` writes nothing when no result is a match, as yq does ([#8171](https://github.com/rust-works/succinctly/issues/8171)), with these differences
 
 yq replaces the file only when the run succeeded, and under `-e` a run that printed nothing but `null` and `false`, or nothing at all, ends with `Error: no matches found`.

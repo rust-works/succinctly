@@ -1226,6 +1226,13 @@ pub fn tostring_indent() -> usize {
     super::eval::yq_tostring_indent()
 }
 
+/// Whether a YAML encoder writing at `width` uses compact sequence indentation, the run's `-c`
+/// (#10238).
+#[must_use]
+pub fn compact_seq_indent(width: usize) -> bool {
+    super::eval::yq_compact_seq_indent(width)
+}
+
 pub(crate) use imp::{
     format_props, format_shadowed_root_yaml, format_yaml, has_yaml_formatter_for, json_int_error,
 };

@@ -52136,6 +52136,19 @@ pub(crate) fn yq_tostring_indent() -> usize {
     super::stream::yq_encoder_indent_width(yq_encoder_prefs::with(|prefs| prefs.indent))
 }
 
+/// [`YqEncoderPrefs::compact_seq_indent`] on its own, which the YAML writers read at each
+/// sequence under a key without the prefs' lock (#10238).
+static YQ_COMPACT_SEQ: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether a YAML encoder writing at `width` uses compact sequence indentation (`-c`).
+///
+/// Not at an odd width: a key can then stand one column short of the next step, and two columns
+/// back from there is left of the key, text that can fail to read back. yq writes it all the same.
+#[inline]
+pub(crate) fn yq_compact_seq_indent(width: usize) -> bool {
+    width.is_multiple_of(2) && YQ_COMPACT_SEQ.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// @yaml - Format value as YAML string (yq): the block-style document the
 /// CLI would print for it, trailing newline included (#1183).
 fn format_yaml(value: &OwnedValue) -> Result<String, EvalError> {
@@ -52613,6 +52626,8 @@ pub struct YqEncoderPrefs {
     pub xml: XmlOptions,
     /// The run's `-I`, which `tostring` of a mapping or sequence is indented by (#9029).
     pub indent: usize,
+    /// The run's `-c`: the YAML encoders write a sequence under a key two columns back (#10238).
+    pub compact_seq_indent: bool,
 }
 
 impl Default for YqEncoderPrefs {
@@ -52632,6 +52647,7 @@ impl Default for YqEncoderPrefs {
                 empty_null: false,
             },
             indent: 2,
+            compact_seq_indent: false,
         }
     }
 }
@@ -52776,10 +52792,12 @@ pub fn set_yq_encoder_prefs(mut prefs: YqEncoderPrefs) {
     #[cfg(feature = "std")]
     {
         let is_default = prefs == YqEncoderPrefs::default();
+        let compact = prefs.compact_seq_indent;
         *yq_encoder_prefs::PREFS
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = (!is_default).then_some(prefs);
         yq_encoder_prefs::SET.store(!is_default, core::sync::atomic::Ordering::Release);
+        YQ_COMPACT_SEQ.store(compact, core::sync::atomic::Ordering::Relaxed);
     }
     #[cfg(not(feature = "std"))]
     let _ = prefs;

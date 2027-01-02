@@ -1375,7 +1375,7 @@ fn stream_owned_value_yaml_at_depth<W: core::fmt::Write>(
                             compact_indent(indent)
                         } else {
                             out.write_char('\n')?;
-                            let child_indent = deeper_indent(indent, indent_spaces, unit);
+                            let child_indent = value_indent(val, indent, indent_spaces, unit);
                             out.write_str(&child_indent)?;
                             child_indent
                         };
@@ -1392,7 +1392,8 @@ fn stream_owned_value_yaml_at_depth<W: core::fmt::Write>(
                     {
                         // ADR-0028: an empty value is `k:` alone, with no space after it.
                         out.write_char(' ')?;
-                        let child_indent = deeper_indent(indent, indent_spaces, unit);
+                        // A `!!seq` tagged sequence arrives here, its entries on their own lines.
+                        let child_indent = value_indent(val, indent, indent_spaces, unit);
                         if let Some(scalar) =
                             block_scalar_at(val, &child_indent, child_indent.len() - indent.len())
                         {
@@ -1453,6 +1454,19 @@ fn write_indent<W: core::fmt::Write>(out: &mut W, width: usize, unit: char) -> c
 /// so the owned-value YAML streamer cannot drift from it (#785).
 fn deeper_indent(indent: &str, indent_spaces: usize, unit: char) -> String {
     crate::yaml::deeper_yaml_indent(indent, indent_spaces, unit)
+}
+
+/// [`deeper_indent`] for the value of a key: under yq's `-c` a sequence's stands two columns back
+/// (#10238), as the CLI's own output writes it. `--tab` is no yq flag and stays as it was.
+fn value_indent(value: &OwnedValue, indent: &str, indent_spaces: usize, unit: char) -> String {
+    let mut next = deeper_indent(indent, indent_spaces, unit);
+    if unit == ' '
+        && matches!(value, OwnedValue::Array(_))
+        && super::eval::yq_compact_seq_indent(indent_spaces)
+    {
+        next.truncate(next.len().saturating_sub(COMPACT_DASH_WIDTH));
+    }
+    next
 }
 
 /// Build a new YAML block-style indent string for a real-yq "compact"
