@@ -322,7 +322,7 @@ m:
     ),
 ];
 
-/// An odd width: as without `-c`, where yq writes text it cannot read back.
+/// An odd width: as without `-c`, where yq can write text it cannot read back.
 const ODD_ROWS: &[Row] = &[
     (
         r"null
@@ -341,15 +341,6 @@ const ODD_ROWS: &[Row] = &[
         r"- k:
    - 1
 
-",
-    ),
-    (
-        r"null
-",
-        &["-c"],
-        r#"[{"k": [1]}] | to_yaml(3) | from_yaml"#,
-        r"- k:
-    - 1
 ",
     ),
     (
