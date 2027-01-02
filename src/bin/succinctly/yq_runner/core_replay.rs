@@ -117,6 +117,12 @@ pub(super) fn replay_presentation<W: AsRef<[u64]> + Clone>(
     {
         let mut input =
             to_owned_with_comments::<_, YqSemantics>(&cursor.value(), Some(&cursor)).ok();
+        // #10295: a `null` document that a write makes a mapping keeps its own comments, `---` and
+        // anchor, which the result has from the write itself: the replay starts from a bare mapping.
+        let written_root = input
+            .as_ref()
+            .filter(|(value, _)| value.is_null() && reshape_presentation::writes_below_root(expr))
+            .map(|_| docs[0].1.meta().clone());
         // #5053: a `map` of the document's node answers a new one, but passes an empty one through.
         if let Some((value, tree)) = input.as_mut() {
             if is_filled(value)
@@ -139,7 +145,7 @@ pub(super) fn replay_presentation<W: AsRef<[u64]> + Clone>(
                 !reshape_presentation::is_key_build(expr) || !holds_merge_record(tree)
             });
         drop(_trace_alias_guard);
-        if let Some((traced, tree)) = reshaped {
+        if let Some((traced, mut tree)) = reshaped {
             if docs[0].0 == traced
                 || reshape_presentation::matches_listed_keys(&docs[0].0, &traced, &tree)
             {
@@ -161,6 +167,9 @@ pub(super) fn replay_presentation<W: AsRef<[u64]> + Clone>(
                     if has_alias || holds_merge_record(&tree) {
                         replay_needs_soundness = true;
                     }
+                }
+                if let Some(meta) = written_root {
+                    *tree.meta_mut() = meta;
                 }
                 docs[0].1 = tree;
                 reconciles = true;
@@ -198,6 +207,7 @@ fn is_filled(value: &OwnedValue) -> bool {
 /// #7099: so do `map`, `map_values` and `omit` over a scalar or null document, whose result is a
 /// scalar or the `[]` a null becomes.
 /// #5053: and so does a pipe of such stages with writes below the root before, between or after them.
+/// #10295: a `null` document that `. * {...}` makes a mapping keeps all the comments around it.
 pub(super) fn carry_leading_presentation<W: AsRef<[u64]> + Clone>(
     docs: &mut [ResultWithComments],
     cursor: YamlCursor<'_, W>,
@@ -213,6 +223,13 @@ pub(super) fn carry_leading_presentation<W: AsRef<[u64]> + Clone>(
         cursor.value(),
         YamlValue::Mapping(_) | YamlValue::Sequence(_)
     );
+    if scalar_root
+        && matches!(docs[0].0, OwnedValue::Object(_))
+        && reshape_presentation::merges_into_document(expr)
+    {
+        carry_null_merge_comments(&mut docs[0], cursor);
+        return;
+    }
     let scalar_map_op = reshape_presentation::carries_scalar_document_leading(expr);
     if scalar_root
         && scalar_map_op
@@ -323,6 +340,32 @@ fn carry_document_foot<W: AsRef<[u64]> + Clone>(
     if !foot.is_empty() {
         let head = tree.meta().head_comment().to_vec();
         *tree.meta_mut() = tree.meta().with_head_foot(head, foot);
+    }
+}
+
+/// Gives the mapping that `. * {...}` makes of a `null` document what stands around that document: the
+/// comments above and below it and its `---`, as `.a = 1` keeps them (#10295). The mapping the filter
+/// built has none of its own, and yq drops the document's anchor.
+#[cold]
+#[inline(never)]
+fn carry_null_merge_comments<W: AsRef<[u64]> + Clone>(
+    result: &mut ResultWithComments,
+    cursor: YamlCursor<'_, W>,
+) {
+    let (merged, tree) = result;
+    if let Ok((document, own)) =
+        to_owned_with_comments::<_, YqSemantics>(&cursor.value(), Some(&cursor))
+    {
+        let around = with_later_scalar_root_comments(&cursor, &document, &own, merged, own.clone());
+        let meta = around.meta();
+        *tree.meta_mut() = tree
+            .meta()
+            .with_head_foot_of(
+                meta.head_comment().to_vec(),
+                meta.foot_comment().to_vec(),
+                meta,
+            )
+            .with_preamble(meta.preamble().map(str::to_string));
     }
 }
 

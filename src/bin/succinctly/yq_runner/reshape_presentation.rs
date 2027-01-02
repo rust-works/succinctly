@@ -4521,6 +4521,38 @@ fn field_chain(path: &Expr) -> Option<Vec<String>> {
     }
 }
 
+/// Whether `expr` is a write to fields below the root, or a pipe of them (`.a = env(X) | .b = 1`):
+/// the document's node stays the root, with the comments around it (#10295).
+pub(super) fn writes_below_root(expr: &Expr) -> bool {
+    match expr {
+        Expr::Paren(inner) => writes_below_root(inner),
+        Expr::Pipe(stages) => stages.iter().all(writes_below_root),
+        Expr::Assign { path, .. } | Expr::Update { path, .. } => field_chain(path).is_some(),
+        _ => false,
+    }
+}
+
+/// Whether `expr` merges mappings the filter builds into the document (`. * {"a": env(X)}`, with any
+/// merge flags), with nothing but [writes below the root](writes_below_root) after it (#10295).
+pub(super) fn merges_into_document(expr: &Expr) -> bool {
+    match expr {
+        Expr::Paren(inner) => merges_into_document(inner),
+        Expr::Arithmetic {
+            op: ArithOp::Mul(_),
+            left,
+            right,
+            ..
+        } => {
+            matches!(unwrap_paren_expr(right), Expr::Object(_))
+                && (matches!(unwrap_paren_expr(left), Expr::Identity) || merges_into_document(left))
+        }
+        Expr::Pipe(stages) => stages.split_first().is_some_and(|(first, rest)| {
+            merges_into_document(first) && rest.iter().all(writes_below_root)
+        }),
+        _ => false,
+    }
+}
+
 /// `tree` with the node at the field chain `names` replaced by `node` (the entry is added when the
 /// mapping lacks it), the rest of the tree as it was.
 fn with_node_at(tree: &CommentTree, names: &[String], node: CommentTree) -> Option<CommentTree> {
