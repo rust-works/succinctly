@@ -3419,7 +3419,7 @@ per-mode-wholesale — all rows live-verified against yq v4.53.3:
 | `contains` (scalars, arrays, objects) | **yes** — `[.x \| contains(("a","zz"))]` on `abc` is `[true,false]` | fans out; this *closed* a pre-existing divergence |
 | `has`, `test/1`, `test/2`, `match`, `capture`, `sub/2`, `sub/3`, `split`, `tz` | no — first output only | gated off (`ArgFanout::yq_native`) |
 | `setpath`, `delpaths` | **error** — `SETPATH: expected single path but found 2 results instead` | still errors (`ArgFanout::reject_many_in_yq`); wording differs, see below |
-| `flatten(n)` | literal depth only — `bad expression, please check expression syntax` | gated off |
+| `flatten(n)` | bare digits only — `bad expression, please check expression syntax` | the same at parse time (#10284); `--jq-extensions` takes any expression |
 | `getpath`, `range`, `nth`, `limit`, `combinations`, `paths`, `ltrimstr`, `rtrimstr`, `startswith`, `endswith`, `index`, `rindex`, `indices`, `inside`, `splits`, `scan`, `gsub`, `strftime`, `strptime`, `bsearch`, `pow` | **lexer-rejected — the builtin does not exist** | fans out; unopposed extension |
 
 There are **three** gate predicates, so the audit is all three greps —

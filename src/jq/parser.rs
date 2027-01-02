@@ -12854,6 +12854,26 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// yq's `flatten(N)` takes bare digits: `(` directly after the name, the digits and `)`,
+    /// with no space, sign or expression between (#10284). The cursor is on the `(`, which the
+    /// name ended at `name_end`; it is left there for the ordinary read of the argument.
+    fn check_yq_flatten_depth(&self, name_end: usize) -> Result<(), ParseError> {
+        let digits_start = self.pos + 1;
+        let rest = &self.input[digits_start..];
+        let after = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        // A literal yq's lexer cannot read is refused for that first, as for `to_json(N)`.
+        if let Some(error) = yq_number_token_out_of_range(self.input, digits_start) {
+            return Err(error);
+        }
+        if self.pos == name_end && after.len() < rest.len() && after.starts_with(')') {
+            return Ok(());
+        }
+        Err(ParseError::new(
+            "bad expression, please check expression syntax".to_string(),
+            digits_start,
+        ))
+    }
+
     /// yq's `to_json` / `to_json(N)` and `to_yaml` / `to_yaml(N)` (#4206). `N` must be a
     /// non-negative integer literal: yq's parser rejects any other argument (`to_json(.a)`,
     /// `to_json(2+2)`, `to_json(-1)`) as `bad expression`.
@@ -15828,7 +15848,11 @@ impl<'a> Parser<'a> {
         if self.matches_keyword("flatten") {
             let keyword_start = self.pos;
             self.consume_keyword("flatten");
+            let name_end = self.pos;
             if self.opens_argument() {
+                if self.mode == ParserMode::Yq && !self.jq_extensions {
+                    self.check_yq_flatten_depth(name_end)?;
+                }
                 self.next();
                 self.skip_ws();
                 let depth = self.parse_expr()?;
