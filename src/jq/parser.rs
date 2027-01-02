@@ -1644,6 +1644,20 @@ fn yq_marks_dotless_brackets_after(term: &Expr) -> bool {
     }
 }
 
+/// Whether `path` is only `.`, field, index, slice and `[]` steps.
+fn is_plain_path(path: &Expr) -> bool {
+    match path {
+        Expr::Identity
+        | Expr::Field(_)
+        | Expr::Index { .. }
+        | Expr::Slice { .. }
+        | Expr::Iterate => true,
+        Expr::Optional(inner) => is_plain_path(inner),
+        Expr::Pipe(stages) => stages.iter().all(is_plain_path),
+        _ => false,
+    }
+}
+
 /// Whether a static bracket is `[]` or `[]?`, which yq's dotless traversal already splats (#8053).
 fn yq_bracket_iterates(bracket: &Expr) -> bool {
     match bracket {
@@ -16224,11 +16238,18 @@ impl<'a> Parser<'a> {
             self.consume_keyword("del");
             let outer = self.keep_bracket_keys;
             self.keep_bracket_keys = self.mode == ParserMode::Yq;
-            let arg = self.parse_required_single_arg(keyword_start);
+            let mut arg = self.parse_required_single_arg(keyword_start);
+            let yq = self.mode == ParserMode::Yq;
+            // A user's `def del` reads its argument back off the builtin (#2036), so its call
+            // keeps the suffix outside.
+            if yq && !self.shadowable_defs.contains("del") {
+                if let Ok(Some(path)) = arg {
+                    arg = self.parse_yq_del_suffix(path).map(Some);
+                }
+            }
             self.keep_bracket_keys = outer;
             // #5460: a `del()` argument is a path, so a key kept as computed after a `+`/`*`
             // head reads as the path step it was before it was kept.
-            let yq = self.mode == ParserMode::Yq;
             return Ok(arg?.map(|path| {
                 Builtin::Del(Box::new(if yq {
                     Self::fold_sum_or_merge_key(path, false)
@@ -17832,6 +17853,39 @@ impl<'a> Parser<'a> {
             } => Ok(Expr::Literal(Literal::Float(f))),
             other => Err(other),
         }
+    }
+
+    /// #10254: yq reads the steps written after `del(X)` as part of what it deletes:
+    /// `del(X).k`, `del(X)[0]` and `del(X)[]` are `del((X).k)`, `del((X)[0])` and `del((X)[])`.
+    /// A plain path `X` joins the steps as one path, as `del(.a.k)` is written.
+    #[inline(never)]
+    fn parse_yq_del_suffix(&mut self, path: Expr) -> Result<Expr, ParseError> {
+        self.skip_ws();
+        if !matches!(self.peek(), Some('.' | '[')) {
+            return Ok(path);
+        }
+        let head = if is_plain_path(&path) {
+            path
+        } else {
+            Expr::Paren(Box::new(path))
+        };
+        Ok(match self.parse_postfix(head)? {
+            Expr::Pipe(stages) => {
+                let mut steps = stages.to_vec();
+                match steps.first() {
+                    Some(Expr::Identity) => {
+                        steps.remove(0);
+                    }
+                    Some(Expr::Pipe(head)) => {
+                        let head = head.to_vec();
+                        steps.splice(..1, head);
+                    }
+                    _ => {}
+                }
+                Expr::pipe(steps)
+            }
+            other => other,
+        })
     }
 
     fn parse_postfix(&mut self, mut expr: Expr) -> Result<Expr, ParseError> {
