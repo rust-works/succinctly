@@ -45,6 +45,18 @@ fn a_key_written_over_an_inherited_one_is_bare_10199() -> Result<()> {
 
 #[test]
 #[rustfmt::skip]
+fn a_string_key_below_the_new_key_stays_quoted_10199() -> Result<()> {
+    check(DOC, &[
+        (r#".x *= {"s": {"true": 2}}"#, "b: &b\n  s: \"q\" # from base\n  t: {a: 1} # tt\n  m:\n    k: 1 # kk\nx:\n  !!merge <<: *b\n  o: 1 # own\n  s:\n    \"true\": 2"),
+        (r#".x += {"s": {"true": 2}}"#, "b: &b\n  s: \"q\" # from base\n  t: {a: 1} # tt\n  m:\n    k: 1 # kk\nx:\n  !!merge <<: *b\n  o: 1 # own\n  s:\n    \"true\": 2"),
+        (r#".x *= {"s": {true: 2}}"#, "b: &b\n  s: \"q\" # from base\n  t: {a: 1} # tt\n  m:\n    k: 1 # kk\nx:\n  !!merge <<: *b\n  o: 1 # own\n  s:\n    true: 2"),
+        (r#". *= {"x": {"s": {"1": "z"}}}"#, "b: &b\n  s: \"q\" # from base\n  t: {a: 1} # tt\n  m:\n    k: 1 # kk\nx:\n  !!merge <<: *b\n  o: 1 # own\n  s:\n    \"1\": z"),
+        (r#".x *= {"s": [{"1": 2}]}"#, "b: &b\n  s: \"q\" # from base\n  t: {a: 1} # tt\n  m:\n    k: 1 # kk\nx:\n  !!merge <<: *b\n  o: 1 # own\n  s:\n    - \"1\": 2"),
+    ])
+}
+
+#[test]
+#[rustfmt::skip]
 fn other_writes_keep_the_source_and_its_comments_10199() -> Result<()> {
     check(DOC, &[
         (r#".x *=? {"s": "r"}"#, "b: &b\n  s: \"q\" # from base\n  t: {a: 1} # tt\n  m:\n    k: 1 # kk\nx:\n  !!merge <<: *b\n  o: 1 # own"),

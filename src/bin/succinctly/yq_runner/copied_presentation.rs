@@ -2844,14 +2844,14 @@ pub(super) fn forget_overridden_merge_members(
     let Some(targets) = static_stage_targets(expr, pristine_value, pristine) else {
         return;
     };
-    let ([target], Some((literal, _))) = (
+    let ([target], Some((literal, nodes))) = (
         targets.as_slice(),
         reshape_presentation::closed_literal_pair(right),
     ) else {
         return;
     };
     let mut at = target.clone();
-    let mut literal = &literal;
+    let (mut literal, mut nodes) = (&literal, &nodes);
     loop {
         let steps = meta_path_to_tree_steps(&at);
         let own_node = (0..=steps.len()).all(|depth| {
@@ -2888,7 +2888,8 @@ pub(super) fn forget_overridden_merge_members(
                 comment_tree_at_path_or_create_mut(tree, &steps)
             {
                 for key in overridden {
-                    fields.insert(key.to_owned(), CommentTree::empty());
+                    // The literal's own node: bare, but for the keys it spells as strings (#9303).
+                    fields.insert(key.to_owned(), nodes.field(key).clone());
                     if let Some(meta) = keys.get_mut(key) {
                         *meta = KeyMeta::default();
                     }
@@ -2901,6 +2902,7 @@ pub(super) fn forget_overridden_merge_members(
             return;
         };
         at.push(MetaPathStep::Key(key.to_string()));
+        nodes = nodes.field(key);
         literal = below;
     }
 }
