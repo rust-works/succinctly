@@ -10453,6 +10453,12 @@ The name is the first value the expression produces, read as its scalar text, wi
   Both exit 1 and write nothing.
 - **A name expression that reads an absent key does not mutate the split file** ([ADR-0018](../../adrs/adr-0018.md), [#9427](https://github.com/rust-works/succinctly/issues/9427)).
   Over `a: x`, `yq --split-exp=.zz .` writes `zz: null` into `null.yml`, where `succinctly yq` leaves the split output unchanged so a read-only name expression cannot corrupt written data.
+- **`split_doc` numbers the results for `di` in the name only when it is the filter's last stage, and without `ea` only while every file read so far holds one document** ([#10205](https://github.com/rust-works/succinctly/issues/10205)).
+  yq counts from 0 in each document, so `yq --split-exp=di split_doc` over `7` / `---` / `8` leaves one file, `0.yml` with `8`.
+  `succinctly yq` keeps the input document's number there and writes `0.yml` and `1.yml`, since following yq would discard a result ([ADR-0018](../../adrs/adr-0018.md)).
+  Over `[1, 2]` / `---` / `[3, 4]`, `.[] | split_doc` with the name `di` loses two results in both: yq keeps `3` and `4`, and `succinctly yq` keeps `2` and `4`.
+  Not covered: a stage after it (`.[] | split_doc | .a`), `-n`, `--doc`, and `di` in the filter itself (`.[] | split_doc | di` is `0`, `1` in yq and `0`, `0` here).
+  yq also gives a result below its document's root no file, so `fi` is `0` and `filename` is empty in the name; without `ea` both still answer for the input file here, and under `ea` they are `0` and empty for a document's root too, where yq keeps its file.
 
 ## yq's `eval` and `eval-all` subcommands are accepted; its other subcommands and `--version` text are not ([#7040](https://github.com/rust-works/succinctly/issues/7040))
 

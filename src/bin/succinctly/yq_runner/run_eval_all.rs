@@ -593,6 +593,7 @@ pub(super) fn finish(
                 split_expr,
                 SplitFiles::new(split_exp_format, split_encoder.cloned()),
                 results_have_no_document,
+                args.document.is_none() && ends_in_split_doc(expr),
                 sink,
             )?,
             emitted_string: false,

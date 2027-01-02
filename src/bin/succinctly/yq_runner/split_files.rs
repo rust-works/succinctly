@@ -179,7 +179,20 @@ pub(super) struct SplitPosition<'a> {
     /// Whether a separator comes before it where `origin` does not say: it is the first result its
     /// document produced.
     pub(super) first_in_doc: bool,
+    /// The document number `split_doc` gave it, and its file where that is known (#10205). Only the
+    /// name expression reads it: `origin` says nothing of a result under `split_doc`.
+    pub(super) split_document: Option<(usize, Option<usize>)>,
     pub(super) node: SplitNode<'a>,
+}
+
+/// Whether `split_doc` is the last thing `expr` does (#10205), so that result number `n` of one
+/// evaluation is the node yq gave document `n`. Not under an `as`, whose body yq runs once per value
+/// bound, nor in a branch of a comma, which counts its own results.
+pub(super) fn ends_in_split_doc(expr: &Expr) -> bool {
+    match strip_parens(expr) {
+        Expr::Pipe(stages) => stages.last().is_some_and(ends_in_split_doc),
+        last => matches!(last, Expr::Builtin(Builtin::SplitDoc)),
+    }
 }
 
 /// Evaluate `split_expr` against `result` with `$index` bound to
@@ -211,14 +224,28 @@ pub(super) fn write_split_result(
         output_index,
         origin,
         first_in_doc,
+        split_document,
         node,
     } = at;
+    let json_node = matches!(node.0, Some(SplitCursor::Json(_)));
+    // #10205: `di` is the number `split_doc` gave the result.
+    let named = split_document.map_or(origin, |(document, file)| {
+        Some(jq::ResultOrigin {
+            document,
+            file: file.unwrap_or(0),
+            detached: false,
+        })
+    });
+    // A file that is not known has no name, rather than the first file's.
+    let _no_names = split_document
+        .filter(|(_, file)| file.is_none() && !json_node)
+        .map(|_| jq::enter_file_names_scope(Vec::new()));
     let _origin_scope = if EMPTY_DOCUMENT_RUN.with(Cell::get) {
         None
-    } else if matches!(node.0, Some(SplitCursor::Json(_))) {
-        Some(jq::enter_json_result_origin_scope(origin))
+    } else if json_node {
+        Some(jq::enter_json_result_origin_scope(named))
     } else {
-        origin.map(jq::enter_result_origin_scope)
+        named.map(jq::enter_result_origin_scope)
     };
     let index_val = OwnedValue::Int(output_index);
     let per_result_expr = jq::substitute_vars_yq(split_expr, [("index", &index_val)]);

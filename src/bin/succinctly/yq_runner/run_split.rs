@@ -74,6 +74,10 @@ pub(super) fn run(
     // `validate_exit_code` is that failure, returned below.
 
     let mut global_doc_index: usize = 0;
+    // #10205: yq evaluates each document on its own here, so `split_doc` counts from 0 in each and
+    // the files of one document replace another's. It numbers the results only while every file holds
+    // one document, where the number can only tell apart results that shared a name.
+    let mut split_doc_numbers = args.document.is_none() && ends_in_split_doc(expr);
     'files: for (bytes, format, _, after_bom, file_index) in &input_sources {
         enter_gathered_front_matter(*file_index);
         // #2839: see the `'m2_files` loop of `run_yq_inner`.
@@ -158,6 +162,7 @@ pub(super) fn run(
             }
         };
         global_doc_index += num_docs;
+        split_doc_numbers &= num_docs <= 1;
         let doc_root = index.root(streamed.as_deref().unwrap_or(&bytes[..len]));
         let file_origins = dom_origins
             .as_ref()
@@ -196,6 +201,7 @@ pub(super) fn run(
                         output_index,
                         origin,
                         first_in_doc: at == 0 || has_split_doc,
+                        split_document: split_doc_numbers.then_some((at, Some(*file_index))),
                         node: SplitNode(cursor, pristine),
                     },
                     &file_output_config,

@@ -3239,6 +3239,7 @@ fn split_eval_all_results(
     split_expr: &Expr,
     mut files: SplitFiles,
     no_document: bool,
+    split_doc_numbers: bool,
     sink: &mut ErrorSink,
 ) -> Result<bool> {
     let mut any_truthy = false;
@@ -3265,6 +3266,8 @@ fn split_eval_all_results(
                 output_index,
                 origin,
                 first_in_doc: i == 0 || render.has_split_doc || render.several_documents,
+                // #10205: one evaluation over every document, so one count.
+                split_document: split_doc_numbers.then_some((i, None)),
                 node,
             },
             render.output_config,
