@@ -11,6 +11,7 @@ const FILES: &[(&str, &str)] = &[
     ("c.yml", "# h\n- {a: 1}\n# c\n- {a: 2} # l\n"),
     ("j.json", "[1,2]"),
     ("d.yml", "7\n---\n8\n"),
+    ("b.yml", "[]\n---\n[9]\n"),
     ("two.yml", "- 1\n- 2\n---\n- 3\n- 4\n"),
 ];
 
@@ -75,7 +76,6 @@ fn split_doc_numbers_the_results_a_split_name_reads_10205() -> Result<()> {
         (&["--split-exp=line + \"-\" + di"], ".[] | split_doc", &["j.json"], &[("0-0.json", "1\n"), ("0-1.json", "2\n")]),
         (&["--split-exp=di"], "(1, 2) | split_doc", &["m.yml"], &[("0.yml", "1\n"), ("1.yml", "---\n2\n")]),
         (&["--split-exp=di", "-o=json"], "(.a, .b) | (. | splitDoc)", &["m.yml"], &[("0.json", "1\n"), ("1.json", "2\n")]),
-        (&["--split-exp=di"], ".[] | split_doc", &["m.yml", "s.yml"], &[("0.yml", "---\n7\n"), ("1.yml", "---\n8\n")]),
         // One count over every document.
         (&["ea", "--split-exp=di"], "split_doc", &["m.yml", "d.yml"], &[("0.yml", "a: 1\nb: 2\n"), ("1.yml", "---\n7\n"), ("2.yml", "---\n8\n")]),
         (&["ea", "--split-exp=di"], "(1, 2) | split_doc", &["s.yml", "m.yml"], &[("0.yml", "1\n"), ("1.yml", "---\n1\n"), ("2.yml", "---\n2\n"), ("3.yml", "---\n2\n")]),
@@ -88,14 +88,17 @@ fn split_doc_numbers_the_results_a_split_name_reads_10205() -> Result<()> {
     check(rows)
 }
 
-/// Over several documents yq counts from 0 in each, so its last document replaces the files of the
-/// others: `split_doc` over `d.yml` leaves `8` in `0.yml` and nothing else. The input document's
-/// number keeps them apart here.
+/// Over several documents or files yq counts from 0 in each, so its last document replaces the files
+/// of the others: `split_doc` over `d.yml` leaves `8` in `0.yml` and nothing else. The input
+/// document's number is kept here, so no file it tells apart is lost: numbering `s.yml` and not
+/// `b.yml` would write `9` over `8`.
 #[test]
 fn split_doc_keeps_a_file_for_each_input_document_10205() -> Result<()> {
     #[rustfmt::skip]
     let rows: &[Row] = &[
         (&["--split-exp=di"], "split_doc", &["d.yml"], &[("0.yml", "7\n"), ("1.yml", "---\n8\n")]),
+        (&["--split-exp=di"], ".[] | split_doc", &["s.yml", "b.yml"], &[("0.yml", "---\n8\n"), ("1.yml", "---\n9\n")]),
+        (&["--split-exp=di"], ".[] | split_doc", &["m.yml", "s.yml"], &[("0.yml", "---\n8\n")]),
         (&["--split-exp=di"], ".[] | split_doc", &["two.yml", "s.yml"], &[("0.yml", "---\n8\n"), ("1.yml", "---\n4\n")]),
     ];
     check(rows)
