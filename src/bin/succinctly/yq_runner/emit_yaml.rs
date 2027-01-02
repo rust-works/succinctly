@@ -1876,9 +1876,11 @@ pub(super) fn spelling_names_value(spelling: &str, value: &OwnedValue) -> bool {
         // prints canonically wherever it lands (`.a = (.f + 0)` over `a: 0x1f` is `a: 31`).
         (ResolvedScalar::Int(a), OwnedValue::NumberLiteral(NumberRepr::Int(b), _)) => a == *b,
         // Likewise a spelled float (`+2.0`, `.5`, #1356): the bare `Float` at its position is a
-        // computed one (`map_values(. + 0)` over `a: +2.0` is `a: !!float 2`).
+        // computed one (`map_values(. + 0)` over `a: +2.0` is `a: !!float 2`). So do the digits of
+        // an integer past `i64`, whose double a small sum does not change (#10222).
         (ResolvedScalar::Float(_), OwnedValue::Float(_))
-            if succinctly::yaml::is_spelled_float(spelling) =>
+            if succinctly::yaml::is_spelled_float(spelling)
+                || succinctly::yaml::overflowed_int_json_text(spelling).is_some() =>
         {
             false
         }
