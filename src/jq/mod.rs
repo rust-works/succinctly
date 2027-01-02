@@ -414,6 +414,8 @@ pub use eval::{
 pub use eval::{set_yq_encoder_prefs, set_yq_text_decoder, YqEncoderPrefs, YqTextDecoder};
 // #8125: whether a container used as an object key is `""`.
 pub use eval::set_yq_container_keys;
+// #10222: whether integer arithmetic refuses an integer past `i64`.
+pub use eval::set_yq_big_int_refusal;
 // #3046: the CLI facts `input_filename`/`get_search_list`/`get_jq_origin`/
 // `get_prog_origin` read.
 pub use eval::cli_context;

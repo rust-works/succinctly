@@ -1285,6 +1285,14 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
                 .any(|t| t == "!!null" || t == "!<tag:yaml.org,2002:null>")
     }
 
+    /// Whether any node carries an explicit `!!float` tag (including `%TAG` and verbatim forms).
+    #[must_use]
+    pub fn has_explicit_float_tag(&self) -> bool {
+        self.tags
+            .values()
+            .any(|t| t == "!!float" || t == "!<tag:yaml.org,2002:float>")
+    }
+
     /// Whether the document has a comment recorded anywhere (a line, head or foot comment),
     /// which lets a writer skip the scan for an element's comment in a comment-free document.
     #[inline]

@@ -1006,6 +1006,11 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         && !NULL_INPUT_IS_EMPTY_STDIN.load(std::sync::atomic::Ordering::SeqCst)
         && resolve_run_input_format(args.input_format, &input_files) != InputFormat::Json;
     let _position_sources = jq::enter_yq_position_sources_scope(nodes_have_lines);
+    // #10222: `--split-exp` runs a program of its own over the results.
+    settle_big_int_refusal(
+        &program.expr,
+        nodes_have_lines && args.split_exp.is_none() && args.split_exp_file.is_none(),
+    );
     // #4712: `--eval-all` reads a rebuilt document, with each alias expanded.
     let reads_yaml = transcoded_input().is_none() && !args.eval_all;
     jq::set_yq_line_updates(&program.expr, reads_yaml);
