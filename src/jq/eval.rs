@@ -48433,7 +48433,10 @@ fn builtin_contains<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     if let (EvalTag::Yq, Ok(input)) = (S::TAG, &input) {
         let mut reached = Vec::new();
         let mut missed = false;
-        if yq_contains_reached(b_expr, input, &mut reached, &mut missed).is_some() && missed {
+        if yq_is_key_path(b_expr)
+            && yq_contains_reached(b_expr, input, &mut reached, &mut missed).is_some()
+            && missed
+        {
             let verdicts = reached.into_iter().map(|b| answer(input, b));
             return match verdicts.collect::<Result<Vec<_>, _>>() {
                 Ok(outputs) => owned_vec_to_result(outputs),
@@ -48466,10 +48469,24 @@ fn builtin_contains<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     )
 }
 
+/// Whether every stage of `path` is a plain key, `.`, or a pipe or comma of them. Asked
+/// of the whole argument, since [`yq_contains_reached`] never visits the stages after a
+/// miss, and yq still runs a `{}` or an `error(..)` there (#10242).
+fn yq_is_key_path(path: &Expr) -> bool {
+    match path {
+        Expr::Identity => true,
+        Expr::Field(name) => !name.contains(['*', '?']),
+        Expr::Paren(inner) | Expr::Optional(inner) => yq_is_key_path(inner),
+        Expr::Comma(branches) => branches.iter().all(yq_is_key_path),
+        Expr::Pipe(stages) => stages.iter().all(yq_is_key_path),
+        _ => false,
+    }
+}
+
 /// yq evaluates `contains`'s argument read-only, so a path to a key that is not there
 /// matches no node (#10242). Appends what `path` reaches from `input` and sets `missed`
-/// where a key is absent. `None` for anything but plain keys, pipes and commas of them,
-/// or a key of a sequence: those stay with the evaluator.
+/// where a key is absent. `path` has passed [`yq_is_key_path`]; `None` for a key of a
+/// sequence, which stays with the evaluator.
 fn yq_contains_reached<'v>(
     path: &Expr,
     input: &'v OwnedValue,
@@ -48478,7 +48495,7 @@ fn yq_contains_reached<'v>(
 ) -> Option<()> {
     match path {
         Expr::Identity => reached.push(input),
-        Expr::Field(name) if !name.contains(['*', '?']) => match input {
+        Expr::Field(name) => match input {
             OwnedValue::Object(fields) => match fields.get(name.as_str()) {
                 Some(member) => reached.push(member),
                 None => *missed = true,

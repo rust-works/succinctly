@@ -20,6 +20,9 @@ fn contains_of_a_missing_key_yields_nothing_10242() -> Result<()> {
         (".m | contains(.q, .x)", "false\n"),
         (".m | contains(.x, .x.q)", "false\n"),
         (".n | contains(null)", "true\n"),
+        // A literal after a miss still runs, here and in one branch of a comma.
+        (".m | contains(.q | {})", "true\n"),
+        (".m | contains((.q | {}), .x)", "true\nfalse\n"),
         (".m | contains({\"q\": 1})", "false\n"),
     ] {
         let (out, code) = run_yq_stdin(filter, DOC, &[])?;
@@ -29,8 +32,13 @@ fn contains_of_a_missing_key_yields_nothing_10242() -> Result<()> {
 }
 
 #[test]
-fn contains_of_an_explicit_null_still_errors_10242() -> Result<()> {
-    for filter in [".m | contains(.z)", ".m | contains(.q, .z)"] {
+fn contains_errors_are_still_raised_10242() -> Result<()> {
+    for filter in [
+        ".m | contains(.z)",
+        ".m | contains(.q, .z)",
+        ".m | contains(.q | \"a\")",
+        ".m | contains(.q | error(\"boom\"))",
+    ] {
         let (out, code) = run_yq_stdin(filter, DOC, &[])?;
         assert_eq!((out.as_str(), code), ("", 1), "{filter}");
     }
