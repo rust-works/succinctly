@@ -38869,15 +38869,8 @@ fn test_jq_regex_pattern_coercion_does_not_apply_1443() -> Result<()> {
     Ok(())
 }
 
-/// #1426 (code review): the array-unpack form of `test`/`match`/`capture`
-/// (`test([pattern, flags])`, no explicit `flags_expr` at all) must stay
-/// exempt from this check -- real yq's own array-unpack support is a
-/// no-op that always succeeds regardless of what the unpacked flags
-/// element contains, live-verified against yq v4.53.3 even for a flag
-/// character (`i`) the explicit 2-arg form correctly rejects. An earlier
-/// draft of this fix applied the check unconditionally and turned this
-/// previously-matching case into a new divergence -- this is the
-/// regression guard for that.
+/// #1426: a `[pattern, flags]` array must not be refused for the flags inside it. yq does not
+/// unpack it at all (#10271): a sequence is the empty pattern.
 #[test]
 fn test_yq_regex_flag_grammar_array_unpack_exempt_1426() -> Result<()> {
     for query in ["test([\"abc\",\"i\"])", "test([\"nomatch\",\"i\"])"] {

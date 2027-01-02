@@ -3638,10 +3638,6 @@ Deliberately **not** extended to:
   valid or garbage — the same reasoning as `sub` immediately above.
 - `gsub`/`scan`/`splits` (not real yq builtins at all, per #1436 — flag validation is moot
   for a call real yq would reject before ever reaching it).
-- The array-unpack form (`test(["abc","i"])`, no explicit flags argument) — real yq's own
-  array-unpack support for these three builtins is a no-op that always succeeds regardless
-  of the unpacked flags element's content, live-verified even for a flag character (`i`)
-  the explicit 2-arg form correctly rejects.
 
 A sequence or map as the flags value is read as no flags, except a map written `{}`, whose text `{}` is refused as unrecognised match params
 ([#10271](https://github.com/rust-works/succinctly/issues/10271), as for a pattern, below).
