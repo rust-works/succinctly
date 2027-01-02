@@ -7157,6 +7157,9 @@ ruled out), even though real yq supports every one of them:
   Of several `tag =` writes to one node in a pipe the last one counts in YAML output, and a literal written to the node after a core tag (`.a tag = "!!str" | .a = 2`, or `|=`) takes the tag off again, both as in yq (`tests/yq_cli/i2796_tag_compose.rs`).
   In other output, and with `-P`, the tags are still applied one after the other.
   `type =` and `type |=` are the same operator as `tag =` and `tag |=` since [#10258](https://github.com/rust-works/succinctly/issues/10258), so all of this applies to them (`tests/yq_cli/i10258.rs`).
+  A metadata assignment with no target before it (`tag = "x"`, `.a | style = "x"`, `with(.a; tag = "x")`) is refused while the filter is parsed since [#10279](https://github.com/rust-works/succinctly/issues/10279), as in yq, with yq's message (`Error: '|' expects 2 args but there is 1`; `tests/yq_cli/i10279.rs`).
+  It used to be refused when it ran, so that behind a stage that answers nothing (`.z[] | tag = "x"`) it exited 0, and `-i` emptied the file.
+  Under `--jq-extensions` a name the filter itself defines is still a call (`def tag: .a; tag = 5`).
   In YAML output a tag other than `!!str` takes the quotes off a string that has no style in yq since [#10236](https://github.com/rust-works/succinctly/issues/10236) (`tests/yq_cli/i10236.rs`): one of a JSON, properties, INI, XML or TOML input, or one written as a literal (`.a = "1" | .a tag = "!!int"` is `a: 1`), while a scalar quoted in YAML keeps its quotes.
   That holds where the filter only navigates, writes literals and then writes metadata.
   After any other stage (`.a = .b`, `+=`, `del`), inside `with` or a `|=` body, before a later read or value write, with a `style =` in the filter over a properties, INI, XML or TOML input, for a CSV or TSV cell, for an empty string, for `<<`, for a whole document that is a string under `--unwrapScalar=false`, and with `-P`, such a string stays quoted.
@@ -7675,7 +7678,7 @@ its text (`numeric_display_string`, so `==` and `tostring` agree about a compute
   A mapping key spelled `08` or `09`, which YAML 1.1 cannot read as an octal integer, prints bare here (`{09: 1}` is `09: 1`), where yq tags it (`!!int 09: 1`).
   A value spelled so is tagged as in yq (`[09]` is `- !!int 09`).
   A hexadecimal filter literal (`0x1f`, `0X1F`) keeps its spelling since #7615, as a document's does: `0x10 == 16` is `false` and `[0x1f, 31] | unique` is `[31,31]`, as in yq.
-  A hex literal past `i64` is refused with yq's `strconv.ParseInt: parsing "FFFFFFFFFFFFFFFF": value out of range`, behind the `parse error at position N:` prefix every parse error has here.
+  A hex literal past `i64` is refused with yq's `strconv.ParseInt: parsing "FFFFFFFFFFFFFFFF": value out of range`, behind the `parse error at position N:` prefix most parse errors have here.
   A spelled integer is still an index by value for `has` on a sequence, from a document or a literal: `[1,2] | has(0x1)` is `true` here, and in yq the error `strconv.ParseInt: parsing "0x1": invalid syntax`.
   A spelled bracket key indexes a mapping by its text since #7999, as in yq: `.m[0x1] = 9` and `del(.m[01])` reach the keys `0x1` and `01`, not `1`, and a sequence is still indexed by the value (`.s[0x1]` is its second element).
   `key` and `path` after it name that key since #8070 (`.m[0x1] | key` is `"0x1"`, its path `["m","0x1"]`, and a typed `0x1:` key prints `0x1` with the path `["m",1]`), as in yq.

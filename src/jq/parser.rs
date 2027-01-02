@@ -1954,6 +1954,32 @@ fn yq_bare_first_after_operand(input: &str, owner: YqMinusOwner, position: usize
     yq_unary_minus(input, Some(owner), position)
 }
 
+/// yq's refusal of a metadata assignment with no left operand (`tag = "x"`, `.a | tag = "x"`), the
+/// keyword being at `position` (#10279). yq's lexer reads a metadata keyword with its `=` or `|=` as
+/// one operator of two arguments, so it pops the operand before it as a `-` does
+/// ([`yq_unary_minus`]). With no `owner` the operator itself is short, and yq prints the keyword as
+/// it was written; `comments` has a token that includes the `=` or `|=`.
+#[cold]
+#[inline(never)]
+fn yq_dangling_meta_assign(
+    input: &str,
+    owner: Option<YqMinusOwner>,
+    position: usize,
+) -> ParseError {
+    if owner.is_some() {
+        return yq_unary_minus(input, owner, position);
+    }
+    let rest = &input[position..];
+    let word = rest
+        .find(|c: char| !is_ident_continue_char(c))
+        .unwrap_or(rest.len());
+    let name = match (&rest[..word], rest.find('=')) {
+        ("comments", Some(equals)) => &rest[..=equals],
+        (keyword, _) => keyword,
+    };
+    ParseError::new(format!("'{name}' expects 2 args but there is 1"), position)
+}
+
 /// The refusal of an operator assignment to a `(PATH | key)` target (#6089, #8132).
 const KEY_ASSIGN_OPERATORS: &str =
     "(PATH | key) can only be assigned with = or |=, or += a string literal (#6089)";
@@ -12239,6 +12265,8 @@ impl<'a> Parser<'a> {
                 } else if self.matches_keyword("break") {
                     self.reject_unless_jq_extensions("break")?;
                     self.parse_break_expr()
+                } else if self.at_yq_dangling_meta_assign() {
+                    self.refuse_yq_dangling_meta_assign()
                 } else {
                     // #2036: the shadow-check name is re-derived from
                     // `input` (`ident_text_at`), not read off whichever
@@ -18992,6 +19020,29 @@ impl<'a> Parser<'a> {
         }
         Err(ParseError::new(
             format!("'{operator}' expects 2 args but there is 1"),
+            self.pos,
+        ))
+    }
+
+    /// yq mode (#10279): whether the operand about to be parsed is a metadata keyword followed by `=`
+    /// or `|=`, which yq's lexer reads as an assignment operator. One with a target before it is
+    /// taken by [`Self::try_parse_meta_op`], so here it has none. `tag()=` and `(tag)=` are
+    /// assignments to an ordinary term in yq, and a name the program defines is a call.
+    #[inline(never)]
+    fn at_yq_dangling_meta_assign(&mut self) -> bool {
+        self.mode == ParserMode::Yq
+            && self.peeks_meta_op_keyword_then_assign()
+            && !self.shadowable_defs.contains(self.ident_text_at(self.pos))
+    }
+
+    /// The refusal for [`Self::at_yq_dangling_meta_assign`]. Raised while parsing, as in yq: the
+    /// evaluator's own check never runs over an empty stream, where `-i` emptied the file.
+    #[cold]
+    #[inline(never)]
+    fn refuse_yq_dangling_meta_assign(&self) -> Result<Expr, ParseError> {
+        Err(yq_dangling_meta_assign(
+            self.input,
+            self.yq_minus_owner,
             self.pos,
         ))
     }

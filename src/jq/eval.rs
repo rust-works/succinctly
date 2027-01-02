@@ -82845,6 +82845,9 @@ pub(crate) fn meta_write_value_target(target: &Expr) -> Cow<'_, Expr> {
 /// own, then `= "y"` is parsed as a separate, ordinary assignment to it) --
 /// so detecting the shape doesn't need to inspect the pipe at all, just
 /// `path`'s own value.
+///
+/// The parser refuses a bare keyword before it gets here (#10279). What is left is one in
+/// parentheses (`.a | (tag) = "x"`) and a program built without the parser.
 fn yq_metadata_builtin_as_assign_path_error(path_expr: &Expr) -> Option<EvalError> {
     // `type` is refused only bare: yq reads `.a | (type) = "x"` as no path (#10258).
     let bare_type = matches!(path_expr, Expr::Builtin(Builtin::Type));
