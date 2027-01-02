@@ -4097,14 +4097,23 @@ fn yq_string_input_tag<V: DocumentValue>(
 /// string literal asked of a text whose tag is not `!!str` (a plain date, `!!binary`, a custom
 /// `!foo`, which [`yq_string_input_tag`] would read as a string). An alias node is left to the
 /// builtin.
+///
+/// A tag read from the text itself (a plain date) counts only on a node of the input: in a text the
+/// run wrote, `--eval-all`'s bridge among them, a quoted date can look plain.
 fn yq_contains_misses_tag<V: DocumentValue>(
     needle: &Expr,
     value: &V,
     cursor: Option<V::Cursor>,
 ) -> bool {
     matches!(strip_parens(needle), Expr::Literal(Literal::String(_)))
-        && cursor.is_some_and(|c| !c.is_alias())
         && value.as_str().is_some()
+        && cursor.is_some_and(|c| {
+            !c.is_alias()
+                && (c
+                    .explicit_tag()
+                    .is_some_and(|tag| !crate::yaml::is_non_specific_tag(tag))
+                    || !(c.is_rewritten() || c.materializes_members_one_to_one() || c.style_less()))
+        })
         && yq_type_tag(value, cursor) != "!!str"
 }
 

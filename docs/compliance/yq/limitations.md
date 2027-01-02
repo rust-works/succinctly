@@ -3098,6 +3098,7 @@ Under `--jq-extensions`, `ascii_downcase` and `ascii_upcase` are `downcase` and 
 
 `contains` of a string literal answers `false` for a node whose tag is not `!!str`, a custom tag on a string among them, as yq does ([#10270](https://github.com/rust-works/succinctly/issues/10270)).
 Still different: an argument that is not a string literal (`$n`, `("a", "b")`), a string inside a container (`[.d] | contains(["2020"])` is `false` in yq and `true` here), a value that is no longer read from a document node (`.x = 1 | .d | contains("2020")`, `.d as $v | $v | contains("2020")` where `$v` is a copy), and an alias node.
+A plain date is seen as one only on a node of the input as written: under `--eval-all`, and after a stage that rewrites the document, `contains` still answers `true` for it.
 A write or `del()` whose `select` asks `contains` is still resolved on a copy that has no tags, so `del(.sl[] | select(.w | contains("2020")))` deletes a plain date that yq keeps.
 
 ### Regex patterns are read as Go's `regexp` reads them (#5374, #5388)

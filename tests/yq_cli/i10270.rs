@@ -45,3 +45,26 @@ fn test_select_by_contains_drops_non_string_items_10270() -> Result<()> {
     assert_eq!((output.as_str(), code), ("- 2\n", 0), "{filter}");
     Ok(())
 }
+
+#[test]
+fn test_contains_of_a_quoted_date_stays_true_off_the_source_text_10270() -> Result<()> {
+    let yaml = "q: \"2020-01-02\"\n";
+    let json = "{\"d\":\"2020-01-02\"}\n";
+    let from_json: &[&str] = &["-p", "json", "-o", "yaml"];
+    for (input, args, filter, expected) in [
+        (
+            yaml,
+            &["--eval-all"][..],
+            r#"[.q | contains("2")]"#,
+            "- true\n",
+        ),
+        (yaml, &[], r#".x = 1 | .q | contains("2")"#, "true\n"),
+        (json, from_json, r#".d | contains("2020")"#, "true\n"),
+        (json, from_json, r#"[.d | contains("2")]"#, "- true\n"),
+        (json, from_json, r#".x = 1 | .d | contains("2")"#, "true\n"),
+    ] {
+        let (output, code) = run_yq_stdin(filter, input, args)?;
+        assert_eq!((output.as_str(), code), (expected, 0), "{filter}");
+    }
+    Ok(())
+}
