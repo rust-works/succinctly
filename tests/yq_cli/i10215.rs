@@ -42,6 +42,17 @@ fn a_write_selected_by_place_is_made_10215() -> Result<()> {
 }
 
 #[test]
+#[rustfmt::skip]
+fn a_del_selected_by_path_of_a_plain_path_is_made_10215() -> Result<()> {
+    check(JSON, &[
+        (DOC, "del(.d.k | select(path | length == 2))", r#"{"d":{},"s":{"a":"b"}}"#),
+        (DOC, "del(.d[] | select(path | length == 2))", r#"{"d":{},"s":{"a":"b"}}"#),
+        (DOC, r#"del(.d[] | select((path | .[1]) == "k"))"#, r#"{"d":{},"s":{"a":"b"}}"#),
+        (DOC, "del(.d.k | select(path | length == 9))", SAME),
+    ])
+}
+
+#[test]
 fn yaml_output_keeps_the_rest_of_the_text_10215() -> Result<()> {
     check(
         &[],

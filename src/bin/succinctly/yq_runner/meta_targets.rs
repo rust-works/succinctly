@@ -2201,12 +2201,36 @@ fn question(prefix: &[&Expr], ask: Builtin) -> Expr {
     Expr::Pipe(stages.into())
 }
 
+thread_local! {
+    /// Whether [`query_answers`] prints no error (#10215).
+    static QUIET_QUERIES: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Quiet [`query_answers`] until dropped, where `quiet`.
+struct QuietQueries(bool);
+
+impl QuietQueries {
+    fn enter(quiet: bool) -> Self {
+        Self(QUIET_QUERIES.with(|cell| cell.replace(cell.get() || quiet)))
+    }
+}
+
+impl Drop for QuietQueries {
+    fn drop(&mut self) {
+        QUIET_QUERIES.with(|cell| cell.set(self.0));
+    }
+}
+
 /// What `query` answers on the document, `None` where it raises an error.
 fn query_answers<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
     query: &Expr,
 ) -> Option<Vec<OwnedValue>> {
-    let mut scratch = ErrorSink::default();
+    let mut scratch = if QUIET_QUERIES.with(core::cell::Cell::get) {
+        ErrorSink::silent()
+    } else {
+        ErrorSink::default()
+    };
     let results = evaluate_yaml_cursor_core(
         cursor,
         query,
@@ -3145,9 +3169,13 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     // #10215: a selection by `parent` or `path` that the owned route does not place drops the
     // write there. Where nothing else asks for the cursor, a target it cannot resolve runs as
     // written instead of refusing.
-    let by_place =
-        !has_aliases && !has_merge_keys && tail.is_empty() && selects_by_place(navigation);
+    let by_place = !has_aliases
+        && !has_merge_keys
+        && tail.is_empty()
+        && selects_by_place(navigation, deleting);
     let only_place = by_place && !filters;
+    // A target that runs as written where it cannot be resolved raises its own errors then.
+    let _quiet = QuietQueries::enter(only_place);
     filters |= by_place;
     // #9330: what paths cannot write of a wildcard. One that matches nothing names its pattern as
     // a key, and a step after one can name a missing node; yq's traversal creates both. A `del()`
@@ -3395,8 +3423,9 @@ const UNRESOLVED_SELECTION: &str = "the selection could not be resolved on the d
 /// Whether a `select` of `navigation` reads `parent` or `path` where only the cursor places it
 /// (#10215): not behind `...`, with no step in such a condition but one inside a pipe from `path`
 /// (yq reads `parent["k"]` otherwise than the cursor does), and not a target of fields, indexes and
-/// `[]` whose conditions the owned route places itself (#9644).
-fn selects_by_place(navigation: &[&Expr]) -> bool {
+/// `[]` whose conditions the owned route places itself (#9644), which for a `del()` are those that
+/// do not read `path`.
+fn selects_by_place(navigation: &[&Expr], deleting: bool) -> bool {
     fn reads_place(cond: &Expr) -> bool {
         jq::walk::any_subexpr(cond, &mut |e| {
             matches!(
@@ -3418,13 +3447,14 @@ fn selects_by_place(navigation: &[&Expr]) -> bool {
             _ => jq::walk::map_subexprs(e, &mut without_path_pipes),
         }
     }
-    let (mut reads, mut steps, mut keys) = (false, false, false);
+    let (mut reads, mut steps, mut keys, mut paths) = (false, false, false, false);
     for stage in navigation {
         jq::walk::any_subexpr(stage, &mut |e| {
             match e {
                 Expr::RecursiveDescentWithKeys => keys = true,
                 Expr::Builtin(Builtin::Select(cond)) if reads_place(cond) => {
                     reads = true;
+                    paths |= jq::walk::contains_builtin(cond, |b| matches!(b, Builtin::PathNoArg));
                     steps |= jq::walk::any_subexpr(&without_path_pipes(cond), &mut |part| {
                         matches!(
                             part,
@@ -3445,13 +3475,14 @@ fn selects_by_place(navigation: &[&Expr]) -> bool {
     reads
         && !steps
         && !keys
-        && !navigation.iter().all(|stage| match strip_parens(stage) {
-            Expr::Identity | Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
-            select @ Expr::Builtin(Builtin::Select(cond)) => {
-                !reads_place(cond) || jq::yq_places_select(select)
-            }
-            _ => false,
-        })
+        && (deleting && paths
+            || !navigation.iter().all(|stage| match strip_parens(stage) {
+                Expr::Identity | Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
+                select @ Expr::Builtin(Builtin::Select(cond)) => {
+                    !reads_place(cond) || jq::yq_places_select(select)
+                }
+                _ => false,
+            }))
 }
 
 /// The target of a write that is refused.
