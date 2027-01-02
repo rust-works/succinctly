@@ -6258,6 +6258,7 @@ A bracket key after a slice, an index and another slice (`del(.a[0:2][0][0:1]["x
 So does a `del()` whose commas spell more than 256 targets.
 Closing them needs a scalar kind carried with the value, the question [#9315](https://github.com/rust-works/succinctly/issues/9315) asks for the `!!timestamp` tag.
 Under `--eval-all` the document is read back from the owned value, which has lost the quotes, so a quoted date there reads as a plain one, as it already does for `tag` (`.a | tag` of `"2024-01-01"` is `!!timestamp`), and `map(.[0:2])` slices it to `[]`.
+A string of a JSON document (`-p json`) is never a timestamp there, as in yq (#10228).
 The slice's own tag (`!!timestamp []` in yq, `!!seq []` here, as for an integer) is the missing tag slot of #1416.
 
 A comma-grouped `del()` with an `.[]` branch no longer raises on a non-null scalar

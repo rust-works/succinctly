@@ -5499,7 +5499,9 @@ fn yq_node_is_null_tagged<C: DocumentCursor, V: DocumentValue>(cursor: &C, value
 /// Whether `cursor` is a plain scalar go-yaml resolves to `!!timestamp` (`2001-12-14`,
 /// `2001-12-14T21:59:43.10-05:00`), which yq reports as its tag and its string builtins refuse
 /// (#5836). A quoted date and a JSON string are strings. The first byte is checked before the
-/// node's style, so a string that cannot be a date costs one compare.
+/// node's style, so a string that cannot be a date costs one compare. The bridge text `--eval-all`
+/// reads a document through has no style to ask, so a JSON document is asked for last, by its token
+/// (#10228).
 fn plain_timestamp<C: DocumentCursor, V: DocumentValue>(cursor: &C, value: &V) -> bool {
     let Some(text) = value.as_str() else {
         return false;
@@ -5508,6 +5510,7 @@ fn plain_timestamp<C: DocumentCursor, V: DocumentValue>(cursor: &C, value: &V) -
         && !cursor.canonicalize_numbers()
         && cursor.style().is_empty()
         && crate::yaml::go_yaml_resolved_tag(&text) == "!!timestamp"
+        && !json_documents::contains(cursor.document_token())
 }
 
 /// Whether `cursor` is a node of the input that yq tags `!!str`, a quoted date among them (#10189).
@@ -18248,6 +18251,63 @@ pub(crate) fn register_source_document(token: usize, file: usize, document: usiz
 /// `--eval-all` returns, and a later document could be allocated where one stood (#4646).
 pub(crate) fn forget_source_documents() {
     source_positions::forget_documents();
+}
+
+/// Which of the documents `--eval-all` is evaluating were decoded from JSON (#10228), by token. Each
+/// is read through the bridge text of its value, where every string looks plain, and a JSON string
+/// is never a timestamp. A value the run built is bridged under a token of its own, so one that holds
+/// `now` or a YAML file `load` read is not a document here. `std` only, like its siblings.
+#[cfg(feature = "std")]
+mod json_documents {
+    use alloc::vec::Vec;
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// Sorted.
+        static TOKENS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Restores what was installed before when dropped.
+    pub(crate) struct Guard(Vec<usize>);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TOKENS.with(|t| *t.borrow_mut() = core::mem::take(&mut self.0));
+        }
+    }
+
+    pub(crate) fn enter(mut tokens: Vec<usize>) -> Guard {
+        tokens.sort_unstable();
+        Guard(TOKENS.with(|t| t.replace(tokens)))
+    }
+
+    /// Asked only about a string spelled as a date.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn contains(token: usize) -> bool {
+        TOKENS.with(|t| t.borrow().binary_search(&token).is_ok())
+    }
+}
+
+#[cfg(not(feature = "std"))]
+mod json_documents {
+    use alloc::vec::Vec;
+
+    pub(crate) struct Guard;
+
+    pub(crate) fn enter(_tokens: Vec<usize>) -> Guard {
+        Guard
+    }
+
+    pub(super) fn contains(_token: usize) -> bool {
+        false
+    }
+}
+
+/// Name the documents decoded from JSON, by token, until the returned guard is dropped (#10228). The
+/// guard must not outlive them: a later document could be allocated where one stood.
+pub(crate) fn enter_json_documents(tokens: Vec<usize>) -> json_documents::Guard {
+    json_documents::enter(tokens)
 }
 
 /// The path from its document's root to the node `cursor` stands on, and whether that node is a
