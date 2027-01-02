@@ -1,8 +1,8 @@
 //! yq's `envsubst` (#4872): replace `$VAR`, `${VAR}` and the `${VAR:-default}` family in a string
 //! with the environment, the way yq's `a8m/envsubst` does.
 //!
-//! Every rule below was captured from yq v4.53.3 against a fuzzed set of strings, not read from
-//! the Go source.
+//! Every rule below was captured from yq v4.53.3 against a fuzzed set of strings. `unterminated`
+//! alone follows the states of `a8m/envsubst`'s lexer, and was fuzzed against yq the same way.
 
 #[cfg(not(test))]
 use alloc::{string::String, vec::Vec};
@@ -31,8 +31,40 @@ pub(crate) fn envsubst(
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<String, String> {
     let chars: Vec<char> = input.chars().collect();
-    let mut out = String::with_capacity(input.len());
     let mut errors: Vec<String> = Vec::new();
+    if let Some(end) = unterminated(&chars) {
+        // The syntax error is reported first, then the variables found before it.
+        substitute(&chars[..end], flags, lookup, &mut errors);
+        let mut message = String::from("closing brace expected");
+        if !flags.fail_fast {
+            for error in &errors {
+                message.push('\n');
+                message.push_str(error);
+            }
+        }
+        return Err(message);
+    }
+    let out = substitute(&chars, flags, lookup, &mut errors);
+    if errors.is_empty() {
+        Ok(out)
+    } else {
+        // `ff` reports the first only.
+        errors.truncate(if flags.fail_fast { 1 } else { errors.len() });
+        Err(errors.join("\n"))
+    }
+}
+
+/// `chars` substituted, for a text [`unterminated`] accepts. What the flags forbid is added to
+/// `errors`.
+fn substitute(
+    chars: &[char],
+    flags: EnvsubstFlags,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    errors: &mut Vec<String>,
+) -> String {
+    let mut out = String::with_capacity(chars.len());
+    // Where scans for a `}` have been, see `operator_and_operand`.
+    let mut seen: Vec<u8> = Vec::new();
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
@@ -56,21 +88,16 @@ pub(crate) fn envsubst(
                 i += 1;
             }
             Some('{') => {
-                let (consumed, value) = match braced(&chars[i + 2..], flags, lookup, &mut errors) {
-                    Ok(done) => done,
-                    // A syntax error is reported first, then the variables found before it.
-                    Err(mut message) => {
-                        if !flags.fail_fast {
-                            for error in &errors {
-                                message.push('\n');
-                                message.push_str(error);
-                            }
-                        }
-                        return Err(message);
-                    }
-                };
-                out.push_str(&value);
-                i += 2 + consumed;
+                seen.resize(chars.len(), 0);
+                let (rest, seen) = (&chars[i + 2..], &mut seen[i + 2..]);
+                if let Some((consumed, value)) = braced(rest, seen, flags, lookup, errors) {
+                    out.push_str(&value);
+                    i += 2 + consumed;
+                } else {
+                    // No `}`, yet no error to yq (`${_`): text.
+                    out.push('$');
+                    i += 1;
+                }
             }
             Some(&n) if is_alnum(n) => {
                 let len = chars[i + 1..]
@@ -78,7 +105,7 @@ pub(crate) fn envsubst(
                     .take_while(|&&c| is_name_char(c))
                     .count();
                 let name: String = chars[i + 1..i + 1 + len].iter().collect();
-                out.push_str(&variable(&name, flags, lookup, &mut errors));
+                out.push_str(&variable(&name, flags, lookup, errors));
                 i += 1 + len;
             }
             _ => {
@@ -87,13 +114,153 @@ pub(crate) fn envsubst(
             }
         }
     }
-    if errors.is_empty() {
-        Ok(out)
-    } else {
-        // `ff` reports the first only (the whole text is still scanned: yq finds a syntax error
-        // before it substitutes anything, so one later in the text outranks an earlier variable).
-        errors.truncate(if flags.fail_fast { 1 } else { errors.len() });
-        Err(errors.join("\n"))
+    out
+}
+
+/// The tokens of yq's lexer, as far as [`unterminated`] tells them apart.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Token {
+    /// `${`.
+    Open,
+    Variable,
+    /// The `}` of a `${`.
+    Close,
+    Other,
+}
+
+/// What yq's lexer is reading.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Text,
+    /// Just after a `${` or a variable inside one.
+    Operator,
+    /// The rest of a `${...}`.
+    Operand,
+}
+
+/// yq's lexer, without the token text.
+struct Lexer<'a> {
+    chars: &'a [char],
+    pos: usize,
+    /// Where the token not yet emitted starts, and the one emitted last.
+    start: usize,
+    last: usize,
+    depth: usize,
+    /// A `${` whose first token is still to come.
+    opened: Option<usize>,
+    /// A `${name` still waiting for its `}`.
+    action: Option<usize>,
+}
+
+impl Lexer<'_> {
+    fn emit(&mut self, token: Token) {
+        let opened = self.opened.take();
+        match token {
+            Token::Variable => self.action = self.action.or(opened),
+            Token::Close => self.action = None,
+            Token::Open if self.action.is_none() => self.opened = Some(self.start),
+            Token::Open | Token::Other => {}
+        }
+        self.last = self.start;
+        self.start = self.pos;
+    }
+
+    /// The rest of a name. A lone `_` or `$_` is not emitted, and drops back to text even inside
+    /// a `${`: that is why yq accepts `${_`.
+    fn name(&mut self) -> State {
+        self.pos += self.chars[self.pos..]
+            .iter()
+            .take_while(|&&c| is_name_char(c))
+            .count();
+        if matches!(self.chars[self.start..self.pos], ['_'] | ['$', '_']) {
+            return State::Text;
+        }
+        self.emit(Token::Variable);
+        if self.depth > 0 {
+            State::Operator
+        } else {
+            State::Text
+        }
+    }
+}
+
+/// Whether yq answers `closing brace expected` for `chars` (#10287), and if so how much of it
+/// still has its variables reported: up to the open `${name`, else up to where the `}` was missed.
+///
+/// A `${` is unterminated at a line break or the end of the text, and a `:` takes the character
+/// after it, so `${:}` is too. yq never returns when a `${name` is still open at the end of the text
+/// after a lone `$_`: that is refused here only with no `}` at all (`${a-$_`, not `${a-$_}`).
+fn unterminated(chars: &[char]) -> Option<usize> {
+    let mut lexer = Lexer {
+        chars,
+        pos: 0,
+        start: 0,
+        last: 0,
+        depth: 0,
+        opened: None,
+        action: None,
+    };
+    let mut state = State::Text;
+    loop {
+        let next = chars.get(lexer.pos).copied();
+        if state == State::Text {
+            let Some(c) = next else {
+                return lexer.action.filter(|&at| !chars[at..].contains(&'}'));
+            };
+            if c != '$' {
+                lexer.pos += 1;
+                continue;
+            }
+            if lexer.pos > lexer.start {
+                lexer.emit(Token::Other);
+            }
+            lexer.pos += 1;
+            match chars.get(lexer.pos) {
+                Some('$') => {
+                    lexer.start = lexer.pos;
+                    lexer.pos += 1;
+                    lexer.emit(Token::Other);
+                }
+                Some('{') => {
+                    lexer.pos += 1;
+                    lexer.depth += 1;
+                    lexer.emit(Token::Open);
+                    state = State::Operator;
+                }
+                Some(&n) if is_name_char(n) => state = lexer.name(),
+                _ => {}
+            }
+            continue;
+        }
+        let c = match next {
+            None | Some('\n' | '\r') => return Some(lexer.action.unwrap_or(lexer.pos)),
+            Some(c) => c,
+        };
+        lexer.pos += 1;
+        let nested = is_name_char(c) && chars[lexer.last..].starts_with(&['$', '{']);
+        if c == '}' {
+            lexer.depth = lexer.depth.saturating_sub(1);
+            lexer.emit(Token::Close);
+            state = State::Text;
+        } else if nested || (c == '$' && state == State::Operand) {
+            state = lexer.name();
+        } else if state == State::Operator {
+            match c {
+                '+' | '-' | '=' => lexer.emit(Token::Other),
+                ':' => {
+                    if let Some(&taken) = chars.get(lexer.pos) {
+                        lexer.pos += 1;
+                        if matches!(taken, '+' | '-' | '=') {
+                            lexer.emit(Token::Other);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            state = State::Operand;
+        } else {
+            lexer.emit(Token::Other);
+        }
     }
 }
 
@@ -191,10 +358,16 @@ enum Operand {
 /// (`${X:-$Y.z}` is `.z`). After a variable an operator may follow, which replaces the one before it
 /// (`${X:-$Y+z}` is `${X+z}`), or else one character (two after a `:`) is read as the start of the
 /// next token, and lost if the `}` comes first (`${X:-a$Y/}` is `a$Y`).
+///
+/// `seen` (as long as `rest`) marks the states earlier scans passed through. Where the walk goes
+/// from a state does not depend on where it began, and a scan that found its `}` consumed every
+/// position it marked, so reaching a marked state means no `}`: many unclosed `${_` on one line
+/// are scanned once, not once each.
 fn operator_and_operand(
     rest: &[char],
+    seen: &mut [u8],
     mut pos: usize,
-) -> Result<(usize, Option<Operator>, Option<Operand>), String> {
+) -> Option<(usize, Option<Operator>, Option<Operand>)> {
     let mut operator = None;
     let mut operand = None;
     // Where the token being read and the one before it start.
@@ -202,9 +375,18 @@ fn operator_and_operand(
     let mut previous = 0;
     let mut after_variable = true;
     loop {
+        // The state is the position and the two flags, once no character is pending.
+        if let Some(marks) = seen.get_mut(pos).filter(|_| token == pos) {
+            let opens = rest[previous..].starts_with(&['$', '{']);
+            let state = 1 << (u8::from(after_variable) | (u8::from(opens) << 1));
+            if *marks & state != 0 {
+                return None;
+            }
+            *marks |= state;
+        }
         let c = match rest.get(pos) {
-            None | Some('\n' | '\r') => return Err(String::from("closing brace expected")),
-            Some('}') => return Ok((pos + 1, operator, operand)),
+            None | Some('\n' | '\r') => return None,
+            Some('}') => return Some((pos + 1, operator, operand)),
             Some(&c) => c,
         };
         if after_variable {
@@ -248,20 +430,21 @@ fn operator_and_operand(
 }
 
 /// The `${...}` after its `${`, which a name's first character follows: how many characters it
-/// consumed (closing brace included) and what it stands for.
+/// consumed (closing brace included) and what it stands for, or `None` with no `}` on its line.
 fn braced(
     rest: &[char],
+    seen: &mut [u8],
     flags: EnvsubstFlags,
     lookup: &dyn Fn(&str) -> Option<String>,
     errors: &mut Vec<String>,
-) -> Result<(usize, String), String> {
+) -> Option<(usize, String)> {
     // A leading blank or `#` is part of the name, as yq reads `${ FOO}` and `${#FOO}`. Whatever
     // follows the name that is not an operator is ignored, so `${FOO^^}` and `${FOO:1}` are `$FOO`.
     let rest_of_name = rest.iter().skip(1).take_while(|&&c| is_name_char(c));
     let name_len = 1 + rest_of_name.count();
     let name: String = rest[..name_len].iter().collect();
     let name = name.trim_end();
-    let (consumed, operator, operand) = operator_and_operand(rest, name_len)?;
+    let (consumed, operator, operand) = operator_and_operand(rest, seen, name_len)?;
     let value = lookup(name);
     let out = match (operator, operand, value) {
         (Some(Operator::Empty), Some(_), Some(value)) if !value.is_empty() => value,
@@ -274,7 +457,7 @@ fn braced(
         (Some(Operator::Set), Some(_), None) => String::new(),
         (_, _, value) => check(name, value, flags, errors),
     };
-    Ok((consumed, out))
+    Some((consumed, out))
 }
 
 #[cfg(test)]
