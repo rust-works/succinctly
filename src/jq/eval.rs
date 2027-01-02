@@ -48422,6 +48422,25 @@ fn builtin_contains<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // so a later "reconcile the pending decode failure after the fan-out"
     // change can't quietly resurrect it there.
     let input = to_owned::<S, _>(&value);
+    let answer = |input: &OwnedValue, b: &OwnedValue| {
+        if containment_kind_mismatch_should_error::<S>(input, b) {
+            return Err(EvalError::containment_check(input, b));
+        }
+        Ok(OwnedValue::Bool(owned_contains::<S>(input, b)))
+    };
+    // #10242: where yq's argument is a path to a key that is not there, only the other
+    // paths are checked, and a check that fails clears the whole output.
+    if let (EvalTag::Yq, Ok(input)) = (S::TAG, &input) {
+        let mut reached = Vec::new();
+        let mut missed = false;
+        if yq_contains_reached(b_expr, input, &mut reached, &mut missed).is_some() && missed {
+            let verdicts = reached.into_iter().map(|b| answer(input, b));
+            return match verdicts.collect::<Result<Vec<_>, _>>() {
+                Ok(outputs) => owned_vec_to_result(outputs),
+                Err(e) => suppress_or_raise(e, optional),
+            };
+        }
+    }
     fanout_arg::<W, S, _>(
         b_expr,
         value.clone(),
@@ -48439,16 +48458,56 @@ fn builtin_contains<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 Ok(v) => v,
                 Err(e) => return suppress_or_raise(e.clone(), optional),
             };
-            if containment_kind_mismatch_should_error::<S>(input, &b) {
-                return if optional {
-                    QueryResult::None
-                } else {
-                    QueryResult::Error(EvalError::containment_check(input, &b))
-                };
+            match answer(input, &b) {
+                Ok(verdict) => QueryResult::Owned(verdict),
+                Err(e) => suppress_or_raise(e, optional),
             }
-            QueryResult::Owned(OwnedValue::Bool(owned_contains::<S>(input, &b)))
         },
     )
+}
+
+/// yq evaluates `contains`'s argument read-only, so a path to a key that is not there
+/// matches no node (#10242). Appends what `path` reaches from `input` and sets `missed`
+/// where a key is absent. `None` for anything but plain keys, pipes and commas of them,
+/// or a key of a sequence: those stay with the evaluator.
+fn yq_contains_reached<'v>(
+    path: &Expr,
+    input: &'v OwnedValue,
+    reached: &mut Vec<&'v OwnedValue>,
+    missed: &mut bool,
+) -> Option<()> {
+    match path {
+        Expr::Identity => reached.push(input),
+        Expr::Field(name) if !name.contains(['*', '?']) => match input {
+            OwnedValue::Object(fields) => match fields.get(name.as_str()) {
+                Some(member) => reached.push(member),
+                None => *missed = true,
+            },
+            OwnedValue::Array(_) => return None,
+            _ => *missed = true,
+        },
+        Expr::Paren(inner) | Expr::Optional(inner) => {
+            yq_contains_reached(inner, input, reached, missed)?;
+        }
+        Expr::Comma(branches) => {
+            for branch in branches {
+                yq_contains_reached(branch, input, reached, missed)?;
+            }
+        }
+        Expr::Pipe(stages) => {
+            let mut current = vec![input];
+            for stage in stages.iter() {
+                let mut next = Vec::new();
+                for node in current {
+                    yq_contains_reached(stage, node, &mut next, missed)?;
+                }
+                current = next;
+            }
+            reached.append(&mut current);
+        }
+        _ => return None,
+    }
+    Some(())
 }
 
 /// Whether `contains`/`inside`'s two top-level operands `a`/`b` should
