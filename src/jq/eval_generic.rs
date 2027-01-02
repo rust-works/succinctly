@@ -20609,68 +20609,71 @@ mod update_pos {
         push_tree(tree, prefix, meta)
     }
 
-    /// Whether an update in `expr`, whose body reads `tag`, `kind` or `type` and no other metadata,
+    /// Whether the update `expr`, whose body reads `tag`, `kind` or `type` and no other metadata,
     /// needs the nodes of the document for it (#10244): the value alone answers `!!str` for
     /// `!Ref A` and for a plain date, so `.R |= unique_by(tag)` dropped nodes.
     ///
-    /// Only where the nodes answer as yq does. One update that is not such makes the whole `expr`
-    /// read the value: one whose targets can hold one another (`..`, `(.a, .a[0])`), and, in a
-    /// document with an alias, one with several targets, a write in its body, or a read of a node
-    /// that is not a member a `map` or a by-key builtin visits.
+    /// Only for one target, and a body whose cost stays linear: a body that runs at each of several
+    /// positions copies or searches the whole tree for each. Not in a document with an alias, where
+    /// a value that an alias's node gave would answer the alias's `""`.
     #[cold]
     #[inline(never)]
     fn wants_node_tags<C: DocumentCursor>(expr: &Expr, cursor: &C) -> bool {
-        use crate::jq::walk::any_subexpr;
-        let aliases = cursor.document_has_aliases();
-        let mut wants = false;
-        let refused = any_subexpr(expr, &mut |e| {
-            let Expr::Update { path, filter } = e else {
-                return false;
-            };
-            if !super::expr_reads_value_meta_mask(filter, 0, true) {
-                return false;
-            }
-            if !super::is_navigation(path)
-                || (aliases && any_subexpr(path, &mut |p| matches!(p, Expr::Iterate)))
-            {
-                return true;
-            }
-            // `with(.a; . |= f)`: the inner update is asked in its turn.
-            if matches!(strip_parens(filter), Expr::Update { .. }) {
-                return false;
-            }
-            if aliases && (!reads_member_tags(filter) || writes_a_node(filter)) {
-                return true;
-            }
-            wants = true;
-            false
-        });
-        wants && !refused && (cursor.word_keys_may_have_notes() || holds_timestamp(cursor, 0))
+        reads_tags_at_one_target(expr)
+            && !cursor.document_has_aliases()
+            && (cursor.word_keys_may_have_notes() || holds_timestamp(cursor, 0))
     }
 
-    fn writes_a_node(filter: &Expr) -> bool {
-        super::stage_may_write_pos(filter)
-            || crate::jq::walk::any_subexpr(filter, &mut |e| matches!(e, Expr::MetaAssign { .. }))
+    fn reads_tags_at_one_target(expr: &Expr) -> bool {
+        let Expr::Update { path, filter } = strip_parens(expr) else {
+            return false;
+        };
+        steps_to_one_node(path)
+            && (reads_tags_at_one_target(filter)
+                || (super::expr_reads_value_meta_mask(filter, 0, true)
+                    && !visits_many(filter)
+                    && reads_tags_by_stage(filter)))
     }
 
-    /// Whether `filter` has a `map` or a by-key builtin that asks a member itself for its tag, with
-    /// no pipe in between: an alias's `tag` is `""`, and that of a value made from it is not.
-    fn reads_member_tags(filter: &Expr) -> bool {
-        use crate::jq::walk::any_subexpr;
-        any_subexpr(filter, &mut |e| {
-            let Expr::Builtin(
+    fn visits_many(expr: &Expr) -> bool {
+        crate::jq::walk::any_subexpr(expr, &mut |e| match e {
+            Expr::Iterate | Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys => true,
+            // yq's wildcard key, `.a*`.
+            Expr::Field(name) => name.contains(['*', '?']),
+            _ => false,
+        })
+    }
+
+    fn steps_to_one_node(path: &Expr) -> bool {
+        super::is_navigation(path) && !visits_many(path)
+    }
+
+    /// Whether each stage of `filter` that reads a tag is the getter, or a `map` or by-key builtin
+    /// over it.
+    fn reads_tags_by_stage(filter: &Expr) -> bool {
+        match strip_parens(filter) {
+            Expr::Pipe(stages) => stages.iter().all(reads_tags_by_stage),
+            stage if !super::expr_reads_value_meta_mask(stage, 0, true) => true,
+            Expr::Builtin(
                 Builtin::Map(f)
                 | Builtin::MapValues(f)
                 | Builtin::SortBy(f)
                 | Builtin::GroupBy(f)
                 | Builtin::UniqueBy(f),
-            ) = e
-            else {
-                return false;
-            };
-            super::expr_reads_value_meta_mask(f, 0, true)
-                && !any_subexpr(f, &mut |e| matches!(e, Expr::Pipe(_)))
-        })
+            ) => is_tag_of_one_node(f),
+            stage => is_tag_of_one_node(stage),
+        }
+    }
+
+    /// `tag`, `kind` or `type`, or one of them after keys and indexes (`.k | tag`).
+    fn is_tag_of_one_node(f: &Expr) -> bool {
+        match strip_parens(f) {
+            Expr::Builtin(b) => super::is_yq_exact_node_getter(b),
+            Expr::Pipe(stages) => stages.split_last().is_some_and(|(last, before)| {
+                is_tag_of_one_node(last) && before.iter().all(steps_to_one_node)
+            }),
+            _ => false,
+        }
     }
 
     /// Whether a value at or below `cursor` is a plain timestamp, which yq tags `!!timestamp`.
@@ -20722,7 +20725,7 @@ mod update_pos {
                 && (crate::jq::walk::any_subexpr(
                     expr,
                     &mut |e| matches!(e, Expr::Update { filter, .. } if super::expr_reads_value_meta_mask(filter, super::META_ALL_GETTERS & !super::META_POS, false)),
-                ) || wants_node_tags(expr, c));
+                ) || (!climb_to_root && wants_node_tags(expr, c)));
             if wants_pos || wants_meta {
                 let mut root = *c;
                 if climb_to_root {

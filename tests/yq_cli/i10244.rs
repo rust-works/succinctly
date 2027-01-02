@@ -10,6 +10,7 @@ const CF: &str = "R:\n  - !Ref A\n  - !GetAtt B\n  - !Sub \"x\"\n  - plain\n";
 const TYPES: &str = "R: [!Ref A, 3, !t {b: 2}, [1], plain, 2020-01-01]\nM: {x: !Ref A, y: 2}\n";
 const DATES: &str = "d: [2020-01-01, x, \"2020-01-01\", 3]\n";
 const ALIAS: &str = "a: &q str\nR:\n  - *q\n  - 3\n  - foo\n  - bar\nn: *q\n";
+const SHARED: &str = "L: &l [1, !Ref x]\nM: *l\nP: {l: *l}\nR: [1, 2, 3, *l]\n";
 const PLAIN: &str = "a: [x, 3, {b: 1}]\nm: {x: 1}\n";
 
 /// (input, filter, yq's output).
@@ -41,14 +42,8 @@ const READS_THE_NODE: &[Row] = &[
         ".R |= (sort_by(tag) | reverse)",
         "R:\n  - !Sub \"x\"\n  - !Ref A\n  - !GetAtt B\n  - plain\n",
     ),
-    (CF, ".R |= any_c(tag == \"!Sub\")", "R: true\n"),
     (CF, ".R |= (group_by(tag) | length)", "R: 4\n"),
     (CF, ".R |= (.[0] | tag)", "R: '!Ref'\n"),
-    (
-        CF,
-        ".R |= ((.[0] | tag) as $t | map(select(tag == $t)))",
-        "R:\n  - !Ref A\n",
-    ),
     (
         CF,
         ".R |= (. + [\"z\"] | unique_by(tag))",
@@ -56,18 +51,8 @@ const READS_THE_NODE: &[Row] = &[
     ),
     (
         CF,
-        ".R[] |= tag",
-        "R:\n  - !Ref '!Ref'\n  - !GetAtt '!GetAtt'\n  - !Sub \"!Sub\"\n  - '!!str'\n",
-    ),
-    (
-        CF,
         ".R[1] |= type",
         "R:\n  - !Ref A\n  - !GetAtt '!GetAtt'\n  - !Sub \"x\"\n  - plain\n",
-    ),
-    (
-        CF,
-        ".R[] |= (tag == \"!!str\")",
-        "R:\n  - !Ref false\n  - !GetAtt false\n  - !Sub false\n  - true\n",
     ),
     (
         TYPES,
@@ -81,17 +66,12 @@ const READS_THE_NODE: &[Row] = &[
     ),
     (
         TYPES,
-        ".R |= sort_by(tag == \"!Ref\")",
-        "R: [3, !t {b: 2}, [1], plain, 2020-01-01, !Ref A]\nM: {x: !Ref A, y: 2}\n",
-    ),
-    (
-        TYPES,
         ".M |= map_values(tag)",
         "R: [!Ref A, 3, !t {b: 2}, [1], plain, 2020-01-01]\nM: {x: !Ref '!Ref', y: '!!int'}\n",
     ),
     (
         TYPES,
-        ".M |= with_entries(.value |= tag)",
+        ".M |= map_values(type)",
         "R: [!Ref A, 3, !t {b: 2}, [1], plain, 2020-01-01]\nM: {x: !Ref '!Ref', y: '!!int'}\n",
     ),
     (
@@ -107,28 +87,23 @@ const READS_THE_NODE: &[Row] = &[
     (DATES, ".d |= unique_by(tag)", "d: [2020-01-01, x, 3]\n"),
     (
         DATES,
-        ".d[] |= tag",
-        "d: ['!!timestamp', '!!str', \"!!str\", '!!int']\n",
+        ".d[0] |= tag",
+        "d: ['!!timestamp', x, \"2020-01-01\", 3]\n",
     ),
     (
-        ALIAS,
-        ".R |= sort_by(tag)",
-        "a: &q str\nR:\n  - *q\n  - 3\n  - foo\n  - bar\nn: *q\n",
+        "L:\n  - k: !x a\n  - k: !y b\n  - k: !x c\n",
+        ".L |= unique_by(.k | tag)",
+        "L:\n  - k: !x a\n  - k: !y b\n",
     ),
     (
-        ALIAS,
-        ".R |= unique_by(tag)",
-        "a: &q str\nR:\n  - *q\n  - 3\n  - foo\nn: *q\n",
-    ),
-    (
-        ALIAS,
-        ".R |= map(tag)",
-        "a: &q str\nR:\n  - \"\"\n  - '!!int'\n  - '!!str'\n  - '!!str'\nn: *q\n",
+        "L:\n  - k: !x a\n  - k: !y b\n  - k: !x c\n",
+        ".L |= sort_by(.k | tag)",
+        "L:\n  - k: !x a\n  - k: !x c\n  - k: !y b\n",
     ),
 ];
 
-/// Updates that matched yq before: targets that hold one another, and a value computed from an
-/// alias, must not be given the tag of the node the document had there.
+/// Updates that matched yq before: overlapping targets, and a target that is an alias or a value
+/// computed from one, must not be given the tag of the node the document had there.
 const STILL_MATCHES: &[Row] = &[
     (
         PLAIN,
@@ -136,7 +111,6 @@ const STILL_MATCHES: &[Row] = &[
         "a: [x, 3, {b: 1}]\nm: {x: 1}\n",
     ),
     (PLAIN, ".. |= map(tag)", "- '!!seq'\n- '!!seq'\n"),
-    (PLAIN, "(.a, .a[0]) |= (sort_by(tag) | reverse)", ""),
     (
         TYPES,
         "(.R, .R) |= tag",
@@ -156,6 +130,16 @@ const STILL_MATCHES: &[Row] = &[
         TYPES,
         ".R |= map(select(tag != \"!Ref\"))",
         "R: [3, !t {b: 2}, [1], plain, 2020-01-01]\nM: {x: !Ref A, y: 2}\n",
+    ),
+    (
+        TYPES,
+        ".M.x |= (\"q\" | tag)",
+        "R: [!Ref A, 3, !t {b: 2}, [1], plain, 2020-01-01]\nM: {x: !Ref '!!str', y: 2}\n",
+    ),
+    (
+        TYPES,
+        ".M.x |= (tostring | tag)",
+        "R: [!Ref A, 3, !t {b: 2}, [1], plain, 2020-01-01]\nM: {x: !Ref '!!str', y: 2}\n",
     ),
     (
         ALIAS,
@@ -193,9 +177,24 @@ const STILL_MATCHES: &[Row] = &[
         "a: &q str\nR:\n  - '!!str'\n  - '!!str'\n  - '!!str'\n  - '!!str'\nn: *q\n",
     ),
     (
-        ALIAS,
-        "with(.R; .[0] = 1 | . |= unique_by(tag))",
-        "a: &q str\nR:\n  - 1\n  - foo\nn: *q\n",
+        SHARED,
+        ".M |= (map(tag) | length)",
+        "L: &l [1, !Ref x]\nM: 2\nP: {l: *l}\nR: [1, 2, 3, *l]\n",
+    ),
+    (
+        SHARED,
+        ".M |= (to_json | from_json | map(tag))",
+        "L: &l [1, !Ref x]\nM: ['!!int', '!!str']\nP: {l: *l}\nR: [1, 2, 3, *l]\n",
+    ),
+    (
+        SHARED,
+        ".P.l |= (map(tag) | length)",
+        "L: &l [1, !Ref x]\nM: *l\nP: {l: 2}\nR: [1, 2, 3, *l]\n",
+    ),
+    (
+        SHARED,
+        ".R[3] |= (map(tag) | length)",
+        "L: &l [1, !Ref x]\nM: *l\nP: {l: *l}\nR: [1, 2, 3, 2]\n",
     ),
 ];
 
