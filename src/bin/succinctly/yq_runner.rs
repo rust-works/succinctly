@@ -314,16 +314,10 @@ impl PrintedOrigins {
     }
 }
 
-/// The error for a filter that does not parse. A refusal in yq's own words, an operator left one
-/// argument short (#8048, #8444, #10279), is printed as yq prints it; any other names its position.
-#[cold]
-#[inline(never)]
-fn filter_parse_error(error: &jq::ParseError) -> anyhow::Error {
-    if error.message.ends_with(" expects 2 args but there is 1") {
-        anyhow::anyhow!("{}", error.message)
-    } else {
-        anyhow::anyhow!("parse error: {error}")
-    }
+/// Whether a parse refusal is in yq's own words, an operator left one argument short (#8048,
+/// #8444, #10279). Such a one is printed as yq prints it, with no position and no backtrace.
+fn is_yq_worded_refusal(error: &jq::ParseError) -> bool {
+    error.message.ends_with(" expects 2 args but there is 1")
 }
 
 /// Main entry point for the yq command.
@@ -860,12 +854,19 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
 
     JQ_EXTENSION_KEYS.store(args.jq_extensions, std::sync::atomic::Ordering::Relaxed);
     // Parse the jq program (use Yq mode for extended identifier syntax like kebab-case)
-    let mut program = jq::parse_program_with_mode_and_extensions(
+    let parsed = jq::parse_program_with_mode_and_extensions(
         &filter_str,
         jq::ParserMode::Yq,
         args.jq_extensions,
-    )
-    .map_err(|e| filter_parse_error(&e))?;
+    );
+    let mut program = match parsed {
+        Ok(program) => program,
+        Err(e) if is_yq_worded_refusal(&e) => {
+            eprintln!("Error: {}", e.message);
+            return Ok(exit_codes::YQ_FAILURE);
+        }
+        Err(e) => return Err(anyhow::anyhow!("parse error: {e}")),
+    };
     if split_exp_format == OutputFormat::Hcl {
         refuse_hcl_run(&args, string_format, &program.expr)?;
     }
