@@ -20609,70 +20609,43 @@ mod update_pos {
         push_tree(tree, prefix, meta)
     }
 
-    /// Whether the update `expr`, whose body reads `tag`, `kind` or `type` and no other metadata,
-    /// needs the nodes of the document for it (#10244): the value alone answers `!!str` for
-    /// `!Ref A` and for a plain date, so `.R |= unique_by(tag)` dropped nodes.
+    /// The path of an update whose body is `unique_by`, `sort_by` or `group_by` of a bare `tag`,
+    /// `type` or `kind`, where the nodes of the document can answer it otherwise than the values
+    /// (#10244): the value alone answers `!!str` for `!Ref A` and for a plain date, so
+    /// `.R |= unique_by(tag)` dropped nodes.
     ///
-    /// Only for one target, and a body whose cost stays linear: a body that runs at each of several
-    /// positions copies or searches the whole tree for each. Not in a document with an alias, where
-    /// a value that an alias's node gave would answer the alias's `""`.
+    /// Not in a document with an alias, whose `tag` is `""` and whose value has another.
     #[cold]
     #[inline(never)]
-    fn wants_node_tags<C: DocumentCursor>(expr: &Expr, cursor: &C) -> bool {
-        reads_tags_at_one_target(expr)
-            && !cursor.document_has_aliases()
-            && (cursor.word_keys_may_have_notes() || holds_timestamp(cursor, 0))
-    }
-
-    fn reads_tags_at_one_target(expr: &Expr) -> bool {
+    fn path_of_by_tag_update<'e, C: DocumentCursor>(
+        expr: &'e Expr,
+        cursor: &C,
+    ) -> Option<&'e Expr> {
         let Expr::Update { path, filter } = strip_parens(expr) else {
-            return false;
+            return None;
         };
-        steps_to_one_node(path)
-            && (reads_tags_at_one_target(filter)
-                || (super::expr_reads_value_meta_mask(filter, 0, true)
-                    && !visits_many(filter)
-                    && reads_tags_by_stage(filter)))
+        let Expr::Builtin(Builtin::SortBy(key) | Builtin::GroupBy(key) | Builtin::UniqueBy(key)) =
+            strip_parens(filter)
+        else {
+            return None;
+        };
+        (matches!(strip_parens(key), Expr::Builtin(b) if super::is_yq_exact_node_getter(b))
+            && !cursor.document_has_aliases()
+            && (cursor.word_keys_may_have_notes() || holds_timestamp(cursor, 0)))
+        .then_some(&**path)
     }
 
-    fn visits_many(expr: &Expr) -> bool {
-        crate::jq::walk::any_subexpr(expr, &mut |e| match e {
-            Expr::Iterate | Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys => true,
-            // yq's wildcard key, `.a*`.
-            Expr::Field(name) => name.contains(['*', '?']),
-            _ => false,
-        })
-    }
-
-    fn steps_to_one_node(path: &Expr) -> bool {
-        super::is_navigation(path) && !visits_many(path)
-    }
-
-    /// Whether each stage of `filter` that reads a tag is the getter, or a `map` or by-key builtin
-    /// over it.
-    fn reads_tags_by_stage(filter: &Expr) -> bool {
-        match strip_parens(filter) {
-            Expr::Pipe(stages) => stages.iter().all(reads_tags_by_stage),
-            stage if !super::expr_reads_value_meta_mask(stage, 0, true) => true,
-            Expr::Builtin(
-                Builtin::Map(f)
-                | Builtin::MapValues(f)
-                | Builtin::SortBy(f)
-                | Builtin::GroupBy(f)
-                | Builtin::UniqueBy(f),
-            ) => is_tag_of_one_node(f),
-            stage => is_tag_of_one_node(stage),
-        }
-    }
-
-    /// `tag`, `kind` or `type`, or one of them after keys and indexes (`.k | tag`).
-    fn is_tag_of_one_node(f: &Expr) -> bool {
-        match strip_parens(f) {
-            Expr::Builtin(b) => super::is_yq_exact_node_getter(b),
-            Expr::Pipe(stages) => stages.split_last().is_some_and(|(last, before)| {
-                is_tag_of_one_node(last) && before.iter().all(steps_to_one_node)
-            }),
-            _ => false,
+    /// The node that `path`, of keys and indexes alone, steps to from `tree`.
+    fn node_at<'t>(tree: &'t PosNode, path: &Expr) -> Option<&'t PosNode> {
+        match strip_parens(path) {
+            Expr::Identity => Some(tree),
+            // `.a*` is yq's wildcard key.
+            Expr::Field(name) if !name.contains(['*', '?']) => {
+                tree.step(&OwnedValue::String(name.as_str().into()))
+            }
+            Expr::Index { idx, .. } => tree.step(&OwnedValue::Int(*idx)),
+            Expr::Pipe(stages) => stages.iter().try_fold(tree, node_at),
+            _ => None,
         }
     }
 
@@ -20722,11 +20695,14 @@ mod update_pos {
                 );
             let wants_meta = sourced
                 && super::expr_reads_any_node_metadata(expr)
-                && (crate::jq::walk::any_subexpr(
+                && crate::jq::walk::any_subexpr(
                     expr,
                     &mut |e| matches!(e, Expr::Update { filter, .. } if super::expr_reads_value_meta_mask(filter, super::META_ALL_GETTERS & !super::META_POS, false)),
-                ) || (!climb_to_root && wants_node_tags(expr, c)));
-            if wants_pos || wants_meta {
+                );
+            let by_tag = (sourced && !climb_to_root && !wants_pos && !wants_meta)
+                .then(|| path_of_by_tag_update(expr, c))
+                .flatten();
+            if wants_pos || wants_meta || by_tag.is_some() {
                 let mut root = *c;
                 if climb_to_root {
                     while let Some(parent) = root.document_parent() {
@@ -20735,17 +20711,25 @@ mod update_pos {
                 }
                 let mut budget = MAX_POS_NODES;
                 let tree = build_tree(&root, 0, &mut budget);
-                let meta = wants_meta
-                    .then(|| {
-                        collect_node_meta(
-                            &tree,
-                            &root,
-                            super::expr_reads_value_meta_mask(expr, 0, true),
-                        )
-                    })
-                    .flatten();
-                POS_STACK.with(|s| s.borrow_mut().push(Some((tree, meta))));
-                bits |= 2;
+                // A by-tag update needs its one target to be a list, and the tree to be whole.
+                let usable = by_tag.is_none_or(|path| {
+                    budget > 0
+                        && node_at(&tree, path)
+                            .is_some_and(|n| matches!(n.children, PosChildren::Seq(_)))
+                });
+                if usable {
+                    let meta = (wants_meta || by_tag.is_some())
+                        .then(|| {
+                            collect_node_meta(
+                                &tree,
+                                &root,
+                                super::expr_reads_value_meta_mask(expr, 0, true),
+                            )
+                        })
+                        .flatten();
+                    POS_STACK.with(|s| s.borrow_mut().push(Some((tree, meta))));
+                    bits |= 2;
+                }
             }
         }
         if let Some(tok) = throwaway {

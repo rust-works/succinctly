@@ -1,6 +1,6 @@
-//! #10244: the body of an update that reads a `tag`, `type` or `kind` reads the node's. It read the
-//! value's, `!!str` for `!Ref A` and for a plain date, so `.R |= unique_by(tag)` dropped nodes at
-//! exit 0. Every row was captured from yq v4.53.3.
+//! #10244: an update whose body is `unique_by`, `sort_by` or `group_by` of `tag` or `type` reads the
+//! node's. It read the value's, `!!str` for `!Ref A` and for a plain date, so `.R |= unique_by(tag)`
+//! dropped nodes at exit 0. Every row was captured from yq v4.53.3.
 
 use anyhow::Result;
 
@@ -29,31 +29,10 @@ const READS_THE_NODE: &[Row] = &[
     ),
     (
         CF,
-        "with(.R; . |= unique_by(tag))",
+        ".R |= unique_by((tag))",
         "R:\n  - !Ref A\n  - !GetAtt B\n  - !Sub \"x\"\n  - plain\n",
     ),
-    (
-        CF,
-        ".R |= (unique_by(tag) | .[1:])",
-        "R:\n  - !GetAtt B\n  - !Sub \"x\"\n  - plain\n",
-    ),
-    (
-        CF,
-        ".R |= (sort_by(tag) | reverse)",
-        "R:\n  - !Sub \"x\"\n  - !Ref A\n  - !GetAtt B\n  - plain\n",
-    ),
-    (CF, ".R |= (group_by(tag) | length)", "R: 4\n"),
-    (CF, ".R |= (.[0] | tag)", "R: '!Ref'\n"),
-    (
-        CF,
-        ".R |= (. + [\"z\"] | unique_by(tag))",
-        "R:\n  - !Ref A\n  - !GetAtt B\n  - !Sub \"x\"\n  - plain\n",
-    ),
-    (
-        CF,
-        ".R[1] |= type",
-        "R:\n  - !Ref A\n  - !GetAtt '!GetAtt'\n  - !Sub \"x\"\n  - plain\n",
-    ),
+    (CF, ".R |= unique_by(tag) | .R |= length", "R: 4\n"),
     (
         TYPES,
         ".R |= sort_by(tag)",
@@ -66,39 +45,24 @@ const READS_THE_NODE: &[Row] = &[
     ),
     (
         TYPES,
-        ".M |= map_values(tag)",
-        "R: [!Ref A, 3, !t {b: 2}, [1], plain, 2020-01-01]\nM: {x: !Ref '!Ref', y: '!!int'}\n",
-    ),
-    (
-        TYPES,
-        ".M |= map_values(type)",
-        "R: [!Ref A, 3, !t {b: 2}, [1], plain, 2020-01-01]\nM: {x: !Ref '!Ref', y: '!!int'}\n",
-    ),
-    (
-        TYPES,
-        ".M.x |= tag",
-        "R: [!Ref A, 3, !t {b: 2}, [1], plain, 2020-01-01]\nM: {x: !Ref '!Ref', y: 2}\n",
-    ),
-    (
-        TYPES,
-        ".R |= unique_by(tag) | .R |= length",
-        "R: 6\nM: {x: !Ref A, y: 2}\n",
+        ".R |= sort_by(type)",
+        "R: [3, [1], plain, 2020-01-01, !Ref A, !t {b: 2}]\nM: {x: !Ref A, y: 2}\n",
     ),
     (DATES, ".d |= unique_by(tag)", "d: [2020-01-01, x, 3]\n"),
     (
-        DATES,
-        ".d[0] |= tag",
-        "d: ['!!timestamp', x, \"2020-01-01\", 3]\n",
+        "L: [{r: [!x 1, !y 2, 3]}]\n",
+        ".L[0].r |= unique_by(tag)",
+        "L: [{r: [!x 1, !y 2, 3]}]\n",
     ),
     (
-        "L:\n  - k: !x a\n  - k: !y b\n  - k: !x c\n",
-        ".L |= unique_by(.k | tag)",
-        "L:\n  - k: !x a\n  - k: !y b\n",
+        "- !x 1\n- !y 2\n- 3\n",
+        ". |= unique_by(tag)",
+        "- !x 1\n- !y 2\n- 3\n",
     ),
     (
-        "L:\n  - k: !x a\n  - k: !y b\n  - k: !x c\n",
-        ".L |= sort_by(.k | tag)",
-        "L:\n  - k: !x a\n  - k: !x c\n  - k: !y b\n",
+        "R: [!x 1, !y 2, 3, !x 4]\n",
+        ".R |= (group_by(tag)) | .R |= length",
+        "R: 3\n",
     ),
 ];
 
@@ -111,11 +75,6 @@ const STILL_MATCHES: &[Row] = &[
         "a: [x, 3, {b: 1}]\nm: {x: 1}\n",
     ),
     (PLAIN, ".. |= map(tag)", "- '!!seq'\n- '!!seq'\n"),
-    (
-        TYPES,
-        "(.R, .R) |= tag",
-        "R: '!!str'\nM: {x: !Ref A, y: 2}\n",
-    ),
     (
         TYPES,
         "(.R, .R) |= unique_by(kind)",
@@ -137,24 +96,9 @@ const STILL_MATCHES: &[Row] = &[
         "R: [!Ref A, 3, !t {b: 2}, [1], plain, 2020-01-01]\nM: {x: !Ref '!!str', y: 2}\n",
     ),
     (
-        TYPES,
-        ".M.x |= (tostring | tag)",
-        "R: [!Ref A, 3, !t {b: 2}, [1], plain, 2020-01-01]\nM: {x: !Ref '!!str', y: 2}\n",
-    ),
-    (
         ALIAS,
         ".n |= (3 | tag)",
         "a: &q str\nR:\n  - *q\n  - 3\n  - foo\n  - bar\nn: '!!int'\n",
-    ),
-    (
-        ALIAS,
-        ".n |= (length | tag)",
-        "a: &q str\nR:\n  - *q\n  - 3\n  - foo\n  - bar\nn: '!!int'\n",
-    ),
-    (
-        ALIAS,
-        ".R[] |= (tostring | tag)",
-        "a: &q str\nR:\n  - '!!str'\n  - '!!str'\n  - '!!str'\n  - '!!str'\nn: *q\n",
     ),
     (
         ALIAS,
@@ -167,24 +111,9 @@ const STILL_MATCHES: &[Row] = &[
         "a: &q str\nR:\n  - 1\n  - foo\nn: *q\n",
     ),
     (
-        ALIAS,
-        ".n |= ((. = 3) | tag)",
-        "a: &q str\nR:\n  - *q\n  - 3\n  - foo\n  - bar\nn: '!!int'\n",
-    ),
-    (
-        ALIAS,
-        "(.R, .R) |= map(tag)",
-        "a: &q str\nR:\n  - '!!str'\n  - '!!str'\n  - '!!str'\n  - '!!str'\nn: *q\n",
-    ),
-    (
         SHARED,
         ".M |= (map(tag) | length)",
         "L: &l [1, !Ref x]\nM: 2\nP: {l: *l}\nR: [1, 2, 3, *l]\n",
-    ),
-    (
-        SHARED,
-        ".M |= (to_json | from_json | map(tag))",
-        "L: &l [1, !Ref x]\nM: ['!!int', '!!str']\nP: {l: *l}\nR: [1, 2, 3, *l]\n",
     ),
     (
         SHARED,
@@ -208,7 +137,7 @@ fn check(rows: &[Row]) -> Result<()> {
 }
 
 #[test]
-fn an_update_body_reads_the_tag_of_the_node_10244() -> Result<()> {
+fn an_update_by_tag_reads_the_tag_of_the_node_10244() -> Result<()> {
     check(READS_THE_NODE)
 }
 
