@@ -578,6 +578,17 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         args.security_enable_system_operator,
     );
 
+    // #10230: refused before any file is read, so `-i` leaves it as it was. The first file decides
+    // for the run, as it picks the format; `-n` has its own refusal of any file.
+    if args.input_format == InputFormat::Auto && !args.raw_input && !args.null_input {
+        if let Some(message) = get_input_files(&args)
+            .first()
+            .and_then(|file| unreadable_extension(file))
+        {
+            anyhow::bail!(message);
+        }
+    }
+
     // yq's `-o` defaults to `auto` (#6703): the run's own input format, picked once from the first
     // file's extension (#4394). A `.json` file prints JSON; standard input, `.yaml`, `.yml` and any
     // other name print YAML. There is nothing to match under `-n`, `-R` or `--front-matter`, and an
