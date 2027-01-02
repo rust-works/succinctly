@@ -964,7 +964,7 @@ fn program_for_document<W: AsRef<[u64]> + Clone>(
 /// answers on `cursor`, when the node-by-node route of #8244 answers this document: the shape
 /// [`split_leading_filtering_nav`] takes, on a document with no alias, with every node
 /// [`navigated_nodes`] accepts, and with no right side but a literal or one computed from the node
-/// ([`writes_only_node_values`]), or the document alone ([`writes_scalars_in_place`]).
+/// ([`writes_only_node_values`]), or the document alone ([`writes_once_in_place`]).
 pub(super) fn filtering_nav_route<'a, W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'a, W>,
     expr: &Expr,
@@ -974,7 +974,7 @@ pub(super) fn filtering_nav_route<'a, W: AsRef<[u64]> + Clone>(
     }
     let FilteringNavSplit { binds, nav, rest } = split_leading_filtering_nav(expr)?;
     let on_node = writes_only_node_values(&rest);
-    let on_document = climbs(&nav) && writes_scalars_in_place(&rest);
+    let on_document = climbs(&nav) && writes_once_in_place(&rest);
     if !on_node && !on_document {
         return None;
     }
@@ -1064,73 +1064,66 @@ fn climbs(nav: &Expr) -> bool {
     })
 }
 
-/// Whether `rest` may run on the document that a navigation climbed back to (#10262): every stage
-/// writes a scalar literal at a static path (`=`, `|=`, `+=`, `-=`, or those in a `with`), or a
-/// literal `line_comment`, `style` or `tag`. A `null`, a `del`, and a `+=` or `-=` of an array only
-/// as the one value write, outside a `with`; a `tag` beside no value write.
+/// Whether `rest` may run on the document that a navigation climbed back to (#10262): it is one
+/// write, of a scalar literal ([`writes_one_scalar`], also in a `with` of a static path), a `+=` or
+/// `-=` of an array of those, a `del`, or a literal `line_comment`, `style` or `tag`, at a static
+/// path.
 ///
-/// Anything else may leave a tag of the source on a member that yq writes as a new node: written
-/// on the document, `.l *= ["5"]` over `l: [!x 2]` prints `[!x 5]`, a number, as the document's tree
-/// is matched to the written value by key and place.
-fn writes_scalars_in_place(rest: &Expr) -> bool {
-    let mut stages = Vec::new();
-    flatten_plain_pipe(rest, &mut stages);
-    let values = stages
-        .iter()
-        .filter(|stage| !matches!(strip_parens(stage), Expr::MetaAssign { .. }))
-        .count();
-    (values == 0 || !writes_tag(rest))
-        && stages
-            .iter()
-            .all(|stage| writes_scalar_in_place(stage, values == 1))
-}
-
-/// Whether `stage` is one of the writes of [`writes_scalars_in_place`], `alone` when it is the one
-/// value write.
-fn writes_scalar_in_place(stage: &Expr, alone: bool) -> bool {
+/// Anything else may leave a tag or comment of the source on another member: the document's tree
+/// is matched to the written value by key and place, so `.l *= ["5"]` over `l: [!x 2]` prints
+/// `[!x 5]`, a number, and `.l += "k" | .l[0] = 4` moves comments between the items.
+fn writes_once_in_place(rest: &Expr) -> bool {
     let is_static = |path: &Expr| static_nav_steps(path).is_some();
-    match strip_parens(stage) {
-        Expr::Assign { path, value } => is_static(path) && is_scalar_literal(value, alone),
-        Expr::Update { path, filter } => {
-            let mut body = Vec::new();
-            flatten_plain_pipe(filter, &mut body);
-            is_static(path)
-                && (is_scalar_literal(filter, alone)
-                    || body
-                        .iter()
-                        .all(|stage| writes_scalar_in_place(stage, false)))
-        }
+    match strip_parens(rest) {
+        write if writes_one_scalar(write) => true,
+        Expr::Update { path, filter } => is_static(path) && writes_one_scalar(strip_parens(filter)),
         Expr::CompoundAssign {
             op: AssignOp::Add | AssignOp::Sub,
             path,
             value,
         } => {
-            let array = || match strip_parens(value) {
-                Expr::Array(items) => match strip_parens(items) {
-                    Expr::Comma(items) => items.iter().all(|item| is_scalar_literal(item, true)),
-                    item => is_scalar_literal(item, true),
-                },
-                _ => false,
+            let Expr::Array(items) = strip_parens(value) else {
+                return false;
             };
-            is_static(path) && (is_scalar_literal(value, alone) || (alone && array()))
+            is_static(path)
+                && match strip_parens(items) {
+                    Expr::Comma(items) => items.iter().all(is_scalar_literal),
+                    item => is_scalar_literal(item),
+                }
         }
-        Expr::Builtin(Builtin::Del(path)) => alone && is_static(path),
+        Expr::Builtin(Builtin::Del(path)) => is_static(path),
         Expr::MetaAssign {
             target,
             slot: MetaSlot::LineComment | MetaSlot::Style | MetaSlot::Tag,
             value,
             is_update: false,
-        } => is_static(target) && is_scalar_literal(value, false),
+        } => is_static(target) && is_scalar_literal(value),
         _ => false,
     }
 }
 
-/// Whether `value` is a string, number or boolean literal, or a `null` where `null` says so.
-fn is_scalar_literal(value: &Expr, null: bool) -> bool {
+/// Whether `write` is a `=`, `|=`, `+=` or `-=` of a scalar literal at a static path.
+fn writes_one_scalar(write: &Expr) -> bool {
+    match write {
+        Expr::Assign { path, value }
+        | Expr::Update {
+            path,
+            filter: value,
+        }
+        | Expr::CompoundAssign {
+            op: AssignOp::Add | AssignOp::Sub,
+            path,
+            value,
+        } => static_nav_steps(path).is_some() && is_scalar_literal(value),
+        _ => false,
+    }
+}
+
+/// Whether `value` is a string, number, boolean or `null` literal.
+fn is_scalar_literal(value: &Expr) -> bool {
     match value {
-        Expr::Literal(Literal::Null) => null,
         Expr::Literal(_) => true,
-        Expr::Paren(inner) | Expr::Negate(inner) => is_scalar_literal(inner, null),
+        Expr::Paren(inner) | Expr::Negate(inner) => is_scalar_literal(inner),
         _ => false,
     }
 }
