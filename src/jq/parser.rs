@@ -1644,11 +1644,13 @@ fn yq_marks_dotless_brackets_after(term: &Expr) -> bool {
     }
 }
 
-/// Keeps the pattern of a regex call a bracket follows (`test("[")[0]`) from being read as a
-/// literal by the empty-stage rule (#10283). yq's lexer joins such a bracket to the call's argument,
-/// so over an empty context the pattern is empty and nothing is refused. `. | E` answers what the
-/// literal or variable `E` does.
-fn yq_hide_bracketed_regex(call: &mut Expr) {
+/// Keeps the pattern of a regex call, or the zone of a `tz`, that a bracket follows (`test("[")[0]`)
+/// from being read as a literal by the empty-stage rule (#10283, #10290).
+///
+/// yq's lexer joins such a bracket to the call's argument, so over an empty context the pattern is
+/// empty and nothing is refused, and `tz("XUTC")[1:4]` loads `UTC`. A bracket after `eval(..)` is a
+/// step of its own. `. | E` answers what the literal or variable `E` does.
+fn yq_hide_bracketed_argument(call: &mut Expr) {
     let Expr::Builtin(
         Builtin::Test(re)
         | Builtin::TestFlags(re, _)
@@ -1657,7 +1659,8 @@ fn yq_hide_bracketed_regex(call: &mut Expr) {
         | Builtin::Capture(re)
         | Builtin::CaptureFlags(re, _)
         | Builtin::Sub(re, _)
-        | Builtin::SubFlags(re, ..),
+        | Builtin::SubFlags(re, ..)
+        | Builtin::Tz(re),
     ) = call
     else {
         return;
@@ -18289,7 +18292,7 @@ impl<'a> Parser<'a> {
                         [Expr::Builtin(Builtin::Parent | Builtin::ParentN(_))]
                     );
                     if let (true, [call]) = (yq, chain.as_mut_slice()) {
-                        yq_hide_bracketed_regex(call);
+                        yq_hide_bracketed_argument(call);
                     }
                     let bracket =
                         self.parse_index_bracket_with_optional(if dotted { "." } else { "" })?;

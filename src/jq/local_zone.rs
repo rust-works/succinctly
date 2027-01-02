@@ -99,6 +99,13 @@ pub(crate) fn named_at(name: &str, utc_secs: i64) -> Option<LocalZone> {
     backend::named_at(name, utc_secs)
 }
 
+/// Whether the zone database is known not to have `name`, in Go's reading of it too (#10290).
+///
+/// `false` where [`named_at`] has no database to ask, and for a name only Go finds in it.
+pub(crate) fn is_unknown(name: &str) -> bool {
+    backend::is_unknown(name)
+}
+
 /// The local zone's standard and daylight-time names as the pin's libc holds them in `tzname`,
 /// the names `strptime`'s `%Z` accepts besides `GMT` (#5754). `tzset` starts them at the
 /// abbreviation of the latest standard and of the latest daylight-time period the zone has had
@@ -165,6 +172,10 @@ mod backend_utc {
 
     pub(super) fn named_at(_name: &str, _utc_secs: i64) -> Option<LocalZone> {
         None
+    }
+
+    pub(super) fn is_unknown(_name: &str) -> bool {
+        false
     }
 
     pub(super) fn for_wall_clock(
@@ -337,6 +348,19 @@ mod backend_jiff {
     pub(super) fn named_at(name: &str, utc_secs: i64) -> Option<LocalZone> {
         let tz = jiff::tz::db().get(name).ok()?;
         Some(zone_in(&tz, utc_secs))
+    }
+
+    /// Go opens the name as a path under the zone directory, so it also finds `./UTC` and
+    /// `Europe//London`, and the `posix` and `right` copies jiff leaves out of its list.
+    pub(super) fn is_unknown(name: &str) -> bool {
+        let db = jiff::tz::db();
+        let plain = name
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.'));
+        let copy = name
+            .split_once('/')
+            .is_some_and(|(dir, _)| matches!(dir, "posix" | "right"));
+        plain && !copy && !db.is_definitively_empty() && db.get(name).is_err()
     }
 
     /// An empty `TZ` is UTC, but the pin's libc loads it without setting `tzname`, so `%Z`
@@ -659,14 +683,35 @@ mod backend_jiff {
     #[cfg(test)]
     mod tests {
         use super::{
-            canonical_posix, from_go_tz, from_tz, is_rule_less_posix, offset_in, tzname_in,
-            wall_clock_in, with_default_rule, zone_in, TimeZone,
+            canonical_posix, from_go_tz, from_tz, is_rule_less_posix, is_unknown, offset_in,
+            tzname_in, wall_clock_in, with_default_rule, zone_in, TimeZone,
         };
 
         /// New York's rule as a POSIX string: needs no tz database on the
         /// machine running the test.
         fn new_york() -> TimeZone {
             TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").unwrap()
+        }
+
+        /// #10290: a name Go may still find is not unknown, whatever jiff's list says.
+        #[test]
+        fn a_zone_is_unknown_only_where_go_cannot_find_it_either_10290() {
+            for name in [
+                "",
+                "UTC",
+                "./UTC",
+                "UTC/",
+                "Etc//UTC",
+                "Etc/./UTC",
+                "posix/UTC",
+                "right/Nope",
+            ] {
+                assert!(!is_unknown(name), "{name}");
+            }
+            let has_database = !jiff::tz::db().is_definitively_empty();
+            for name in ["Nope/X", "EST5", " UTC", "Z"] {
+                assert_eq!(is_unknown(name), has_database, "{name}");
+            }
         }
 
         /// #5754: `tzname` holds a zone's latest standard and daylight-time names, and a zone
@@ -1003,6 +1048,10 @@ mod backend_posix {
 
     pub(super) fn named_at(_name: &str, _utc_secs: i64) -> Option<LocalZone> {
         None
+    }
+
+    pub(super) fn is_unknown(_name: &str) -> bool {
+        false
     }
 
     pub(super) fn for_wall_clock(
