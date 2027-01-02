@@ -1533,7 +1533,7 @@ pub struct YqCommand {
     )]
     pub properties_array_brackets: bool,
 
-    /// The field separator of `-p csv` and `-o=csv`, one byte (#6922, #6925)
+    /// The field separator of `-p csv` and `-o=csv`, one byte once `\t` and the like are read (#6922, #6925)
     #[arg(
         long = "csv-separator",
         allow_hyphen_values = true,

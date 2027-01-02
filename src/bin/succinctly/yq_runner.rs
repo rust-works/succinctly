@@ -472,6 +472,16 @@ fn run_yq_once(args: YqCommand) -> Result<(i32, Option<IntoFirstFile>)> {
     Ok((code?, into_first_file))
 }
 
+/// The escapes yq reads in `--csv-separator` (#10277): `\n`, `\t`, `\r`, `\f` and `\v`. Any other
+/// backslash stays, and no two of the five can overlap, so the order does not matter.
+fn unescape_separator_option(text: &str) -> String {
+    text.replace("\\n", "\n")
+        .replace("\\t", "\t")
+        .replace("\\r", "\r")
+        .replace("\\f", "\x0c")
+        .replace("\\v", "\x0b")
+}
+
 /// The escapes yq reads in `--lua-prefix` and `--lua-suffix` (#6924): `\n`, `\r`, `\t`, `\\`, `\'` and `\"`.
 /// Any other backslash stays.
 fn unescape_lua_option(text: &str) -> String {
@@ -717,12 +727,14 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // #6850: `-o=props|shell|csv|tsv|base64|uri` is the run's results through that format's
     // encoder, printed raw. The program is wrapped below, once it is parsed; from here on the run
     // is a YAML-output run with `-r`.
-    // yq reads the separator as a Go `char`: one byte, checked while it parses the flags (#6922).
-    let csv_separator = match args.csv_separator.as_bytes() {
+    // yq reads the separator as a Go `char`: one byte once its escapes are read, checked while it
+    // parses the flags (#6922, #10277).
+    let separator = unescape_separator_option(&args.csv_separator);
+    let csv_separator = match separator.as_bytes() {
         [byte] => char::from(*byte),
         other => anyhow::bail!(
-            "invalid argument \"{0}\" for \"--csv-separator\" flag: [{0}] is not a valid character. Must be length 1 was {1}",
-            args.csv_separator,
+            "invalid argument {} for \"--csv-separator\" flag: [{separator}] is not a valid character. Must be length 1 was {}",
+            jq::go_quote_bytes(args.csv_separator.as_bytes()),
             other.len()
         ),
     };
