@@ -402,8 +402,10 @@ pub struct XmlCommentEntry {
     pub value: XmlCommentNode,
 }
 
+/// The comments of the one document a run read with `-p xml`, as the program's writes left them, and whether
+/// its first entry had a head comment when it was read.
 #[cfg(feature = "std")]
-static XML_DECODER_COMMENTS: std::sync::RwLock<Option<XmlCommentNode>> =
+static XML_DECODER_COMMENTS: std::sync::RwLock<Option<(XmlCommentNode, bool)>> =
     std::sync::RwLock::new(None);
 
 /// Register the comments of the one document a run read with `-p xml`, or `None` when the run read more than
@@ -413,10 +415,32 @@ pub fn set_xml_decoder_comments(comments: Option<XmlCommentNode>) {
     {
         *XML_DECODER_COMMENTS
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = comments;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = comments.map(|root| {
+            let headed = matches!(&root.members, XmlCommentMembers::Map(entries)
+                if entries.first().is_some_and(|first| !first.head.is_empty()));
+            (root, headed)
+        });
     }
     #[cfg(not(feature = "std"))]
     let _ = comments;
+}
+
+/// Let `edit` change the comments [`set_xml_decoder_comments`] registered, if any (#10245).
+///
+/// A write of the program changes yq's nodes, and the XML encoder writes what they hold then.
+pub fn edit_xml_decoder_comments(edit: &mut dyn FnMut(&mut XmlCommentNode)) {
+    #[cfg(feature = "std")]
+    {
+        let mut guard = XML_DECODER_COMMENTS
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((root, _)) = guard.as_mut() {
+            edit(root);
+        }
+        drop(guard);
+    }
+    #[cfg(not(feature = "std"))]
+    let _ = edit;
 }
 
 #[cfg(feature = "std")]
@@ -427,11 +451,10 @@ fn node_comments(into: &mut EncoderNodeComments, node: &XmlCommentNode) {
 }
 
 /// Lay the decoder's comments over `comments`, entry by entry by key: an entry a write added or renamed keeps
-/// what the read attributed to it. Answers whether the first entry
-/// of the root mapping took a head comment from the decoder.
+/// what the read attributed to it. Answers whether the first entry of the decoder's root mapping is still there.
 #[cfg(feature = "std")]
 fn overlay_members(comments: &mut EncoderComments, node: &XmlCommentNode) -> bool {
-    let mut first_head = false;
+    let mut has_first = false;
     match (&mut comments.members, &node.members) {
         (EncoderMembers::Map(entries), XmlCommentMembers::Map(decoded)) => {
             // Entries keep their order, so each one is looked for after the one before it: a write that
@@ -449,7 +472,7 @@ fn overlay_members(comments: &mut EncoderComments, node: &XmlCommentNode) -> boo
                 entry.key_comments.foot.clone_from(&d.foot);
                 node_comments(&mut entry.value.own, &d.value);
                 overlay_members(&mut entry.value, &d.value);
-                first_head |= at == 0 && !d.head.is_empty();
+                has_first |= at == 0;
             }
         }
         // A sequence has no key to say an item is the one it was: one a write added or removed moved the rest.
@@ -463,24 +486,24 @@ fn overlay_members(comments: &mut EncoderComments, node: &XmlCommentNode) -> boo
         }
         _ => {}
     }
-    first_head
+    has_first
 }
 
 /// A document read with `-p xml` and written as XML: every node has the comments yq's decoder gave it
 /// (#7212). The comments before the first element that the YAML reader holds as the document's leading block
-/// are the first key's head, so `leading` is emptied when they were.
+/// are the first key's head, so `leading` is emptied when there were any, whatever the program wrote there.
 pub(crate) fn xml_decoder_comments(comments: &mut EncoderComments, leading: &mut String) {
     #[cfg(feature = "std")]
     {
         let guard = XML_DECODER_COMMENTS
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(root) = guard.as_ref() {
+        if let Some((root, headed)) = guard.as_ref() {
             // A comment the text leaves after the document is one of a node's, not the document's.
             if matches!(comments.members, EncoderMembers::Map(_)) {
                 node_comments(&mut comments.own, root);
             }
-            if overlay_members(comments, root) {
+            if overlay_members(comments, root) && *headed {
                 leading.clear();
             }
         }
