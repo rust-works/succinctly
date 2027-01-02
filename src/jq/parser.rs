@@ -12910,17 +12910,19 @@ impl<'a> Parser<'a> {
     }
 
     /// yq's `flatten(N)` takes bare digits: `(` directly after the name, the digits and `)`,
-    /// with no space, sign or expression between (#10284). The cursor is on the `(`, which the
+    /// with no space or expression between (#10284). `parent(N)` is the same, and `signed`
+    /// lets it take one `-` before the digits (#10289). The cursor is on the `(`, which the
     /// name ended at `name_end`; it is left there for the ordinary read of the argument.
-    fn check_yq_flatten_depth(&self, name_end: usize) -> Result<(), ParseError> {
+    fn check_yq_literal_argument(&self, name_end: usize, signed: bool) -> Result<(), ParseError> {
         let digits_start = self.pos + 1;
         let rest = &self.input[digits_start..];
-        let after = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        let unsigned = rest.strip_prefix('-').filter(|_| signed).unwrap_or(rest);
+        let after = unsigned.trim_start_matches(|c: char| c.is_ascii_digit());
         // A literal yq's lexer cannot read is refused for that first, as for `to_json(N)`.
         if let Some(error) = yq_number_token_out_of_range(self.input, digits_start) {
             return Err(error);
         }
-        if self.pos == name_end && after.len() < rest.len() && after.starts_with(')') {
+        if self.pos == name_end && after.len() < unsigned.len() && after.starts_with(')') {
             return Ok(());
         }
         Err(ParseError::new(
@@ -15906,7 +15908,7 @@ impl<'a> Parser<'a> {
             let name_end = self.pos;
             if self.opens_argument() {
                 if self.mode == ParserMode::Yq && !self.jq_extensions {
-                    self.check_yq_flatten_depth(name_end)?;
+                    self.check_yq_literal_argument(name_end, false)?;
                 }
                 self.next();
                 self.skip_ws();
@@ -16299,8 +16301,12 @@ impl<'a> Parser<'a> {
         if self.matches_keyword("parent") {
             let keyword_start = self.pos;
             self.consume_keyword("parent");
+            let name_end = self.pos;
             if self.opens_argument() {
                 // parent(n) - nth parent
+                if self.mode == ParserMode::Yq && !self.jq_extensions {
+                    self.check_yq_literal_argument(name_end, true)?;
+                }
                 self.next();
                 self.skip_ws();
                 let n = self.parse_expr()?;

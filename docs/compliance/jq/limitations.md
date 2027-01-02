@@ -12915,7 +12915,7 @@ is evaluated at the position now, on every route -- the walk
 `["a"]` then `[]`, and `.a.b | [parent((0,1)) | path]` is
 `[["a","b"],["a"]]`. Neither reference can express the shape (jq has no
 `parent`; real yq accepts only a literal `n`, `parent(0+1)` is `bad
-expression` in v4.53.3), so this is the tree-structural model's answer, the
+expression` in v4.53.3, and `succinctly yq` takes a computed `n` only with `--jq-extensions`), so this is the tree-structural model's answer, the
 same one a computed bracket's component stream gets.
 
 ### `range`'s own accumulation cap (#2089): a resource-exhaustion guard, now raising instead of silently truncating

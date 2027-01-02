@@ -23,6 +23,11 @@ fn run(filter: &str, doc: &str) -> Result<(String, String, i32)> {
     run_yq_stdin_with_stderr(filter, doc, JSON)
 }
 
+/// [`run`] with `--jq-extensions`, which `parent(f)` needs (#10289).
+fn run_ext(filter: &str, doc: &str) -> Result<(String, String, i32)> {
+    run_yq_stdin_with_stderr(filter, doc, &[JSON, &["--jq-extensions"]].concat())
+}
+
 /// Core `parent` / `parent(n)` assignments, root replacement, at-root no-ops, chained `parent`,
 /// and downstream navigation (`parent | .other`).
 #[test]
@@ -286,8 +291,6 @@ fn assign_through_parent_core_and_parent_n_8934() -> Result<()> {
         ),
         ("(.a | parent(-1)) = 5", "5\n"),
         ("(.a | parent(-2)) = 5", "{\"a\":5,\"g\":4}\n"),
-        // Succinctly extension: empty `parent(select(false))` yields 0 targets.
-        ("(.a.b.c.d | parent(select(false))) = 5", DEEP_JSON),
     ];
     for (filter, expected) in deep_cases {
         let (out, err, code) = run(filter, DEEP)?;
@@ -298,8 +301,12 @@ fn assign_through_parent_core_and_parent_n_8934() -> Result<()> {
         );
     }
 
+    // Succinctly extension: empty `parent(select(false))` yields 0 targets.
+    let (out, err, code) = run_ext("(.a.b.c.d | parent(select(false))) = 5", DEEP)?;
+    assert_eq!((code, out.as_str(), err.as_str()), (0, DEEP_JSON, ""));
+
     // Succinctly extension: dynamic `parent(.k)` evaluates `.k` against the current node.
-    let (out, err, code) = run("(.a.b | parent(.k)) = 5", "a: {b: {k: 1}}\n")?;
+    let (out, err, code) = run_ext("(.a.b | parent(.k)) = 5", "a: {b: {k: 1}}\n")?;
     assert_eq!((code, out.as_str(), err.as_str()), (0, "{\"a\":5}\n", ""));
 
     // `//=` requires `--jq-extensions` (#6981).
@@ -640,7 +647,7 @@ fn assign_through_parent_errors_yaml_presentation_and_jq_unchanged_8934() -> Res
         ("a: []\n", "(.a[-1] | parent) = 5"),
     ];
     for (doc, filter) in error_cases {
-        let (out, err, code) = run(filter, doc)?;
+        let (out, err, code) = run_ext(filter, doc)?;
         assert_eq!(code, 1, "{filter}");
         assert_eq!(out, "", "{filter}");
         assert_ne!(err, "", "{filter}");
@@ -910,7 +917,7 @@ fn assign_through_parent_review_regressions_8934() -> Result<()> {
         (MAP, "([1, 2] | .[0] | parent) |= error(\"boom\")"),
         (MAP, "(.missing[] | parent(\"x\")) = 5"),
     ] {
-        let (out, err, code) = run(filter, doc)?;
+        let (out, err, code) = run_ext(filter, doc)?;
         assert_eq!(code, 1, "{filter}");
         assert_eq!(out, "", "{filter}");
         assert_ne!(err, "", "{filter}");

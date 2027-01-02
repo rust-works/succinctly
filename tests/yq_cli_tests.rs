@@ -39600,8 +39600,12 @@ fn test_yq_parent_n_negative_wraps_like_real_yq_1487() -> Result<()> {
 /// attempting to wrap a non-whole hop count.
 #[test]
 fn test_yq_parent_n_negative_fractional_has_no_oracle_and_errors_1487() -> Result<()> {
-    let (out, stderr, code) =
-        run_yq_stdin_with_stderr(".a.b.c | parent(-0.5)", "a:\n  b:\n    c: 1\n", &[])?;
+    // Without `--jq-extensions` it is a parse error here too (#10289).
+    let (out, stderr, code) = run_yq_stdin_with_stderr(
+        ".a.b.c | parent(-0.5)",
+        "a:\n  b:\n    c: 1\n",
+        &["--jq-extensions"],
+    )?;
     assert_eq!(out, "", "stderr={stderr}");
     assert_ne!(code, 0);
     assert!(
@@ -43337,9 +43341,6 @@ fn test_path_context_cursor_walk_falls_back_2061() -> Result<()> {
         // evaluator's `{}` -- which this row used to pin, back when the
         // walk handed the shape to it -- is #2421's remaining half.
         (".a.b | parent(5)", r#"{"a":{"b":1}}"#, ""),
-        // A computed `n` would have to materialize the current value to
-        // evaluate it -- the very cost being removed.
-        (".a.b | parent(1 - 1) | key", r#"{"a":{"b":1}}"#, r#""b""#),
         // `key` replaces the position with a computed value, so a later
         // stage has no document node to navigate from.
         (".a | key | length", r#"{"a":1}"#, "1"),
@@ -43366,6 +43367,16 @@ fn test_path_context_cursor_walk_falls_back_2061() -> Result<()> {
         assert_eq!(code, 0, "`{filter}` on `{input}`: {out:?}");
         assert_eq!(out.trim(), want, "`{filter}` on `{input}`");
     }
+
+    // A computed `n` would have to materialize the current value to evaluate
+    // it -- the very cost being removed. It needs `--jq-extensions` (#10289).
+    let (out, code) = run_yq_stdin(
+        ".a.b | parent(1 - 1) | key",
+        r#"{"a":{"b":1}}"#,
+        &["-o", "json", "-I0", "--jq-extensions"],
+    )?;
+    assert_eq!(code, 0, "out: {out:?}");
+    assert_eq!(out.trim(), r#""b""#);
 
     // An out-of-bounds index used to raise on the bridge (#2213 fixed this
     // too, matching real yq v4.53.3's `0` -- #2146's own table row).
