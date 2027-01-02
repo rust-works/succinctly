@@ -121,7 +121,7 @@ pub(super) fn replay_presentation<W: AsRef<[u64]> + Clone>(
         // anchor, which the result has from the write itself: the replay starts from a bare mapping.
         let written_root = input
             .as_ref()
-            .filter(|(value, _)| value.is_null() && reshape_presentation::writes_below_root(expr))
+            .filter(|(value, _)| value.is_null() && reshape_presentation::writes_field_paths(expr))
             .map(|_| docs[0].1.meta().clone());
         // #5053: a `map` of the document's node answers a new one, but passes an empty one through.
         if let Some((value, tree)) = input.as_mut() {
