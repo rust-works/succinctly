@@ -5510,6 +5510,17 @@ fn plain_timestamp<C: DocumentCursor, V: DocumentValue>(cursor: &C, value: &V) -
         && crate::yaml::go_yaml_resolved_tag(&text) == "!!timestamp"
 }
 
+/// Whether `cursor` is a node of the input that yq tags `!!str`, a quoted date among them (#10189).
+/// `false` for one of a text the run wrote itself, JSON or YAML, where a plain date of the input can
+/// be quoted.
+#[cold]
+#[inline(never)]
+fn yq_node_is_str<V: DocumentValue>(cursor: &V::Cursor) -> bool {
+    !cursor.is_rewritten()
+        && !cursor.materializes_members_one_to_one()
+        && yq_type_tag(&cursor.value(), Some(*cursor)) == "!!str"
+}
+
 /// Whether a string-valued YAML cursor is actually a non-`!!str` node (custom tag, explicit
 /// non-`!!str` tag, plain timestamp, or plain `<<` merge scalar), for which yq's `tostring` sets
 /// `"double"` style (#9492).
@@ -81425,7 +81436,11 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                         SortKey::ByEmpty | SortKey::ByOne(_) | SortKey::ByMany(_) => None,
                     })
                     .collect();
-                crate::jq::eval::yq_extremum_index(&owned, matches!(builtin, Builtin::Max))
+                crate::jq::eval::yq_extremum_index(&owned, matches!(builtin, Builtin::Max), &|at| {
+                    keyed
+                        .get(at)
+                        .is_some_and(|(_, cursor)| yq_node_is_str::<V>(cursor))
+                })
             };
             match picked {
                 Ok(at) => keyed

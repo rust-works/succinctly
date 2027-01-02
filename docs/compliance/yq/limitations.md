@@ -7752,6 +7752,9 @@ position and then by length, as `sort_by(.a, .b)` is in yq. jq mode is untouched
   A date that was quoted in the document is `!!str` to yq and compares as text there, where it is read as a time here ([#7057](https://github.com/rust-works/succinctly/issues/7057)); the two agree unless the layouts or offsets differ.
   A sort that mixes timestamps with other strings or numbers is not a total preorder, so it goes through the Go-ported stable sort, as the other mixed arrays do.
   In `min` and `max` a timestamp element reads the running pick as a time too: a pick that is no timestamp raises the error reading it as one gives (`[plain, 2001-12-14] | min`), and a timestamp pick against a string that is none is refused with `!!str not yet supported for comparison`.
+  A quoted date that is the pick is `!!str` to yq, which compares it with such a string as text: `["2024-01-02", "latest", "main"] | max` is `main`.
+  So it does here where `min` or `max` reads a sequence of the input itself ([#10189](https://github.com/rust-works/succinctly/issues/10189)); a mapping, a sequence the filter built or wrote, a `del` or update target, the body of a `with_dtf`, a document with an alias and an `--eval-all` run hold no quoting, and there the quoted date is still refused as a plain one is.
+  Text that only the `with_dtf` layout reads as a date is refused there too, quoted or not, where yq compares it as text: `with_dtf("02-Jan-2006"; .l | max)` over `l: [12-Jun-2011, zz]` is `zz` in yq.
 - **An absent key in a `sort_by` key filter** is no output, as in yq ([#4054](https://github.com/rust-works/succinctly/issues/4054),
   [#4387](https://github.com/rust-works/succinctly/issues/4387)). yq evaluates the key through `ReadOnlyClone`,
   so an element lacking the key has a shorter key list (`[]` for `.k`, `[9]` for `.x, .y`) rather than one
