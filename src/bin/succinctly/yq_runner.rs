@@ -1063,8 +1063,21 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     //
     // #10118: a fold that only writes its document answers that document's own node, whichever of
     // its two readings a document is evaluated by.
+    //
+    // #10128: so does a merge of the document with metadata writes behind it. For YAML output only,
+    // the one that prints metadata.
+    let prints_metadata = args.output_format == OutputFormat::Yaml
+        && output_encoder.is_none()
+        && !args.pretty_print
+        && transcoded_input().is_none();
     let in_place = (!args.eval_all)
-        .then(|| fold_copies::as_document_update(&program.expr))
+        .then(|| {
+            fold_copies::as_document_update(&program.expr).or_else(|| {
+                prints_metadata
+                    .then(|| select_bodies::merge_then_metadata(&program.expr))
+                    .flatten()
+            })
+        })
         .flatten();
     let OriginPolicy {
         results_have_no_document,
