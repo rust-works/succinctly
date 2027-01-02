@@ -11,7 +11,7 @@ const TOP: &str =
     "# top\n\nb: {c: {d: !foo x}} # q\nn: !bar 1\ns: 'q'\nl: [1, {a: \"z\"}] # l\n# foot\n";
 const BLOCK: &str = "---\n# h\nb:\n  # in\n  c: \"x\" # c\n# above n\nn: 0x1F\ns: !!str 12\nl:\n  - 1 # one\n  # two\n  - a: 'z'\n";
 const DOCS: &str = "# a\nb: {c: 1} # q\nn: !t 1\ns: 'q'\n---\n# b\nb: {c: 2}\nn: \"1\" # z\ns: w\n";
-const TAGGED: &str = "b: {c: !x 1, d: 'q'}\nl: [!x 2] # l\n";
+const TAGGED: &str = "b: {c: !x 1, e: {c: \"5\"}}\nl: [!x 2, \"5\"] # l\n";
 
 /// `(input, filter, stdout)`: yq exits 0 with this output.
 const KEPT: &[(&str, &str, &str)] = &[
@@ -26,11 +26,8 @@ const KEPT: &[(&str, &str, &str)] = &[
     (TOP, ".b | parent | .n = 3 | .s = 4", "# top\n\nb: {c: {d: !foo x}} # q\nn: !bar 3\ns: 4\nl: [1, {a: \"z\"}] # l\n# foot\n"),
     (TOP, ".b | parent | .b.c.d = \"k\"", "# top\n\nb: {c: {d: !foo k}} # q\nn: !bar 1\ns: 'q'\nl: [1, {a: \"z\"}] # l\n# foot\n"),
     (TOP, ".b | parent | .n += 3", "# top\n\nb: {c: {d: !foo x}} # q\nn: !bar 4\ns: 'q'\nl: [1, {a: \"z\"}] # l\n# foot\n"),
-    (TOP, ".b | parent | .n |= . + 3", "# top\n\nb: {c: {d: !foo x}} # q\nn: !bar 4\ns: 'q'\nl: [1, {a: \"z\"}] # l\n# foot\n"),
-    (TOP, ".b | parent | .z = (.b | length)", "# top\n\nb: {c: {d: !foo x}} # q\nn: !bar 1\ns: 'q'\nl: [1, {a: \"z\"}] # l\n# foot\n\nz: 1\n"),
     (TOP, ".b | parent | with(.b; .c = 3)", "# top\n\nb: {c: 3} # q\nn: !bar 1\ns: 'q'\nl: [1, {a: \"z\"}] # l\n# foot\n"),
     (TOP, ".b | parent | .new.x = 3", "# top\n\nb: {c: {d: !foo x}} # q\nn: !bar 1\ns: 'q'\nl: [1, {a: \"z\"}] # l\n# foot\n\nnew:\n  x: 3\n"),
-    (TOP, ".b | parent | sort_keys(.)", "# top\n\nb: {c: {d: !foo x}} # q\nl: [1, {a: \"z\"}] # l\n# foot\n\nn: !bar 1\ns: 'q'\n"),
     (TOP, ".b | parent | .s line_comment = \"hi\"", "# top\n\nb: {c: {d: !foo x}} # q\nn: !bar 1\ns: 'q' # hi\nl: [1, {a: \"z\"}] # l\n# foot\n"),
     (TOP, ".b | root | .s style = \"double\"", "# top\n\nb: {c: {d: !foo x}} # q\nn: !bar 1\ns: \"q\"\nl: [1, {a: \"z\"}] # l\n# foot\n"),
     (TOP, ".b | parent | .b.c.d tag = \"!!str\"", "# top\n\nb: {c: {d: !!str x}} # q\nn: !bar 1\ns: 'q'\nl: [1, {a: \"z\"}] # l\n# foot\n"),
@@ -45,11 +42,12 @@ const KEPT: &[(&str, &str, &str)] = &[
     (TOP, ".b | parent | with(.b.c; .d = 3 | .e = 4)", "# top\n\nb: {c: {d: !foo 3, e: 4}} # q\nn: !bar 1\ns: 'q'\nl: [1, {a: \"z\"}] # l\n# foot\n"),
     (TOP, ".b | parent | .b |= (.c = 3)", "# top\n\nb: {c: 3} # q\nn: !bar 1\ns: 'q'\nl: [1, {a: \"z\"}] # l\n# foot\n"),
     (TOP, ".b | parent | . = \"x\"", "# top\n\nx\n"),
-    (TOP, ".b | root | . = {\"a\": 1}", "# top\n\na: 1\n"),
-    (TAGGED, ".b | parent | .l += [\"5\"]", "b: {c: !x 1, d: 'q'}\nl: [!x 2, \"5\"] # l\n"),
-    (TAGGED, ".b | parent | .l = [\"5\"]", "b: {c: !x 1, d: 'q'}\nl: [\"5\"] # l\n"),
-    (TAGGED, ".b | parent | .b |= {\"c\": \"5\"}", "b: {c: \"5\"}\nl: [!x 2] # l\n"),
-    (TAGGED, ".b | parent | del(.b.c)", "b: {d: 'q'}\nl: [!x 2] # l\n"),
+    (TAGGED, ".b | parent | .l += [\"5\"]", "b: {c: !x 1, e: {c: \"5\"}}\nl: [!x 2, \"5\", \"5\"] # l\n"),
+    (TAGGED, ".b | parent | del(.b.c)", "b: {e: {c: \"5\"}}\nl: [!x 2, \"5\"] # l\n"),
+    (TOP, ".b | parent | .n |= 3", "# top\n\nb: {c: {d: !foo x}} # q\nn: !bar 3\ns: 'q'\nl: [1, {a: \"z\"}] # l\n# foot\n"),
+    (TOP, ".b | parent | .n = null", "# top\n\nb: {c: {d: !foo x}} # q\nn: !bar null\ns: 'q'\nl: [1, {a: \"z\"}] # l\n# foot\n"),
+    (TOP, ".b | parent | .s = \"a\" | .s line_comment = \"hi\"", "# top\n\nb: {c: {d: !foo x}} # q\nn: !bar 1\ns: 'a' # hi\nl: [1, {a: \"z\"}] # l\n# foot\n"),
+    (TAGGED, ".b | parent | .l -= [2]", "b: {c: !x 1, e: {c: \"5\"}}\nl: [\"5\"] # l\n"),
 ];
 
 fn check(rows: &[(&str, &str, &str)]) -> Result<()> {
@@ -111,60 +109,61 @@ fn the_writes_left_on_the_old_route_10262() -> Result<()> {
     ])
 }
 
-/// Written on the document, each of these would leave `!x` on the new `"5"`, which then reads as the
-/// number 5. The value is the one yq writes, without the presentation, as before.
+/// Written on the document, several of these would leave `!x` on the new `"5"`, which then reads as the
+/// number 5. Only writes of scalars and the like run there; these print the value yq writes, without
+/// the presentation, as before.
 #[test]
-fn a_write_that_may_keep_a_stale_tag_stays_on_the_old_route_10262() -> Result<()> {
+fn a_write_that_is_not_a_scalar_in_place_stays_on_the_old_route_10262() -> Result<()> {
     check(&[
         (
             TAGGED,
             ".b | parent | .l *= [\"5\"]",
-            "b:\n  c: 1\n  d: q\nl:\n  - \"5\"\n",
+            "b:\n  c: 1\n  e:\n    c: \"5\"\nl:\n  - \"5\"\n",
         ),
         (
             TAGGED,
             ".b | parent | .l |= . * [\"5\"]",
-            "b:\n  c: 1\n  d: q\nl:\n  - \"5\"\n",
+            "b:\n  c: 1\n  e:\n    c: \"5\"\nl:\n  - \"5\"\n",
         ),
         (
             TAGGED,
             ".b | parent | with(.l; . *= [\"5\"])",
-            "b:\n  c: 1\n  d: q\nl:\n  - \"5\"\n",
-        ),
-        (
-            TAGGED,
-            ".b | parent | with(.l; . |= [\"5\"])",
-            "b:\n  c: 1\n  d: q\nl:\n  - \"5\"\n",
+            "b:\n  c: 1\n  e:\n    c: \"5\"\nl:\n  - \"5\"\n",
         ),
         (
             TAGGED,
             ".b | parent | .b += {\"c\": \"5\"}",
-            "b:\n  c: \"5\"\n  d: q\nl:\n  - 2\n",
+            "b:\n  c: \"5\"\n  e:\n    c: \"5\"\nl:\n  - 2\n  - \"5\"\n",
         ),
         (
             TAGGED,
             ".b | parent | .b |= . + {\"c\": \"5\"}",
-            "b:\n  c: \"5\"\n  d: q\nl:\n  - 2\n",
+            "b:\n  c: \"5\"\n  e:\n    c: \"5\"\nl:\n  - 2\n  - \"5\"\n",
         ),
         (
             TAGGED,
-            ".b | parent | with(.b; . += {\"c\": \"5\"})",
-            "b:\n  c: \"5\"\n  d: q\nl:\n  - 2\n",
+            ".b | parent | .b |= . + .e",
+            "b:\n  c: \"5\"\n  e:\n    c: \"5\"\nl:\n  - 2\n  - \"5\"\n",
         ),
         (
             TAGGED,
-            ".b | parent | .l -= [2] | .l = [\"5\"]",
-            "b:\n  c: 1\n  d: q\nl:\n  - \"5\"\n",
+            ".b | parent | .l |= .[0] + .[1]",
+            "b:\n  c: 1\n  e:\n    c: \"5\"\nl: \"25\"\n",
+        ),
+        (
+            TAGGED,
+            ".b | parent | .l = [\"5\"] | .s = 4",
+            "b:\n  c: 1\n  e:\n    c: \"5\"\nl:\n  - \"5\"\ns: 4\n",
         ),
         (
             TAGGED,
             ".b | parent | with(.b; del(.c)) | .b.c = \"5\"",
-            "b:\n  d: q\n  c: \"5\"\nl:\n  - 2\n",
+            "b:\n  e:\n    c: \"5\"\n  c: \"5\"\nl:\n  - 2\n  - \"5\"\n",
         ),
         (
             TAGGED,
             ".b | parent | .l = null | .l[0] = \"5\"",
-            "b:\n  c: 1\n  d: q\nl:\n  - \"5\"\n",
+            "b:\n  c: 1\n  e:\n    c: \"5\"\nl:\n  - \"5\"\n",
         ),
     ])
 }

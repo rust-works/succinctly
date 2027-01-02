@@ -964,7 +964,7 @@ fn program_for_document<W: AsRef<[u64]> + Clone>(
 /// answers on `cursor`, when the node-by-node route of #8244 answers this document: the shape
 /// [`split_leading_filtering_nav`] takes, on a document with no alias, with every node
 /// [`navigated_nodes`] accepts, and with no right side but a literal or one computed from the node
-/// ([`writes_only`]).
+/// ([`writes_only_node_values`]), or the document alone ([`writes_scalars_in_place`]).
 pub(super) fn filtering_nav_route<'a, W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'a, W>,
     expr: &Expr,
@@ -973,17 +973,17 @@ pub(super) fn filtering_nav_route<'a, W: AsRef<[u64]> + Clone>(
         return None;
     }
     let FilteringNavSplit { binds, nav, rest } = split_leading_filtering_nav(expr)?;
-    let on_node = writes_only(&rest, WrittenOn::Node);
-    if !on_node && !climbs(&nav) {
+    let on_node = writes_only_node_values(&rest);
+    let on_document = climbs(&nav) && writes_scalars_in_place(&rest);
+    if !on_node && !on_document {
         return None;
     }
     let nodes = navigated_nodes(&nav, cursor)?;
     let whole = cursor.bp_position();
-    let allowed = if nodes.iter().any(|node| node.bp_position() == whole) {
-        writes_only(&rest, WrittenOn::Document) && !may_keep_a_stale_tag(&rest)
-    } else {
-        on_node
-    };
+    // A selection of the document (`select(c) | ...`) answers which document it is (#2705), and
+    // is the whole document's route.
+    let at_document = nodes.iter().any(|node| node.bp_position() == whole);
+    let allowed = if at_document { on_document } else { on_node };
     if !allowed {
         return None;
     }
@@ -1001,32 +1001,19 @@ pub(super) fn filtering_nav_route<'a, W: AsRef<[u64]> + Clone>(
 /// `comments` write; and a `tag` write beside a value write (`.x = "1" | .x tag = "!!int"`), which
 /// yq applies to the value written. Those keep their earlier answer or refusal.
 pub(super) fn writes_only_closed_values(rest: &Expr) -> bool {
-    writes_only(rest, WrittenOn::EachDocument)
+    writes_only(rest, false)
 }
 
-/// What the writes [`writes_only`] judges run on.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WrittenOn {
-    /// A node of each document of an `ea` list, which evaluates the right side of a `=` over
-    /// every document: closed literals only.
-    EachDocument,
-    /// A node below the document, as if it were one.
-    Node,
-    /// The document itself, which a navigation climbed back to (#10262).
-    Document,
+/// [`writes_only_closed_values`], where a `|=` or a `=` may also write what it computes from the
+/// node alone ([`computed_from_node`]): `.x |= . + 1`, `.x = "a \(.y)"` (#10159). A `=` only where
+/// that is a text or a length ([`makes_text_or_length`]). Not a `+=`, whose right side yq reads
+/// over every node of the navigation, and not for `ea`, which evaluates the right side of a `=` over
+/// every document.
+fn writes_only_node_values(rest: &Expr) -> bool {
+    writes_only(rest, true)
 }
 
-/// [`writes_only_closed_values`], where on a node or the document a `|=` or a `=` may also write
-/// what it computes from the node alone ([`computed_from_node`]): `.x |= . + 1`, `.x = "a \(.y)"`
-/// (#10159). A `=` only where that is a text or a length ([`makes_text_or_length`]). Not a `+=`,
-/// whose right side yq reads over every node of the navigation.
-///
-/// On the document (#10262) a `=`, `|=` or `del` may also replace the node itself, which keeps the
-/// comments above it there, and a `|=` or `with` may hold writes of these kinds.
-/// [`may_keep_a_stale_tag`] says which of these still keep the earlier route.
-fn writes_only(rest: &Expr, on: WrittenOn) -> bool {
-    let computed = on != WrittenOn::EachDocument;
-    let on_document = on == WrittenOn::Document;
+fn writes_only(rest: &Expr, computed: bool) -> bool {
     let mut value_writes = false;
     let declined = jq::walk::any_subexpr(rest, &mut |e| match e {
         Expr::Assign { path, value } => {
@@ -1037,7 +1024,7 @@ fn writes_only(rest: &Expr, on: WrittenOn) -> bool {
                         .is_some_and(|target| computed_from_node(value, Some(target.as_slice())))
             };
             let allowed = is_closed_literal(value) || (computed && from_node());
-            !allowed || (!on_document && is_the_node(path))
+            !allowed || is_the_node(path)
         }
         Expr::CompoundAssign { path, value, .. } | Expr::AlternativeAssign { path, value } => {
             value_writes = true;
@@ -1047,15 +1034,12 @@ fn writes_only(rest: &Expr, on: WrittenOn) -> bool {
             value_writes = true;
             let from_node =
                 || names_members(path) && !is_the_node(filter) && computed_from_node(filter, None);
-            // The writes in it are judged on their own, as the walk goes on into them.
-            let writes = || holds_write(filter) && is_alias_sensitive_assign(filter);
-            let allowed =
-                is_closed_literal(filter) || (computed && from_node()) || (on_document && writes());
-            !allowed || (!on_document && is_the_node(path))
+            let allowed = is_closed_literal(filter) || (computed && from_node());
+            !allowed || is_the_node(path)
         }
         Expr::Builtin(Builtin::Del(path)) => {
             value_writes = true;
-            (!on_document && is_the_node(path)) || static_nav_steps(path).is_none()
+            is_the_node(path) || static_nav_steps(path).is_none()
         }
         Expr::Builtin(Builtin::SetPath(..) | Builtin::DelPaths(_)) => true,
         Expr::MetaAssign { value, .. } => !is_closed_literal(value),
@@ -1067,60 +1051,88 @@ fn writes_only(rest: &Expr, on: WrittenOn) -> bool {
         || (value_writes && writes_tag(rest)))
 }
 
-/// Whether `rest`, writes [`writes_only`] takes on the document, may leave a tag of the source on a
-/// member that yq writes as a new node (#10262): over `l: [!x 2]`, `.l *= ["5"]` prints `[!x 5]`,
-/// a number, where yq prints `["5"]`. The document's tree is matched to the written value once all
-/// writes are made, by key and by place, and cannot tell a replaced member from an updated one.
-///
-/// So a merge or other arithmetic with an array or object is one, save an array behind `+=` or
-/// `-=`. A lone write may otherwise hold an array or object, hand on a member (`.b |= .c`), write
-/// `null` or delete; beside another write, one inside a `with` or `|=` included, each of these is one.
-fn may_keep_a_stale_tag(rest: &Expr) -> bool {
-    let holds =
-        |part: &Expr, mut wanted: fn(&Expr) -> bool| jq::walk::any_subexpr(part, &mut wanted);
-    let object: fn(&Expr) -> bool = |e| matches!(e, Expr::Object(_));
-    let collection: fn(&Expr) -> bool = |e| matches!(e, Expr::Object(_) | Expr::Array(_));
-    let collection_or_null: fn(&Expr) -> bool = |e| {
+/// Whether a stage of the pipe `nav` is `parent` or `parent(n)`, which `root` is too. One inside a
+/// `select`'s condition is not a stage.
+fn climbs(nav: &Expr) -> bool {
+    let mut stages = Vec::new();
+    flatten_plain_pipe(nav, &mut stages);
+    stages.iter().any(|stage| {
         matches!(
-            e,
-            Expr::Object(_) | Expr::Array(_) | Expr::Literal(Literal::Null)
+            strip_parens(stage),
+            Expr::Builtin(Builtin::Parent | Builtin::ParentN(_))
         )
-    };
-    let arithmetic: fn(&Expr) -> bool = |e| matches!(e, Expr::Arithmetic { .. });
-    let mut writes = 0usize;
-    let mut only_alone = false;
-    let merges = jq::walk::any_subexpr(rest, &mut |e| match e {
-        Expr::Assign { value, .. } | Expr::AlternativeAssign { value, .. } => {
-            writes += 1;
-            only_alone |= holds(value, collection_or_null);
-            false
+    })
+}
+
+/// Whether `rest` may run on the document that a navigation climbed back to (#10262): every stage
+/// writes a scalar literal at a static path (`=`, `|=`, `+=`, `-=`, or those in a `with`), or a
+/// literal `line_comment`, `style` or `tag`. A `null`, a `del`, and a `+=` or `-=` of an array only
+/// as the one value write, outside a `with`; a `tag` beside no value write.
+///
+/// Anything else may leave a tag of the source on a member that yq writes as a new node: written
+/// on the document, `.l *= ["5"]` over `l: [!x 2]` prints `[!x 5]`, a number, as the document's tree
+/// is matched to the written value by key and place.
+fn writes_scalars_in_place(rest: &Expr) -> bool {
+    let mut stages = Vec::new();
+    flatten_plain_pipe(rest, &mut stages);
+    let values = stages
+        .iter()
+        .filter(|stage| !matches!(strip_parens(stage), Expr::MetaAssign { .. }))
+        .count();
+    (values == 0 || !writes_tag(rest))
+        && stages
+            .iter()
+            .all(|stage| writes_scalar_in_place(stage, values == 1))
+}
+
+/// Whether `stage` is one of the writes of [`writes_scalars_in_place`], `alone` when it is the one
+/// value write.
+fn writes_scalar_in_place(stage: &Expr, alone: bool) -> bool {
+    let is_static = |path: &Expr| static_nav_steps(path).is_some();
+    match strip_parens(stage) {
+        Expr::Assign { path, value } => is_static(path) && is_scalar_literal(value, alone),
+        Expr::Update { path, filter } => {
+            let mut body = Vec::new();
+            flatten_plain_pipe(filter, &mut body);
+            is_static(path)
+                && (is_scalar_literal(filter, alone)
+                    || body
+                        .iter()
+                        .all(|stage| writes_scalar_in_place(stage, false)))
         }
-        Expr::CompoundAssign { op, value, .. } => {
-            writes += 1;
-            only_alone |= holds(value, collection_or_null);
-            holds(value, object)
-                || (holds(value, collection) && !matches!(op, AssignOp::Add | AssignOp::Sub))
+        Expr::CompoundAssign {
+            op: AssignOp::Add | AssignOp::Sub,
+            path,
+            value,
+        } => {
+            let array = || match strip_parens(value) {
+                Expr::Array(items) => match strip_parens(items) {
+                    Expr::Comma(items) => items.iter().all(|item| is_scalar_literal(item, true)),
+                    item => is_scalar_literal(item, true),
+                },
+                _ => false,
+            };
+            is_static(path) && (is_scalar_literal(value, alone) || (alone && array()))
         }
-        Expr::Update { filter, .. } => {
-            writes += 1;
-            only_alone |= holds(filter, collection_or_null)
-                || !(is_closed_literal(filter)
-                    || makes_text_or_length(filter)
-                    || holds_write(filter));
-            holds(filter, collection) && holds(filter, arithmetic)
-        }
-        Expr::Builtin(Builtin::Del(_)) => {
-            writes += 1;
-            only_alone = true;
-            false
-        }
-        Expr::Builtin(Builtin::SortKeys(_)) => {
-            writes += 1;
-            false
-        }
+        Expr::Builtin(Builtin::Del(path)) => alone && is_static(path),
+        Expr::MetaAssign {
+            target,
+            slot: MetaSlot::LineComment | MetaSlot::Style | MetaSlot::Tag,
+            value,
+            is_update: false,
+        } => is_static(target) && is_scalar_literal(value, false),
         _ => false,
-    });
-    merges || (writes > 1 && only_alone)
+    }
+}
+
+/// Whether `value` is a string, number or boolean literal, or a `null` where `null` says so.
+fn is_scalar_literal(value: &Expr, null: bool) -> bool {
+    match value {
+        Expr::Literal(Literal::Null) => null,
+        Expr::Literal(_) => true,
+        Expr::Paren(inner) | Expr::Negate(inner) => is_scalar_literal(inner, null),
+        _ => false,
+    }
 }
 
 /// Whether `value`, the right side of a write, is computed from literals and the node alone:
@@ -1211,27 +1223,14 @@ fn is_the_node(path: &Expr) -> bool {
     }
 }
 
-/// Whether a stage of the pipe `nav` is `parent` or `parent(n)`, which `root` is too. One inside a
-/// `select`'s condition is not a stage.
-fn climbs(nav: &Expr) -> bool {
-    let mut stages = Vec::new();
-    flatten_plain_pipe(nav, &mut stages);
-    stages.iter().any(|stage| {
-        matches!(
-            strip_parens(stage),
-            Expr::Builtin(Builtin::Parent | Builtin::ParentN(_))
-        )
-    })
-}
-
 /// The nodes `nav` answers on `cursor`, each a node of the document that carries its own
-/// presentation (#8244), or the document alone where `nav` climbs back to it (`.b | parent`,
-/// #10262); `None` when an answer is anything else (a computed value, the document itself
-/// otherwise, a sequence item with a comment after its `-`, which the parent walk holds, a node
-/// with a comment above it, a tagged or anchored scalar), when there is none, when the navigation
-/// raises, or when one answer is another or lies inside another (`..` answers a mapping and its
-/// members): yq writes the nodes in place, so the outer answer prints what the writes on the
-/// inner ones did, which a write run on each node alone cannot show.
+/// presentation (#8244), or the document alone (`.b | parent`, #10262); `None` when an answer is
+/// anything else (a computed value, the document beside another answer, a sequence item with a
+/// comment after its `-`, which the parent walk holds, a node with a comment above it, a tagged or
+/// anchored scalar), when there is none, when the navigation raises, or when one answer is another
+/// or lies inside another (`..` answers a mapping and its members): yq writes the nodes in place,
+/// so the outer answer prints what the writes on the inner ones did, which a write run on each node
+/// alone cannot show.
 fn navigated_nodes<'a, W: AsRef<[u64]> + Clone>(
     nav: &Expr,
     cursor: YamlCursor<'a, W>,
@@ -1246,15 +1245,14 @@ fn navigated_nodes<'a, W: AsRef<[u64]> + Clone>(
         }
         nodes_only
     });
-    // No node at all, or the document itself (`select(c) | ...`), is the whole document's route:
-    // a metadata write over an empty list still reads its right side there (#8164), and a
-    // selection of the document answers which document it is (#2705).
+    // No node at all is the whole document's route: a metadata write over an empty list still
+    // reads its right side there (#8164).
     if control.is_some() || !nodes_only || nodes.is_empty() {
         return None;
     }
     let whole = cursor.bp_position();
     if nodes.iter().any(|node| node.bp_position() == whole) {
-        return (nodes.len() == 1 && climbs(nav)).then_some(nodes);
+        return (nodes.len() == 1).then_some(nodes);
     }
     let mut seen = std::collections::HashSet::with_capacity(nodes.len());
     if !nodes.iter().all(|node| seen.insert(node.bp_position())) {
