@@ -20697,10 +20697,7 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
         Expr::Arithmetic {
             op, left, right, ..
         } => {
-            if matches!(
-                super::eval_generic::strip_parens(left),
-                Expr::Error(Some(_))
-            ) {
+            if reemit_raises(left) {
                 return yq_empty_context_reemit_in(left, scope.nest());
             }
             let (left, right) = reemit_operands(left, right, scope)?;
@@ -20824,8 +20821,79 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
         once if scope.nested && super::eval_generic::yq_stage_built_once(once) => {
             Some(once.clone())
         }
+        // #10283: a regex call yq refuses raises there as `error` with its message does.
+        #[cfg(feature = "regex")]
+        Expr::Builtin(call) => yq_refused_regex(call).map(|message| {
+            Expr::Error(Some(Box::new(Expr::Literal(Literal::String(
+                message.into(),
+            )))))
+        }),
         _ => None,
     }
+}
+
+/// Whether `expr` is a stage that raises over an empty context before anything beside it is read:
+/// an `error(m)`, or a regex call yq refuses (#10283).
+fn reemit_raises(expr: &Expr) -> bool {
+    let stage = super::eval_generic::strip_parens(expr);
+    #[cfg(feature = "regex")]
+    if let Expr::Builtin(call) = stage {
+        return yq_refused_regex(call).is_some();
+    }
+    matches!(stage, Expr::Error(Some(_)))
+}
+
+/// What yq raises for a `test`, `match`, `capture` or `sub` whose literal pattern or flags it
+/// refuses, `None` for any other call (#10283).
+///
+/// yq reads both before it looks at its input, so it raises over an empty stream too:
+/// `.a[] | test("[")` over `a: []` is an error, and `yq -i` leaves the file alone. The flags come
+/// first (`test("["; "x")` names `x`), and `sub` never reads its own (#1122). A pattern or flags
+/// argument that is not a string literal may read the input, and is left to the evaluation.
+#[cfg(feature = "regex")]
+fn yq_refused_regex(call: &Builtin) -> Option<String> {
+    fn literal(arg: &Expr) -> Option<&str> {
+        match super::eval_generic::strip_parens(arg) {
+            Expr::Literal(Literal::String(text)) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+    let (pattern, flags) = match call {
+        Builtin::Test(re)
+        | Builtin::Match(re)
+        | Builtin::Capture(re)
+        | Builtin::Sub(re, _)
+        | Builtin::SubFlags(re, ..) => (literal(re)?, ""),
+        Builtin::TestFlags(re, flags)
+        | Builtin::MatchFlags(re, flags)
+        | Builtin::CaptureFlags(re, flags) => (literal(re)?, literal(flags)?),
+        _ => return None,
+    };
+    if let Err(refusal) = validate_yq_match_flags(flags) {
+        return Some(refusal.message);
+    }
+    yq_refused_pattern(pattern)
+}
+
+/// Go's refusal of `pattern`, `None` when it accepts it. Asked of every pipe that holds the call, so a
+/// pattern with no operator Go can refuse, or one [`build_regex`] keeps compiled, is not read again.
+/// Only Go's own refusals count: a pattern past the `regex` crate's limits is one yq accepts.
+#[cfg(feature = "regex")]
+fn yq_refused_pattern(pattern: &str) -> Option<String> {
+    if !pattern.contains(['\\', '(', ')', '[', '{', '*', '+', '?']) {
+        return None;
+    }
+    let compiled = REGEX_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .slots
+            .iter()
+            .any(|slot| slot.yq && slot.pattern == pattern && slot.compiled.is_ok())
+    });
+    if compiled {
+        return None;
+    }
+    super::go_regex::translate(pattern).err()
 }
 
 /// Shared empty-context reemit handler for [`Expr::As`] and [`Expr::YqAsWithOuter`] (#8044, #8963).
@@ -20976,11 +21044,7 @@ fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool, nested: bool) -> b
         // (`.users[] | "\(.name)"`), so it counts only where a collection does.
         Expr::StringInterpolation(_) => arrays,
         Expr::Arithmetic { left, right, .. } => {
-            (inner(left) && inner(right))
-                || matches!(
-                    super::eval_generic::strip_parens(left),
-                    Expr::Error(Some(_))
-                )
+            (inner(left) && inner(right)) || reemit_raises(left)
         }
         Expr::Compare { left, .. }
         | Expr::And(left, _)
@@ -21006,7 +21070,8 @@ fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool, nested: bool) -> b
                 && inner(layout)
                 && inner(body)
         }
-        once => nested && super::eval_generic::yq_stage_built_once(once),
+        // #10283: and a regex call yq refuses, whatever it stands in.
+        once => (nested && super::eval_generic::yq_stage_built_once(once)) || reemit_raises(once),
     }
 }
 
@@ -21101,15 +21166,13 @@ fn reemit_stage_is_objects(expr: &Expr) -> bool {
     }
 }
 
-/// Whether `expr` is an `error(m)` that may be a computed object key after an empty stage (#8124),
-/// alone or as a union branch: the constructor raises it, as yq does (`.a.x | {(error(.q)): 1}`
-/// over `a: 1` is `Error: aborted`). Not in a write's right side ([`yq_write_rhs`]), where the
+/// Whether `expr` is an `error(m)`, or a regex call yq refuses (#10283), that may be a computed
+/// object key after an empty stage (#8124), alone or as a union branch: the constructor raises it,
+/// as yq does (`.a.x | {(error(.q)): 1}` over `a: 1` is `Error: aborted`). Not in a write's right side ([`yq_write_rhs`]), where the
 /// object declines as before, nor while an operand or a binding's source is being read
 /// ([`yq_read_only_context`]), where a pipe re-emits a stage of its own that yq may never run.
 fn reemit_key_error(expr: &Expr) -> bool {
-    matches!(expr, Expr::Error(Some(_)))
-        && !yq_write_rhs::active()
-        && !yq_read_only_context::active()
+    reemit_raises(expr) && !yq_write_rhs::active() && !yq_read_only_context::active()
 }
 
 /// The stages yq builds once that are a computed object key after an empty stage (#8075): `now`
