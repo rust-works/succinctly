@@ -6031,10 +6031,12 @@ impl CanonicalNumber {
 /// [`resolve_plain_sourced`] and the DOM route's
 /// `OwnedValue::from_number_literal_plain` share). Printed through `f64`
 /// `Display` instead, a float past `2^53` pads zeros (`...456800`) where yq
-/// prints the integer's exact digits, and a zero keeps its sign. `-0` resolves
-/// as `Int(0)` for JSON, which the literal-preserving callers would echo as
-/// `-0`, so that case is answered here too, from the source text `str_val`: it
-/// is the only integer whose spelling differs from its value, and a plain `0`
+/// prints the integer's exact digits, and a zero keeps its sign.
+///
+/// An integer written with a leading zero after its optional `-` (`007`,
+/// `-00`, #10206), and `-0`, resolve to an `Int` that the literal-preserving
+/// callers would echo as written, so those are answered here too, from the
+/// source text `str_val`. Every other integer spelling, a plain `0` included,
 /// stays on the callers' own cheaper path.
 ///
 /// The single point every canonicalize-aware call site routes through
@@ -6061,8 +6063,10 @@ fn json_sourced_canonical_float(
                 None => CanonicalNumber::Float(f),
             })
         }
-        ResolvedScalar::Int(0) if canonicalize && str_val.starts_with('-') => {
-            Some(CanonicalNumber::Int(0))
+        ResolvedScalar::Int(i)
+            if canonicalize && matches!(str_val.as_bytes(), [b'-', b'0', ..] | [b'0', _, ..]) =>
+        {
+            Some(CanonicalNumber::Int(i))
         }
         _ => None,
     }
@@ -13349,7 +13353,19 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentValue for YamlValue<'a, W> {
                     }
                     // #2802: a spelled integer (`0x1f`, `0o17`, `01`, `+5`) is the text the
                     // document wrote, as a float's `2.0` is; a canonical one is just its value.
-                    ResolvedScalar::Int(_) if is_spelled_int(&str_val) => Some(str_val),
+                    // JSON input's `007` is just its value too, as yq's decoder reads it (#10206).
+                    ResolvedScalar::Int(_)
+                        if is_spelled_int(&str_val)
+                            && !matches!(
+                                s,
+                                YamlString::Unquoted {
+                                    json_sourced: true,
+                                    ..
+                                }
+                            ) =>
+                    {
+                        Some(str_val)
+                    }
                     _ => None,
                 }
             }
