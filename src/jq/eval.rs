@@ -51441,7 +51441,9 @@ fn yq_csv_field(field: &str, comma: char) -> String {
 
 /// yq's `@csv`/`@tsv` (#6131): Go's `encoding/csv` over the node. A scalar is its text, an array
 /// of scalars one record, an array of arrays one record each, and an array of flat objects a
-/// header record of the first object's keys then one record each. With `line_ends` (the output
+/// header record of the first object's keys then one record each. A repeated key of the first
+/// object is a column each time, and every cell is the row's first entry for its column's key
+/// (#10217). With `line_ends` (the output
 /// formats) the text ends its line; without it (the operators) trailing newlines are trimmed.
 /// A `null` is spelled `null` (yq keeps the source spelling, `~` included).
 fn format_yq_csv<S: EvalSemantics>(
@@ -51500,7 +51502,7 @@ fn format_yq_csv<S: EvalSemantics>(
     match items.first() {
         None => {}
         Some(OwnedValue::Object(header)) => {
-            let keys: Vec<&str> = header.keys().collect();
+            let keys: Vec<&str> = header.occurrences().map(|(key, _)| key).collect();
             // yq's object branch drops the writer's refusal of the delimiter (it returns nil), so the
             // result is empty, not an error.
             if record(&mut out, &keys, comma).is_err() {
@@ -51513,9 +51515,21 @@ fn format_yq_csv<S: EvalSemantics>(
                         yq_csv_tag(item)
                     )));
                 };
+                // Indexed once per row, so a wide row with a repeated key stays linear.
+                let mut firsts = BTreeMap::new();
+                if row.has_shadows() {
+                    for (key, v) in row.occurrences() {
+                        firsts.entry(key).or_insert(v);
+                    }
+                }
                 let mut fields = vec_with_capacity(keys.len());
                 for (at, &key) in keys.iter().enumerate() {
-                    match row.get(key) {
+                    let cell = if row.has_shadows() {
+                        firsts.get(key).copied()
+                    } else {
+                        row.get(key)
+                    };
+                    match cell {
                         None => fields.push(String::new()),
                         Some(v) => fields.push(scalar::<S>(v).ok_or_else(|| not_scalars(at, v))?),
                     }
