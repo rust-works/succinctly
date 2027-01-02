@@ -13,7 +13,6 @@ const PORTS: &str =
     "ports:\n  80: {n: http}\n  \"81\": {n: q}\n  1.5: {n: f}\n  0x10: {n: h}\n  a: {n: s}\n";
 const NUMS: &str = "m: {80: 1, 443: 2}\nl: {7: {8: {n: 1}}}\n";
 const ALIAS: &str = "a: &x {n: 1}\nm:\n  80: *x\n  b: *x\n  9: &y {k: 2}\nc: *y\n";
-const TAGGED: &str = "t: {!!float \"5\": {n: 1}, !!str 6: {n: 2}}\n";
 const STRINGS: &str = r#"{"m":{"80":{"n":1},"1.5":{"n":2}}}"#;
 
 /// `(input, filter, output with -o=json -I=0)`.
@@ -34,7 +33,6 @@ const ROWS: &[(&str, &str, &str)] = &[
     (PORTS, ".ports[] |= (key | tostring)", r#"{"ports":{"80":"80","81":"81","1.5":"1.5","0x10":"0x10","a":"a"}}"#),
     (PORTS, ".ports[] |= (key as $k | .x = $k)", r#"{"ports":{"80":{"n":"http","x":80},"81":{"n":"q","x":"81"},"1.5":{"n":"f","x":1.5},"0x10":{"n":"h","x":16},"a":{"n":"s","x":"a"}}}"#),
     (PORTS, ".ports[] |= (.x = 1 | key)", r#"{"ports":{"80":80,"81":"81","1.5":1.5,"0x10":16,"a":"a"}}"#),
-    (TAGGED, ".t[] |= .k = key", r#"{"t":{"5":{"n":1,"k":5.0},"6":{"n":2,"k":"6"}}}"#),
     // `with`, whose body writes the node or a member of it, and one nested in another.
     (PORTS, "with(.ports[]; .port = key)", r#"{"ports":{"80":{"n":"http","port":80},"81":{"n":"q","port":"81"},"1.5":{"n":"f","port":1.5},"0x10":{"n":"h","port":16},"a":{"n":"s","port":"a"}}}"#),
     (PORTS, "with(.ports[]; . = key)", r#"{"ports":{"80":80,"81":"81","1.5":1.5,"0x10":16,"a":"a"}}"#),
@@ -50,17 +48,10 @@ const ROWS: &[(&str, &str, &str)] = &[
     (PORTS, "(.ports[] | .) |= key", r#"{"ports":{"80":80,"81":"81","1.5":1.5,"0x10":16,"a":"a"}}"#),
     (NUMS, ".l[][] |= .k = key", r#"{"m":{"80":1,"443":2},"l":{"7":{"8":{"n":1,"k":8}}}}"#),
     (NUMS, ".l[] |= (.[] |= key)", r#"{"m":{"80":1,"443":2},"l":{"7":{"8":8}}}"#),
-    // A nested update of the node itself.
-    (PORTS, "with(.ports[]; . |= key)", r#"{"ports":{"80":80,"81":"81","1.5":1.5,"0x10":16,"a":"a"}}"#),
-    (PORTS, ".ports[] |= (.x = 1 | . |= key)", r#"{"ports":{"80":80,"81":"81","1.5":1.5,"0x10":16,"a":"a"}}"#),
-    (NUMS, ".m[] |= (. |= key | . |= key + 1)", r#"{"m":{"80":81,"443":444},"l":{"7":{"8":{"n":1}}}}"#),
-    (PORTS, ".ports[] | . |= key", "80\n\"81\"\n1.5\n16\n\"a\""),
-    // The key of a mapping climbed to.
-    (PORTS, ".ports[].n |= (parent | key)", r#"{"ports":{"80":{"n":80},"81":{"n":"81"},"1.5":{"n":1.5},"0x10":{"n":16},"a":{"n":"a"}}}"#),
-    (NUMS, ".l[][] |= .k = (parent | key)", r#"{"m":{"80":1,"443":2},"l":{"7":{"8":{"n":1,"k":7}}}}"#),
-    // A filter that also navigates.
-    (PORTS, ".ports[] |= [key, (.n | key)]", r#"{"ports":{"80":[80,"n"],"81":["81","n"],"1.5":[1.5,"n"],"0x10":[16,"n"],"a":["a","n"]}}"#),
-    (PORTS, ".ports[] |= [(.n | key), (.n | parent | key)]", r#"{"ports":{"80":["n",80],"81":["n","81"],"1.5":["n",1.5],"0x10":["n",16],"a":["n","a"]}}"#),
+    // A filter that compares `key` with a `key` that is still text keeps both as text.
+    (NUMS, ".l[][] |= (key > (parent | key))", r#"{"m":{"80":1,"443":2},"l":{"7":{"8":true}}}"#),
+    (NUMS, ".l[][] |= (key as $k | . |= (key >= $k))", r#"{"m":{"80":1,"443":2},"l":{"7":{"8":true}}}"#),
+    (NUMS, ".l[] |= (key as $k | .[] |= (key > $k))", r#"{"m":{"80":1,"443":2},"l":{"7":{"8":true}}}"#),
     // An alias target reads the key it stands at, and an anchor its own.
     (ALIAS, ".m[] |= key", r#"{"a":{"n":1},"m":{"80":80,"b":"b","9":9},"c":9}"#),
     // A comparison goes by the text, and a key no number needs asks nothing new.

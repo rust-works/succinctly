@@ -2512,70 +2512,21 @@ fn yq_noted_member_key(parent: &OwnedValue, component: &OwnedValue) -> Option<Ow
         _ => return None,
     };
     let key: &str = &key_buf;
-    float_tagged_key(key, members.key_note(key)?).filter(|_| members.contains_key(key))
-}
-
-/// #2435: a `!!float`-tagged key (`!!float "2.5"`, `!!float "5"`) keeps its path component while
-/// `key` answers the float value (`2.5`, `5.0`, tag `!!float`).
-fn float_tagged_key(key: &str, note: &KeyNote) -> Option<OwnedValue> {
-    if !matches!(note, KeyNote::Tagged(tag) if &**tag == "!!float") {
-        return None;
+    // #2435: a `!!float`-tagged key (`!!float "2.5"`, `!!float "5"`) keeps its path component
+    // while `key` answers the float value (`2.5`, `5.0`, tag `!!float`).
+    if matches!(members.key_note(key), Some(KeyNote::Tagged(tag)) if &**tag == "!!float")
+        && members.contains_key(key)
+    {
+        if let Some(resolved @ crate::yaml::ResolvedScalar::Float(_)) =
+            crate::yaml::resolve_tagged(key, "!!float")
+        {
+            return Some(resolved_scalar_to_owned::<YqSemantics>(
+                resolved,
+                Cow::Borrowed(key),
+            ));
+        }
     }
-    let resolved = crate::yaml::resolve_tagged(key, "!!float")
-        .filter(|resolved| matches!(resolved, crate::yaml::ResolvedScalar::Float(_)))?;
-    Some(resolved_scalar_to_owned::<YqSemantics>(
-        resolved,
-        Cow::Borrowed(key),
-    ))
-}
-
-/// The number that `note` says the key `key` of a mapping is, as `key` reads it in an update's
-/// filter (#10196). `None` for a string, and for a boolean, `null` or collection key, which stays
-/// its text there.
-#[inline(never)]
-pub(crate) fn noted_number_key(key: &str, note: &KeyNote) -> Option<OwnedValue> {
-    match note {
-        KeyNote::Plain => noted_key_value(key, Some(note)),
-        _ => float_tagged_key(key, note),
-    }
-}
-
-/// Whether `expr` holds a `key`.
-#[inline(never)]
-pub(crate) fn reads_key(expr: &Expr) -> bool {
-    crate::jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::Key))
-}
-
-/// Whether `update` writes the very node it is given (`. |= f`), and its filter reads `key`.
-#[inline(never)]
-fn self_update_reads_key(update: &Expr) -> bool {
-    matches!(
-        strip_parens(update),
-        Expr::Update { path, filter }
-            if crate::jq::eval::is_effectively_identity(path) && reads_key(filter)
-    )
-}
-
-/// `key` where its path component does not say it: a string is its component, and a collection key
-/// stays its text (#6547).
-#[inline(never)]
-fn key_beside_component(key: Result<Option<OwnedValue>, EvalError>) -> Option<OwnedValue> {
-    key.ok().flatten().filter(|key| {
-        !matches!(
-            key,
-            OwnedValue::String(_) | OwnedValue::Array(_) | OwnedValue::Object(_)
-        )
-    })
-}
-
-/// [`noted_number_key`] for the member `component` of `parent`.
-#[inline(never)]
-pub(crate) fn member_number_key(parent: &OwnedValue, component: &OwnedValue) -> Option<OwnedValue> {
-    let (OwnedValue::Object(members), OwnedValue::String(key)) = (parent, component) else {
-        return None;
-    };
-    let key = key.as_str();
-    noted_number_key(key, members.key_note(key)?).filter(|_| members.contains_key(key))
+    None
 }
 
 /// Explicit tag recorded on the owned mapping key named by `ancestors.last()` (#2435), e.g.
@@ -21071,34 +21022,6 @@ mod path_base {
 
     thread_local! {
         static CURRENT: RefCell<Option<Rc<Vec<OwnedValue>>>> = const { RefCell::new(None) };
-        static KEY: RefCell<Option<super::BaseKey>> = const { RefCell::new(None) };
-    }
-
-    #[inline(never)]
-    pub(crate) fn key() -> Option<super::BaseKey> {
-        KEY.with(|c| c.borrow().clone())
-    }
-
-    /// Puts back the key that [`enter_key`] replaced, where it replaced one, when dropped.
-    #[must_use]
-    #[allow(clippy::option_option)] // outer: a key was installed; inner: what it replaced
-    pub(crate) struct KeyGuard(Option<Option<super::BaseKey>>);
-
-    impl Drop for KeyGuard {
-        #[inline(never)]
-        fn drop(&mut self) {
-            if let Some(previous) = self.0.take() {
-                KEY.with(|c| *c.borrow_mut() = previous);
-            }
-        }
-    }
-
-    /// Installs `key` until the guard is dropped. Without one, what is installed stays: it names
-    /// another prefix than the one in force. A guard and no closure, which every generic caller
-    /// would have compiled again (#10196).
-    #[inline(never)]
-    pub(crate) fn enter_key(key: Option<super::BaseKey>) -> KeyGuard {
-        KeyGuard(key.map(|key| KEY.with(|c| c.borrow_mut().replace(key))))
     }
 
     pub(crate) fn current() -> Option<Rc<Vec<OwnedValue>>> {
@@ -21176,17 +21099,6 @@ mod path_base {
         None
     }
 
-    pub(crate) fn key() -> Option<super::BaseKey> {
-        None
-    }
-
-    #[must_use]
-    pub(crate) struct KeyGuard;
-
-    pub(crate) fn enter_key(_key: Option<super::BaseKey>) -> KeyGuard {
-        KeyGuard
-    }
-
     pub(crate) fn with<R>(_base: Rc<Vec<OwnedValue>>, f: impl FnOnce() -> R) -> R {
         f()
     }
@@ -21215,11 +21127,6 @@ mod path_base {
     }
 }
 
-/// An installed prefix and what `key` reads at the node it names, where that is not the last
-/// component (#10196): a number key of a mapping, whose component is its text. It holds for that one
-/// prefix only, told by its pointer.
-type BaseKey = (Rc<Vec<OwnedValue>>, OwnedValue);
-
 /// What `parent` climbs above the input of an update (#8039): the input of an enclosing update
 /// whose target that input is, with every target of the enclosing update vivified and none written
 /// (its `pre`), and the length of the absolute path where it sits. `with(.b; . |= parent)` is
@@ -21243,31 +21150,27 @@ pub(crate) fn with_unplaced_update_base<R>(path: Vec<OwnedValue>, f: impl FnOnce
     })
 }
 
-/// The ambient update base (prefix, its key, ancestry and stale length) as it is when this is taken.
+/// The ambient update base (prefix, ancestry and stale length) as it is when this is taken.
 ///
 /// An update stage runs under a prefix that names its own input, and a streaming route runs the
 /// stages after it from inside the stage's sink. Those stand elsewhere, so they run under the base
 /// the stage itself found (#9342): `.n |= 8 | . |= path` wrote the prefix twice.
 struct AmbientUpdateBase {
     base: Option<Rc<Vec<OwnedValue>>>,
-    key: Option<BaseKey>,
     ancestry: Option<Rc<UpdateAncestry>>,
     stale: usize,
 }
 
 impl AmbientUpdateBase {
-    #[inline(never)]
     fn capture() -> Self {
         Self {
             base: path_base::current(),
-            key: path_base::key(),
             ancestry: path_base::ancestry(),
             stale: path_base::stale_len(),
         }
     }
 
     fn restored<R>(&self, f: impl FnOnce() -> R) -> R {
-        let _key = path_base::enter_key(self.key.clone());
         path_base::with_option(self.base.clone(), || {
             path_base::with_ancestry(self.ancestry.clone(), || {
                 path_base::with_stale(self.stale, f)
@@ -21309,49 +21212,13 @@ pub(crate) fn current_path_base() -> Vec<OwnedValue> {
     path_base::current().map_or_else(Vec::new, |base| (*base).clone())
 }
 
-/// What `key` reads at the node that [`current_path_base`] names, where that is a number its last
-/// component does not say (#10196).
-#[inline(never)]
-pub(crate) fn current_path_key() -> Option<OwnedValue> {
-    let (at, key) = path_base::key()?;
-    Rc::ptr_eq(&at, &path_base::current()?).then_some(key)
-}
-
-/// Install `base` as the ambient assignment position prefix for `f` (#2522), with the `key` read at
-/// the node it names where that is not its last component.
+/// Install `base` as the ambient assignment position prefix for `f` (#2522).
 ///
 /// `prefix ++ base`, not `base`: see [`path_base`] for why the two compose.
-pub(crate) fn with_path_base<R>(
-    base: &[OwnedValue],
-    key: Option<OwnedValue>,
-    f: impl FnOnce() -> R,
-) -> R {
-    let (full, _key) = enter_prefix_key(extended_path_base(base), key);
-    path_base::with(full, f)
-}
-
-/// The ambient prefix with `base` after it: the one installed where `base` is empty, so that it
-/// keeps its key.
-#[inline(never)]
-fn extended_path_base(base: &[OwnedValue]) -> Rc<Vec<OwnedValue>> {
-    match path_base::current() {
-        Some(current) if base.is_empty() => current,
-        current => {
-            let mut full = current.map_or_else(Vec::new, |current| (*current).clone());
-            full.extend_from_slice(base);
-            Rc::new(full)
-        }
-    }
-}
-
-/// Installs `key` as what `key` reads at the node `base` names, until the guard is dropped.
-#[inline(never)]
-fn enter_prefix_key(
-    base: Rc<Vec<OwnedValue>>,
-    key: Option<OwnedValue>,
-) -> (Rc<Vec<OwnedValue>>, path_base::KeyGuard) {
-    let guard = path_base::enter_key(key.map(|key| (Rc::clone(&base), key)));
-    (base, guard)
+pub(crate) fn with_path_base<R>(base: &[OwnedValue], f: impl FnOnce() -> R) -> R {
+    let mut full = current_path_base();
+    full.extend_from_slice(base);
+    path_base::with(Rc::new(full), f)
 }
 
 /// Install `base` as the ambient assignment position prefix for `f`, without
@@ -21368,30 +21235,23 @@ pub(crate) fn with_absolute_path_base<R>(base: Vec<OwnedValue>, f: impl FnOnce()
 /// rather than copied, where an update nested in the filter reads `parent` (#8039): one at the
 /// target itself (`. |= parent`) climbs out of it ([`ambient_update_ancestry`]). Without a `pre`
 /// the ancestry that is ambient stays, since every path below it still names the nodes it holds.
-/// `key` is what `key` reads at the target, where that is not the last component of `base`.
 pub(crate) fn with_absolute_update_base<R>(
     base: Vec<OwnedValue>,
-    key: Option<OwnedValue>,
     pre: Option<(Rc<OwnedValue>, usize)>,
     f: impl FnOnce() -> R,
 ) -> R {
-    let (base, _key) = enter_prefix_key(Rc::new(base), key);
-    // One call of `f`, which is compiled into each caller.
-    let ancestry = extended_ancestry(pre);
-    path_base::with(base, || path_base::with_ancestry(ancestry, f))
-}
-
-/// The ambient ancestry, with `pre` below it where there is one.
-#[inline(never)]
-fn extended_ancestry(pre: Option<(Rc<OwnedValue>, usize)>) -> Option<Rc<UpdateAncestry>> {
-    let outer = path_base::ancestry();
     match pre {
-        Some((pre, base_len)) => Some(Rc::new(UpdateAncestry {
-            pre,
-            base_len,
-            outer,
-        })),
-        None => outer,
+        Some((pre, base_len)) => {
+            let ancestry = UpdateAncestry {
+                pre,
+                base_len,
+                outer: path_base::ancestry(),
+            };
+            path_base::with(Rc::new(base), || {
+                path_base::with_ancestry(Some(Rc::new(ancestry)), f)
+            })
+        }
+        None => with_absolute_path_base(base, f),
     }
 }
 
@@ -75306,24 +75166,6 @@ fn prefetched_literal(values: Vec<OwnedValue>) -> Expr {
     }
 }
 
-/// The number that the key `component` of the node `climbed` levels above `at` is, where `expr`
-/// reads `key` there (#10196).
-#[inline(never)]
-fn climbed_number_key(
-    expr: &Expr,
-    at: &PathContextAt<'_>,
-    component: Option<&OwnedValue>,
-    climbed: usize,
-) -> Result<Option<OwnedValue>, EvalError> {
-    match (component, at.parent_of) {
-        (Some(component @ OwnedValue::String(_)), Some(parent_of)) if reads_key(expr) => {
-            Ok(parent_of(climbed.saturating_add(1))?
-                .and_then(|parent| member_number_key(&parent, component)))
-        }
-        _ => Ok(None),
-    }
-}
-
 /// A stage of a yq pipe `climbed` levels above the position `at` names, after that many
 /// `parent` hops (#9343). Only a route without a prefetch climbs, so it has no node getter,
 /// escape or break to hand on. `key_read` is set behind a `key` stage.
@@ -75338,18 +75180,8 @@ fn path_context_resolve_climbed<S: EvalSemantics>(
         let full = (at.path)();
         full[..full.len().saturating_sub(climbed)].to_vec()
     };
-    // #10196: a number key of the mapping that holds the node climbed to is that number.
-    let number_key = if S::TAG == EvalTag::Yq && !key_read {
-        climbed_number_key(expr, at, above_path.last(), climbed)?
-    } else {
-        None
-    };
     let stage_at = PathContextAt {
-        key: if key_read {
-            None
-        } else {
-            number_key.as_ref().or_else(|| above_path.last())
-        },
+        key: if key_read { None } else { above_path.last() },
         path: &|| Cow::Borrowed(above_path.as_slice()),
         at_key,
         parent_of: Some(&|n| match at.parent_of {
@@ -83698,16 +83530,6 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             }
             _ => self.path(),
         }
-    }
-
-    /// What `key` reads in `update`, one of this very node (`.[] | . |= key`), where its path
-    /// component does not say it (#10196).
-    #[inline(never)]
-    fn self_update_key<S: EvalSemantics>(&self, update: &Expr) -> Option<OwnedValue> {
-        if S::TAG != EvalTag::Yq || !self_update_reads_key(update) {
-            return None;
-        }
-        key_beside_component(self.key::<S>())
     }
 
     /// `parent`: the last ancestor inside the owned tree, else the document
@@ -92437,7 +92259,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                                     )
                                 }
                             });
-                            with_path_base(&path, id.self_update_key::<S>(stage), || run(&mut emit))
+                            with_path_base(&path, || run(&mut emit))
                         }
                         Err(e) => Flow::Escaped(Control::Error(e)),
                     }
