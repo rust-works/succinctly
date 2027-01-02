@@ -50,6 +50,7 @@ fn a_name_that_answers_nothing_leaves_the_key_10265() -> Result<()> {
     check(&[
         ("with(.c | key; . = .m)", DOC),
         ("with(.c | key; . = .)", DOC),
+        (r#"with(.c | key; . = ("a", "b"))"#, DOC),
         (r#"with(.c | key; . |= select(. == "z"))"#, DOC),
     ])
 }

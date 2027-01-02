@@ -2880,10 +2880,13 @@ fn with_key_node_write(path: &Expr, body: &Expr) -> Option<Expr> {
     let is_node = |target: &Expr| matches!(super::eval::unwrap_paren(target), Expr::Identity);
     path.key_node_prefix()?;
     let value = match super::eval::unwrap_paren(body) {
+        // `=` takes its right side's last answer and `|=` the first, so a comma is left alone.
         Expr::Assign {
             path: target,
             value,
-        } if is_node(target) => (**value).clone(),
+        } if is_node(target) && !matches!(super::eval::unwrap_paren(value), Expr::Comma(_)) => {
+            (**value).clone()
+        }
         Expr::Update {
             path: target,
             filter,
