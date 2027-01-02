@@ -85209,6 +85209,13 @@ fn place_select_condition(stage: &Expr) -> Option<&Expr> {
         .then_some(&**cond)
 }
 
+/// Whether [`place_select_condition`] takes `stage` (#10215): the yq CLI leaves such a `select` of a
+/// plain path to the evaluator.
+#[doc(hidden)]
+pub fn yq_places_select(stage: &Expr) -> bool {
+    place_select_condition(stage).is_some()
+}
+
 /// Whether `stage` is a bare `parent` or `parent(n)`.
 const fn is_parent_climb(stage: &Expr) -> bool {
     matches!(stage, Expr::Builtin(Builtin::Parent | Builtin::ParentN(_)))
