@@ -73,6 +73,7 @@ pub(super) fn run(
     // instead of losing every earlier file's already-valid output.
     // `validate_exit_code` is that failure, returned below.
 
+    let place_names = split_places::PlaceNames::of(expr, split_expr);
     let mut global_doc_index: usize = 0;
     // #10205: yq evaluates each document on its own here, so `split_doc` counts from 0 in each and
     // the files of one document replace another's. It numbers the results only of a run over one file
@@ -180,6 +181,13 @@ pub(super) fn run(
                 .next()
                 .flatten()
                 .filter(|origins| origins.len() == results.len());
+            // #10259: a result that is no node of the document is named by where it stands.
+            let all_nodes = node_ids.len() == results.len() && node_ids.iter().all(Option::is_some);
+            let mut names = place_names
+                .as_ref()
+                .filter(|_| !all_nodes)
+                .and_then(|names| names.names(pristine?, results.len()))
+                .map(Vec::into_iter);
             // A halt already present when this document's batch starts means every element
             // of `results` is a legitimate pre-halt prefix that still owes its file, so
             // only a *new* halt (from this batch's own split-filename evaluation) should
@@ -194,6 +202,7 @@ pub(super) fn run(
                 .flatten()
                 .and_then(|id| doc_root.at_node_id(id))
                 .map(SplitCursor::Yaml);
+                let name = names.as_mut().and_then(Iterator::next);
                 write_split_result(
                     result,
                     comments,
@@ -203,6 +212,7 @@ pub(super) fn run(
                         origin,
                         first_in_doc: at == 0 || has_split_doc,
                         split_document: split_doc_numbers.then_some((at, Some(*file_index))),
+                        name: name.filter(|_| cursor.is_none()),
                         node: SplitNode(cursor, pristine),
                     },
                     &file_output_config,
