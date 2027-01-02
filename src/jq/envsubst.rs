@@ -153,11 +153,11 @@ fn variable_error(name: &str, what: &str) -> String {
 #[derive(Clone, Copy)]
 enum Operator {
     /// `-` and `=`: the operand when the variable is unset.
-    IfUnset,
+    Unset,
     /// `:-` and `:=`: the operand when the variable is unset or empty.
-    IfEmpty,
+    Empty,
     /// `+` and `:+`: the operand when the variable is set, else nothing.
-    IfSet,
+    Set,
 }
 
 /// The operator `text` starts with, and its length.
@@ -168,9 +168,9 @@ fn operator_at(text: &[char]) -> Option<(usize, Operator)> {
         [] => return None,
     };
     match symbol {
-        '+' => Some((len, Operator::IfSet)),
-        '-' | '=' if len == 2 => Some((len, Operator::IfEmpty)),
-        '-' | '=' => Some((len, Operator::IfUnset)),
+        '+' => Some((len, Operator::Set)),
+        '-' | '=' if len == 2 => Some((len, Operator::Empty)),
+        '-' | '=' => Some((len, Operator::Unset)),
         _ => None,
     }
 }
@@ -264,14 +264,14 @@ fn braced(
     let (consumed, operator, operand) = operator_and_operand(rest, name_len)?;
     let value = lookup(name);
     let out = match (operator, operand, value) {
-        (Some(Operator::IfEmpty), Some(_), Some(value)) if !value.is_empty() => value,
-        (Some(Operator::IfEmpty), Some(operand), _)
-        | (Some(Operator::IfUnset), Some(operand), None)
-        | (Some(Operator::IfSet), Some(operand), Some(_)) => match operand {
+        (Some(Operator::Empty), Some(_), Some(value)) if !value.is_empty() => value,
+        (Some(Operator::Empty), Some(operand), _)
+        | (Some(Operator::Unset), Some(operand), None)
+        | (Some(Operator::Set), Some(operand), Some(_)) => match operand {
             Operand::Variable(name) => variable(&name, flags, lookup, errors),
             Operand::Text(text) => text,
         },
-        (Some(Operator::IfSet), Some(_), None) => String::new(),
+        (Some(Operator::Set), Some(_), None) => String::new(),
         (_, _, value) => check(name, value, flags, errors),
     };
     Ok((consumed, out))
