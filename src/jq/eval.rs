@@ -52576,9 +52576,10 @@ impl Default for YqEncoderPrefs {
 /// in the CLI (they are the `-p` input formats), which registers this once.
 pub type YqTextDecoder = fn(TextCodec, &[u8]) -> Result<Vec<u8>, String>;
 
-/// Register the [`YqTextDecoder`] `from_props`, `from_csv`, `from_tsv` and `from_xml` call, and
-/// `load_props` and `load_xml` too unless [`set_yq_load_decoder`] gave them their own. Without one
-/// (the library alone) they answer an error.
+/// Register the [`YqTextDecoder`] of the `from_*` operators.
+///
+/// `load_props` and `load_xml` call it too unless [`set_yq_load_decoder`] gave them their own.
+/// Without one (the library alone) they all answer an error.
 pub fn set_yq_text_decoder(decoder: YqTextDecoder) {
     #[cfg(feature = "std")]
     {
