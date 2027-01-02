@@ -1649,28 +1649,42 @@ fn yq_marks_dotless_brackets_after(term: &Expr) -> bool {
 ///
 /// yq's lexer joins such a bracket to the call's argument, so over an empty context the pattern is
 /// empty and nothing is refused, and `tz("XUTC")[1:4]` loads `UTC`. A bracket after `eval(..)` is a
-/// step of its own. `. | E` answers what the literal or variable `E` does.
+/// step of its own. `. | E` answers what `E` does. Of two arguments yq reads neither there, so an
+/// `error` or an environment read is hidden too (#10297): `split(env(X))[0]` raises over an empty
+/// context, `sub(env(X); "x")[0]` does not.
 fn yq_hide_bracketed_argument(call: &mut Expr) {
-    let Expr::Builtin(
-        Builtin::Test(re)
-        | Builtin::TestFlags(re, _)
-        | Builtin::Match(re)
-        | Builtin::MatchFlags(re, _)
-        | Builtin::Capture(re)
-        | Builtin::CaptureFlags(re, _)
-        | Builtin::Sub(re, _)
-        | Builtin::SubFlags(re, ..)
-        | Builtin::Tz(re),
-    ) = call
-    else {
-        return;
+    let (re, other) = match call {
+        Expr::Builtin(
+            Builtin::Test(re) | Builtin::Match(re) | Builtin::Capture(re) | Builtin::Tz(re),
+        ) => (re, None),
+        Expr::Builtin(
+            Builtin::TestFlags(re, other)
+            | Builtin::MatchFlags(re, other)
+            | Builtin::CaptureFlags(re, other)
+            | Builtin::Sub(re, other)
+            | Builtin::SubFlags(re, other, _),
+        ) => (re, Some(other)),
+        _ => return,
+    };
+    let hide = |arg: &mut Expr| {
+        let hidden = core::mem::replace(arg, Expr::Identity);
+        *arg = Expr::pipe(vec![Expr::Identity, hidden]);
     };
     if matches!(
         crate::jq::eval::unwrap_paren(re),
         Expr::Literal(_) | Expr::Var(_)
     ) {
-        let pattern = core::mem::replace(&mut **re, Expr::Identity);
-        **re = Expr::pipe(vec![Expr::Identity, pattern]);
+        hide(re);
+    }
+    if let Some(other) = other {
+        for arg in [re, other] {
+            if matches!(
+                crate::jq::eval::unwrap_paren(arg),
+                Expr::Error(_) | Expr::Builtin(Builtin::EnvObject(_) | Builtin::StrEnv(_))
+            ) {
+                hide(arg);
+            }
+        }
     }
 }
 

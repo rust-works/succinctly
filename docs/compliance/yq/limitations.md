@@ -9996,6 +9996,11 @@ These differ:
   yq reads the bytes: `strenv(BADVAR)` with `BADVAR` set to `\xff\xfe` prints those two bytes, and `env(BADVAR)` reads them as a YAML document (`Error: EOF`).
   A string value here cannot hold non-UTF-8 text, so both stop with `value for env variable 'BADVAR' is not valid UTF-8 in strenv()` (or `env()`) and exit status 1, where they said `not provided` before #6566.
   An unset variable is `not provided` for `env()`, as in yq, and `""` for `strenv()`, which yq never checks ([#6771](https://github.com/rust-works/succinctly/issues/6771)).
+- **Not every argument yq refuses raises over an empty stream ([#10297](https://github.com/rust-works/succinctly/issues/10297)).**
+  yq evaluates the argument of `split`, `join`, `has`, `pick`, `omit`, `del`, `delpaths`, `test`, `match`, `capture`, `sub`, `tz`, `eval` and `format_datetime`, the path of `setpath` and the layout of `with_dtf` even when nothing reaches the call, so `.q[] | split(env(NOPE))` over `q: []` raises in both tools.
+  Here that covers an argument that is itself an `env(NAME)` of an unset or empty variable, or an `error(..)`.
+  One that only holds such a read (`split("a" + env(NOPE))`, `has(.x | error("m"))`), an `env(NAME)` whose value is no YAML, and the path of a `with` (`with(env(NOPE); .)`) still answer nothing there where yq raises.
+  So does a refused call beside an operand that reads the input (`{"k": .a, "j": split(env(NOPE))}`), as a write's target (`(.q[] | split(env(NOPE))) = 3`), or as a `delpaths`, `setpath`, `del` or `with_dtf` in a `del` (`del(.q[] | delpaths(env(NOPE)))`).
 - **`env(NAME)` decodes the value as YAML through `from_yaml`'s decoder, so it shares that decoder's gaps ([#6771](https://github.com/rust-works/succinctly/issues/6771)).**
   `12` is a number, `true` a boolean, `{b: fish}` a mapping and `~` a null, an empty value is `not provided`, and the first document of several is the answer, as in yq.
   A timestamp (`2024-01-02`) keeps the tag `!!str` and not `!!timestamp`, and `0b11` stays a string (`from_yaml` shares both; [#9315](https://github.com/rust-works/succinctly/issues/9315) tracks the timestamp tag, and no open issue `0b11`).

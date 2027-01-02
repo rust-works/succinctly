@@ -45871,7 +45871,7 @@ pub fn yq_empty_rhs_harmless(expr: &Expr) -> bool {
 /// Whether `expr` is an environment read that yq refuses whatever its context list holds, an empty
 /// one included (#8180): `env(NAME)` of an unset or empty variable, and `env(..)` or `strenv(..)`
 /// under `--security-disable-env-ops`. A value that is set but does not decode is not counted.
-fn yq_env_read_raises(expr: &Expr) -> bool {
+pub(super) fn yq_env_read_raises(expr: &Expr) -> bool {
     match unwrap_paren(expr) {
         Expr::Builtin(Builtin::StrEnv(_)) => env_ops_refusal().is_some(),
         #[cfg(feature = "std")]
