@@ -3179,7 +3179,7 @@ double-quoted scalars are a different lexer (YAML, see above) and are unchanged.
 the regex dialect (read as Go's since [#5388](https://github.com/rust-works/succinctly/issues/5388), see "Regex patterns are read as Go's `regexp` reads them" below)
 and a string-literal `@format` (`@base64 "x\q"`, where both refuse with different wording).
 
-### Renaming a key with `(PATH | key) = ...` — the rename matches; nine shapes still differ ([#6089](https://github.com/rust-works/succinctly/issues/6089))
+### Renaming a key with `(PATH | key) = ...` — the rename matches; eleven shapes still differ ([#6089](https://github.com/rust-works/succinctly/issues/6089))
 
 `(.a.x | key) = "meow"` and `(.a.x | key) |= "m_" + .` rename the key of the member the path names, in place, as yq does.
 The new name keeps the key's quoting, anchor and comments, and the value under it is untouched.
@@ -3191,6 +3191,8 @@ A rename of a plain member reached by navigating into a slice result renames not
 A write, delete, nested update (`|=`, `with`), or key rename that goes on through an alias or `<<` merge-key member of a slice reaches the anchor's node, as in yq — including mixed iterations (`.s[0:2][].a = 9`), iterations below a slice member (`.s[1:2][0][].a = 9`), anchored sequences (`.r[0:1][0].a.b = 5`), sequences reached through an alias field (`.n.r[0:1][0].a.b = 5`), direct alias or merge-key renames (`(.t.a | key) = "q"`), and later pipe stages whose earlier stage did not rebuild the sliced sequence (`.t.n = 1 | .s[0:1][0].a = 5`) ([#8139](https://github.com/rust-works/succinctly/issues/8139)).
 A slice taken directly on an alias of a sequence (`.v[0:1][0].a.b = 5` over `r: &r [*x]` / `v: *r`), a write that stays in the slice copy, or a slice of a sequence rebuilt by an earlier stage (`.s += [] | .s[1:][0].a = 5` over `s: [&x {a: 1}, *x]`) changes nothing; rebuilding a sequence whose aliases point to an external anchor (`.s += [] | .s[0:1][0].a = 5` over `x: &x {a: 1}` / `s: [*x]`) is also treated conservatively as rebuilt.
 A comma that mixes value branches with key branches, `(.a, .t | key) = "q"`, which yq reads as `.a, (.t | key)` since a pipe binds tighter than `,`, writes `.a` and renames `t`, as in yq, when the assignment is the whole filter, every branch is a chain of fields, indexes and slices, no key branch's path begins a value branch's, and the right side is a string, number or boolean literal; a branch through a slice writes or renames nothing there, so `(.s[0:1][0].a, .t | key) = "q"` renames `t` (#8140).
+A target that selects among the keys, `(.. | key | select(. == "x")) = "y"`, renames the keys it selects since [#10223](https://github.com/rust-works/succinctly/issues/10223), as `(.. | select(key == "x") | key) = "y"` does; it wrote nothing before.
+That is for a path of fields and `.[]` that may end in `..`, a test of `.` by `==` and `!=` with strings under `and`, `or` and `not`, and a new name that is a scalar literal or, for `|=`, a sum of `.` and strings (`tests/yq_cli/i10223.rs`).
 
 Not reproduced:
 
@@ -3212,6 +3214,10 @@ Not reproduced:
   The key branches are dropped where renaming first and then writing, each by path, would not be yq's answer: a right side that is not a string, number or boolean literal (`(.u, .t | key) = .t`, as yq evaluates it once per target against the document the earlier targets left; `= null` and `= ~`, which yq spells as written), a branch that iterates, selects or has a negative index (`(.m[], .t | key) = "q"`), a key branch whose path begins a value branch's (`(.t, .t | key) = "q"`, `(.m | key, .m.x) = "q"`), a value branch under the new name (`(.q, .t | key) = "q"`), a key branch whose member or parent is missing or `null` (yq creates them where the comma reaches them), a name another member already has (yq keeps both entries), a slice's own key, a document with an alias, and a target that is not the whole filter (`. as $d | ...`, `(...) = "q" , .`, `.m | ... | .`, after `.. | select(..)`, inside `with`), where the renamed key's comments could not be kept.
   Under `eval-all`, which expands aliases, the expanded copy is renamed, where yq renames the anchor's member.
   yq renames the key in each.
+- **Other writes to keys behind `key | select(..)` still write nothing** ([#10223](https://github.com/rust-works/succinctly/issues/10223)), where yq makes them.
+  They are `+=`, `del(.. | key | select(. == "x"))`, a comment or style write, a write inside `with` or a `|=` body, one beside any other stage of a pipe, any other path, test or new name (`select(test("x"))`, `select(tag == "!!str")`, `select(. == $x)`, `= null`, `|= upcase`), a document with an alias or a merge key, and `--eval-all`.
+  So are a test with a string that the text of a null key matches (`. == "*"`), and a `|=` that reads the old name where a key that is no string can pass the test (`(.[] | key | select(. != "x")) |= . + "z"`), since a null or boolean key is its text here.
+  `(.. | select(key == "x") | key)` is the spelling to use for a test or a name that this leaves out.
 - **A name that is a mapping, a sequence or a text with a line break is refused**, where yq writes a complex `? ` key or a `? |-` block key.
 - **The key keeps its quoting only where the presentation replay reads the filter.**
   A target of fields, indexes, `.[]`, `..` and pure node-local `select(...)`, and a right side of literals, `.` and arithmetic on them, keep the key's quoting, anchor and comments.

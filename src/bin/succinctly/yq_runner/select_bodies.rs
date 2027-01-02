@@ -10,7 +10,8 @@
 //! order than yq, over JSON, or in `ea`. A fourth (#10119) renames the keys that a write through
 //! `...` selects ([`DescentKeyWrite`]). A fifth (#10128) makes a merge of the document that has
 //! metadata writes behind it as the write it is ([`merge_then_metadata`]): only over a document that
-//! the two readings answer alike ([`keeps_its_nodes_when_merged`]).
+//! the two readings answer alike ([`keeps_its_nodes_when_merged`]). A sixth (#10223) renames the keys
+//! that `key | select(..)` selects ([`selected_key_renames`]), under the conditions of the first.
 
 use super::*;
 use std::cell::RefCell;
@@ -288,6 +289,138 @@ fn keeps_its_nodes_when_merged<W: AsRef<[u64]> + Clone>(cursor: YamlCursor<'_, W
     true
 }
 
+/// `(PATH | select(key | TEST) | key) = NAME` for a `program` that is `(PATH | key | select(TEST)) =
+/// NAME`, or several of them in a pipe, whose targets are paths to no node here and so wrote nothing
+/// (#10223). `|=` is read the same way.
+///
+/// Only where the rename is yq's, with the document's presentation: `PATH` is fields and `.[]`, with a
+/// `..` as its last step or none, `TEST` is a [`key_test`], and `NAME` a scalar literal or, for `|=`, a
+/// sum of `.` and strings. A key that is no string is text here, which that sum tells from yq's, so
+/// it needs a test that only strings pass.
+#[cold]
+#[inline(never)]
+fn selected_key_renames(program: &Expr) -> Option<Expr> {
+    fn joins_strings(name: &Expr) -> bool {
+        match strip_parens(name) {
+            Expr::Identity | Expr::Literal(Literal::String(_)) => true,
+            Expr::Arithmetic {
+                op: ArithOp::Add,
+                left,
+                right,
+                ..
+            } => joins_strings(left) && joins_strings(right),
+            _ => false,
+        }
+    }
+    fn rename(write: &Expr) -> Option<Expr> {
+        let (path, name, is_update) = match write {
+            Expr::Assign { path, value } => (path, value, false),
+            Expr::Update { path, filter } => (path, filter, true),
+            _ => return None,
+        };
+        let mut stages = Vec::new();
+        flat_stages(path, &mut stages);
+        let at = stages
+            .iter()
+            .position(|stage| matches!(stage, Expr::Builtin(Builtin::Key)))?;
+        let (steps, selects) = (&stages[..at], &stages[at + 1..]);
+        let (last, front) = steps.split_last()?;
+        let steps_down = |step: &Expr| match step {
+            Expr::Field(name) => !name.contains(['*', '?']) && name != "<<",
+            Expr::Iterate => true,
+            _ => false,
+        };
+        if selects.is_empty()
+            || !front.iter().all(|step| steps_down(step))
+            || !(steps_down(last) || matches!(last, Expr::RecursiveDescent))
+        {
+            return None;
+        }
+        let mut target: Vec<Expr> = steps.iter().map(|&step| step.clone()).collect();
+        let mut only_strings = false;
+        for select in selects {
+            let Expr::Builtin(Builtin::Select(cond)) = select else {
+                return None;
+            };
+            let (test, strings) = key_test(cond)?;
+            only_strings |= strings;
+            target.push(Expr::Builtin(Builtin::Select(Box::new(test))));
+        }
+        target.push(Expr::Builtin(Builtin::Key));
+        let is_literal =
+            matches!(strip_parens(name), Expr::Literal(name) if !matches!(name, Literal::Null));
+        if !(is_literal || (is_update && only_strings && joins_strings(name))) {
+            return None;
+        }
+        Some(Expr::MetaAssign {
+            target: Box::new(Expr::pipe(target)),
+            slot: MetaSlot::KeyName,
+            value: name.clone(),
+            is_update,
+        })
+    }
+    let mut stages = Vec::new();
+    flat_stages(program, &mut stages);
+    let renames = stages.into_iter().map(rename).collect::<Option<Vec<_>>>()?;
+    Some(Expr::pipe(renames))
+}
+
+/// `cond`, a test of a key node `.`, as the test of its member that reads `key`, and whether only
+/// strings pass it: `==` and `!=` with a string, under `and`, `or` and `not`. A string that a null
+/// key's text matches is refused, since yq's null equals no string.
+fn key_test(cond: &Expr) -> Option<(Expr, bool)> {
+    match cond {
+        Expr::Paren(inner) => {
+            let (test, strings) = key_test(inner)?;
+            Some((Expr::Paren(Box::new(test)), strings))
+        }
+        Expr::And(l, r) => {
+            let ((l, in_l), (r, in_r)) = (key_test(l)?, key_test(r)?);
+            Some((Expr::And(Box::new(l), Box::new(r)), in_l || in_r))
+        }
+        Expr::Or(l, r) => {
+            let ((l, in_l), (r, in_r)) = (key_test(l)?, key_test(r)?);
+            Some((Expr::Or(Box::new(l), Box::new(r)), in_l && in_r))
+        }
+        Expr::Pipe(stages) => {
+            let (test, negations) = stages.split_first()?;
+            let negates = |stage: &Expr| matches!(strip_parens(stage), Expr::Not);
+            if negations.is_empty() || !negations.iter().all(negates) {
+                return None;
+            }
+            let mut read = vec![key_test(test)?.0];
+            read.extend(negations.iter().cloned());
+            Some((Expr::pipe(read), false))
+        }
+        Expr::Compare {
+            op: op @ (jq::CompareOp::Eq | jq::CompareOp::Ne),
+            left,
+            right,
+        } => {
+            let key = Box::new(Expr::Builtin(Builtin::Key));
+            let (text, left, right) = match (strip_parens(left), strip_parens(right)) {
+                (Expr::Identity, Expr::Literal(Literal::String(text))) => {
+                    (text.to_string(), key, right.clone())
+                }
+                (Expr::Literal(Literal::String(text)), Expr::Identity) => {
+                    (text.to_string(), left.clone(), key)
+                }
+                _ => return None,
+            };
+            let matches_any = |of: &[&str]| of.iter().any(|name| jq::yq_match_key(name, &text));
+            if matches_any(&["", "~", "null", "Null", "NULL"]) {
+                return None;
+            }
+            let strings = *op == jq::CompareOp::Eq
+                && text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && !matches_any(&["true", "True", "TRUE", "false", "False", "FALSE"]);
+            let op = *op;
+            Some((Expr::Compare { op, left, right }, strings))
+        }
+        _ => None,
+    }
+}
+
 thread_local! {
     static READINGS: RefCell<Option<Readings>> = const { RefCell::new(None) };
 }
@@ -313,7 +446,8 @@ pub(super) fn set(
     let by_stages = (writes && !shares)
         .then(|| finish(jq::parse_yq_metadata_by_select(filter, extensions)))
         .flatten()
-        .filter(|read| read != program);
+        .filter(|read| read != program)
+        .or_else(|| selected_key_renames(program));
     let may_write_keys =
         filter.contains("key") && (filter.contains("|=") || filter.contains("with"));
     let own_keys = (may_write_keys && !shares)
