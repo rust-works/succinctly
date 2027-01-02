@@ -1644,6 +1644,33 @@ fn yq_marks_dotless_brackets_after(term: &Expr) -> bool {
     }
 }
 
+/// Keeps the pattern of a regex call a bracket follows (`test("[")[0]`) from being read as a
+/// literal by the empty-stage rule (#10283). yq's lexer joins such a bracket to the call's argument,
+/// so over an empty context the pattern is empty and nothing is refused. `. | E` answers what the
+/// literal or variable `E` does.
+fn yq_hide_bracketed_regex(call: &mut Expr) {
+    let Expr::Builtin(
+        Builtin::Test(re)
+        | Builtin::TestFlags(re, _)
+        | Builtin::Match(re)
+        | Builtin::MatchFlags(re, _)
+        | Builtin::Capture(re)
+        | Builtin::CaptureFlags(re, _)
+        | Builtin::Sub(re, _)
+        | Builtin::SubFlags(re, ..),
+    ) = call
+    else {
+        return;
+    };
+    if matches!(
+        crate::jq::eval::unwrap_paren(re),
+        Expr::Literal(_) | Expr::Var(_)
+    ) {
+        let pattern = core::mem::replace(&mut **re, Expr::Identity);
+        **re = Expr::pipe(vec![Expr::Identity, pattern]);
+    }
+}
+
 /// Whether `path` is only `.`, field, index, slice and `[]` steps.
 fn is_plain_path(path: &Expr) -> bool {
     match path {
@@ -18261,6 +18288,9 @@ impl<'a> Parser<'a> {
                         chain.as_slice(),
                         [Expr::Builtin(Builtin::Parent | Builtin::ParentN(_))]
                     );
+                    if let (true, [call]) = (yq, chain.as_mut_slice()) {
+                        yq_hide_bracketed_regex(call);
+                    }
                     let bracket =
                         self.parse_index_bracket_with_optional(if dotted { "." } else { "" })?;
                     let bracket = self.keep_string_key_after_sum_or_merge(&chain, bracket);

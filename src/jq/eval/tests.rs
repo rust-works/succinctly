@@ -11281,6 +11281,46 @@ fn test_reemit_of_nested_empty_sources_stays_linear_8044() {
     );
 }
 
+/// #10283: only a literal pattern or flags argument yq refuses raises over an empty context, and a
+/// bracket after the call hides it.
+#[cfg(feature = "regex")]
+#[test]
+fn test_refused_regex_reemits_an_error_10283() {
+    let yq = |src: &str| crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
+    for src in [
+        r#"test("[")"#,
+        r#"(test(("[")))"#,
+        r#"match("a"; "x")"#,
+        r#"capture("a"; "i")"#,
+        r#"sub("["; "x")"#,
+        r#"sub("["; "x"; "g")"#,
+    ] {
+        let reemit = yq_empty_input_reemit(&yq(src));
+        assert!(matches!(reemit, Some(Expr::Error(Some(_)))), "`{src}`");
+    }
+    for src in [
+        r#"test("a+")"#,
+        r#"test("a"; "g")"#,
+        r#"sub("a"; "b"; "zz")"#,
+        "test(.b)",
+        "test(5)",
+        r#"test("["; .b)"#,
+        r#"select(test("["))"#,
+        r#"test("[")[0]"#,
+        r#"match("a"; "x")["string"]"#,
+    ] {
+        assert_eq!(yq_empty_input_reemit(&yq(src)), None, "`{src}`");
+        assert!(!yq_stage_can_reemit(&yq(src)), "`{src}`");
+    }
+    // A pattern kept compiled is not read again, and answers the same.
+    for _ in 0..3 {
+        assert!(build_regex::<YqSemantics>("^a+$", None).is_ok());
+        assert_eq!(yq_refused_pattern("^a+$"), None);
+        assert!(build_regex::<YqSemantics>("a**", None).is_err());
+        assert!(yq_refused_pattern("a**").is_some());
+    }
+}
+
 /// #8044: only a copy is charged, so a rewrite that copies nothing is never refused, and one
 /// that spends the budget exactly still answers.
 #[test]
@@ -11427,6 +11467,15 @@ fn test_yq_stage_can_reemit_covers_the_rewrite_6943() {
         "{(error(.q)): 1}",
         "{((\"k\", error(\"m\"))): 1}",
         "{((.b, (\"j\", error(.q)))): 1}",
+        // #10283: a regex call yq refuses.
+        "test(\"[\")",
+        "test(\"a\"; \"x\")",
+        "test(\"a+\")",
+        "test(\"[\") + .b",
+        ".b + test(\"[\")",
+        "{\"k\": sub(\"[\"; .b)}",
+        "{(match(\"[\")): 1}",
+        "{((\"k\", capture(\"[\"))): 1}",
     ];
     for src in corpus {
         // Extensions on: the bare `error` in the corpus needs them (#9061).
