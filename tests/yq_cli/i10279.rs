@@ -51,11 +51,14 @@ const REFUSED: &[(&str, &str)] = &[
 #[test]
 fn a_metadata_assignment_without_a_target_is_refused_10279() -> Result<()> {
     for &(filter, op) in REFUSED {
-        let want = format!("'{op}' expects 2 args but there is 1");
+        let want = format!("Error: '{op}' expects 2 args but there is 1\n");
         for args in [&[] as &[&str], &["--jq-extensions"]] {
             let (out, err, code) = run_yq_stdin_with_stderr(filter, DOC, args)?;
-            assert_eq!((out.as_str(), code), ("", 1), "{filter} {args:?}: {err}");
-            assert!(err.contains(&want), "{filter} {args:?}: {want}: {err}");
+            assert_eq!(
+                (out.as_str(), err.as_str(), code),
+                ("", want.as_str(), 1),
+                "{filter} {args:?}"
+            );
         }
     }
     Ok(())
@@ -75,6 +78,26 @@ fn an_in_place_run_leaves_the_file_10279() -> Result<()> {
         assert_eq!((out.as_str(), code), ("", 1), "{filter}");
         assert_eq!(std::fs::read_to_string(path)?, DOC, "{filter}");
     }
+    Ok(())
+}
+
+/// The other refusals of an operator left one argument short print yq's line too; any other parse
+/// error keeps its position.
+#[test]
+fn only_an_operator_left_short_prints_yqs_line_10279() -> Result<()> {
+    for (filter, want) in [
+        (".a | -.b", "Error: '|' expects 2 args but there is 1\n"),
+        (".a, first", "Error: ',' expects 2 args but there is 1\n"),
+    ] {
+        let (_, err, code) = run_yq_stdin_with_stderr(filter, DOC, &[])?;
+        assert_eq!((err.as_str(), code), (want, 1), "{filter}");
+    }
+    let (_, err, code) = run_yq_stdin_with_stderr(".a | (", DOC, &[])?;
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.starts_with("Error: parse error: parse error at position "),
+        "{err}"
+    );
     Ok(())
 }
 

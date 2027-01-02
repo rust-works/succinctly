@@ -314,6 +314,18 @@ impl PrintedOrigins {
     }
 }
 
+/// The error for a filter that does not parse. A refusal in yq's own words, an operator left one
+/// argument short (#8048, #8444, #10279), is printed as yq prints it; any other names its position.
+#[cold]
+#[inline(never)]
+fn filter_parse_error(error: &jq::ParseError) -> anyhow::Error {
+    if error.message.ends_with(" expects 2 args but there is 1") {
+        anyhow::anyhow!("{}", error.message)
+    } else {
+        anyhow::anyhow!("parse error: {error}")
+    }
+}
+
 /// Main entry point for the yq command.
 ///
 /// Runs [`run_yq_inner`] behind the net for the depth guards yq's own write
@@ -853,7 +865,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         jq::ParserMode::Yq,
         args.jq_extensions,
     )
-    .map_err(|e| anyhow::anyhow!("parse error: {e}"))?;
+    .map_err(|e| filter_parse_error(&e))?;
     if split_exp_format == OutputFormat::Hcl {
         refuse_hcl_run(&args, string_format, &program.expr)?;
     }
