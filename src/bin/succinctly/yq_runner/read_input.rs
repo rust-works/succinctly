@@ -420,6 +420,11 @@ pub(super) fn build_yq_source_with_controls(
     } else {
         YamlIndex::build_yq(bytes)
     }?;
+    // #10222: yq reads a `!!float` integer past `i64` as a float, and an arithmetic write to an alias
+    // leaves the alias. A value shows neither.
+    if index.has_aliases() || index.has_explicit_float_tag() {
+        jq::set_yq_big_int_refusal(false);
+    }
     if !had_bom && transcoded_input().is_none() {
         // yq reads a front matter as a file of its own, so its header is slurped as any
         // input's. Under `--header-preprocess=false`, and in a front matter after a byte-order
@@ -448,6 +453,32 @@ pub(super) fn build_yq_source_with_controls(
         index.mark_synthesized_empty();
     }
     Ok(index)
+}
+
+/// Decide, before any input is read, whether `program` refuses an integer past `i64` where yq does
+/// (#10222). A value does not say whether yq holds its digits as an `!!int` or a `!!float`, so the
+/// refusal is on only where nothing makes them a float: the input is YAML (`reads_yaml`), and the
+/// program writes no tag or alias and decodes no text that may be tagged. An input with a `!!float`
+/// tag or an alias turns it off as it is read ([`build_yq_source_with_controls`]).
+pub(super) fn settle_big_int_refusal(program: &Expr, reads_yaml: bool) {
+    let mut may_hold_a_float = |e: &Expr| match e {
+        Expr::MetaAssign { slot, .. } => matches!(slot, MetaSlot::Tag | MetaSlot::Alias),
+        Expr::Builtin(Builtin::EnvObject(name)) => {
+            std::env::var(name).is_ok_and(|text| text.contains('!'))
+        }
+        Expr::Builtin(builtin) => matches!(
+            builtin,
+            Builtin::ToNumber
+                | Builtin::FromYaml
+                | Builtin::TextCodec(_)
+                | Builtin::Load(..)
+                | Builtin::EvalExpr(..)
+        ),
+        _ => false,
+    };
+    jq::set_yq_big_int_refusal(
+        reads_yaml && !jq::walk::any_subexpr(program, &mut may_hold_a_float),
+    );
 }
 
 /// `bytes` and `had_bom` for a source the streaming routes index (#5357). With no header, a text

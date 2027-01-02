@@ -824,6 +824,64 @@ pub fn set_yq_container_keys(enabled: bool) {
     YQ_CONTAINER_KEYS.store(enabled, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether an integer past `i64` in a value is an integer to yq (#10222), set by
+/// [`set_yq_big_int_refusal`]. Process-wide for the reason [`YQ_CONTAINER_KEYS`] is.
+static YQ_BIG_INT_REFUSAL: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Make yq-mode integer arithmetic and ordering refuse an operand whose text is an unsigned integer
+/// past `i64`, as yq's `strconv.ParseInt` does (#10222).
+///
+/// Such a value carries the document's digits but not its tag, and yq computes with the same digits
+/// as a float under `!!float`, from `to_number`, and from JSON input. The CLI therefore turns this
+/// on only for a run where none of these can supply one.
+pub fn set_yq_big_int_refusal(enabled: bool) {
+    YQ_BIG_INT_REFUSAL.store(enabled, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// yq's refusal of an integer past `i64` as an operand beside another integer, naming the left one
+/// when both are (#10222); `None` when neither is one, or the other operand is no integer. A float
+/// operand makes yq read both as floats, which takes these digits.
+#[inline]
+fn yq_big_int_refusal(left: &OwnedValue, right: &OwnedValue) -> Option<EvalError> {
+    // The shortest such text is 18 bytes (`may_spell_a_large_integer`), longer than most numbers.
+    let wide = |v: &OwnedValue| match v {
+        OwnedValue::NumberLiteral(NumberRepr::Float(_), text) => text.len() >= 18,
+        _ => false,
+    };
+    if wide(left) || wide(right) {
+        yq_wide_int_refusal(left, right)
+    } else {
+        None
+    }
+}
+
+/// [`yq_big_int_refusal`] once an operand has the length for it.
+#[cold]
+#[inline(never)]
+fn yq_wide_int_refusal(left: &OwnedValue, right: &OwnedValue) -> Option<EvalError> {
+    if !YQ_BIG_INT_REFUSAL.load(core::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let failure = |v: &OwnedValue| match v {
+        OwnedValue::NumberLiteral(NumberRepr::Float(_), text) => {
+            crate::yaml::int_past_i64_failure(text)
+        }
+        _ => None,
+    };
+    let is_int = |v: &OwnedValue| {
+        matches!(
+            v,
+            OwnedValue::Int(_) | OwnedValue::NumberLiteral(NumberRepr::Int(_), _)
+        )
+    };
+    let (left_failure, right_failure) = (failure(left), failure(right));
+    if (left_failure.is_none() && !is_int(left)) || (right_failure.is_none() && !is_int(right)) {
+        return None;
+    }
+    left_failure.or(right_failure).map(EvalError::new)
+}
+
 /// The string a computed key of an object construction that is no string stands for in yq mode:
 /// [`yq_object_key_stringify`]'s for a scalar, and `""` for a container under
 /// [`set_yq_container_keys`]. `None` raises. `from_entries` keeps the scalar rule alone.
@@ -40642,6 +40700,12 @@ pub(crate) fn arith_combine<S: EvalSemantics>(
         (left, right)
     };
     if S::TAG == EvalTag::Yq {
+        // `/` reads its operands as floats.
+        if !matches!(op, ArithOp::Div) {
+            if let Some(error) = yq_big_int_refusal(&left, &right) {
+                return Err(error);
+            }
+        }
         if let Some(error) = yq_non_finite_operand_error(&left, &right) {
             return Err(error);
         }
@@ -42591,9 +42655,9 @@ pub(crate) fn yq_ordering_refusal<S: EvalSemantics>(
     match (left, right) {
         (owned_null!(), _) | (_, owned_null!()) => None,
         (OwnedValue::String(_), OwnedValue::String(_)) => None,
-        (l, r) if is_number(l) && is_number(r) => {
-            yq_non_finite_operand_error(l, r).or_else(|| yq_float_parse_refusal::<S>(l, r))
-        }
+        (l, r) if is_number(l) && is_number(r) => yq_big_int_refusal(l, r)
+            .or_else(|| yq_non_finite_operand_error(l, r))
+            .or_else(|| yq_float_parse_refusal::<S>(l, r)),
         _ => Some(EvalError::new(format!(
             "{} not yet supported for comparison",
             yq_extremum_tag(left)
@@ -47180,7 +47244,9 @@ pub(crate) fn yq_extremum_index<T: core::borrow::Borrow<OwnedValue>>(
                 // #6887: yq reads each number's text with `strconv.ParseFloat`, the later element's
                 // first (`[.a, .c] | min` over `.inf` and `.nan` names the `.nan`).
                 // A hex or octal integer fails the same way against a float (`[1.5, 0x10] | max`).
-                if let Some(error) = yq_non_finite_operand_error(element, pick)
+                // Two integers are read with `strconv.ParseInt`, in the same order (#10222).
+                if let Some(error) = yq_big_int_refusal(element, pick)
+                    .or_else(|| yq_non_finite_operand_error(element, pick))
                     .or_else(|| yq_float_parse_refusal::<YqSemantics>(pick, element))
                 {
                     return Err(error);

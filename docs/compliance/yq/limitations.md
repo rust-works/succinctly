@@ -10011,6 +10011,18 @@ These now match yq v4.53.3 on document cursors (`tests/yq_cli/i7141.rs`):
 One intentional divergence remains:
 - `sort` on a document or constructed array exits 1 with `Error:` here where yq panics (exit 2).
 
+### Arithmetic in a write refuses an integer past int64 ([#10222](https://github.com/rust-works/succinctly/issues/10222))
+
+`+`, `-`, `*`, `%`, the ordering comparisons, `min` and `max` over a value that a write or a constructed collection holds refuse a decimal integer in [2^63, 2^64) beside another integer, as yq does: `.a += 1` over `a: 12345678901234567890` is `strconv.ParseInt: parsing "12345678901234567890": value out of range` and `-i` leaves the file as it was, where it wrote `a: 1.2345678901234567e+19`.
+A float on the other side and `/` still compute, and so do JSON input and a value under `!!float`, as in yq.
+The value does not say which tag its digits have, so the refusal is off for a whole run that can meet such digits as a float, and there the rounded float is still written where yq raises:
+
+- a YAML input with a `!!float` tag or an alias anywhere (yq leaves an alias node alone under `.b += 1`, which computes here);
+- a filter with `to_number`, `from_yaml`, `from_json`, another text decoder, `load` or `eval`, a `tag =` or `alias =` write, or an `env(X)` whose text has a `!`;
+- `--split-exp`, and the input formats other than YAML (yq reads a CSV or TSV field as an integer).
+
+A `0x`, `0o` or underscored integer in that range, and one under `!!int`, is still text to a write: `.a += 1` over `a: 0x8000000000000000` is `a: 0x80000000000000001`, where yq raises.
+
 ### `-o props|shell|csv|tsv|base64|uri` — the first slice of yq's output formats; six rows still differ ([#6850](https://github.com/rust-works/succinctly/issues/6850))
 
 `-o=props`, `-o=shell`, `-o=csv`, `-o=tsv`, `-o=base64` and `-o=uri` (and the short names `p`, `s`, `c`, `t`) run the filter and write each result through that format's encoder, with no `---` between documents.
