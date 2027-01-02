@@ -593,15 +593,28 @@ pub(super) fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
                 let mut scratch = ErrorSink::silent();
                 let mut out = Vec::with_capacity(navigated.len());
                 for node in navigated {
-                    out.extend(evaluate_yaml_cursor_core(
-                        node,
-                        &rest,
-                        &mut scratch,
-                        need_comments,
-                        strip_style,
-                        sort_keys,
-                        CoreRoute::printed(None),
-                    )?);
+                    // #10262: back at the document itself, the rest is the program.
+                    let results = if node.bp_position() == cursor.bp_position() {
+                        evaluate_yaml_cursor_in_document(
+                            node,
+                            &rest,
+                            &mut scratch,
+                            need_comments,
+                            strip_style,
+                            sort_keys,
+                        )?
+                    } else {
+                        evaluate_yaml_cursor_core(
+                            node,
+                            &rest,
+                            &mut scratch,
+                            need_comments,
+                            strip_style,
+                            sort_keys,
+                            CoreRoute::printed(None),
+                        )?
+                    };
+                    out.extend(results);
                     if scratch.report_count() != 0 {
                         break;
                     }
@@ -951,7 +964,7 @@ fn program_for_document<W: AsRef<[u64]> + Clone>(
 /// answers on `cursor`, when the node-by-node route of #8244 answers this document: the shape
 /// [`split_leading_filtering_nav`] takes, on a document with no alias, with every node
 /// [`navigated_nodes`] accepts, and with no right side but a literal or one computed from the node
-/// ([`writes_only_node_values`]).
+/// ([`writes_only`]).
 pub(super) fn filtering_nav_route<'a, W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'a, W>,
     expr: &Expr,
@@ -960,10 +973,20 @@ pub(super) fn filtering_nav_route<'a, W: AsRef<[u64]> + Clone>(
         return None;
     }
     let FilteringNavSplit { binds, nav, rest } = split_leading_filtering_nav(expr)?;
-    if !writes_only_node_values(&rest) {
+    let on_node = writes_only(&rest, WrittenOn::Node);
+    if !on_node && !climbs(&nav) {
         return None;
     }
     let nodes = navigated_nodes(&nav, cursor)?;
+    let whole = cursor.bp_position();
+    let allowed = if nodes.iter().any(|node| node.bp_position() == whole) {
+        writes_only(&rest, WrittenOn::Document)
+    } else {
+        on_node
+    };
+    if !allowed {
+        return None;
+    }
     let rest = eval_yq_key_context_binds(&binds, cursor, &rest)?;
     Some((rest, nodes))
 }
@@ -978,19 +1001,32 @@ pub(super) fn filtering_nav_route<'a, W: AsRef<[u64]> + Clone>(
 /// `comments` write; and a `tag` write beside a value write (`.x = "1" | .x tag = "!!int"`), which
 /// yq applies to the value written. Those keep their earlier answer or refusal.
 pub(super) fn writes_only_closed_values(rest: &Expr) -> bool {
-    writes_only(rest, false)
+    writes_only(rest, WrittenOn::EachDocument)
 }
 
-/// [`writes_only_closed_values`], where a `|=` or a `=` may also write what it computes from the
-/// node alone ([`computed_from_node`]): `.x |= . + 1`, `.x = "a \(.y)"` (#10159). A `=` only where
-/// that is a text or a length ([`makes_text_or_length`]). Not a `+=`, whose right side yq reads
-/// over every node of the navigation, and not for `ea`, which evaluates the right side of a `=` over
-/// every document.
-fn writes_only_node_values(rest: &Expr) -> bool {
-    writes_only(rest, true)
+/// What the writes [`writes_only`] judges run on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WrittenOn {
+    /// A node of each document of an `ea` list, which evaluates the right side of a `=` over
+    /// every document: closed literals only.
+    EachDocument,
+    /// A node below the document, as if it were one.
+    Node,
+    /// The document itself, which a navigation climbed back to (#10262).
+    Document,
 }
 
-fn writes_only(rest: &Expr, computed: bool) -> bool {
+/// [`writes_only_closed_values`], where on a node or the document a `|=` or a `=` may also write
+/// what it computes from the node alone ([`computed_from_node`]): `.x |= . + 1`, `.x = "a \(.y)"`
+/// (#10159). A `=` only where that is a text or a length ([`makes_text_or_length`]). Not a `+=`,
+/// whose right side yq reads over every node of the navigation.
+///
+/// On the document (#10262) a `=`, `|=` or `del` may also replace the node itself, which keeps the
+/// comments above it there, and a `|=` or `with` may hold writes of these kinds. A `+=` or `*=` of
+/// an object may not: written on the document, a member it replaces keeps the old one's tag.
+fn writes_only(rest: &Expr, on: WrittenOn) -> bool {
+    let computed = on != WrittenOn::EachDocument;
+    let on_document = on == WrittenOn::Document;
     let mut value_writes = false;
     let declined = jq::walk::any_subexpr(rest, &mut |e| match e {
         Expr::Assign { path, value } => {
@@ -1001,22 +1037,27 @@ fn writes_only(rest: &Expr, computed: bool) -> bool {
                         .is_some_and(|target| computed_from_node(value, Some(target.as_slice())))
             };
             let allowed = is_closed_literal(value) || (computed && from_node());
-            !allowed || is_the_node(path)
+            !allowed || (!on_document && is_the_node(path))
         }
         Expr::CompoundAssign { path, value, .. } | Expr::AlternativeAssign { path, value } => {
             value_writes = true;
-            !is_closed_literal(value) || is_the_node(path)
+            let holds_object =
+                || jq::walk::any_subexpr(value, &mut |part| matches!(part, Expr::Object(_)));
+            !is_closed_literal(value) || is_the_node(path) || (on_document && holds_object())
         }
         Expr::Update { path, filter } => {
             value_writes = true;
             let from_node =
                 || names_members(path) && !is_the_node(filter) && computed_from_node(filter, None);
-            let allowed = is_closed_literal(filter) || (computed && from_node());
-            !allowed || is_the_node(path)
+            // The writes in it are judged on their own, as the walk goes on into them.
+            let writes = || holds_write(filter) && is_alias_sensitive_assign(filter);
+            let allowed =
+                is_closed_literal(filter) || (computed && from_node()) || (on_document && writes());
+            !allowed || (!on_document && is_the_node(path))
         }
         Expr::Builtin(Builtin::Del(path)) => {
             value_writes = true;
-            is_the_node(path) || static_nav_steps(path).is_none()
+            (!on_document && is_the_node(path)) || static_nav_steps(path).is_none()
         }
         Expr::Builtin(Builtin::SetPath(..) | Builtin::DelPaths(_)) => true,
         Expr::MetaAssign { value, .. } => !is_closed_literal(value),
@@ -1116,14 +1157,27 @@ fn is_the_node(path: &Expr) -> bool {
     }
 }
 
+/// Whether a stage of the pipe `nav` is `parent` or `parent(n)`, which `root` is too. One inside a
+/// `select`'s condition is not a stage.
+fn climbs(nav: &Expr) -> bool {
+    let mut stages = Vec::new();
+    flatten_plain_pipe(nav, &mut stages);
+    stages.iter().any(|stage| {
+        matches!(
+            strip_parens(stage),
+            Expr::Builtin(Builtin::Parent | Builtin::ParentN(_))
+        )
+    })
+}
+
 /// The nodes `nav` answers on `cursor`, each a node of the document that carries its own
-/// presentation (#8244); `None` when an answer is anything else (a computed value, the document
-/// itself, a sequence item with a comment after its `-`, which the parent walk holds, a node with
-/// a comment above it, a tagged or anchored scalar), when there
-/// is none, when the navigation raises, or when
-/// one answer is another or lies inside another (`..` answers a mapping and its members): yq
-/// writes the nodes in place, so the outer answer prints what the writes on the inner ones did,
-/// which a write run on each node alone cannot show.
+/// presentation (#8244), or the document alone where `nav` climbs back to it (`.b | parent`,
+/// #10262); `None` when an answer is anything else (a computed value, the document itself
+/// otherwise, a sequence item with a comment after its `-`, which the parent walk holds, a node
+/// with a comment above it, a tagged or anchored scalar), when there is none, when the navigation
+/// raises, or when one answer is another or lies inside another (`..` answers a mapping and its
+/// members): yq writes the nodes in place, so the outer answer prints what the writes on the
+/// inner ones did, which a write run on each node alone cannot show.
 fn navigated_nodes<'a, W: AsRef<[u64]> + Clone>(
     nav: &Expr,
     cursor: YamlCursor<'a, W>,
@@ -1141,13 +1195,12 @@ fn navigated_nodes<'a, W: AsRef<[u64]> + Clone>(
     // No node at all, or the document itself (`select(c) | ...`), is the whole document's route:
     // a metadata write over an empty list still reads its right side there (#8164), and a
     // selection of the document answers which document it is (#2705).
-    let whole = cursor.bp_position();
-    if control.is_some()
-        || !nodes_only
-        || nodes.is_empty()
-        || nodes.iter().any(|node| node.bp_position() == whole)
-    {
+    if control.is_some() || !nodes_only || nodes.is_empty() {
         return None;
+    }
+    let whole = cursor.bp_position();
+    if nodes.iter().any(|node| node.bp_position() == whole) {
+        return (nodes.len() == 1 && climbs(nav)).then_some(nodes);
     }
     let mut seen = std::collections::HashSet::with_capacity(nodes.len());
     if !nodes.iter().all(|node| seen.insert(node.bp_position())) {
