@@ -745,6 +745,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         },
     });
     jq::set_yq_text_decoder(yq_text_decoder); // #6998
+    jq::set_yq_load_decoder(yq_load_decoder); // #10234
 
     let output_encoder = output_encoder(&args, string_format, unwrap_scalar, csv_separator);
     // #7093: YAML output with `--unwrapScalar=false` prints a scalar result as a node.

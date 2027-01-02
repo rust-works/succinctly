@@ -414,7 +414,9 @@ pub use eval::{
     output_encoder_saw_truthy, reset_output_encoder_truthy, set_yq_header_preprocess,
     set_yq_node_match_rule, set_yq_slice_reads_node_tags, yq_owned_no_match, yq_result_no_match,
 };
-pub use eval::{set_yq_encoder_prefs, set_yq_text_decoder, YqEncoderPrefs, YqTextDecoder};
+pub use eval::{
+    set_yq_encoder_prefs, set_yq_load_decoder, set_yq_text_decoder, YqEncoderPrefs, YqTextDecoder,
+};
 // #8125: whether a container used as an object key is `""`.
 pub use eval::set_yq_container_keys;
 // #10222: whether integer arithmetic refuses an integer past `i64`.
