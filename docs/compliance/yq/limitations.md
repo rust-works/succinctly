@@ -4884,6 +4884,7 @@ An operator after `del(X)` joins the argument in yq too: `del(.a).k == 1` delete
 `|`, `,`, `and` and `or` end the argument, and `(del(X)) == 1` compares the result.
 `succinctly yq` reads `==` and `!=` the same way where `X` is a path of plain steps below the input (`.a`, `.b[0]`, `.["k"]`) and every right operand is a number, string, boolean or `null`.
 It reads `+ - * / %` and the other comparisons so at the top level of the filter, where the right operands may also be non-empty sequences and mappings of literals and may not be `null`.
+Over several inputs yq compares them together, and an input without the path can cancel the deletion in the others: `.[] | del(.c) == 1` over `[{c: 1}, {d: 1}]` deletes nothing there, and here deletes `.c`.
 Not matched: everywhere else the operator still applies to the result of the deletion, as in `del(.a) == .b`, `del(.) == 1`, `del(.a, .b) == 1`, `del(.z) // .c`, `.a |= del(.k) + 1` and `[del(.a) + 1]`.
 After a step, an assignment (`del(.a).k = 1`) prints the document unchanged, as `del(.a.k) = 1` does here, where yq prints nothing.
 

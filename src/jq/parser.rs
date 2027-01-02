@@ -17885,10 +17885,10 @@ impl<'a> Parser<'a> {
     /// `del((X) + 1 == 2)`, while `|`, `and`, `or` and `,` end the argument.
     ///
     /// Read so only for a plain path `X` below the input and arithmetic and comparison operators with
-    /// closed literals on their right. `X == LITERAL` names `X` whatever it answers, so `==` and `!=`
-    /// with scalars are dropped: the `del` keeps the shape that the evaluators look for. Any other
-    /// operator can fail on `X`'s type and has to stay, which hides the path from them in a nested
-    /// expression (`(.a | del(.k) + 1) as $x | .`), so it joins at the top level alone.
+    /// closed literals on their right. Over one input `X == LITERAL` names `X` whatever it answers, so
+    /// `==` and `!=` with scalars are dropped: the `del` keeps the shape that the evaluators look for.
+    /// Any other operator can fail on `X`'s type and has to stay, which hides the path from them in a
+    /// nested expression (`(.a | del(.k) + 1) as $x | .`), so it joins at the top level alone.
     #[inline(never)]
     fn parse_yq_del_rest(&mut self, path: Expr) -> Result<Expr, ParseError> {
         let path = self.parse_yq_del_suffix(path)?;
@@ -17935,7 +17935,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Step over a literal: a number, a string without escapes, `true`, `false`, `null`, or a
+    /// Step over a literal: a number in yq's range, a string without escapes, `true`, `false`, `null`, or a
     /// sequence or mapping of them that is not empty. `None` at anything else, with the cursor
     /// anywhere.
     fn skip_yq_literal(&mut self, depth: usize) -> Option<YqLiteral> {
@@ -17993,13 +17993,16 @@ impl<'a> Parser<'a> {
                     self.next();
                 }
                 let text = &self.input[start..self.pos];
-                let digit_first = text
-                    .trim_start_matches('-')
-                    .starts_with(|c: char| c.is_ascii_digit());
-                (digit_first
-                    && text.ends_with(|c: char| c.is_ascii_digit())
-                    && text.parse::<f64>().is_ok())
-                .then_some(YqLiteral::Scalar)
+                let digits = text.strip_prefix('-').unwrap_or(text);
+                // yq refuses an integer past 64 bits and a float past the largest finite one.
+                let in_range = if digits.bytes().all(|b| b.is_ascii_digit()) {
+                    text.parse::<i64>().is_ok()
+                } else {
+                    digits.starts_with(|c: char| c.is_ascii_digit())
+                        && digits.ends_with(|c: char| c.is_ascii_digit())
+                        && text.parse::<f64>().is_ok_and(f64::is_finite)
+                };
+                in_range.then_some(YqLiteral::Scalar)
             }
             _ => {
                 for (word, literal) in [

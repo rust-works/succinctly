@@ -114,8 +114,8 @@ fn in_place_keeps_the_rest_of_the_file_10266() -> Result<()> {
     Ok(())
 }
 
-/// yq refuses each of these too: a missing operand, a negative number beside the `del`, and a type
-/// error between the deleted value and the other operand.
+/// yq refuses each of these too: a missing operand, a negative number beside the `del`, a type
+/// error between the deleted value and the other operand, and a number out of range.
 #[test]
 fn what_yq_refuses_is_refused_10266() -> Result<()> {
     for filter in [
@@ -125,6 +125,10 @@ fn what_yq_refuses_is_refused_10266() -> Result<()> {
         "del(.c) + {\"z\": 1}",
         "del(.m) + \"x\"",
         "del(.s) < 1",
+        "del(.c) == 1e400",
+        "del(.c) == 99999999999999999999",
+        "del(.c) != -9223372036854775809",
+        "del(.c) + 1e400",
     ] {
         let (stdout, _, code) = run_yq_stdin_with_stderr(filter, DOC, &[])?;
         assert_eq!((stdout.as_str(), code), ("", 1), "{filter}");
