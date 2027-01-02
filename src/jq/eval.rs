@@ -68695,6 +68695,17 @@ fn eval_documents_together_with_fmt<'a, W: Clone + AsRef<[u64]>, S: EvalSemantic
             );
         }
     }
+    // #10228: a string of a JSON document is never a timestamp.
+    let _json_documents = super::eval_generic::enter_json_documents(
+        documents
+            .iter()
+            .zip(&docs)
+            .filter_map(|((.., json_sourced), doc)| {
+                let doc = doc.as_ref().filter(|_| *json_sourced)?;
+                Some(super::document::DocumentCursor::document_token(&doc.root()))
+            })
+            .collect(),
+    );
     let inputs: Vec<YqDocument<_>> = documents
         .iter()
         .zip(&docs)
