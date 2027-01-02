@@ -11,6 +11,7 @@ const TOP: &str =
     "# top\n\nb: {c: {d: !foo x}} # q\nn: !bar 1\ns: 'q'\nl: [1, {a: \"z\"}] # l\n# foot\n";
 const BLOCK: &str = "---\n# h\nb:\n  # in\n  c: \"x\" # c\n# above n\nn: 0x1F\ns: !!str 12\nl:\n  - 1 # one\n  # two\n  - a: 'z'\n";
 const DOCS: &str = "# a\nb: {c: 1} # q\nn: !t 1\ns: 'q'\n---\n# b\nb: {c: 2}\nn: \"1\" # z\ns: w\n";
+const TAGGED: &str = "b: {c: !x 1, d: 'q'}\nl: [!x 2] # l\n";
 
 /// `(input, filter, stdout)`: yq exits 0 with this output.
 const KEPT: &[(&str, &str, &str)] = &[
@@ -22,7 +23,7 @@ const KEPT: &[(&str, &str, &str)] = &[
     (TOP, ".[] | select(. == \"q\") | parent | .n = 3", "# top\n\nb: {c: {d: !foo x}} # q\nn: !bar 3\ns: 'q'\nl: [1, {a: \"z\"}] # l\n# foot\n"),
     (TOP, ".b | parent | select(.n == 1) | .n = 3", "# top\n\nb: {c: {d: !foo x}} # q\nn: !bar 3\ns: 'q'\nl: [1, {a: \"z\"}] # l\n# foot\n"),
     (TOP, ".b | parent | del(.n)", "# top\n\nb: {c: {d: !foo x}} # q\ns: 'q'\nl: [1, {a: \"z\"}] # l\n# foot\n"),
-    (TOP, ".b | parent | del(.b) | .s = 4", "# top\n\nn: !bar 1\ns: 4\nl: [1, {a: \"z\"}] # l\n# foot\n"),
+    (TOP, ".b | parent | .n = 3 | .s = 4", "# top\n\nb: {c: {d: !foo x}} # q\nn: !bar 3\ns: 4\nl: [1, {a: \"z\"}] # l\n# foot\n"),
     (TOP, ".b | parent | .b.c.d = \"k\"", "# top\n\nb: {c: {d: !foo k}} # q\nn: !bar 1\ns: 'q'\nl: [1, {a: \"z\"}] # l\n# foot\n"),
     (TOP, ".b | parent | .n += 3", "# top\n\nb: {c: {d: !foo x}} # q\nn: !bar 4\ns: 'q'\nl: [1, {a: \"z\"}] # l\n# foot\n"),
     (TOP, ".b | parent | .n |= . + 3", "# top\n\nb: {c: {d: !foo x}} # q\nn: !bar 4\ns: 'q'\nl: [1, {a: \"z\"}] # l\n# foot\n"),
@@ -45,6 +46,10 @@ const KEPT: &[(&str, &str, &str)] = &[
     (TOP, ".b | parent | .b |= (.c = 3)", "# top\n\nb: {c: 3} # q\nn: !bar 1\ns: 'q'\nl: [1, {a: \"z\"}] # l\n# foot\n"),
     (TOP, ".b | parent | . = \"x\"", "# top\n\nx\n"),
     (TOP, ".b | root | . = {\"a\": 1}", "# top\n\na: 1\n"),
+    (TAGGED, ".b | parent | .l += [\"5\"]", "b: {c: !x 1, d: 'q'}\nl: [!x 2, \"5\"] # l\n"),
+    (TAGGED, ".b | parent | .l = [\"5\"]", "b: {c: !x 1, d: 'q'}\nl: [\"5\"] # l\n"),
+    (TAGGED, ".b | parent | .b |= {\"c\": \"5\"}", "b: {c: \"5\"}\nl: [!x 2] # l\n"),
+    (TAGGED, ".b | parent | del(.b.c)", "b: {d: 'q'}\nl: [!x 2] # l\n"),
 ];
 
 fn check(rows: &[(&str, &str, &str)]) -> Result<()> {
@@ -79,8 +84,7 @@ fn in_place_every_document_keeps_its_presentation_10262() -> Result<()> {
 
 /// The values of these were right before, and stay so: two answers that are the document, a document
 /// with an alias, a `=` that copies another field (its plain date would be written in the quotes it
-/// replaces), a `+=` of an object (the member it replaces would keep its tag) and a read after the
-/// write. yq keeps the presentation too.
+/// replaces) and a read after the write. yq keeps the presentation too.
 #[test]
 fn the_writes_left_on_the_old_route_10262() -> Result<()> {
     check(&[
@@ -100,14 +104,67 @@ fn the_writes_left_on_the_old_route_10262() -> Result<()> {
             "b:\n  c: 1\nn: 2025-01-01\ns: 2025-01-01\n",
         ),
         (
-            "b: {c: !x 1}\ns: 'q'\n",
-            ".b | parent | .b += {\"c\": \"5\"}",
-            "b:\n  c: \"5\"\ns: q\n",
-        ),
-        (
             "b: {c: !x 1}\nn: 1\n",
             ".b | parent | .n = 3 | .b",
             "c: 1\n",
+        ),
+    ])
+}
+
+/// Written on the document, each of these would leave `!x` on the new `"5"`, which then reads as the
+/// number 5. The value is the one yq writes, without the presentation, as before.
+#[test]
+fn a_write_that_may_keep_a_stale_tag_stays_on_the_old_route_10262() -> Result<()> {
+    check(&[
+        (
+            TAGGED,
+            ".b | parent | .l *= [\"5\"]",
+            "b:\n  c: 1\n  d: q\nl:\n  - \"5\"\n",
+        ),
+        (
+            TAGGED,
+            ".b | parent | .l |= . * [\"5\"]",
+            "b:\n  c: 1\n  d: q\nl:\n  - \"5\"\n",
+        ),
+        (
+            TAGGED,
+            ".b | parent | with(.l; . *= [\"5\"])",
+            "b:\n  c: 1\n  d: q\nl:\n  - \"5\"\n",
+        ),
+        (
+            TAGGED,
+            ".b | parent | with(.l; . |= [\"5\"])",
+            "b:\n  c: 1\n  d: q\nl:\n  - \"5\"\n",
+        ),
+        (
+            TAGGED,
+            ".b | parent | .b += {\"c\": \"5\"}",
+            "b:\n  c: \"5\"\n  d: q\nl:\n  - 2\n",
+        ),
+        (
+            TAGGED,
+            ".b | parent | .b |= . + {\"c\": \"5\"}",
+            "b:\n  c: \"5\"\n  d: q\nl:\n  - 2\n",
+        ),
+        (
+            TAGGED,
+            ".b | parent | with(.b; . += {\"c\": \"5\"})",
+            "b:\n  c: \"5\"\n  d: q\nl:\n  - 2\n",
+        ),
+        (
+            TAGGED,
+            ".b | parent | .l -= [2] | .l = [\"5\"]",
+            "b:\n  c: 1\n  d: q\nl:\n  - \"5\"\n",
+        ),
+        (
+            TAGGED,
+            ".b | parent | with(.b; del(.c)) | .b.c = \"5\"",
+            "b:\n  d: q\n  c: \"5\"\nl:\n  - 2\n",
+        ),
+        (
+            TAGGED,
+            ".b | parent | .l = null | .l[0] = \"5\"",
+            "b:\n  c: 1\n  d: q\nl:\n  - \"5\"\n",
         ),
     ])
 }

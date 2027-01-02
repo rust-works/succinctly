@@ -980,7 +980,7 @@ pub(super) fn filtering_nav_route<'a, W: AsRef<[u64]> + Clone>(
     let nodes = navigated_nodes(&nav, cursor)?;
     let whole = cursor.bp_position();
     let allowed = if nodes.iter().any(|node| node.bp_position() == whole) {
-        writes_only(&rest, WrittenOn::Document)
+        writes_only(&rest, WrittenOn::Document) && !may_keep_a_stale_tag(&rest)
     } else {
         on_node
     };
@@ -1022,8 +1022,8 @@ enum WrittenOn {
 /// whose right side yq reads over every node of the navigation.
 ///
 /// On the document (#10262) a `=`, `|=` or `del` may also replace the node itself, which keeps the
-/// comments above it there, and a `|=` or `with` may hold writes of these kinds. A `+=` or `*=` of
-/// an object may not: written on the document, a member it replaces keeps the old one's tag.
+/// comments above it there, and a `|=` or `with` may hold writes of these kinds.
+/// [`may_keep_a_stale_tag`] says which of these still keep the earlier route.
 fn writes_only(rest: &Expr, on: WrittenOn) -> bool {
     let computed = on != WrittenOn::EachDocument;
     let on_document = on == WrittenOn::Document;
@@ -1041,9 +1041,7 @@ fn writes_only(rest: &Expr, on: WrittenOn) -> bool {
         }
         Expr::CompoundAssign { path, value, .. } | Expr::AlternativeAssign { path, value } => {
             value_writes = true;
-            let holds_object =
-                || jq::walk::any_subexpr(value, &mut |part| matches!(part, Expr::Object(_)));
-            !is_closed_literal(value) || is_the_node(path) || (on_document && holds_object())
+            !is_closed_literal(value) || is_the_node(path)
         }
         Expr::Update { path, filter } => {
             value_writes = true;
@@ -1067,6 +1065,62 @@ fn writes_only(rest: &Expr, on: WrittenOn) -> bool {
         || writes_alias(rest)
         || writes_head_foot_or_comments(rest)
         || (value_writes && writes_tag(rest)))
+}
+
+/// Whether `rest`, writes [`writes_only`] takes on the document, may leave a tag of the source on a
+/// member that yq writes as a new node (#10262): over `l: [!x 2]`, `.l *= ["5"]` prints `[!x 5]`,
+/// a number, where yq prints `["5"]`. The document's tree is matched to the written value once all
+/// writes are made, by key and by place, and cannot tell a replaced member from an updated one.
+///
+/// So a merge or other arithmetic with an array or object is one, save an array behind `+=` or
+/// `-=`. A lone write may otherwise hold an array or object, hand on a member (`.b |= .c`), write
+/// `null` or delete; beside another write, one inside a `with` or `|=` included, each of these is one.
+fn may_keep_a_stale_tag(rest: &Expr) -> bool {
+    let holds =
+        |part: &Expr, mut wanted: fn(&Expr) -> bool| jq::walk::any_subexpr(part, &mut wanted);
+    let object: fn(&Expr) -> bool = |e| matches!(e, Expr::Object(_));
+    let collection: fn(&Expr) -> bool = |e| matches!(e, Expr::Object(_) | Expr::Array(_));
+    let collection_or_null: fn(&Expr) -> bool = |e| {
+        matches!(
+            e,
+            Expr::Object(_) | Expr::Array(_) | Expr::Literal(Literal::Null)
+        )
+    };
+    let arithmetic: fn(&Expr) -> bool = |e| matches!(e, Expr::Arithmetic { .. });
+    let mut writes = 0usize;
+    let mut only_alone = false;
+    let merges = jq::walk::any_subexpr(rest, &mut |e| match e {
+        Expr::Assign { value, .. } | Expr::AlternativeAssign { value, .. } => {
+            writes += 1;
+            only_alone |= holds(value, collection_or_null);
+            false
+        }
+        Expr::CompoundAssign { op, value, .. } => {
+            writes += 1;
+            only_alone |= holds(value, collection_or_null);
+            holds(value, object)
+                || (holds(value, collection) && !matches!(op, AssignOp::Add | AssignOp::Sub))
+        }
+        Expr::Update { filter, .. } => {
+            writes += 1;
+            only_alone |= holds(filter, collection_or_null)
+                || !(is_closed_literal(filter)
+                    || makes_text_or_length(filter)
+                    || holds_write(filter));
+            holds(filter, collection) && holds(filter, arithmetic)
+        }
+        Expr::Builtin(Builtin::Del(_)) => {
+            writes += 1;
+            only_alone = true;
+            false
+        }
+        Expr::Builtin(Builtin::SortKeys(_)) => {
+            writes += 1;
+            false
+        }
+        _ => false,
+    });
+    merges || (writes > 1 && only_alone)
 }
 
 /// Whether `value`, the right side of a write, is computed from literals and the node alone:
