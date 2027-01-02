@@ -1119,6 +1119,21 @@ fn array_subtract_elements_equal<S: EvalSemantics>(a: &OwnedValue, b: &OwnedValu
     yq_recursive_node_equal::<S>(a, b, 0)
 }
 
+/// The indexes of the items yq's `left - right` keeps, or `None` where one of them is no array
+/// (#10240): the yq CLI names the nodes a write through the subtraction lands on.
+#[doc(hidden)]
+pub fn yq_array_subtract_kept(left: &OwnedValue, right: &OwnedValue) -> Option<Vec<usize>> {
+    let (OwnedValue::Array(left), OwnedValue::Array(right)) = (left, right) else {
+        return None;
+    };
+    let kept = left.iter().enumerate().filter(|(_, item)| {
+        !right
+            .iter()
+            .any(|other| array_subtract_elements_equal::<YqSemantics>(item, other))
+    });
+    Some(kept.map(|(at, _)| at).collect())
+}
+
 /// yq's `recursiveNodeEqual` over owned values; see [`array_subtract_elements_equal`].
 fn yq_recursive_node_equal<S: EvalSemantics>(a: &OwnedValue, b: &OwnedValue, depth: usize) -> bool {
     assert_value_tree_depth(depth);

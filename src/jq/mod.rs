@@ -258,6 +258,9 @@ pub use eval::needs_path_context;
 // #9314: it expands a metadata target across unions and pipes around unions.
 #[doc(hidden)]
 pub use eval::yq_meta_target_branches;
+// #10240: it names the items a write through an array subtraction lands on.
+#[doc(hidden)]
+pub use eval::yq_array_subtract_kept;
 // #10215: it resolves a write that selects by `parent` or `path` where the evaluator does not.
 #[doc(hidden)]
 pub use eval::yq_places_select;
