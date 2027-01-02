@@ -1657,7 +1657,7 @@ pub(super) fn format_yaml_value_from_tree(
     let tree = adjusted_tree.as_ref().unwrap_or(tree);
     let config = OutputConfig {
         indent_str: " ".repeat(indent),
-        compact_seq_indent: jq::presentation_src::compact_seq_indent(),
+        compact_seq_indent: jq::presentation_src::compact_seq_indent(indent),
         ..OutputConfig::read_back_probe(false)
     };
     let mut text = emit_yaml_value(value, tree, &config, "", false);

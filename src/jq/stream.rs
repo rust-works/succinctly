@@ -1460,7 +1460,9 @@ fn deeper_indent(indent: &str, indent_spaces: usize, unit: char) -> String {
 /// (#10238), as the CLI's own output writes it. `--tab` is no yq flag and stays as it was.
 fn value_indent(value: &OwnedValue, indent: &str, indent_spaces: usize, unit: char) -> String {
     let mut next = deeper_indent(indent, indent_spaces, unit);
-    if unit == ' ' && matches!(value, OwnedValue::Array(_)) && super::eval::yq_compact_seq_indent()
+    if unit == ' '
+        && matches!(value, OwnedValue::Array(_))
+        && super::eval::yq_compact_seq_indent(indent_spaces)
     {
         next.truncate(next.len().saturating_sub(COMPACT_DASH_WIDTH));
     }

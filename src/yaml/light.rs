@@ -3027,7 +3027,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                             // back. Only the encoders reach this: `-c` output is not streamed.
                             if !explicit_key
                                 && unit == ' '
-                                && crate::jq::presentation_src::compact_seq_indent()
+                                && crate::jq::presentation_src::compact_seq_indent(indent_spaces)
                                 && self.index.is_sequence_at_bp(value.bp_pos)
                             {
                                 child_indent.truncate(child_indent.len().saturating_sub(2));

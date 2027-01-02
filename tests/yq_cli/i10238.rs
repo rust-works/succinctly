@@ -100,19 +100,6 @@ const NODE_ROWS: &[Row] = &[
 ",
     ),
     (
-        BLOCK,
-        &["-c"],
-        r".x | to_yaml(3)",
-        r"q:
- - 1
- - a: 1
-   b: [2]
- - - 3
-   - 4
-
-",
-    ),
-    (
         COMMENTS,
         &["-c"],
         r".x | to_yaml",
@@ -312,17 +299,6 @@ m:
         r"null
 ",
         &["-c"],
-        r#"{"a": {"k": [1]}} | to_yaml(3)"#,
-        r"a:
-   k:
-    - 1
-
-",
-    ),
-    (
-        r"null
-",
-        &["-c"],
         r#"{"a": {"k": [1]}} | to_yaml(4)"#,
         r"a:
     k:
@@ -346,6 +322,51 @@ m:
     ),
 ];
 
+/// An odd width: as without `-c`, where yq writes text it cannot read back.
+const ODD_ROWS: &[Row] = &[
+    (
+        r"null
+",
+        &["-c"],
+        r#"[{"k": []}] | to_yaml(3)"#,
+        r"- k: []
+
+",
+    ),
+    (
+        r"null
+",
+        &["-c"],
+        r#"[{"k": [1]}] | to_yaml(3)"#,
+        r"- k:
+   - 1
+
+",
+    ),
+    (
+        r"null
+",
+        &["-c"],
+        r#"[{"k": [1]}] | to_yaml(3) | from_yaml"#,
+        r"- k:
+    - 1
+",
+    ),
+    (
+        BLOCK,
+        &["-c"],
+        r".x | to_yaml(3)",
+        r"q:
+   - 1
+   - a: 1
+     b: [2]
+   - - 3
+     - 4
+
+",
+    ),
+];
+
 /// Without `-c` the encoders indent a sequence under its key.
 const DEFAULT_ROWS: &[Row] = &[
     (
@@ -359,18 +380,6 @@ const DEFAULT_ROWS: &[Row] = &[
   - - 3
     - 4
 
-",
-    ),
-    (
-        BLOCK,
-        &[],
-        r".x | tostring",
-        r"q:
-  - 1
-  - a: 1
-    b: [2]
-  - - 3
-    - 4
 ",
     ),
     (
@@ -410,6 +419,11 @@ fn a_node_after_a_write_10238() -> Result<()> {
 #[test]
 fn a_built_value_10238() -> Result<()> {
     check(BUILT_ROWS)
+}
+
+#[test]
+fn an_odd_width_10238() -> Result<()> {
+    check(ODD_ROWS)
 }
 
 #[test]

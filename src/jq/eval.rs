@@ -52140,10 +52140,13 @@ pub(crate) fn yq_tostring_indent() -> usize {
 /// sequence under a key without the prefs' lock (#10238).
 static YQ_COMPACT_SEQ: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Whether the run's YAML encoders write compact sequence indentation (`-c`).
+/// Whether a YAML encoder writing at `width` uses compact sequence indentation (`-c`).
+///
+/// Not at an odd width: a key can then stand one column short of the next step, and two columns
+/// back from there is left of the key, text that does not read back. yq writes it all the same.
 #[inline]
-pub(crate) fn yq_compact_seq_indent() -> bool {
-    YQ_COMPACT_SEQ.load(core::sync::atomic::Ordering::Relaxed)
+pub(crate) fn yq_compact_seq_indent(width: usize) -> bool {
+    width % 2 == 0 && YQ_COMPACT_SEQ.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// @yaml - Format value as YAML string (yq): the block-style document the
