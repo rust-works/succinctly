@@ -21081,6 +21081,7 @@ mod path_base {
 
     /// Puts back the key that [`enter_key`] replaced, where it replaced one, when dropped.
     #[must_use]
+    #[allow(clippy::option_option)] // outer: a key was installed; inner: what it replaced
     pub(crate) struct KeyGuard(Option<Option<super::BaseKey>>);
 
     impl Drop for KeyGuard {
