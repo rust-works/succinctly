@@ -163595,6 +163595,21 @@ fn parse_iso8601(input: &str) -> Result<f64, String> {
 
 // Phase 21: Extended Date/Time functions (yq)
 
+/// Whether Go's `ParseFloat` cannot read `text`, the spelling of a number node, as yq's
+/// `from_unix` reads it (#10251): a `0x`, `0o` or `0b` prefix (hex is read only with a `p`
+/// exponent), a YAML `.inf`/`.nan` spelling, or a `_` that does not sit between two digits.
+fn yq_parse_float_refuses(text: &str) -> bool {
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let prefixed = match unsigned.as_bytes() {
+        [b'0', b'x' | b'X', rest @ ..] => !rest.iter().any(|b| matches!(b, b'p' | b'P')),
+        [b'0', b'o' | b'O' | b'b' | b'B', ..] => true,
+        _ => false,
+    };
+    prefixed
+        || crate::yaml::nonfinite_literal_index(text).is_some()
+        || !crate::yaml::underscores_sit_between_digits(text)
+}
+
 /// Builtin: from_unix - convert Unix epoch to ISO 8601 date string
 ///
 /// #3068 review: this used to delegate straight to `builtin_todate`, which
@@ -163616,6 +163631,22 @@ fn builtin_from_unix<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value: StandardJson<'_, W>,
     optional: bool,
 ) -> QueryResult<'_, W> {
+    // #10251: yq parses the node's own text, so a spelling Go cannot read fails however it resolves.
+    if S::TAG == EvalTag::Yq {
+        if let StandardJson::Number(n) = &value {
+            if let OwnedValue::NumberLiteral(_, text) = OwnedValue::from_json_number::<S>(n) {
+                if yq_parse_float_refuses(&text) {
+                    if optional {
+                        return QueryResult::None;
+                    }
+                    return QueryResult::Error(EvalError::new(format!(
+                        "strconv.ParseFloat: parsing \"{text}\": invalid syntax"
+                    )));
+                }
+            }
+        }
+    }
+
     let timestamp = match get_float_value_with::<W, S>(&value, optional, || {
         // yq's `from_unix` names the input's tag (#5930); a string that reads as a timestamp is one.
         if S::TAG == EvalTag::Yq {

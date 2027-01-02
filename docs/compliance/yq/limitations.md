@@ -1131,7 +1131,7 @@ What differs for them:
   When a later stage of the pipe rewrites the document (`.b = "0b101" | .c = 1`), the string can still be written bare, because its type is not carried between stages.
   The results of other string builtins (`sub`, `split`, `join`, `match`, `@base64d`, `tz`) can still be bare too.
 
-Some of that arithmetic is refused by yq and answered here: `.a * 1.5` and `.a / 4` on `1_`, `-_1` or `+_1` (`-_1 / 4` is `-0.25`), and `.a | from_unix` on `0x_2A`.
+Some of that arithmetic is refused by yq and answered here: `.a * 1.5` and `.a / 4` on `1_`, `-_1` or `+_1` (`-_1 / 4` is `-0.25`).
 
 Two other spellings yq tags `!!int` stay strings here: `-_0`, which yq calculates with as zero (`.a + 1` is `1`, here `-_01`), and an underscored decimal past `i64` (`9_223_372_036_854_775_808`).
 
@@ -5606,6 +5606,8 @@ Every row of the issue is pinned against yq v4.53.3 in `tests/yq_cli/i5863.rs`, 
 - `.t + "1h" | tag` is `!!str` here and `!!timestamp` in yq, the same split as the tags above.
 - `from_unix` on a non-number names its tag in yq's words since #5930: `from_unix only works on numbers, found !!str instead` (`!!bool`, `!!seq`, `!!map`, `!!null`, and `!!timestamp` for a string that reads as one).
   In jq mode it keeps `math function requires number`.
+  Since [#10251](https://github.com/rust-works/succinctly/issues/10251) it refuses a number whose text Go's `ParseFloat` cannot read (`0x10`, `0o17`, `.nan`, `.inf`, `1__000`), as yq does.
+  A number tagged `!!float` over a hex text (`!!float 0x10`) is still converted here, since its spelling is gone by then.
 - The `/` and `%` refusals of #5930 write a container or `null` operand differently: yq puts each operand's path in its document in parentheses after its tag when the left operand is a container or `null`, or the right one is a container (`!!timestamp (t) cannot be divided by !!map (m)`).
   A value here carries no path on the plain route, so both are `()`.
   The `*` refusal has no parentheses in yq and none here.

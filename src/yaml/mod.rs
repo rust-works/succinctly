@@ -503,7 +503,9 @@ pub use scalar::{
     resolve_plain, resolve_plain_sourced, resolve_plain_yq, resolve_tagged, yq_tagged_no_match,
     ResolvedScalar,
 };
-pub(crate) use scalar::{spelled_int_value, underscored_float_value};
+pub(crate) use scalar::{
+    spelled_int_value, underscored_float_value, underscores_sit_between_digits,
+};
 pub use yq_header::glue_after_leading_marker_text;
 pub(crate) use yq_header::slurped_header_end;
 
