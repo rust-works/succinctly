@@ -187,6 +187,7 @@ use reconcile::*;
 
 mod split_files;
 use split_files::*;
+mod split_places;
 
 mod anchor_soundness;
 use anchor_soundness::*;
@@ -3253,6 +3254,7 @@ fn split_eval_all_results(
                 // #10205: one evaluation over every document, so one count.
                 split_document: split_doc_numbers.then_some((i, None)),
                 node,
+                name: None,
             },
             render.output_config,
             &mut files,

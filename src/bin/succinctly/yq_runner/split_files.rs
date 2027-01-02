@@ -183,6 +183,8 @@ pub(super) struct SplitPosition<'a> {
     /// name expression reads it: `origin` says nothing of a result under `split_doc`.
     pub(super) split_document: Option<(usize, Option<usize>)>,
     pub(super) node: SplitNode<'a>,
+    /// What the name expression answers, where the result itself cannot say (#10259).
+    pub(super) name: Option<OwnedValue>,
 }
 
 /// Whether `split_doc` is the last thing `expr` does (#10205), so that result number `n` of one
@@ -226,6 +228,7 @@ pub(super) fn write_split_result(
         first_in_doc,
         split_document,
         node,
+        name,
     } = at;
     let json_node = matches!(node.0, Some(SplitCursor::Json(_)));
     // #10205: `di` is the number `split_doc` gave the result.
@@ -263,8 +266,10 @@ pub(super) fn write_split_result(
     let reports_before = sink.report_count();
     let program_errors_before = sink.program_error_count();
     let sort = output_config.sort_keys;
-    let filename_results =
-        split_name_values(result, comments, &per_result_expr, &node, sort, sink)?;
+    let filename_results = match name {
+        Some(name) => vec![name],
+        None => split_name_values(result, comments, &per_result_expr, &node, sort, sink)?,
+    };
 
     // #7065: an error the name expression raises ends the run as one the program raises does
     // (#2810): yq has written the files before it and writes none after it.
