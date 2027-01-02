@@ -474,7 +474,7 @@ pub use light::{
     YamlCursor, YamlElements, YamlField, YamlFields, YamlNumber, YamlString, YamlValue,
 };
 #[doc(hidden)]
-pub use light::{holds_spelled_scalars, may_hold_merge_keys};
+pub use light::{holds_spelled_scalars, may_hold_merge_keys, merge_value_positions};
 pub(crate) use light::{
     int_past_i64_failure, tagged_float_failure, tagged_int_failure, underscored_float_failure,
 };

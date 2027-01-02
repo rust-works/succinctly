@@ -9014,6 +9014,53 @@ pub fn may_hold_merge_keys<W: AsRef<[u64]>>(cursor: YamlCursor<'_, W>) -> bool {
     cursor.index.may_have_merge_keys(cursor.text)
 }
 
+/// The line and column of each node that is the value of a `<<` merge key, or lies in one written in
+/// place, and whether that `<<` merges anything (#10210).
+///
+/// One that merges nothing (`<<: 5`, `<<: [1]`, `<<: {}`, an alias of a scalar) is an ordinary entry
+/// of the rendering. An alias is not followed: what it names stands elsewhere.
+#[cold]
+#[inline(never)]
+#[doc(hidden)]
+#[must_use]
+pub fn merge_value_positions<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+) -> BTreeMap<(i64, i64), bool> {
+    let mut found = BTreeMap::new();
+    let mut pending = alloc::vec![(cursor, None::<bool>)];
+    while let Some((node, merges)) = pending.pop() {
+        if let Some(merges) = merges {
+            // The trait's, which count lines as the `line` builtin does.
+            let line = DocumentCursor::line(&node) as i64;
+            found.insert((line, DocumentCursor::column(&node) as i64), merges);
+        }
+        match classify_merge_node(node) {
+            MergeNode::Mapping => {
+                for field in YamlFields::raw(node.first_child()) {
+                    let value = field.value_cursor;
+                    let merges = if merges != Some(true)
+                        && is_spec_merge_key(&field.key_cursor, &field.key())
+                    {
+                        let sources = merge_sources(value);
+                        Some(sources.iter().any(|source| source.first_child().is_some()))
+                    } else {
+                        merges
+                    };
+                    pending.push((value, merges));
+                }
+            }
+            MergeNode::Sequence(mut items) => {
+                while let Some((item, rest)) = items.uncons_resolved_cursor() {
+                    pending.push((item, merges));
+                    items = rest;
+                }
+            }
+            MergeNode::Other => {}
+        }
+    }
+    found
+}
+
 /// Which scalars spelled non-canonically `cursor`'s document holds, of the kinds asked for (#8020):
 /// `(bools, nulls)`.
 ///

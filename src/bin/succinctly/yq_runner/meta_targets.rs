@@ -599,6 +599,78 @@ fn calculates_from_its_node(write: &Expr) -> bool {
     }
 }
 
+/// What a write does with the values of the nodes it selects.
+#[derive(Clone, Copy)]
+struct WriteEffect {
+    /// [`calculates_from_its_node`].
+    calculates: bool,
+    /// It writes node metadata alone, or nothing (`|= .`).
+    keeps_values: bool,
+}
+
+impl WriteEffect {
+    fn of(write: &Expr) -> Self {
+        let keeps_values = match strip_parens(write) {
+            Expr::Update { filter, .. } => matches!(strip_parens(filter), Expr::Identity),
+            Expr::MetaAssign { slot, value, .. } => match slot {
+                MetaSlot::LineComment | MetaSlot::Style | MetaSlot::Anchor | MetaSlot::Tag => true,
+                // Any text but the clearing one is refused (#2796), and stays so.
+                MetaSlot::HeadComment | MetaSlot::FootComment | MetaSlot::Comments => {
+                    matches!(strip_parens(value), Expr::Literal(Literal::String(text)) if text.is_empty())
+                }
+                MetaSlot::Explode | MetaSlot::Alias | MetaSlot::KeyName => false,
+            },
+            _ => false,
+        };
+        Self {
+            calculates: calculates_from_its_node(write),
+            keeps_values,
+        }
+    }
+}
+
+/// Leave out of `paths` those to the value of a `<<` and to what is written in place there, given
+/// the line and column of the node each path names (#10210).
+///
+/// The owned value holds the merged members in place of the `<<`, so a write through such a path
+/// created a `"<<": null` that took the merge's place. A `<<` that merges nothing is an entry of the
+/// owned value, so a path that names it stays. Below one written in place a `path` can also start
+/// at the `<<` itself (`["k"]` for `.svc."<<".k`), which names another node or none. One that names
+/// the node it is the path of stays: a member of a `<<` of the root, or `.svc.k`.
+#[cold]
+#[inline(never)]
+fn leave_out_merge_values<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    lines: &[OwnedValue],
+    columns: &[OwnedValue],
+    paths: &mut Vec<Expr>,
+) {
+    if [lines.len(), columns.len()] != [paths.len(); 2] {
+        return; // patchcov: coverage tolerate-line reason="unreachable: the same selection answers one path, line and column for each node"
+    }
+    let merged = succinctly::yaml::merge_value_positions(cursor);
+    let mut positions = lines.iter().zip(columns);
+    paths.retain(|path| {
+        let at = positions
+            .next()
+            .and_then(|(line, column)| line.as_i64().zip(column.as_i64()));
+        let Some((at, merges)) = at.and_then(|at| merged.get_key_value(&at)) else {
+            return true;
+        };
+        if jq::walk::any_subexpr(
+            path,
+            &mut |step| matches!(step, Expr::Field(key) if key == "<<"),
+        ) {
+            return !merges;
+        }
+        matches!(
+            eval_with_cursor_using::<YqSemantics, _>(path, cursor),
+            GenericResult::OneCursor(node)
+                if *at == (DocumentCursor::line(&node) as i64, DocumentCursor::column(&node) as i64)
+        )
+    });
+}
+
 /// Whether a write's left side reads `tag` only to compare it with the tag of a node that holds no
 /// nodes (#6895): the node's own tag (`!Ref`) is what yq compares, and the owned document answers the
 /// core tag of its value (`!!str`), which selects a custom-tagged scalar wrongly. Resolving on the
@@ -826,11 +898,10 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
                 Expr::MetaAssign { slot, .. } => Some(*slot),
                 _ => None,
             };
-            let calculates = calculates_from_its_node(write);
+            let effect = WriteEffect::of(write);
             retarget_write(write, &mut |target| {
-                let resolved = cursor_metadata_target(
-                    cursor, target, defs, deleting, meta_slot, calculates, None,
-                );
+                let resolved =
+                    cursor_metadata_target(cursor, target, defs, deleting, meta_slot, effect, None);
                 if resolved.is_none() && deleting {
                     return picked_item_target(cursor, target);
                 }
@@ -1975,7 +2046,11 @@ fn resolve_select_body<W: AsRef<[u64]> + Clone>(
     selection.extend(selects.iter().map(|stage| (*stage).clone()));
     let selection = Expr::pipe(selection);
     // A refusal is an `error(...)`, which the write as it stands does not raise.
-    let target = cursor_metadata_target(cursor, &selection, defs, false, None, true, None)
+    let effect = WriteEffect {
+        calculates: true,
+        keeps_values: false,
+    };
+    let target = cursor_metadata_target(cursor, &selection, defs, false, None, effect, None)
         .filter(|target| !jq::walk::any_subexpr(target, &mut |e| matches!(e, Expr::Error(_))))?;
     let named = comma_alternatives(&[path])?
         .iter()
@@ -2874,7 +2949,7 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     defs: &[&Expr],
     deleting: bool,
     meta_slot: Option<MetaSlot>,
-    calculates: bool,
+    effect: WriteEffect,
     comma: Option<&Expr>,
 ) -> Option<Expr> {
     let is_meta_assign = meta_slot.is_some();
@@ -2898,7 +2973,7 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
                     defs,
                     deleting,
                     meta_slot,
-                    calculates,
+                    effect,
                     comma.or(Some(target)),
                 );
                 changed |= resolved.is_some();
@@ -3192,7 +3267,7 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
             paths.is_none_or(|paths| holds_one_another(&paths))
         };
         let computes_from_an_alias =
-            calculates && has_aliases && names_an_alias(cursor, navigation);
+            effect.calculates && has_aliases && names_an_alias(cursor, navigation);
         if !reaches || moves_paths || wildcard_unwritable || computes_from_an_alias {
             return None;
         }
@@ -3255,11 +3330,8 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     {
         return refusal("a target that selects by node metadata must navigate and filter only");
     }
-    // The `path` of each output of `stages`, as the literal navigation to it. A selection the cursor
-    // cannot finish (`select(style == "" or (. - 1) > 0)` over a string, an error in yq too) is not
-    // run as written instead: the owned value would answer its metadata reads with their defaults
-    // and keep nodes yq leaves, which a write then overwrites.
-    let paths_of = |stages: &[&Expr]| -> Option<Vec<Expr>> {
+    // `stages | ask`, inside the definitions the write is below.
+    let query_of = |stages: &[&Expr], ask: Builtin| -> Expr {
         let mut selection: Vec<Expr> = stages.iter().map(|stage| (*stage).clone()).collect();
         // One flat pipe for a wildcard: `path` after a nested one names the wrong nodes (#9336).
         if !stages
@@ -3268,18 +3340,24 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
         {
             selection = vec![Expr::pipe(selection)];
         }
-        selection.push(Expr::Builtin(Builtin::PathNoArg));
+        selection.push(Expr::Builtin(ask));
         let query = Expr::Pipe(selection.into());
-        // Inside the definitions the write is below, each a copy of its `def` around the query.
-        let query = defs.iter().rev().fold(query, |query, def| {
+        // Each definition is a copy of its `def` around the query.
+        defs.iter().rev().fold(query, |query, def| {
             let mut def = (*def).clone();
             if let Expr::FuncDef { then, bound, .. } = &mut def {
                 **then = query;
                 *bound = succinctly::jq::FuncDefBound::default();
             } // patchcov: coverage tolerate-line reason="unreachable: resolve_metadata_write_targets_in pushes only FuncDef nodes into defs"
             def
-        });
-        answered_key_paths(cursor, &query, false)?
+        })
+    };
+    // The `path` of each output of `stages`, as the literal navigation to it. A selection the cursor
+    // cannot finish (`select(style == "" or (. - 1) > 0)` over a string, an error in yq too) is not
+    // run as written instead: the owned value would answer its metadata reads with their defaults
+    // and keep nodes yq leaves, which a write then overwrites.
+    let paths_of = |stages: &[&Expr]| -> Option<Vec<Expr>> {
+        answered_key_paths(cursor, &query_of(stages, Builtin::PathNoArg), false)?
             .ok()?
             .iter()
             .map(navigation_for)
@@ -3288,6 +3366,12 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     let Some(mut results) = paths_of(navigation) else {
         return refusal(UNRESOLVED_SELECTION);
     };
+    if effect.keeps_values && has_merge_keys {
+        let answers = |ask| query_answers(cursor, &query_of(navigation, ask));
+        if let Some((lines, columns)) = answers(Builtin::Line).zip(answers(Builtin::Column)) {
+            leave_out_merge_values(cursor, &lines, &columns, &mut results);
+        }
+    }
     // A key that is not there has no node, and so an empty `path`, which as a target is the root
     // (#8621). Whether an empty path among `found`, the paths of `stages`, is such a missing node:
     // one from stages that step down is. A comma can mix those with stages that answer the root
