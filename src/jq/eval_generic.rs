@@ -4093,6 +4093,21 @@ fn yq_string_input_tag<V: DocumentValue>(
     (read_as != "!!str").then_some(named)
 }
 
+/// Whether yq's `contains(needle)` is `false` for this node whatever its text holds (#10270): a
+/// string literal asked of a text whose tag is not `!!str` (a plain date, `!!binary`, a custom
+/// `!foo`, which [`yq_string_input_tag`] would read as a string). An alias node is left to the
+/// builtin.
+fn yq_contains_misses_tag<V: DocumentValue>(
+    needle: &Expr,
+    value: &V,
+    cursor: Option<V::Cursor>,
+) -> bool {
+    matches!(strip_parens(needle), Expr::Literal(Literal::String(_)))
+        && cursor.is_some_and(|c| !c.is_alias())
+        && value.as_str().is_some()
+        && yq_type_tag(value, cursor) != "!!str"
+}
+
 /// yq's refusal of a string builtin on a non-string input (#5836), or `None` to evaluate it.
 ///
 /// yq evaluates the arguments it reads and checks the pattern and flags before the input, so an
@@ -79863,6 +79878,14 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                 whole.map_or_else(|| Cow::Owned(Expr::Builtin(builtin.clone())), Cow::Borrowed);
             if let Some(refusal) = yq_string_op_refusal::<S, V>(op, &whole, &value, cursor) {
                 return refusal;
+            }
+        }
+    }
+    // #10270: yq's `contains` of a string literal is `false` on a node whose tag is not `!!str`.
+    if S::TAG == EvalTag::Yq {
+        if let Builtin::Contains(needle) = builtin {
+            if yq_contains_misses_tag::<V>(needle, &value, cursor) {
+                return GenericResult::Owned(OwnedValue::Bool(false));
             }
         }
     }

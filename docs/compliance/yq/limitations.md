@@ -3096,6 +3096,10 @@ So does any right side after an earlier stage that wrote to the document, or did
 The refusal is made where the builtin reads a document node; a value reached through an update (`.b |= upcase`), `to_entries`/`with_entries`, or a literal under `-n` (`5 | @base64`) still gets jq's wording or, for `@base64` and `@uri`, an answer.
 Under `--jq-extensions`, `ascii_downcase` and `ascii_upcase` are `downcase` and `upcase` and refuse the same inputs, a plain date among them.
 
+`contains` of a string literal answers `false` for a node whose tag is not `!!str`, a custom tag on a string among them, as yq does ([#10270](https://github.com/rust-works/succinctly/issues/10270)).
+Still different: an argument that is not a string literal (`$n`, `("a", "b")`), a string inside a container (`[.d] | contains(["2020"])` is `false` in yq and `true` here), a value that is no longer read from a document node (`.x = 1 | .d | contains("2020")`, `.d as $v | $v | contains("2020")` where `$v` is a copy), and an alias node.
+A write or `del()` whose `select` asks `contains` is still resolved on a copy that has no tags, so `del(.sl[] | select(.w | contains("2020")))` deletes a plain date that yq keeps.
+
 ### Regex patterns are read as Go's `regexp` reads them (#5374, #5388)
 
 yq compiles a pattern with Go's `regexp` (RE2), and `succinctly yq` now reads it the same way before handing it to the `regex` crate (`src/jq/go_regex.rs`).
