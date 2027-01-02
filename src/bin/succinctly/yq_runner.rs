@@ -561,8 +561,10 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     if let Some(path) = args.split_exp_file.take() {
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("failed to read split expression file: {}", path.display()))?;
-        args.split_exp = (!text.is_empty()).then_some(text);
+        args.split_exp = Some(text);
     }
+    // #10231: an empty expression is no split at all, from either flag, as in yq.
+    args.split_exp = args.split_exp.filter(|text| !text.is_empty());
 
     // #7040: the `eval` and `eval-all` subcommands, then #7027: what the first positional is,
     // before anything reads `filter` or `files`.
