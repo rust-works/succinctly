@@ -20807,8 +20807,11 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
                 return None;
             }
             let scope = scope.nest();
+            // #10297: a layout that raises does so whatever the body reads.
+            let raises = raises_as_argument(layout);
             let layout = yq_empty_context_reemit_in(layout, scope)?;
-            let body = yq_empty_context_reemit_in(body, scope)?;
+            let body = yq_empty_context_reemit_in(body, scope)
+                .or_else(|| raises.then_some(Expr::Literal(Literal::Null)))?;
             Some(Expr::Builtin(Builtin::WithDtf(
                 Box::new(layout),
                 Box::new(body),
@@ -20821,24 +20824,76 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
         once if scope.nested && super::eval_generic::yq_stage_built_once(once) => {
             Some(once.clone())
         }
-        // #10283, #10290: a call yq refuses raises there as `error` with its message does.
-        Expr::Builtin(call) => yq_refused_call(call).map(|message| {
-            Expr::Error(Some(Box::new(Expr::Literal(Literal::String(
-                message.into(),
-            )))))
-        }),
+        // #10283, #10290, #10297: a call yq refuses raises there as `error` with its message does.
+        Expr::Builtin(call) => reemit_refused_call(call, scope),
         _ => None,
     }
 }
 
 /// Whether `expr` is a stage that raises over an empty context before anything beside it is read:
-/// an `error(m)`, or a call yq refuses ([`yq_refused_call`]).
+/// an `error(m)`, or a call yq refuses ([`yq_refused_call`], [`raising_argument`]).
 fn reemit_raises(expr: &Expr) -> bool {
     let stage = super::eval_generic::strip_parens(expr);
     if let Expr::Builtin(call) = stage {
-        return yq_refused_call(call).is_some();
+        return raising_argument(call).is_some() || yq_refused_call(call).is_some();
     }
     matches!(stage, Expr::Error(Some(_)))
+}
+
+/// The `error` a call yq refuses is over an empty context, `None` for any other call.
+#[inline(never)]
+fn reemit_refused_call(call: &Builtin, scope: ReemitScope<'_>) -> Option<Expr> {
+    let message = match raising_argument(call) {
+        Some(error @ Expr::Error(_)) => return yq_empty_context_reemit_in(error, scope.nest()),
+        // Evaluating the read raises yq's message for it.
+        Some(read) => read.clone(),
+        None => Expr::Literal(Literal::String(yq_refused_call(call)?.into())),
+    };
+    Some(Expr::Error(Some(Box::new(message))))
+}
+
+/// The argument of `call` that raises whatever the call's input holds ([`raises_as_argument`]),
+/// where yq evaluates that argument over an empty stream too (#10297).
+///
+/// Only the calls of this list: yq evaluates the argument of `contains`, `map`, `select`, `sort_by`
+/// or `load`, and the value of `setpath`, per node. Of two such arguments yq reads the flags of a
+/// regex before its pattern and the pattern of `sub` before its replacement, which it does not read
+/// at all when more arguments follow (#1122).
+fn raising_argument(call: &Builtin) -> Option<&Expr> {
+    let (first, second) = match call {
+        Builtin::Split(arg)
+        | Builtin::Join(arg)
+        | Builtin::Has(arg)
+        | Builtin::Pick(arg)
+        | Builtin::Omit(arg)
+        | Builtin::Del(arg)
+        | Builtin::DelPaths(arg)
+        | Builtin::SetPath(arg, _)
+        | Builtin::Test(arg)
+        | Builtin::Match(arg)
+        | Builtin::Capture(arg)
+        | Builtin::SubFlags(arg, ..)
+        | Builtin::Tz(arg)
+        | Builtin::FormatDatetime(arg)
+        | Builtin::WithDtf(arg, _)
+        | Builtin::EvalExpr(arg, _) => (arg, None),
+        Builtin::Sub(pattern, replacement) => (pattern, Some(replacement)),
+        Builtin::TestFlags(pattern, flags)
+        | Builtin::MatchFlags(pattern, flags)
+        | Builtin::CaptureFlags(pattern, flags) => (flags, Some(pattern)),
+        _ => return None,
+    };
+    core::iter::once(first)
+        .chain(second)
+        .map(|arg| super::eval_generic::strip_parens(arg))
+        .find(|arg| raises_as_argument(arg))
+}
+
+/// Whether `arg` is itself an `error(m)` or an environment read yq refuses (`env(NAME)` of an unset
+/// or empty variable, or any under `--security-disable-env-ops`), in parentheses or not.
+fn raises_as_argument(arg: &Expr) -> bool {
+    matches!(super::eval_generic::strip_parens(arg), Expr::Error(Some(_)))
+        || super::eval_generic::yq_env_read_raises(arg)
 }
 
 /// What yq raises for a call whose literal argument it refuses, `None` for any other call.
@@ -21085,9 +21140,9 @@ fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool, nested: bool) -> b
         Expr::Builtin(Builtin::WithDtf(layout, body)) => {
             (nested || !super::eval_generic::yq_stage_built_once(expr))
                 && inner(layout)
-                && inner(body)
+                && (inner(body) || raises_as_argument(layout))
         }
-        // #10283, #10290: and a call yq refuses, whatever it stands in.
+        // #10283, #10290, #10297: and a call yq refuses, whatever it stands in.
         once => (nested && super::eval_generic::yq_stage_built_once(once)) || reemit_raises(once),
     }
 }
@@ -155199,9 +155254,15 @@ fn yq_del_walk_admitted_in(expr: &Expr, bound_vars: &[&str], in_subexpr: bool) -
         {
             true
         }
-        // #10290: a `tz` or an `eval` yq refuses raises wherever the walk runs it, as an `error` does.
-        Expr::Builtin(call @ (Builtin::Tz(_) | Builtin::EvalExpr(..))) => {
-            !in_subexpr && yq_refused_call(call).is_some()
+        // #10290, #10297: a `tz`, a `format_datetime` or an `eval` yq refuses raises wherever the
+        // walk runs it, as an `error` does.
+        Expr::Builtin(
+            call @ (Builtin::Tz(_) | Builtin::FormatDatetime(_) | Builtin::EvalExpr(..)),
+        ) => {
+            !in_subexpr
+                && (yq_refused_call(call).is_some()
+                    || raising_argument(call)
+                        .is_some_and(|arg| yq_del_arg_is_pure_owned(arg, bound_vars)))
         }
         Expr::Builtin(Builtin::ParentN(n)) => yq_del_subexpr_admitted(n),
         Expr::Builtin(Builtin::Select(cond)) => {
@@ -158054,8 +158115,10 @@ fn yq_del_walk_expr_inner(
         Expr::Builtin(b) if yq_del_keeps_builtin(b, None) => {
             yq_del_eval_owned_nodes(expr, nodes, doc, optional, mode, true)
         }
-        // #10290: a target holds only a `tz` or an `eval` that raises.
-        Expr::Builtin(Builtin::Tz(_) | Builtin::EvalExpr(..)) if !mode.is_subexpr() => {
+        // #10290, #10297: a target holds only one of these that raises.
+        Expr::Builtin(Builtin::Tz(_) | Builtin::FormatDatetime(_) | Builtin::EvalExpr(..))
+            if !mode.is_subexpr() =>
+        {
             yq_del_eval_owned_nodes(expr, nodes, doc, optional, mode, false)
         }
         Expr::Error(_) => {

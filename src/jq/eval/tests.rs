@@ -11515,6 +11515,13 @@ fn test_yq_stage_can_reemit_covers_the_rewrite_6943() {
         "{\"k\": tz(\"/x\")}",
         "eval(\".a +\") + .b",
         "{(eval(\"(\")): 1}",
+        // #10297: and one with an argument that raises.
+        "split(error(\"m\"))",
+        "test(.b; error(.q))",
+        "has(error(\"m\")) + .b",
+        "with_dtf(error(\"m\"); .)",
+        "{(with_dtf(error(\"m\"); .)): 1}",
+        "contains(error(\"m\"))",
     ];
     for src in corpus {
         // Extensions on: the bare `error` in the corpus needs them (#9061).
