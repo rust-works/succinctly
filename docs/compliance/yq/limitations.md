@@ -8569,6 +8569,9 @@ An operand (`d` of `${X:-d}`) is substituted only when it is a lone `$Y`; from i
 The rest of yq's token stream there is mirrored too: `${X:-$Y.z}` is `.z`, the operator after a variable wins (`${X:-$Y+z}` is `${X+z}`), a single character between a variable and the `}` is lost (`${X:-a$Y/}` is `a$Y`), `${X:-${Y}}` is a variable named `{Y` and a stray `}`, and a line break before the `}` is `closing brace expected`.
 An operand holding a lone `$_` (`${X:-$_}`) makes yq loop forever; here the `$_` is text.
 A `${` followed by a blank or `#` and then no name (`${ }`, `${  FOO}`) is still read as a variable, where yq mostly prints it as written.
+`envsubst` refuses a node whose tag is not `!!str`, as yq does, an alias and a `!foo x` among them ([#10250](https://github.com/rust-works/succinctly/issues/10250)).
+Still different: the refusal reads the document's node, so `envsubst` still substitutes where the value reaching it is a copy with no tag, as on the right side of `=` (`.c = (.a | envsubst)`), after an earlier write (`.c = 1 | .a |= envsubst`), out of a collection (`[.a] | .[] | envsubst`), in a `|=` whose left side is more than navigation (`(.a | select(. != "")) |= envsubst`), under `with` (`with(.a; . |= envsubst)`, `with(.a; . = envsubst)`), and in `map`, `map_values` and `with_entries` (`.a | map(envsubst)`, `.a |= map_values(envsubst)`, `.m |= with_entries(.value |= envsubst)`).
+A number spelling that reads as `!!str` here and `!!int` in yq (`0b11`, `-0x1`) is substituted too.
 `envsubst` reads the process
 environment, so it needs the `std` feature.
 

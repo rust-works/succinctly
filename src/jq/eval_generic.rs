@@ -3967,6 +3967,7 @@ enum YqStringOp {
     Trim,
     Base64,
     Uri,
+    Envsubst,
 }
 
 impl YqStringOp {
@@ -3984,6 +3985,7 @@ impl YqStringOp {
                 Self::ChangeCase
             }
             Builtin::Trim => Self::Trim,
+            Builtin::Envsubst(_) => Self::Envsubst,
             _ => return None,
         })
     }
@@ -4002,7 +4004,7 @@ impl YqStringOp {
         const HINT: &str = "Hint: Most often you'll want to use '|=' over '=' for this operation";
         match self {
             Self::Split => format!("cannot split {tag}, can only split strings"),
-            Self::Substitute => {
+            Self::Substitute | Self::Envsubst => {
                 format!("cannot substitute with {tag}, can only substitute strings. {HINT}")
             }
             Self::Match => format!("cannot match with {tag}, can only match strings. {HINT}"),
@@ -4023,11 +4025,17 @@ impl YqStringOp {
 /// node's tag (`!!merge`, `!!binary`, `!!int`, a custom `!foo`) unless the type yq reads from it is
 /// a string. A custom tag reads as the value's own type, so `!foo x` is a string and `!foo 5` is
 /// refused as `!foo`. An alias node is left to the builtin.
+///
+/// `envsubst` differs in both (#10250): it takes `!!str` only, so `!foo x` is refused, and it
+/// refuses an alias node, whose tag yq reads as `""`.
 fn yq_string_input_tag<V: DocumentValue>(
     op: YqStringOp,
     value: &V,
     cursor: Option<V::Cursor>,
 ) -> Option<String> {
+    if matches!(op, YqStringOp::Envsubst) && cursor.is_some_and(|c| c.is_alias()) {
+        return Some(String::new());
+    }
     // #7141: `@base64`, `@uri`, and `@sh` resolve an alias to its target before checking its tag.
     if matches!(op, YqStringOp::Base64 | YqStringOp::Uri) {
         if let Some(target) = cursor
@@ -4077,7 +4085,7 @@ fn yq_string_input_tag<V: DocumentValue>(
     if matches!(op, YqStringOp::Split) && named == "!!null" {
         return None;
     }
-    let read_as = if named.starts_with("!!") {
+    let read_as = if named.starts_with("!!") || matches!(op, YqStringOp::Envsubst) {
         named.as_str()
     } else {
         document_value_type_tag(value)
@@ -4156,6 +4164,68 @@ fn yq_string_op_probe(
         Builtin::CaptureFlags(re, flags) => Builtin::CaptureFlags(read(re)?, read(flags)?),
         other => other.clone(),
     })
+}
+
+/// The `envsubst` a `|=` filter hands its target to first (`envsubst`, `. | envsubst | f`).
+fn yq_leading_envsubst(filter: &Expr) -> Option<&Builtin> {
+    match strip_parens(filter) {
+        Expr::Builtin(builtin @ Builtin::Envsubst(_)) => Some(builtin),
+        Expr::Pipe(stages) => stages
+            .iter()
+            .find(|stage| !matches!(strip_parens(stage), Expr::Identity))
+            .and_then(yq_leading_envsubst),
+        _ => None,
+    }
+}
+
+/// yq's refusal of `path |= envsubst` over a target that is not a `!!str` node (#10250), or
+/// `None` to evaluate the update.
+///
+/// The update runs on an owned copy, which holds neither a node's tag nor that it was an alias,
+/// so the targets are read here, on the document's nodes. Only for a `path` that navigates, and
+/// only while there is a cursor: after an earlier write there is none.
+#[inline(never)]
+fn yq_envsubst_update_refusal<S: EvalSemantics, V: DocumentValue>(
+    expr: &Expr,
+    value: &V,
+    cursor: Option<V::Cursor>,
+) -> Option<EvalError> {
+    let Expr::Update { path, filter } = expr else {
+        return None;
+    };
+    let call = Expr::Builtin(yq_leading_envsubst(filter)?.clone());
+    if cursor.is_none() || !is_navigation(path) {
+        return None;
+    }
+    let mut refusal = None;
+    // A path that raises is the update's own to report.
+    let _ = eval_each_generic::<S, V>(
+        path,
+        value.clone(),
+        false,
+        cursor,
+        &mut |item: GenericItem<V>| {
+            let target = match item {
+                GenericItem::OneCursor(at)
+                | GenericItem::OneCursorValue(at, _)
+                | GenericItem::OneCursorOwned(at, _) => at,
+                _ => return Demand::Continue,
+            };
+            match yq_string_op_refusal::<S, V>(
+                YqStringOp::Envsubst,
+                &call,
+                &target.value(),
+                Some(target),
+            ) {
+                Some(GenericResult::Error(e)) => {
+                    refusal = Some(e);
+                    Demand::Stop
+                }
+                _ => Demand::Continue,
+            }
+        },
+    );
+    refusal
 }
 
 /// Whether `tag` reads a computed integer as `!!int` (#8141).
@@ -32407,6 +32477,12 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
             ),
         "eval_single called with optional=true for an expr with no known unreachable-via-parser exemption: {expr:?}" // patchcov: coverage tolerate-line reason="unreachable in a passing suite by design -- this is the panic message for the #2368 pin itself, only formatted if the assert's own condition is false (#2368)"
     );
+    // Matched here so that only an update pays for the call (ADR-0025).
+    if S::TAG == EvalTag::Yq && matches!(expr, Expr::Update { .. }) {
+        if let Some(error) = yq_envsubst_update_refusal::<S, V>(expr, &value, cursor) {
+            return GenericResult::Error(error);
+        }
+    }
     match expr {
         // Forward the cursor when we have one, so a bare `line`/`column`
         // downstream of a no-op navigation step (`. | line`) still resolves
