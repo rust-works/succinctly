@@ -1085,6 +1085,10 @@ pub(super) fn apply_meta_assign_writes(
                 node.meta_mut().anchor = Some(AnchorMark::Aliases(name.clone()));
             }
             MetaEffect::Tag(tag) if node.alias_name().is_none() => {
+                // A scalar result is printed as its bare text, whatever its type.
+                if !write.path.is_empty() && !write.on_key {
+                    retype_unstyled_string(tag, node_value, node);
+                }
                 apply_tag(tag, node_value, node);
             }
             MetaEffect::Tag(_) => {}
@@ -1338,6 +1342,130 @@ fn retype_from_text(text: &str) -> Option<(OwnedValue, Option<String>)> {
             Some((owned, spelling))
         }
     }
+}
+
+/// Which strings of the run have no style in yq ([`settle_unstyled_strings`]): none that is known,
+/// those whose node has none here either, or those a transcoded input was written with quotes for too.
+static UNSTYLED_STRINGS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const UNSTYLED_BARE: u8 = 1;
+const UNSTYLED_QUOTED: u8 = 2;
+
+/// What the stages of a program write, for [`settle_unstyled_strings`].
+#[derive(Default)]
+struct StagesWrite {
+    literal: bool,
+    style: bool,
+    tag: bool,
+}
+
+/// Decide, before any input is read, which strings a `tag =` of `program` finds with no style
+/// (#10236): yq's encoder quotes `"1"` from a JSON, properties, INI, XML or TOML input, or written as
+/// a literal, only while it is tagged `!!str`, where a scalar quoted in YAML keeps its quotes.
+///
+/// A string copied from a quoted YAML scalar (`.a = .b`) has no style here though yq's has one, so
+/// the program may only navigate, write literals and then write metadata. `alone` says that no
+/// other program runs over the results.
+pub(super) fn settle_unstyled_strings(program: &Expr, format: InputFormat, alone: bool) {
+    let mut seen = StagesWrite::default();
+    let known = alone
+        && YAML_OUTPUT.load(std::sync::atomic::Ordering::SeqCst)
+        && writes_only_literals(program, &mut seen)
+        && seen.tag;
+    let strings = match transcoded_input() {
+        _ if !known => 0,
+        // The text these are read as holds the quotes yq's encoder would pick.
+        Some(
+            TranscodedInput::Props
+            | TranscodedInput::Ini
+            | TranscodedInput::Xml
+            | TranscodedInput::Toml,
+        ) if !seen.style => UNSTYLED_QUOTED,
+        _ if format == InputFormat::Json || seen.literal => UNSTYLED_BARE,
+        _ => 0,
+    };
+    UNSTYLED_STRINGS.store(strings, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether every stage of `expr` navigates, writes a literal, or writes a literal to metadata, with
+/// no value written once a tag is: the tag of a node written later is that of what is written.
+fn writes_only_literals(expr: &Expr, seen: &mut StagesWrite) -> bool {
+    let literal = |value: &Expr| matches!(strip_parens(value), Expr::Literal(_));
+    let only_selects = |path: &Expr| {
+        !jq::walk::any_subexpr(path, &mut |e| {
+            matches!(
+                e,
+                Expr::Assign { .. }
+                    | Expr::Update { .. }
+                    | Expr::CompoundAssign { .. }
+                    | Expr::AlternativeAssign { .. }
+                    | Expr::MetaAssign { .. }
+            )
+        })
+    };
+    match expr {
+        Expr::Paren(inner) => writes_only_literals(inner, seen),
+        Expr::Pipe(stages) => stages.iter().all(|stage| writes_only_literals(stage, seen)),
+        Expr::Identity | Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
+        Expr::Assign { path, value }
+        | Expr::Update {
+            path,
+            filter: value,
+        } => {
+            seen.literal = true;
+            !seen.tag && literal(value) && only_selects(path)
+        }
+        Expr::MetaAssign {
+            target,
+            slot,
+            value,
+            ..
+        } => {
+            match slot {
+                MetaSlot::Tag => seen.tag = true,
+                MetaSlot::Style => seen.style = true,
+                MetaSlot::LineComment
+                | MetaSlot::HeadComment
+                | MetaSlot::FootComment
+                | MetaSlot::Comments
+                | MetaSlot::Anchor => {}
+                MetaSlot::Explode | MetaSlot::Alias | MetaSlot::KeyName => return false,
+            }
+            literal(value) && only_selects(target)
+        }
+        _ => false,
+    }
+}
+
+/// Make a string that has no style in yq ([`settle_unstyled_strings`]) what the same text written
+/// plain in a YAML document is, for a `tag =` other than `!!str` (#10236): `"1"` is the integer `1`.
+///
+/// An empty text and `<<` stay strings: one may stand in a flow collection, where nothing at all
+/// drops the item, and the other is written behind its `!!merge` tag.
+fn retype_unstyled_string(tag: &str, value: &mut OwnedValue, node: &mut CommentTree) {
+    let strings = UNSTYLED_STRINGS.load(std::sync::atomic::Ordering::SeqCst);
+    let unstyled = match node.meta().style {
+        "" => strings != 0,
+        "single" | "double" | VALUE_STYLE_STRING => strings == UNSTYLED_QUOTED,
+        _ => false,
+    };
+    if !unstyled || tag == "!!str" || node.meta().tag().is_some() {
+        return;
+    }
+    let text = match &*value {
+        OwnedValue::String(text) if !text.is_empty() => text.to_string(),
+        _ => return,
+    };
+    if matches!(go_yaml_resolved_tag(&text), "!!str" | "!!merge") {
+        return;
+    }
+    let mut meta = node.meta().with_style("");
+    // A date, or a number only go-yaml reads, is a string that is written bare.
+    if let Some((typed, _)) = retype_from_text(&text) {
+        *value = typed;
+        // A float of a JSON input is printed from its value unless its text is kept (`1e3`).
+        meta = meta.with_spelling(Some(text));
+    }
+    *node.meta_mut() = meta;
 }
 
 /// `NODE tag = TAG` (#2796), the way go-yaml's encoder treats a node whose tag was assigned:

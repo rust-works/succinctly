@@ -1031,6 +1031,11 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // `--split-exp` runs a program of its own over the results.
     let alone = args.split_exp.is_none() && args.split_exp_file.is_none();
     jq::set_yq_rebuilt_rhs(&program.expr, alone);
+    settle_unstyled_strings(
+        &program.expr,
+        resolve_run_input_format(args.input_format, &input_files),
+        alone && !args.eval_all && !args.debug_node_info,
+    );
     // #7154, #7180: decide once per run whether per-node yq origin tracking is observable.
     let _origin_tracking = jq::enter_yq_origin_tracking_scope(
         &program.expr,

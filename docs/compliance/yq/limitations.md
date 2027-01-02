@@ -7103,6 +7103,10 @@ ruled out), even though real yq supports every one of them:
   write is not visible to a later stage of the same pipe (`.a tag = "!!str" | .a | type`).
   Of several `tag =` writes to one node in a pipe the last one counts in YAML output, and a literal written to the node after a core tag (`.a tag = "!!str" | .a = 2`, or `|=`) takes the tag off again, both as in yq (`tests/yq_cli/i2796_tag_compose.rs`).
   In other output, and with `-P`, the tags are still applied one after the other.
+  In YAML output a tag other than `!!str` takes the quotes off a string that has no style in yq since [#10236](https://github.com/rust-works/succinctly/issues/10236) (`tests/yq_cli/i10236.rs`): one of a JSON, properties, INI, XML or TOML input, or one written as a literal (`.a = "1" | .a tag = "!!int"` is `a: 1`), while a scalar quoted in YAML keeps its quotes.
+  That holds where the filter only navigates, writes literals and then writes metadata.
+  After any other stage (`.a = .b`, `+=`, `del`), inside `with` or a `|=` body, before a later read or value write, with a `style =` in the filter over a properties, INI, XML or TOML input, for a CSV or TSV cell, for an empty string, for `<<`, for a whole document that is a string under `--unwrapScalar=false`, and with `-P`, such a string stays quoted.
+  So does a date or a `0b11` of a JSON input whose tag is cleared or set to its own type.
   Under `-o json` and `-o toml` a scalar has the type of the last `!!int`, `!!float`, `!!bool` or `!!null` written to it since [#10097](https://github.com/rust-works/succinctly/issues/10097) (`tests/yq_cli/i10097.rs`): over `a: "1"`, `.a tag = "!!int"` is `{"a": 1}` and `a = 1`, and under `-o json` a text that is no number of the type (`!!int` on `zz`) is yq's error.
   That holds for a `tag =` that is a stage of the pipe, with only metadata writes and writes of a literal or a node elsewhere after it.
   In a document with an alias, an explicit tag or a `<<` key only comment and style writes may come after it, as any other write may reach the same node through another path.
