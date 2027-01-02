@@ -71818,6 +71818,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 shares_pre: false,
                 placed: false,
                 alias: None,
+                number_key: None,
             });
             // #3036: a root path before any write updates the document
             // `|=` was called on, untouched -- see the eager loop below.
@@ -72555,6 +72556,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             shares_pre,
             placed,
             alias: alias_targets.get(idx).and_then(Option::as_ref),
+            number_key: None,
         });
         // #3036: a root path before any successful write still updates the
         // original document. A pending deletion leaves it untouched (#3030),
@@ -72919,6 +72921,7 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
             shares_pre: cfg.shares_pre,
             placed: cfg.placed,
             alias: cfg.alias_targets.get(idx).and_then(Option::as_ref),
+            number_key: None,
         });
         let step_pre = result.clone();
         match rehome.resolve(&paths[idx], &initial_pre, &result, cfg.redirect) {
@@ -77412,6 +77415,7 @@ fn yq_last_failing_target<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             shares_pre: false,
             placed,
             alias: None,
+            number_key: None,
         });
         // The root, a parent of every other target, is never named after another here
         // ([`yq_concrete_replay_declined`]), so it is written last, as a sub-path is.
@@ -84640,12 +84644,17 @@ struct UpdatePos<'a> {
     placed: bool,
     /// Set where the target is an alias.
     alias: Option<&'a AliasTarget>,
+    /// The number that the target's key is in yq mode, where the last component of `path` is that
+    /// key's text (#10196).
+    number_key: Option<OwnedValue>,
 }
 
 /// Where an update's alias target stands, below the update's input (#9352): yq reads the alias's
 /// own position at the target itself and the anchor's anywhere below it.
 struct AliasTarget {
     alias: Vec<OwnedValue>,
+    /// [`UpdatePos::number_key`] at `alias`.
+    number_key: Option<OwnedValue>,
     anchor: Vec<OwnedValue>,
 }
 
@@ -84665,8 +84674,10 @@ fn alias_target_positions(
     let position = |alias: &Expr| {
         let mut anchor = vec![alias.clone()];
         alias_identity::redirect_paths(&mut anchor, doc, through);
+        let alias = alias_identity::concrete_steps(alias, doc)?;
         Some(AliasTarget {
-            alias: alias_identity::concrete_steps(alias, doc)?,
+            number_key: number_key_at(doc, &alias),
+            alias,
             anchor: alias_identity::concrete_steps(anchor.first()?, doc)?,
         })
     };
@@ -84676,6 +84687,50 @@ fn alias_target_positions(
         .collect()
 }
 
+/// The number that the key `key` of a mapping with `notes` is (#10196): a plain number key. `None`
+/// for any other key, which an update's filter reads as its text.
+#[inline(never)]
+fn number_of_key(notes: Option<&super::value::KeyNotes>, key: &str) -> Option<OwnedValue> {
+    let note = notes?
+        .live(key)
+        .filter(|note| matches!(note, super::value::KeyNote::Plain))?;
+    super::eval_generic::noted_key_value(key, Some(note))
+}
+
+/// [`number_of_key`] for the last step of `path` in `doc`.
+fn number_key_at(doc: &OwnedValue, path: &[OwnedValue]) -> Option<OwnedValue> {
+    let (last, parents) = path.split_last()?;
+    let parent = parents.iter().try_fold(doc, owned_component)?;
+    match (parent, last) {
+        (OwnedValue::Object(map), OwnedValue::String(key)) if map.contains_key(key.as_str()) => {
+            number_of_key(map.key_notes(), key.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// The key notes of `map`, kept beside it while its members are written.
+#[inline(never)]
+fn walked_key_notes(map: &super::value::ObjectMap) -> Option<super::value::KeyNotes> {
+    map.key_notes().cloned()
+}
+
+/// Whether `filter` also reads a `key` that is still the key's text (#10196): one after a `parent`,
+/// or one in an update of the node itself. Its own `key` is the text too then, so that the two
+/// still compare.
+#[inline(never)]
+fn reads_key_text(filter: &Expr) -> bool {
+    let reads_key = |e: &Expr| contains_builtin(e, |b| matches!(b, Builtin::Key));
+    any_subexpr(filter, &mut |e| match e {
+        Expr::Pipe(stages) => stages
+            .iter()
+            .position(reads_parent)
+            .is_some_and(|climb| stages[climb + 1..].iter().any(reads_key)),
+        Expr::Update { path, filter } => is_root_path(path) && reads_key(filter),
+        _ => false,
+    })
+}
+
 impl UpdatePos<'_> {
     /// This position, standing at `steps` below the update's input.
     fn at(&self, steps: &[OwnedValue]) -> Self {
@@ -84683,6 +84738,7 @@ impl UpdatePos<'_> {
         at.path.truncate(self.base_len);
         at.path.extend_from_slice(steps);
         at.alias = None;
+        at.number_key = None;
         at
     }
 
@@ -84702,7 +84758,20 @@ impl UpdatePos<'_> {
             .map(|pre| (Rc::clone(pre), self.base_len))
     }
 
+    /// The position of the member `key` of the mapping this one describes, whose keys have `notes`.
+    ///
+    /// Out of line, with the mode as a value: the walk that calls it is compiled once per mode.
+    #[inline(never)]
+    fn member(&self, tag: EvalTag, notes: Option<&super::value::KeyNotes>, key: &str) -> Self {
+        let mut member = self.child(OwnedValue::String(key.into()));
+        if tag == EvalTag::Yq {
+            member.number_key = number_of_key(notes, key);
+        }
+        member
+    }
+
     /// The position of `component` inside the value this one describes.
+    #[inline(never)]
     fn child(&self, component: OwnedValue) -> Self {
         let mut path = vec_with_capacity(self.path.len() + 1);
         path.extend_from_slice(&self.path);
@@ -84714,6 +84783,7 @@ impl UpdatePos<'_> {
             shares_pre: self.shares_pre,
             placed: self.placed,
             alias: self.alias,
+            number_key: None,
         }
     }
 
@@ -84730,6 +84800,7 @@ impl UpdatePos<'_> {
             shares_pre: self.shares_pre,
             placed: self.placed,
             alias: self.alias,
+            number_key: None,
         }
     }
 
@@ -85026,12 +85097,19 @@ fn position_filter_at<S: EvalSemantics>(
     filter_expr: &Expr,
     pos: &UpdatePos<'_>,
 ) -> Result<Expr, EvalError> {
-    let at_alias = pos.alias.map(|target| pos.at(&target.alias));
+    let at_alias = pos.alias.map(|target| UpdatePos {
+        number_key: target.number_key.clone(),
+        ..pos.at(&target.alias)
+    });
     let pos = at_alias.as_ref().unwrap_or(pos);
+    let number_key = pos
+        .number_key
+        .as_ref()
+        .filter(|_| !reads_key_text(filter_expr));
     let parent_of = |n: usize| -> Result<Option<OwnedValue>, EvalError> { Ok(pos.ancestor(n)) };
     super::eval_generic::resolve_path_context_at::<S>(
         filter_expr,
-        pos.key(S::TAG == EvalTag::Yq),
+        number_key.or_else(|| pos.key(S::TAG == EvalTag::Yq)),
         &pos.path,
         &parent_of,
     )
@@ -86145,8 +86223,9 @@ fn update_path_with_deletes_step<S: EvalSemantics>(
             let root_was_null = matches!(root, owned_null!());
             autovivify_object(root);
             if let OwnedValue::Object(map) = root {
-                let child = pos.map(|pos| pos.child(OwnedValue::String(name.clone().into())));
                 let existed = map.contains_key(name);
+                let notes = map.key_notes().filter(|_| existed);
+                let child = pos.map(|pos| pos.member(S::TAG, notes, name));
                 let current = field_slot::<S>(map, name);
                 if let Some(deletes) = deletes.as_mut().and_then(UpdateDeletes::jq) {
                     deletes.enter(OwnedValue::String(name.clone().into()));
@@ -86492,8 +86571,9 @@ fn update_path_with_deletes_step<S: EvalSemantics>(
                     } else if S::TAG == EvalTag::Yq {
                         let mut removed: Option<Vec<String>> = None;
                         let mut replaced_merge = false;
+                        let notes = pos.and_then(|_| walked_key_notes(map));
                         for (key, value) in map.iter_mut() {
-                            let child = pos.map(|pos| pos.child(OwnedValue::String(key.into())));
+                            let child = pos.map(|pos| pos.member(S::TAG, notes.as_ref(), key));
                             let _slot = yq_update_self_delete::enter_slot(!may_be_int_key(key));
                             let step = update_root_with_filter_step::<S>(
                                 value,
@@ -86889,8 +86969,7 @@ fn update_path_steps_impl<S: EvalSemantics>(
                         let OwnedValue::Object(map) = root else {
                             unreachable!("already_exists only set true for an Object root")
                         };
-                        let child_pos =
-                            pos.map(|pos| pos.child(OwnedValue::String(name.clone().into())));
+                        let child_pos = pos.map(|pos| pos.member(S::TAG, map.key_notes(), name));
                         let slot = map.entry(name.clone()).or_insert(OwnedValue::Null);
                         let step = {
                             let _arm = yq_update_self_delete::Guard::enter();
@@ -86939,8 +87018,8 @@ fn update_path_steps_impl<S: EvalSemantics>(
                     let OwnedValue::Object(map) = root else {
                         unreachable!("already_exists only set true for an Object root")
                     };
+                    pos = pos.map(|pos| pos.member(S::TAG, map.key_notes(), name));
                     root = map.entry(name.clone()).or_insert(OwnedValue::Null);
-                    pos = pos.map(|pos| pos.child(OwnedValue::String(name.clone().into())));
                     if let Some(deletes) = deletes.as_mut() {
                         deletes.enter(OwnedValue::String(name.clone().into()));
                     }
@@ -87242,10 +87321,11 @@ fn update_path_steps_impl<S: EvalSemantics>(
                         OwnedValue::Object(map) => {
                             let mut removed: Option<Vec<String>> = None;
                             let mut replaced_merge = false;
+                            let notes = outer.as_ref().and_then(|_| walked_key_notes(map));
                             for (key, value) in map.iter_mut() {
                                 let child = outer
                                     .as_ref()
-                                    .map(|pos| pos.child(OwnedValue::String(key.into())));
+                                    .map(|pos| pos.member(S::TAG, notes.as_ref(), key));
                                 let step = {
                                     let _arm = yq_update_self_delete::Guard::enter();
                                     let _slot =
@@ -129637,6 +129717,7 @@ fn yq_place_select_passes(
         shares_pre: false,
         placed: !rewritten,
         alias: None,
+        number_key: None,
     };
     let mut node = value.clone();
     Some(update_root_with_filter::<YqSemantics>(
