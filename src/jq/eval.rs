@@ -52576,8 +52576,9 @@ impl Default for YqEncoderPrefs {
 /// in the CLI (they are the `-p` input formats), which registers this once.
 pub type YqTextDecoder = fn(TextCodec, &[u8]) -> Result<Vec<u8>, String>;
 
-/// Register the [`YqTextDecoder`] `from_props`, `from_csv`, `from_tsv`, `from_xml`, `load_props`
-/// and `load_xml` call. Without one (the library alone) they answer an error.
+/// Register the [`YqTextDecoder`] `from_props`, `from_csv`, `from_tsv` and `from_xml` call, and
+/// `load_props` and `load_xml` too unless [`set_yq_load_decoder`] gave them their own. Without one
+/// (the library alone) they answer an error.
 pub fn set_yq_text_decoder(decoder: YqTextDecoder) {
     #[cfg(feature = "std")]
     {
@@ -52592,6 +52593,22 @@ pub fn set_yq_text_decoder(decoder: YqTextDecoder) {
 #[cfg(feature = "std")]
 static YQ_TEXT_DECODER: std::sync::RwLock<Option<YqTextDecoder>> = std::sync::RwLock::new(None);
 
+/// Register the decoder `load_props` and `load_xml` call (#10234): yq's loaders keep the default
+/// decoder options, whatever flags the run gave the decoder of [`set_yq_text_decoder`].
+pub fn set_yq_load_decoder(decoder: YqTextDecoder) {
+    #[cfg(feature = "std")]
+    {
+        *YQ_LOAD_DECODER
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(decoder);
+    }
+    #[cfg(not(feature = "std"))]
+    let _ = decoder;
+}
+
+#[cfg(feature = "std")]
+static YQ_LOAD_DECODER: std::sync::RwLock<Option<YqTextDecoder>> = std::sync::RwLock::new(None);
+
 /// The YAML text `bytes` decode to under `codec`, or yq's message.
 fn decode_text_codec(codec: TextCodec, bytes: &[u8]) -> Result<Vec<u8>, String> {
     #[cfg(feature = "std")]
@@ -52605,6 +52622,18 @@ fn decode_text_codec(codec: TextCodec, bytes: &[u8]) -> Result<Vec<u8>, String> 
     }
     let _ = bytes;
     Err(alloc::format!("{codec:?} is not available here"))
+}
+
+/// [`decode_text_codec`] for a file a loader read: the decoder of [`set_yq_load_decoder`], if any.
+#[cfg(feature = "std")]
+fn decode_loaded_codec(codec: TextCodec, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let decoder = *YQ_LOAD_DECODER
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match decoder {
+        Some(decoder) => decoder(codec, bytes),
+        None => decode_text_codec(codec, bytes),
+    }
 }
 
 /// `from_props`, `from_csv`, `from_tsv`, `from_xml` and `to_xml` (#6998).
@@ -164501,14 +164530,15 @@ fn load_file<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 file_bytes,
             )));
         }
-        // The file read as `-p props` / `-p xml` reads it (#6998), its decode error behind `bad file`.
+        // The file read as `-p props` / `-p xml` reads it without their flags (#6998, #10234), its
+        // decode error behind `bad file`.
         LoadKind::Props | LoadKind::Xml => {
             let codec = if kind == LoadKind::Props {
                 TextCodec::FromProps
             } else {
                 TextCodec::FromXml
             };
-            return match decode_text_codec(codec, &file_bytes) {
+            return match decode_loaded_codec(codec, &file_bytes) {
                 Ok(yaml) if yaml.is_empty() => {
                     if yq {
                         alias_identity::publish_loaded_cleared();

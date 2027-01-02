@@ -932,19 +932,44 @@ fn empty_input_is_transcoded_document() -> bool {
     transcoded_input().is_some_and(TranscodedInput::empty_is_document)
 }
 
-/// The decoder of `-p props|csv|tsv|xml` over a string or a file, for `from_props`, `from_csv`,
-/// `from_tsv`, `from_xml`, `load_props` and `load_xml` (#6998): the flags of the run apply, as in yq.
-pub(super) fn yq_text_decoder(
-    codec: jq::TextCodec,
-    bytes: &[u8],
-) -> std::result::Result<Vec<u8>, String> {
-    let format = match codec {
+/// The format whose `-p` decoder `codec` names.
+fn codec_format(codec: jq::TextCodec) -> std::result::Result<TranscodedInput, String> {
+    Ok(match codec {
         jq::TextCodec::FromProps => TranscodedInput::Props,
         jq::TextCodec::FromCsv => TranscodedInput::Csv,
         jq::TextCodec::FromTsv => TranscodedInput::Tsv,
         jq::TextCodec::FromXml => TranscodedInput::Xml,
         jq::TextCodec::ToXml(_) => return Err("to_xml is an encoder".to_string()),
-    };
+    })
+}
+
+/// The decoder of `load_props` and `load_xml` (#10234): yq's loaders keep the default decoder
+/// options, so no `--xml-*` flag or `--properties-array-brackets` of the run applies.
+pub(super) fn yq_load_decoder(
+    codec: jq::TextCodec,
+    bytes: &[u8],
+) -> std::result::Result<Vec<u8>, String> {
+    codec_format(codec)?.transcode(
+        bytes,
+        &TranscodeOptions {
+            xml: None,
+            array_brackets: false,
+            csv_separator: ',',
+            csv_auto_parse: true,
+            tsv_auto_parse: true,
+            ini_preserve_quotes: false,
+            toml_output: false,
+        },
+    )
+}
+
+/// The decoder of `-p props|csv|tsv|xml` over a string, for `from_props`, `from_csv`, `from_tsv`
+/// and `from_xml` (#6998): the flags of the run apply, as in yq.
+pub(super) fn yq_text_decoder(
+    codec: jq::TextCodec,
+    bytes: &[u8],
+) -> std::result::Result<Vec<u8>, String> {
+    let format = codec_format(codec)?;
     let xml = XML_INPUT_OPTIONS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
