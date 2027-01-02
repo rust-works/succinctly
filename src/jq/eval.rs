@@ -58300,8 +58300,9 @@ struct JqRegex {
 enum RegexEngine {
     /// yq mode: Go's `regexp` dialect, translated.
     Std(regex::Regex),
-    /// jq mode: Oniguruma itself, at jq 1.7.1's pin, called as jq's `f_match` calls it.
-    Onig(OnigEngine),
+    /// jq mode: Oniguruma itself, at jq 1.7.1's pin, called as jq's `f_match` calls it. Boxed,
+    /// since a compiled pattern and its scratch are several hundred bytes by value.
+    Onig(Box<OnigEngine>),
     /// jq mode: a pattern Oniguruma reads as literal text alone, searched without it (ADR-0031
     /// step 5).
     Literal(LiteralEngine),
@@ -58435,7 +58436,9 @@ mod literal_engine_tests_7965 {
 
     fn onig(pattern: &str, flags: Option<&str>) -> JqRegex {
         JqRegex {
-            engine: RegexEngine::Onig(OnigEngine::compile(pattern, flags).expect("compiles")),
+            engine: RegexEngine::Onig(Box::new(
+                OnigEngine::compile(pattern, flags).expect("compiles"),
+            )),
             suppress_empty: false,
         }
     }
@@ -58595,12 +58598,12 @@ mod literal_engine_tests_7965 {
 /// `ONIG_OPTION_CAPTURE_GROUP` plus one option per modifier letter, UTF-8, `ONIG_SYNTAX_PERL_NG`.
 #[cfg(feature = "regex")]
 struct OnigEngine {
-    re: super::onig_ffi::OnigRegex,
+    re: super::onig::OnigRegex,
     /// Entry `i` is group `i`'s name, entry 0 the whole match's (none). Where several groups share
     /// a name, each carries it, as `f_match_name_iter` sets it on every one.
     names: Vec<Option<Box<str>>>,
     /// The region every search of this pattern writes, as jq's `f_match` loop reuses one.
-    scratch: core::cell::RefCell<super::onig_ffi::Scratch>,
+    scratch: core::cell::RefCell<super::onig::Scratch>,
 }
 
 #[cfg(feature = "regex")]
@@ -58609,19 +58612,19 @@ impl OnigEngine {
     /// refuses the whole string (`"gz is not a valid modifier string"`), and `g` sets no option
     /// (the caller's search loop reads it).
     fn compile(pattern: &str, flags: Option<&str>) -> Result<Self, EvalError> {
-        use super::onig_ffi as ffi;
-        let mut options = ffi::ONIG_OPTION_CAPTURE_GROUP;
+        use super::onig;
+        let mut options = onig::ONIG_OPTION_CAPTURE_GROUP;
         let flags = flags.unwrap_or_default();
         for c in flags.chars() {
             options |= match c {
-                'g' => ffi::ONIG_OPTION_NONE,
-                'i' => ffi::ONIG_OPTION_IGNORECASE,
-                'x' => ffi::ONIG_OPTION_EXTEND,
-                'm' => ffi::ONIG_OPTION_MULTILINE,
-                's' => ffi::ONIG_OPTION_SINGLELINE,
-                'p' => ffi::ONIG_OPTION_MULTILINE | ffi::ONIG_OPTION_SINGLELINE,
-                'l' => ffi::ONIG_OPTION_FIND_LONGEST,
-                'n' => ffi::ONIG_OPTION_FIND_NOT_EMPTY,
+                'g' => onig::ONIG_OPTION_NONE,
+                'i' => onig::ONIG_OPTION_IGNORECASE,
+                'x' => onig::ONIG_OPTION_EXTEND,
+                'm' => onig::ONIG_OPTION_MULTILINE,
+                's' => onig::ONIG_OPTION_SINGLELINE,
+                'p' => onig::ONIG_OPTION_MULTILINE | onig::ONIG_OPTION_SINGLELINE,
+                'l' => onig::ONIG_OPTION_FIND_LONGEST,
+                'n' => onig::ONIG_OPTION_FIND_NOT_EMPTY,
                 _ => {
                     return Err(EvalError::new(format!(
                         "{flags} is not a valid modifier string"
@@ -58629,7 +58632,7 @@ impl OnigEngine {
                 }
             };
         }
-        let re = ffi::OnigRegex::new(pattern, options).map_err(Self::failure)?;
+        let re = onig::OnigRegex::new(pattern, options).map_err(Self::failure)?;
         let mut names: Vec<Option<Box<str>>> = vec![None; re.captures_len() + 1];
         for (name, groups) in re.names() {
             for g in groups {
@@ -58641,13 +58644,13 @@ impl OnigEngine {
         Ok(Self {
             re,
             names,
-            scratch: core::cell::RefCell::new(super::onig_ffi::Scratch::new()),
+            scratch: core::cell::RefCell::new(super::onig::Scratch::new()),
         })
     }
 
     /// jq's error for a failed compile or search: `Regex failure: ` and the library's message,
     /// whose bytes jq reads as a string (a name cut inside a character ends in U+FFFD).
-    fn failure(e: super::onig_ffi::OnigError) -> EvalError {
+    fn failure(e: super::onig::OnigError) -> EvalError {
         EvalError::new(format!("Regex failure: {}", e.text()))
     }
 
@@ -59194,7 +59197,7 @@ fn build_regex_uncached<S: EvalSemantics>(
             });
         }
         return Ok(JqRegex {
-            engine: RegexEngine::Onig(OnigEngine::compile(pattern, flags)?),
+            engine: RegexEngine::Onig(Box::new(OnigEngine::compile(pattern, flags)?)),
             suppress_empty: false,
         });
     }

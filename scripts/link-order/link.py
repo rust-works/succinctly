@@ -19,8 +19,8 @@ had 4.5-5 MB of its own text resident against 0.3 MB for jq 1.7.1. Ordering brin
 
 `symbols.txt` holds demangled names, which carry no crate hash: the mangled names change with the
 crate version, the target triple and the toolchain, so the list is resolved here, at link time,
-against the symbols of the objects and archives being linked (`nm`, then `c++filt`; an archive holds
-the vendored Oniguruma's C code, #8073). A name they do not define is skipped. `generate.py`
+against the symbols of the objects and archives being linked (`nm`, then `c++filt`; an archive is
+where C code would be, as Oniguruma's was from #7965 to #9860; #8073). A name they do not define is skipped. `generate.py`
 regenerates the list.
 
 It steps aside (plain link) when: the output is not the `succinctly` executable (cargo's
@@ -145,9 +145,9 @@ def objects(args):
     """The link's objects and archives, whose text symbols the list is resolved against.
 
     With fat LTO every Rust function of the executable is in the one object rustc made, but C code
-    comes in archives: the `libsuccinctly` rlib bundles the vendored Oniguruma's objects (#7965).
-    Read from the object alone, the 57 Oniguruma functions a regex run executes were never ordered,
-    and counted as no longer resolving in every freshly generated list (59 of 1462, #8073).
+    comes in archives. While Oniguruma was vendored C (#7965 to #9860), reading the object alone left
+    the 57 functions of it that a regex run executes unordered, and counted them as no longer
+    resolving in every freshly generated list (59 of 1462, #8073).
     """
     return [a for a in args if a.endswith((".o",) + ARCHIVES) and os.path.isfile(a)]
 
