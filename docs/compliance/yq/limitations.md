@@ -7085,6 +7085,9 @@ ruled out), even though real yq supports every one of them:
   In a document with an alias, an explicit tag or a `<<` key only comment and style writes may come after it, as any other write may reach the same node through another path.
   With another stage after it (`.a tag = "!!int" | sort_keys(.)`, or `.a tag = "!!int" | .b = "ok"` over `a: &x "1"` and `b: *x`), or behind an `as` binding, the string stays a string.
   A scalar result that `-o json -r` prints is its own text in both (`. tag = "!!int"` on `"0x1F"` is `0x1F`).
+  The same holds for a scalar of the document (`True`, `~`, `.5`, `-0`) and for a computed whole float (`1.5 + 1.5` is `3`) since [#10213](https://github.com/rust-works/succinctly/issues/10213) (`tests/yq_cli/i10213.rs`).
+  Still different there, as the text a source tag was written on is not kept for JSON output: `!!bool "yes"` prints `true`, and `!!null x` and `!!null ~` print `null`, where yq prints `yes`, `x` and `~`.
+  A `~` written in the filter also prints `null` (`-n -o json -r '~'` is `~` in yq).
   Under `-o toml` a text that is not a number, `true` or `false` stays a quoted string, where yq writes it bare (`a = zz`, which is not TOML), and `!!null` on an array item leaves the item, where yq writes `""`.
   `-o lua`, `-o kyaml` and YAML under `-P` still write the quoted string for `!!int` on `a: "1"`, where yq writes `1`, and `!foo` on it is `"1"` under `-o json` and `-o toml`, where yq writes `1`.
   `!!float` on `0x1p4` is the string under `-o json`, and `16.0` in yq.
