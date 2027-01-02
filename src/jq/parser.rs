@@ -18392,6 +18392,10 @@ impl<'a> Parser<'a> {
                 self.release_yq_minus_owner(claimed);
                 return Err(ParseError::new(KEY_ASSIGN_OPERATORS, self.yq_op_at));
             }
+            if let (YqArithLink::MulAssign(_), Some(left)) = (&link, operands.last()) {
+                let operator = yq_operator_token(self.input, self.yq_op_at);
+                self.refuse_bare_extremum_target(left, operator)?;
+            }
             if links.is_empty() {
                 claimed = self.claim_yq_minus_owner(YqMinusOwner::Token(self.yq_op_at));
             }
@@ -18648,6 +18652,11 @@ impl<'a> Parser<'a> {
     /// to the ordinary operator checks and any leftover keyword surfaces as
     /// a normal parse error.
     fn try_parse_meta_op(&mut self, left: Expr) -> Result<Result<Expr, Expr>, ParseError> {
+        if matches!(self.peek_str(2), "|=" | "+=" | "-=")
+            || (self.peek() == Some('=') && self.peek_str(2) != "==")
+        {
+            self.refuse_bare_extremum_target(&left, yq_operator_token(self.input, self.pos))?;
+        }
         let Some(&(keyword, slot, forty_op)) = META_OP_KEYWORDS
             .iter()
             .find(|(kw, slot, _)| self.matches_keyword(kw) && self.meta_slot_in_mode(*slot))
@@ -18673,6 +18682,7 @@ impl<'a> Parser<'a> {
             self.pos = saved_pos;
             return Ok(Err(left));
         };
+        self.refuse_bare_extremum_target(&left, keyword)?;
 
         self.skip_ws();
         let claimed = self.claim_yq_minus_owner(YqMinusOwner::Named(keyword));
@@ -18709,6 +18719,20 @@ impl<'a> Parser<'a> {
             value: Box::new(value),
             is_update,
         }))
+    }
+
+    /// Refuse a write to `min` or `max` without parentheses (#10264). yq counts it as no operand, so
+    /// `min = 9` is this error there, and `.b | min = 9` writes to `.b` itself, never to the item
+    /// that `.b | (min) = 9` writes to.
+    #[inline(never)]
+    fn refuse_bare_extremum_target(&self, target: &Expr, operator: &str) -> Result<(), ParseError> {
+        if !matches!(target, Expr::Builtin(Builtin::Min | Builtin::Max)) {
+            return Ok(());
+        }
+        Err(ParseError::new(
+            format!("'{operator}' expects 2 args but there is 1"),
+            self.pos,
+        ))
     }
 
     /// Non-consuming lookahead used by the leading-`.` handler in
