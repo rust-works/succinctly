@@ -2773,6 +2773,140 @@ fn propagate_merge_write_keys(
     }
 }
 
+/// Whether `key` of the mapping whose node in the document is `node` comes from its `<<` alone.
+fn is_inherited(node: &CommentTree, key: &str) -> bool {
+    node.meta().merge_record().is_some_and(|record| {
+        !record
+            .slots
+            .iter()
+            .any(|slot| matches!(slot, MergeSlotRecord::Local(own) if own == key))
+    })
+}
+
+/// The mapping literal that the write `write` merges into its target with `*` or `+`, and whether it
+/// is `*`, which merges the mappings below it too.
+fn merged_literal<'e>(write: &'e Expr, doc: &OwnedValue) -> Option<(bool, &'e Expr)> {
+    let compound = |op: &AssignOp| match op {
+        AssignOp::Mul(_) => Some(true),
+        AssignOp::Add => Some(false),
+        _ => None,
+    };
+    let arithmetic = |op: &ArithOp| match op {
+        ArithOp::Mul(_) => Some(true),
+        ArithOp::Add => Some(false),
+        _ => None,
+    };
+    let is_input = |e: &Expr| matches!(strip_parens(e), Expr::Identity);
+    let (deep, right): (bool, &Expr) = match strip_parens(write) {
+        Expr::CompoundAssign { op, value, .. } => (compound(op)?, value),
+        Expr::Update { filter, .. } => match strip_parens(filter) {
+            Expr::CompoundAssign { op, path, value } if is_input(path) => (compound(op)?, value),
+            Expr::Arithmetic {
+                op, left, right, ..
+            } if is_input(left) => (arithmetic(op)?, right),
+            _ => return None,
+        },
+        Expr::Assign { path, value } => match strip_parens(value) {
+            Expr::Arithmetic {
+                op, left, right, ..
+            } if same_static_node(path, left, doc) => (arithmetic(op)?, right),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    matches!(strip_parens(right), Expr::Object(_)).then_some((deep, right))
+}
+
+/// Forget the comment and style of each key that a lone write of a mapping literal (`.x *= {"s": 2}`,
+/// `.x += {"s": 2}`) gives a mapping that had it from its `<<` alone (#10199).
+///
+/// yq appends such a key as a node of the mapping's own. The reconcile matches a key by its name,
+/// and so gave it the presentation of the merge source's. A key that kept the value of the source
+/// still folds into the `<<`, which takes an equal presentation, so it is left alone.
+///
+/// Left alone too are a target at or below an alias, an anchor or an inherited key, whose nodes
+/// others repeat; several targets, which may write the source as well; and a key that is quoted for
+/// its type.
+#[cold]
+#[inline(never)]
+pub(super) fn forget_overridden_merge_members(
+    expr: &Expr,
+    value: &OwnedValue,
+    (pristine_value, pristine): (&OwnedValue, &CommentTree),
+    tree: &mut CommentTree,
+) {
+    if !is_lone_write(expr) {
+        return;
+    }
+    let Some((deep, right)) = merged_literal(expr, pristine_value) else {
+        return;
+    };
+    let Some(targets) = static_stage_targets(expr, pristine_value, pristine) else {
+        return;
+    };
+    let ([target], Some((literal, nodes))) = (
+        targets.as_slice(),
+        reshape_presentation::closed_literal_pair(right),
+    ) else {
+        return;
+    };
+    let mut at = target.clone();
+    let (mut literal, mut nodes) = (&literal, &nodes);
+    loop {
+        let steps = meta_path_to_tree_steps(&at);
+        let own_node = (0..=steps.len()).all(|depth| {
+            let node = tree_node_at(pristine, &steps[..depth]);
+            node.alias_name().is_none()
+                && node.declared_anchor().is_none()
+                && !matches!(steps.get(depth), Some(TreeStep::Key(k)) if is_inherited(node, k))
+        });
+        let (
+            true,
+            OwnedValue::Object(written),
+            Some(OwnedValue::Object(held)),
+            Some(OwnedValue::Object(now)),
+        ) = (
+            own_node,
+            literal,
+            owned_value_at(pristine_value, &at),
+            owned_value_at(value, &at),
+        )
+        else {
+            return;
+        };
+        let node = tree_node_at(pristine, &steps);
+        let overridden: Vec<&str> = written
+            .keys()
+            .filter(|key| is_inherited(node, key) && !key_reads_as_non_string(key))
+            .filter(|key| match (held.get(*key), now.get(*key)) {
+                (Some(old), Some(new)) => !new.identical(old),
+                _ => false,
+            })
+            .collect();
+        if !overridden.is_empty() {
+            if let Some(CommentTree::Object(_, fields, keys)) =
+                comment_tree_at_path_or_create_mut(tree, &steps)
+            {
+                for key in overridden {
+                    // The literal's own node: bare, but for the keys it spells as strings (#9303).
+                    fields.insert(key.to_owned(), nodes.field(key).clone());
+                    if let Some(meta) = keys.get_mut(key) {
+                        *meta = KeyMeta::default();
+                    }
+                }
+            }
+        }
+        // A literal of one key writes nothing beside the mapping below it, such as its source.
+        let mut entries = written.iter();
+        let (true, Some((key, below)), None) = (deep, entries.next(), entries.next()) else {
+            return;
+        };
+        at.push(MetaPathStep::Key(key.to_string()));
+        nodes = nodes.field(key);
+        literal = below;
+    }
+}
+
 /// A write of scalar arithmetic (#9037): `.x = .k + .f`, `.k += .f`, `.k |= . + 1.5`. yq computes it
 /// on a copy of the left operand and writes that node as `=` writes a copy, so `!!int 5 # k` plus
 /// `1.5` is `!!float 6.5 # k` (`reshape_presentation::scalar_arithmetic_pair`). The write passes

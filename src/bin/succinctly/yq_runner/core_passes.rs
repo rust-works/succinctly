@@ -73,6 +73,7 @@ pub(super) fn carry_copied_presentation(
                 pristine,
                 comments,
             );
+            forget_overridden_merge_members(pass_expr, value, (pristine_value, pristine), comments);
         }
         // After a stage-by-stage reconcile too: it checks each slot against the value (#8793).
         appended_all &= propagate_appended_copy_presentation(
