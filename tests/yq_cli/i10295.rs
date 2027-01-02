@@ -70,6 +70,8 @@ const MERGES: &[Row] = &[
     ("(.) * {\"a\": env(T_10295)} * {\"b\": 1}", "# c\n", "# c\na: /h\nb: 1\n"),
     ("(.) * {\"a\": env(T_10295)} * {\"b\": 1}", "# c\nnull # lc\n# f\n", "# c\na: /h\nb: 1\n# f\n"),
     ("(.) * {\"a\": env(T_10295)} * {\"b\": 1}", "# c\nnull\n---\n# d\n\n# e\nnull\n---\n# h\n~\n# i\n", "# c\na: /h\nb: 1\n# d\n---\n# e\na: /h\nb: 1\n---\n# h\na: /h\nb: 1\n# i\n"),
+    ("(. * {\"a\": env(T_10295)}) * {\"b\": 1}", "# c\nnull # lc\n# f\n", "# c\na: /h\nb: 1\n# f\n"),
+    (". * {\"a\": env(T_10295)} + {\"b\": 2}", "# c\nnull # lc\n# f\n", "# c\na: /h\nb: 2\n# f\n"),
     ("(. * {\"a\": env(T_10295)}) | .b = 1", "# c\n", "# c\na: /h\nb: 1\n"),
     ("(. * {\"a\": env(T_10295)}) | .b = 1", "# c\nnull # lc\n# f\n", "# c\na: /h\nb: 1\n# f\n"),
     ("(. * {\"a\": env(T_10295)}) | .b = 1", "# c\nnull\n---\n# d\n\n# e\nnull\n---\n# h\n~\n# i\n", "# c\na: /h\nb: 1\n# d\n---\n# e\na: /h\nb: 1\n---\n# h\na: /h\nb: 1\n# i\n"),

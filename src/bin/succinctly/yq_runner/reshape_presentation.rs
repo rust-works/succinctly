@@ -4532,6 +4532,21 @@ pub(super) fn writes_field_paths(expr: &Expr) -> bool {
     }
 }
 
+/// Whether `expr` is a mapping the filter builds, or a `+` or `*` of them (#10295). yq's arithmetic
+/// folds from the right, so the right side of `. * {..} * {..}` is the merge of the two mappings.
+fn builds_mappings(expr: &Expr) -> bool {
+    match unwrap_paren_expr(expr) {
+        Expr::Object(_) => true,
+        Expr::Arithmetic {
+            op: ArithOp::Add | ArithOp::Mul(_),
+            left,
+            right,
+            ..
+        } => builds_mappings(left) && builds_mappings(right),
+        _ => false,
+    }
+}
+
 /// Whether `expr` merges mappings the filter builds into the document (`. * {"a": env(X)}`, with any
 /// merge flags), with nothing but [writes below the root](writes_field_paths) after it (#10295).
 pub(super) fn merges_into_document(expr: &Expr) -> bool {
@@ -4543,7 +4558,7 @@ pub(super) fn merges_into_document(expr: &Expr) -> bool {
             right,
             ..
         } => {
-            matches!(unwrap_paren_expr(right), Expr::Object(_))
+            builds_mappings(right)
                 && (matches!(unwrap_paren_expr(left), Expr::Identity) || merges_into_document(left))
         }
         Expr::Pipe(stages) => stages.split_first().is_some_and(|(first, rest)| {
