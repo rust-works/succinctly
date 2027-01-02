@@ -2829,7 +2829,8 @@ fn yq_is_metadata_getter(expr: &Expr) -> bool {
                 | Builtin::Style
                 | Builtin::Anchor
                 | Builtin::Alias
-                | Builtin::Tag,
+                | Builtin::Tag
+                | Builtin::Type,
         )
     )
 }
@@ -6141,7 +6142,7 @@ fn yq_spellings_of(keyword: &str) -> impl Iterator<Item = &'static str> {
         .copied()
 }
 
-/// The seven yq metadata-assignment keywords (#798): `PATH <slot> = value` /
+/// The yq metadata-assignment keywords (#798): `PATH <slot> = value` /
 /// `PATH <slot> |= filter` selects the assign variant when one of these is
 /// immediately followed by `=`/`|=`. Shared by `Parser::try_parse_meta_op`
 /// and `Parser::peeks_meta_op_keyword_then_assign` (the latter stops the
@@ -6167,6 +6168,8 @@ const META_OP_KEYWORDS: &[(&str, MetaSlot, YqFortyOp)] = &[
     ("comments", MetaSlot::Comments, YqFortyOp::AssignComment),
     ("style", MetaSlot::Style, YqFortyOp::AssignStyle),
     ("tag", MetaSlot::Tag, YqFortyOp::AssignTag),
+    // yq's `type` is another spelling of `tag` (#10258).
+    ("type", MetaSlot::Tag, YqFortyOp::AssignTag),
     ("anchor", MetaSlot::Anchor, YqFortyOp::AssignAnchor),
     ("alias", MetaSlot::Alias, YqFortyOp::AssignAlias),
 ];
