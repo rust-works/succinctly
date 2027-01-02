@@ -3218,6 +3218,8 @@ Not reproduced:
   They are `+=`, `del(.. | key | select(. == "x"))`, a comment or style write, a write inside `with` or a `|=` body, one beside any other stage of a pipe, any other path, test or new name (`select(test("x"))`, `select(tag == "!!str")`, `select(. == $x)`, `= null`, `|= upcase`), a document with an alias or a merge key, and `--eval-all`.
   So are a test with a string that the text of a null key matches (`. == "*"`), and a `|=` that reads the old name where a key that is no string can pass the test (`(.[] | key | select(. != "x")) |= . + "z"`), since a null or boolean key is its text here.
   `(.. | select(key == "x") | key)` is the spelling to use for a test or a name that this leaves out.
+  `-i` on a JSON file also writes nothing.
+  Where the rename is made, a mapping that repeats a key, a name with a line break or a name another member has is an error here, where yq renames.
 - **A name that is a mapping, a sequence or a text with a line break is refused**, where yq writes a complex `? ` key or a `? |-` block key.
 - **The key keeps its quoting only where the presentation replay reads the filter.**
   A target of fields, indexes, `.[]`, `..` and pure node-local `select(...)`, and a right side of literals, `.` and arithmetic on them, keep the key's quoting, anchor and comments.
