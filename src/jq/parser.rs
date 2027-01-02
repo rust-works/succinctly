@@ -2860,11 +2860,47 @@ fn finish_with(path: Expr, update: &Expr, by_select: bool, own_keys: bool) -> Ex
     {
         return stages;
     }
+    if let Some(rename) = with_key_node_write(&path, update) {
+        return rename;
+    }
     let filter = with_update_effect(update);
     Expr::Update {
         path: Box::new(path),
         filter: Box::new(filter),
     }
+}
+
+/// `with(PATH | key; . = NAME)`, which renames as `(PATH | key) |= NAME` does (#10265): yq evaluates
+/// the right side of either write against the key. The body is that one write, or `. |= NAME`, or
+/// `. += "STR"`, and `NAME` is a literal or reads nothing of the key's position.
+///
+/// `None` for any other path or body.
+#[inline(never)]
+fn with_key_node_write(path: &Expr, body: &Expr) -> Option<Expr> {
+    let is_node = |target: &Expr| matches!(super::eval::unwrap_paren(target), Expr::Identity);
+    path.key_node_prefix()?;
+    let value = match super::eval::unwrap_paren(body) {
+        Expr::Assign {
+            path: target,
+            value,
+        } if is_node(target) => (**value).clone(),
+        Expr::Update {
+            path: target,
+            filter,
+        } if is_node(target) => (**filter).clone(),
+        Expr::CompoundAssign {
+            op: AssignOp::Add,
+            path: target,
+            value,
+        } if is_node(target) && is_string_literal(value) => plus_operand((**value).clone()),
+        _ => return None,
+    };
+    (!reads_where_it_is(&value)).then(|| Expr::MetaAssign {
+        target: Box::new(path.clone()),
+        slot: MetaSlot::KeyName,
+        value: Box::new(value),
+        is_update: true,
+    })
 }
 
 /// The steps of a path that [`with_key_rename_stages`] puts in front of another, or `None` where it
