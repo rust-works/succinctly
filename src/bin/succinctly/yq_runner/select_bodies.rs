@@ -192,7 +192,8 @@ impl DescentKeyWrite {
 /// For `*`, `*+`, `*?` and `*+?` of a literal. A sequence in it is taken only where `+` appends it:
 /// `*=` leaves the comments of the items it replaces. The writes name their nodes by navigation alone
 /// and set a literal, since a position or the metadata of a merged node reads differently. `tag`,
-/// `head_comment`, `foot_comment` and `comments` are still refused.
+/// `head_comment`, `foot_comment` and `comments` are still refused. Nor is a `style` write taken behind
+/// an `explode`: with another before it, the quotes that one gave a number would make it a string.
 #[cold]
 #[inline(never)]
 pub(super) fn merge_then_metadata(program: &Expr) -> Option<Expr> {
@@ -207,6 +208,9 @@ pub(super) fn merge_then_metadata(program: &Expr) -> Option<Expr> {
             }),
             _ => false,
         }
+    }
+    fn writes_slot(write: &Expr, of: MetaSlot) -> bool {
+        matches!(strip_parens(write), Expr::MetaAssign { slot, .. } if *slot == of)
     }
     let Expr::Pipe(stages) = program else {
         return None;
@@ -240,7 +244,11 @@ pub(super) fn merge_then_metadata(program: &Expr) -> Option<Expr> {
         }
         _ => false,
     });
-    if !taken || !only_metadata || writes.is_empty() {
+    let restyles_exploded = writes
+        .iter()
+        .skip_while(|write| !writes_slot(write, MetaSlot::Explode))
+        .any(|write| writes_slot(write, MetaSlot::Style));
+    if !taken || !only_metadata || restyles_exploded || writes.is_empty() {
         return None;
     }
     let mut read = vec![Expr::CompoundAssign {

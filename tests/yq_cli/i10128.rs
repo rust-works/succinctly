@@ -44,8 +44,8 @@ fn a_metadata_write_behind_a_root_merge_keeps_the_document_10128() -> Result<()>
     ])
 }
 
-/// Documents and literals whose nodes `*=` would print with something that yq's `*` drops, and
-/// literals of two values: each of these prints as yq does, by the merge as written.
+/// Documents and literals whose nodes `*=` would print with something that yq's `*` drops, literals
+/// of two values, and a `style` write behind an `explode`: each of these prints as yq does, by the merge as written.
 #[test]
 #[rustfmt::skip]
 fn a_merge_that_drops_presentation_runs_as_written_10128() -> Result<()> {
@@ -53,6 +53,8 @@ fn a_merge_that_drops_presentation_runs_as_written_10128() -> Result<()> {
         ("m: &y {k: 1}\n", r#". * {"m": {"k": 2}} | .m style="flow""#, "m: {k: 2}\n"),
         ("m:\n  - 1 # i\n", r#". * {"m": [3]} | .m style="double""#, "m:\n  - 3\n"),
         ("m: !!set {a}\n", r#". * {"m": {"k": 2}} | .. style="""#, "m:\n  a:\n  k: 2\n"),
+        ("a: 1\nb: true\n", r#". * {"z": 1} | .a style="double" | explode(.) | .a style="""#, "a: 1\nb: true\nz: 1\n"),
+        ("a: 1\nb: true\n", r#". * {"z": 1} | .. style="single" | explode(.b) | .. style="""#, "a: 1\nb: true\nz: 1\n"),
         ("a: 1\n", r#". * {"a": (1, 2)} | .a style="""#, "a: 1\na: 2\n"),
     ])?;
     check(&["-o=json", "-I0"], &[
