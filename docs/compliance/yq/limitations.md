@@ -3852,6 +3852,12 @@ The in-place `del()` walker now also evaluates `..` and `...` (stopping at alias
 Derived sequences from `map(...)`, `filter(...)`, `[...]`, and union- or built-once-bodied `map` (`map(., .)`, `map({})`, `map(env(X), 1)`) now preserve live alias/anchor and merge-key provenance and walk trailing stages in place (`del(.a | map(.) | .[0].p)`, `del(.a | map(., .) | .[0])`, `del((.o | map({}) | length == 1) // .z)`; #4476, `tests/yq_cli/i4476_map_alias.rs`), while nested derived arrays (`map(.[0:1]) | .[0][0].p`) and bare-entry objects inside `map` (`map({.k})`) stay in the safe direction.
 `min` and `max` hand on the item they pick with its slot, as in yq (`del(.a | min)` on `a: [3, 1, 2]` leaves `[3, 2]`, and `del(.a | max | parent)` deletes `.a`; #4476, `tests/yq_cli/i4476_min_max.rs`).
 Four shapes around them stay different: an unparenthesised `min` or `max` as an operand (`.a | (min + 1)`), which yq parses another way, is refused where yq deletes something else or nothing; `min as $x` is not walked, where yq raises an error; a pick among several items of which one is an alias is always refused, where yq refuses it with another message, or deletes the first item when that is a `null` (`[null, *x]`); and a metadata reader after one (`.a | min | key`) can leave the item that yq deletes.
+A write through one lands on the item too (`(.a | min) = 9`, `|=`, `+=`, `with(.a | max; ..)`), and an absent or `null` container becomes `[]` as in yq, whatever a later stage or a `//` makes of it ([#10264](https://github.com/rust-works/succinctly/issues/10264), `tests/yq_cli/i10264.rs`).
+Four write shapes stay different.
+`min` or `max` without parentheses is refused as a target (`.a | min = 9`), where yq writes to `.a` itself after a pipe and raises the same error without one.
+A pick among several items of which one is an alias is always refused, where yq writes the first item when that is a `null`.
+A quoted date beside another string is refused as a plain one is.
+Without parentheses beside a `//` in a target (`(.b | min // .c) = 9`) it is read as with them, where yq reads `(.b // .c) | min`; over a missing `.b` that is an error here and adds `c: []` there.
 When the item is picked behind `.[]`, in a comma, inside an update, after an earlier write or in a document with a merge key, or a computing stage follows it (`min | . + 1`), the comments of the sequence can end up beside the wrong items, as they do for other computed targets (`del(.a[1] + 0)`).
 Deriving targets routed through a metadata selection (`del(.. | select(style == "double") | . + "z")`, `del(.. | select(style == "double") | map(.))`) resolve the navigation on the cursor and evaluate the deriving tail in place as well.
 yq's node metadata readers (`line`, `column`, `kind`, `style`, `tag`, `anchor`, `alias`, the comment readers, `path`, `document_index`, `file_index`, `filename`) answer a fresh node that keeps its input's parent and key, so after a step down they are deriving stages too (`del(.b | line)` deletes `.b`, `del(.c[] | kind)` empties `.c`), and so is `key`, whose key node stands in the same slot ([#8020](https://github.com/rust-works/succinctly/issues/8020), `tests/yq_cli/i8020.rs`).
@@ -7530,9 +7536,9 @@ its text (`numeric_display_string`, so `==` and `tostring` agree about a compute
   `{...}` such an operand is an empty entry (#4193). jq mode is unchanged
   (`EvalSemantics::MIN_MAX_NEED_AN_ELEMENT`, `NULL_ENTRIES_AND_SPLIT_YIELD_NOTHING`), and so are
   `min_by`/`max_by`, which are not yq builtins. A sweep of 100 builtins over ten inputs found no
-  other builtin whose emptiness differs. Not reproduced: yq's `min`/`max` also turn a `null`
-  node into `[]` when it is *written* through (`[null, {a: 2}] | .[] |= min` is `[[], 2]`, and
-  `(.[] | min) = 5` rewrites the `null` too), where this leaves the node as it was; and yq's
+  other builtin whose emptiness differs. A target turns a `null` node into `[]` as yq's does (`(.[] | min) = 5`, #10264).
+  Not reproduced: yq's `min`/`max` also do that in the filter of an update
+  (`[null, {a: 2}] | .[] |= min` is `[[], 2]`), where this leaves the node as it was; and yq's
   comparator rejects the values of a mapping that are maps, booleans or of mixed types
   (`{a: true, b: false} | min` is `!!bool not yet supported for comparison`, and a map value among
   scalars is `!!seq (a) cannot be subtracted from !!int`) exactly as for an array, where this keeps

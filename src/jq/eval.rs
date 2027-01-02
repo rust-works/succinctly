@@ -96870,6 +96870,68 @@ fn resolve_iterate_sink<'a, S: EvalSemantics>(
     }
 }
 
+/// yq's `min` (`max` where `want_max`) as a path step (#10264): the step to the item or member it
+/// picks, and nothing for an empty container, a scalar or a `null`. yq turns that `null` into `[]`
+/// whatever the rest of the target does with it, so a write records the `.[]` to create beside its
+/// targets ([`YqAltVivify`]) and never as one of them, which a `//` would take for an answer.
+///
+/// yq compares an alias by its own node, which is neither a number nor a string, so an alias among
+/// several items is refused (it is taken as it is where it is the only one).
+#[inline(never)]
+fn resolve_yq_extremum_sink<'a, S: EvalSemantics>(
+    want_max: bool,
+    value: &'a OwnedValue,
+    frame: &Frame,
+    sink: &mut dyn FnMut(PathBranch<'a>) -> Demand,
+) -> ResolveFlow {
+    let items: Vec<(Expr, &'a OwnedValue)> = match value {
+        OwnedValue::Array(items) => items
+            .iter()
+            .enumerate()
+            .map(|(at, item)| (Expr::index(at as i64), item))
+            .collect(),
+        OwnedValue::Object(map) => map
+            .iter()
+            .map(|(name, member)| (Expr::Field(name.to_owned()), member))
+            .collect(),
+        owned_null!() => {
+            if let (Some(vivify), Some(at)) = (&frame.yq_alt_vivify, &frame.at) {
+                let created = PathPrefix::extend(at, Expr::Iterate);
+                vivify.borrow_mut().push(&created);
+            }
+            Vec::new()
+        }
+        _ => Vec::new(),
+    };
+    if items.is_empty() {
+        return ResolveFlow::Exhausted;
+    }
+    let root = PathPrefix::root();
+    if items.len() > 1
+        && alias_identity::active()
+        && items.iter().any(|(step, _)| {
+            frame_is_alias_at::<S>(frame, Some(&PathPrefix::extend(&root, step.clone())))
+        })
+    {
+        return ResolveFlow::Escaped(EvalError::new(" not yet supported for comparison").into());
+    }
+    let values: Vec<&OwnedValue> = items.iter().map(|(_, item)| *item).collect();
+    let at = match yq_extremum_index(&values, want_max, &|_| false) {
+        Ok(at) => at,
+        Err(e) => return ResolveFlow::Escaped(e.into()),
+    };
+    let (step, picked) = &items[at];
+    let branch = PathBranch::new(
+        PathPrefix::extend(&root, step.clone()),
+        Cow::Borrowed(*picked),
+        true,
+    );
+    match sink(branch) {
+        Demand::Continue => ResolveFlow::Exhausted,
+        Demand::Stop => ResolveFlow::Stopped,
+    }
+}
+
 /// Resolve `expr`, delivering at most `n` branches to `sink` (#1952).
 ///
 /// The one bounding mechanism every bounded consumer shares — `limit(n; f)`,
@@ -97514,6 +97576,14 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
             }
             _ => ResolveFlow::Exhausted,
         },
+        // #10264 (yq mode): `min`/`max` hand on the item they pick in its own slot, so a write
+        // through them (`(.b | min) = 9`) lands there. A `del()` is [`yq_del_walk_extremum`]'s; the
+        // ones it declines reach this resolver and keep the refusal they had.
+        Expr::Builtin(step @ (Builtin::Min | Builtin::Max))
+            if S::TAG == EvalTag::Yq && trackable && !frame.yq_del_refuse_parent =>
+        {
+            resolve_yq_extremum_sink::<S>(matches!(step, Builtin::Max), value, frame, sink)
+        }
         // #3550: jq defines the one-argument `nth($n)` as `.[$n]`
         // (`def nth($n): .[$n];`), so in a path it extends it by that
         // component exactly as bare `first`/`last` do above. `$n` is a value
@@ -130303,13 +130373,18 @@ fn yq_path_only_tracked_targets(expr: &Expr) -> bool {
     }
 }
 
-/// Fast syntactic precheck for whether `expr` may contain a yq `//` write target (#8935, #8953)
-/// or a variable-rooted write target whose navigated prefix auto-creates missing paths (#2643).
+/// Fast syntactic precheck for whether `expr` may contain a yq `//` write target (#8935, #8953),
+/// a variable-rooted write target whose navigated prefix auto-creates missing paths (#2643), or a
+/// `min`/`max`, which turns a `null` it reads into `[]` (#10264).
 fn yq_may_have_alt_vivify(expr: &Expr) -> bool {
     any_subexpr(expr, &mut |e| {
         matches!(
             e,
-            Expr::Alternative(..) | Expr::TrackedVar(_) | Expr::As { .. } | Expr::YqAsWithOuter(_)
+            Expr::Alternative(..)
+                | Expr::TrackedVar(_)
+                | Expr::As { .. }
+                | Expr::YqAsWithOuter(_)
+                | Expr::Builtin(Builtin::Min | Builtin::Max)
         )
     })
 }
