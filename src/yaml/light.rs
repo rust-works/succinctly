@@ -13353,7 +13353,19 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentValue for YamlValue<'a, W> {
                     }
                     // #2802: a spelled integer (`0x1f`, `0o17`, `01`, `+5`) is the text the
                     // document wrote, as a float's `2.0` is; a canonical one is just its value.
-                    ResolvedScalar::Int(_) if is_spelled_int(&str_val) => Some(str_val),
+                    // JSON input's `007` is just its value too, as yq's decoder reads it (#10206).
+                    ResolvedScalar::Int(_)
+                        if is_spelled_int(&str_val)
+                            && !matches!(
+                                s,
+                                YamlString::Unquoted {
+                                    json_sourced: true,
+                                    ..
+                                }
+                            ) =>
+                    {
+                        Some(str_val)
+                    }
                     _ => None,
                 }
             }
