@@ -8466,7 +8466,7 @@ $ echo $?
   none is empty the two are the same thing, so a construction whose operands might be empty is built
   as the cross product first and rebuilt as the fold only when that comes out empty (#4240): a record
   pays the fold only if its construction is empty. A construction whose operands are all provably
-  total (`yields_at_least_one_value`: literals, variables, `length`, `map(..)`, operators and pipes
+  total (`yields_at_least_one_value`: literals, bound variables, `length`, `map(..)`, operators and pipes
   of those, ...) is never rebuilt. A path is not total -- yq yields nothing, not `null`, for a key
   or an index applied to a string, number or boolean, so `{"a": .m.id, "b": .n}` over `{m: s, n: 2}`
   is `b: 2` -- and nor is anything else that can come back empty (`select`, `.[]`, `?`). An operand
@@ -8475,9 +8475,7 @@ $ echo $?
   against the fold-first route #4193 shipped: a `select` in a pair -5% to -8% (and -1% to +3% against
   the fan-out it replaced); a construction that is empty for every record is built twice, +54%
   (`.users[] | {"n": .name, "s": (.score | select(. > 1e8))}`). jq mode never takes the fold.
-  One shape stays on the fan-out although yq folds it: `$x` with no `as` binding it (yq
-  yields nothing for it, so `{"a": 1, "b": $x, "c": 3}` is `c: 3` there and nothing here) -- a
-  variable is judged total because a bound one is by far the usual case.
+  Since [#10255](https://github.com/rust-works/succinctly/issues/10255) a variable with no value (no `as` binds it, or its source yielded nothing, as in `.missing as $x`) is an empty operand too: `{"a": 1, "b": $x, "c": 3}` is `c: 3`, as in yq.
 
 Residual divergences remain, all in cases yq itself reaches through its node model:
 
