@@ -60219,7 +60219,7 @@ fn eval_sub_replacement<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     caps: &RegexCaptures,
     optional: bool,
 ) -> Result<Vec<OwnedValue>, QueryResult<'a, W>> {
-    let captures = capture_object::<S>(re, caps);
+    let captures = capture_object::<S>(re, caps, false);
     // Every output, not just the first (#1279): jq drains this match's
     // replacement generator completely before moving on, and the per-match
     // lists are then transposed -- see `stitch_replacement_rows`. An empty
@@ -60832,7 +60832,7 @@ fn builtin_capture_with_flags<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 };
                 let objects: Vec<OwnedValue> = matches
                     .iter()
-                    .map(|caps| capture_object::<S>(&re, caps))
+                    .map(|caps| capture_object::<S>(&re, caps, S::TAG == EvalTag::Yq))
                     .collect();
                 if objects.is_empty() {
                     QueryResult::None
@@ -60844,7 +60844,7 @@ fn builtin_capture_with_flags<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 Err(_e) if optional => return QueryResult::None,
                 Err(e) => return e.into(),
             } {
-                QueryResult::Owned(capture_object::<S>(&re, &caps))
+                QueryResult::Owned(capture_object::<S>(&re, &caps, S::TAG == EvalTag::Yq))
             } else {
                 // jq produces no output (not `{}`, not `null`) when there's no match,
                 // whether or not `?` was used.
@@ -60854,20 +60854,31 @@ fn builtin_capture_with_flags<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     )
 }
 
-/// Extract named captures from an already-obtained `Captures` into a jq object, in group order.
+/// Extract captures from an already-obtained `Captures` into an object, in group order.
 ///
 /// A named group that took no part in the match (`"b" | capture("(?<x>a)?(?<y>b)")`) is there
-/// with a `null` value, as in jq (#5363); unnamed groups are not part of the object.
+/// with a `null` value, as in jq (#5363). Unnamed groups are left out unless `keep_unnamed` is
+/// set, which yq's `capture` does (#10218): yq keys each one `""` and keeps every repeat, so
+/// the object can hold the same key more than once. The `sub`/`gsub` replacement passes `false`.
 ///
 /// jq's `capture` is `match`'s `captures` folded into an object, so in jq mode an empty overall
 /// match reports a group that took part as `""` ([`RegexCaptures::jq_group`]): `"b" |
 /// capture("(?<x>a)?")` is `{"x": null}` in jq 1.8.2 and was `{"x": ""}` in 1.7.1 (#7520).
 /// yq's is Go's: such a group stays `null`.
 #[cfg(feature = "regex")]
-fn capture_object<S: EvalSemantics>(re: &JqRegex, caps: &RegexCaptures) -> OwnedValue {
-    let mut entries = FieldMap::new();
+fn capture_object<S: EvalSemantics>(
+    re: &JqRegex,
+    caps: &RegexCaptures,
+    keep_unnamed: bool,
+) -> OwnedValue {
+    let mut entries = ObjectMap::new();
     for (i, name) in re.capture_names().enumerate() {
-        let Some(name) = name else { continue };
+        let name = match name {
+            Some(name) => name,
+            // Group 0 is the whole match, which is never part of the object.
+            None if keep_unnamed && i > 0 => "",
+            None => continue,
+        };
         // #5363: a group that took no part in the match is `null`, not absent -- jq builds this
         // object from every named capture, whether or not it matched.
         let group = if S::TAG == EvalTag::Yq {
@@ -60876,9 +60887,13 @@ fn capture_object<S: EvalSemantics>(re: &JqRegex, caps: &RegexCaptures) -> Owned
             caps.jq_group(i)
         };
         let value = group.map_or(OwnedValue::Null, |m| OwnedValue::String(m.as_str().into()));
-        entries.insert_shared(SharableString::from(name), value);
+        if keep_unnamed {
+            entries.push_occurrence(name.to_string(), value);
+        } else {
+            entries.insert_shared(SharableString::from(name), value);
+        }
     }
-    OwnedValue::Object(entries.into())
+    OwnedValue::Object(entries)
 }
 
 /// Builtin: sub(re; replacement; flags) - replace first match with flags
