@@ -946,6 +946,8 @@ The computed and document values are pinned by `tests/yq_cli/i10169.rs`; the gap
 ### `-p lua` input format — refused under rules 4(c) and 4(d) ([#7246](https://github.com/rust-works/succinctly/issues/7246))
 
 `succinctly yq` supports `-o=lua` output (see below), but refuses `-p lua` at the CLI flag (`InputFormat` has no `lua` variant).
+Under `-p auto` a first input file named `*.lua` or `*.l` (any case) is refused before anything is read or written, where `yq` runs it as Lua ([#10230](https://github.com/rust-works/succinctly/issues/10230)).
+`-p yaml` reads such a file as YAML in both tools.
 In `yq` v4.53.3 (`decoder_lua.go`), `-p lua` does not parse a static data format: it executes the input as a `gopher-lua` (Lua 5.1) script with `SkipOpenLibs`, so no library is loaded (not even the base library).
 Key order follows `gopher-lua`'s internal table representation rather than C Lua's hash table, and function values print as runtime pointer addresses.
 
@@ -993,7 +995,9 @@ If round-tripping `-o=lua` output is ever wanted, a pure-Rust literal-table read
 
 ### `-p hcl` input format stays refused — rule 4(d) ([#7247](https://github.com/rust-works/succinctly/issues/7247))
 
-`succinctly yq` continues to refuse `-p hcl` (and `--input-format hcl`) at the CLI flag (`InputFormat` in [`src/bin/succinctly/main.rs`](../../../src/bin/succinctly/main.rs) omits `hcl`, and `detect_format_from_path` in [`src/bin/succinctly/yq_runner.rs`](../../../src/bin/succinctly/yq_runner.rs) does not dispatch `.hcl` or `.tf` files to an HCL decoder).
+`succinctly yq` continues to refuse `-p hcl` (and `--input-format hcl`) at the CLI flag (`InputFormat` in [`src/bin/succinctly/main.rs`](../../../src/bin/succinctly/main.rs) omits `hcl`).
+Under `-p auto` a first input file named `*.hcl`, `*.h` or `*.tf` (any case) is refused before anything is read or written, where `yq` reads it as HCL ([#10230](https://github.com/rust-works/succinctly/issues/10230)).
+`-p yaml` reads such a file as YAML in both tools.
 This refusal is deliberate under [ADR-0018](../../adrs/adr-0018.md) rule 4(d) and will be revisited as `-o hcl` ([#7245](https://github.com/rust-works/succinctly/issues/7245)) grows past its first slice.
 
 `yq` v4.53.3's HCL decoder (`pkg/yqlib/decoder_hcl.go`) walks `hclsyntax`'s AST, evaluates any constant expression with no variables and no functions using `cty`'s 512-bit big float, keeps the expression's source text where evaluation fails, and rebuilds templates as text.

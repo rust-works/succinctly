@@ -710,6 +710,23 @@ fn detect_format_from_path(path: &Path) -> InputFormat {
     }
 }
 
+/// Why a run under `-p auto` cannot read a first file of this name (#10230). yq picks a decoder
+/// from these extensions that is not here, and reading the file as YAML instead made `-i` join the
+/// lines of a script or rewrite a program. yq has no shell decoder either, so that message is its
+/// own; it does read HCL (`h`, `tf`) and Lua (`l`), which `-p yaml` overrides as there.
+pub(super) fn unreadable_extension(file: &str) -> Option<String> {
+    let extension = lowercase_extension(file)?;
+    let language = match extension.as_str() {
+        "sh" | "shell" | "s" => return Some(format!("no support for {extension} input format")),
+        "hcl" | "h" | "tf" => "hcl",
+        "lua" | "l" => "lua",
+        _ => return None,
+    };
+    Some(format!(
+        "no support for {language} input format; pass -p yaml to read the file as YAML"
+    ))
+}
+
 /// yq's `FormatStringFromFilename` (#6925): Go's `filepath.Ext`, the text after the last `.` of
 /// the name's final component (a name that starts with its only dot included: `.json` is `json`),
 /// lowercased, when there is any.
