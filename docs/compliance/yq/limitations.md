@@ -1052,6 +1052,14 @@ github.com/mikefarah/yq/v4/pkg/yqlib.convertHclExprToNode(...)
 
 Any future `-p hcl` port must refuse non-string object keys cleanly under ADR-0018 rule 4(c) rather than crashing the process.
 
+### `-I` refuses a negative value and one past 255 ([#10281](https://github.com/rust-works/succinctly/issues/10281))
+
+`succinctly yq` reads `-I`/`--indent` with Go's integer syntax, as yq v4.53.3 does, and takes 0 to 255.
+yq also takes any other 64-bit integer.
+A negative one panics yq on YAML output (`yaml: cannot indent to a negative number of spaces`), which rule 4(c) lets us refuse, and gives compact output with `-o=json`, where `succinctly yq` refuses it too.
+A value past 255 indents that many spaces in yq's JSON output and 2 in its YAML output; `succinctly yq` refuses it, which none of rule 4's conditions covers.
+Pinned by `tests/yq_cli/i10281.rs`.
+
 ## Input-spec divergences (below ADR-0018's scope)
 
 ADR-0018 adjudicates *evaluator and CLI behaviour*. A divergence originating in which inputs

@@ -892,6 +892,44 @@ fn parse_go_bool(text: &str) -> Result<bool, String> {
     }
 }
 
+/// `-I`/`--indent`'s value as yq reads it (#10281): Go's `strconv.ParseInt` with base 0. A `0b`,
+/// `0o` or `0x` prefix (either case) names the base, any other leading `0` is octal (`010` is 8),
+/// and `_` may stand between two digits, or between the prefix or leading `0` and a digit. yq also
+/// takes a negative value and one past 255, which this refuses.
+fn parse_go_indent(text: &str) -> Result<u8, String> {
+    let refused = |why: &str| format!("strconv.ParseInt: parsing {text:?}: {why}");
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let zero_led = unsigned.starts_with('0');
+    let (radix, digits) = match unsigned.as_bytes() {
+        [b'0', b'b' | b'B', _, ..] => (2, &unsigned[2..]),
+        [b'0', b'o' | b'O', _, ..] => (8, &unsigned[2..]),
+        [b'0', b'x' | b'X', _, ..] => (16, &unsigned[2..]),
+        [b'0', ..] => (8, &unsigned[1..]),
+        _ => (10, unsigned),
+    };
+    let mut value = 0_u64;
+    for (i, group) in digits.split('_').enumerate() {
+        // Only the first group may be empty, after a prefix or a leading `0`.
+        if group.is_empty() && !(i == 0 && zero_led) {
+            return Err(refused("invalid syntax"));
+        }
+        for c in group.chars() {
+            let digit = c.to_digit(radix).ok_or_else(|| refused("invalid syntax"))?;
+            value = value
+                .saturating_mul(u64::from(radix))
+                .saturating_add(u64::from(digit));
+        }
+    }
+    let negative = text.starts_with('-');
+    if value > i64::MAX.unsigned_abs() + u64::from(negative) {
+        return Err(refused("value out of range"));
+    }
+    if negative && value != 0 {
+        return Err("a negative indent is not supported".to_string());
+    }
+    u8::try_from(value).map_err(|_| "an indent above 255 is not supported".to_string())
+}
+
 /// An argv word's bytes as the operating system passed them (#7426). Unix argv is bytes; anywhere
 /// else a word is whatever text the platform made of it.
 pub(crate) fn os_word_bytes(word: &std::ffi::OsStr) -> std::borrow::Cow<'_, [u8]> {
@@ -1830,12 +1868,15 @@ pub struct YqCommand {
     /// dependency (#1575, #2606). Unlike jq's own `--indent` (capped at 7,
     /// jq's own real limit), real yq accepts any non-negative width for
     /// JSON output -- unbounded above, only clamped for YAML (see
-    /// `IndentSpec::for_yaml`) -- so this has no upper-bound range.
+    /// `IndentSpec::for_yaml`) -- so this has no upper-bound range below
+    /// the 255 that fits here. The value is read with Go's integer syntax,
+    /// as yq reads it (`010` is 8; see `parse_go_indent`).
     #[arg(
         short = 'I',
         long,
         value_name = "N",
         default_value = "2",
+        value_parser = parse_go_indent,
         overrides_with = "indent"
     )]
     pub indent: u8,
