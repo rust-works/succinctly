@@ -2746,73 +2746,18 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                     None,
                 )
             } else {
-                // Two routes to the same `Vec<Vec<ResultWithComments>>`,
-                // picked by the file's *resolved* format (#1349).
-                //
-                // A YAML-sourced file goes through
-                // `evaluate_yaml_direct_filtered`, the cursor-native
-                // evaluator the stdout path has always used, so `--inplace`
-                // finally preserves what every other route does: comments,
-                // flow style, anchor marks, and #711's alias value sync.
-                // Before this, `-i '.a = 99'` on `a: &x 1\nb: *x` wrote
-                // `b: 1` where the identical query on stdout wrote `b: *x` --
-                // the same filter silently producing a different *value*
-                // depending on whether it edited the file or printed it.
-                //
-                // JSON-sourced files deliberately stay on the materializing
-                // `parse_input_m2_parity` route. `evaluate_yaml_direct_filtered`
-                // builds a `YamlIndex`, which accepts `[1,]` as a YAML flow
-                // sequence, so rerouting them would reopen exactly the hole
-                // #2276 closed (see
-                // `test_yq_inplace_fast_path_rejects_trailing_comma_leaves_file_untouched_2276`).
-                // JSON carries no comments, anchors or block style, so it
-                // gives up nothing by staying put.
-                let (doc_results, is_multi_doc) = if format == InputFormat::Json {
-                    // #2276: `parse_input_m2_parity`, not plain `parse_input`
-                    // -- this is `--inplace`'s own DOM fallback, reached
-                    // exactly when its M2 fast path declines JSON-sourced
-                    // input.
-                    let inputs = parse_input_m2_parity(&input_bytes, format, had_bom)?;
-                    // Count matching docs for multi-doc separator logic
-                    let matching_docs: usize = if let Some(target_doc) = args.document {
-                        usize::from(
-                            (global_doc_index..global_doc_index + inputs.len())
-                                .contains(&target_doc),
-                        )
-                    } else {
-                        inputs.len()
-                    };
-                    let mut collected = Vec::new();
-                    for (local_idx, input) in inputs.iter().enumerate() {
-                        let current_doc_index = global_doc_index + local_idx;
-                        // Apply --doc filter if specified
-                        if let Some(target_doc) = args.document {
-                            if current_doc_index != target_doc {
-                                continue;
-                            }
-                        }
-                        // JSON has no alias.
-                        let _unshared = unshared_document_scope(&program.expr, || true);
-                        let _plain_keys = plain_keys_scope(&program.expr, || true);
-                        let results = evaluate_input(input, &program.expr, &mut sink)?;
-                        // A JSON-sourced result has no presentation to carry:
-                        // the empty tree is exactly what `output_value`
-                        // received here before #1349.
-                        collected.push(
-                            results
-                                .into_iter()
-                                .map(|v| (v, CommentTree::empty()))
-                                .collect::<Vec<ResultWithComments>>(),
-                        );
-                        // halt/halt_error (#791): evaluate no further
-                        // documents in this file. `evaluate_yaml_direct_filtered`
-                        // makes the same check internally for the YAML arm.
-                        if sink.halted().is_some() {
-                            break;
-                        }
-                    }
-                    global_doc_index += inputs.len();
-                    (collected, matching_docs > 1)
+                // The cursor-native evaluator the stdout path has always used (#1349), so
+                // `--inplace` preserves what every other route does: comments, flow style, anchor
+                // marks, and #711's alias value sync. Before, `-i '.a = 99'` on `a: &x 1\nb: *x`
+                // wrote `b: 1` where the identical query on stdout wrote `b: *x` -- the same
+                // filter silently producing a different *value* depending on whether it edited
+                // the file or printed it. A JSON file goes through it too since #10226: as an
+                // owned value its documents had no `di` and its nodes no metadata, so
+                // `del(select(di == 0))` over two documents emptied the file.
+                if format == InputFormat::Json {
+                    // #2276: the strict reader decides first what may be rewritten at all, whole
+                    // file and nesting depth included; the values it reads are not used.
+                    parse_input_m2_parity(&input_bytes, format, had_bom)?;
                 } else {
                     // #1749's colliding-key guard. Since #2519 the
                     // cursor-native evaluator raises on a complex-key
@@ -2830,37 +2775,33 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                     // second full materialization of the document for it --
                     // 2.1x slower and 2.9x peak RSS on a 5 MB file.
                     validate_yaml_display_keys(&input_bytes, had_bom)?;
+                }
 
-                    let _json_out = JsonOutputModeGuard::enter(
-                        output_config.output_format == OutputFormat::Json,
-                    );
-                    let (collected, num_docs) = evaluate_yaml_direct_filtered(
-                        &input_bytes,
-                        &program.expr,
-                        // `doc_filter`'s `(target, global_offset)` is exactly
-                        // the `--doc` arithmetic the JSON arm above does by
-                        // hand.
-                        args.document.map(|target| (target, global_doc_index)),
-                        &mut sink,
-                        DirectEvalOptions {
-                            need_comments: output_config.output_format == OutputFormat::Yaml,
-                            strip_style: args.pretty_print,
-                            sort_keys: output_config.sort_keys,
-                            mark_json_sourced: false,
-                            stop_at_error: false,
-                            after_bom: had_bom,
-                            controls_no_head: !glue_leading_marker_for(args.eval_all, file_index),
-                            print_to_bad_document: false,
-                        },
-                    )?;
-                    global_doc_index += num_docs;
-                    // Documents that produced no results are dropped by
-                    // `evaluate_yaml_direct_filtered`, so this counts
-                    // documents that will actually emit -- the same measure
-                    // the stdout DOM path uses for its own separators.
-                    let is_multi_doc = collected.len() > 1;
-                    (collected, is_multi_doc)
-                };
+                let json_out =
+                    JsonOutputModeGuard::enter(output_config.output_format == OutputFormat::Json);
+                let (doc_results, num_docs) = evaluate_yaml_direct_filtered(
+                    &input_bytes,
+                    &program.expr,
+                    args.document.map(|target| (target, global_doc_index)),
+                    &mut sink,
+                    DirectEvalOptions {
+                        need_comments: output_config.output_format == OutputFormat::Yaml,
+                        strip_style: args.pretty_print,
+                        sort_keys: output_config.sort_keys,
+                        mark_json_sourced: format == InputFormat::Json,
+                        stop_at_error: false,
+                        after_bom: had_bom,
+                        controls_no_head: !glue_leading_marker_for(args.eval_all, file_index),
+                        print_to_bad_document: false,
+                    },
+                )?;
+                drop(json_out);
+                global_doc_index += num_docs;
+                // Documents that produced no results are dropped by
+                // `evaluate_yaml_direct_filtered`, so this counts
+                // documents that will actually emit -- the same measure
+                // the stdout DOM path uses for its own separators.
+                let is_multi_doc = doc_results.len() > 1;
 
                 // `--front-matter=process`: the opening `---` is part of the text read, and the
                 // closing line + body are appended after the readback check below (#6910, #8520).
@@ -3023,7 +2964,12 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         // #8252: an error anywhere in the run, or `-e` finding no match, writes no file. A run
         // that stopped on an error before this point (a file that cannot be read or parsed, an
         // output it cannot encode) never gets here, so it writes none either.
-        if !sink.hit() && !found_no_match(args.exit_status, any_truthy) {
+        // A JSON stream read only up to a value the cursor route refuses (#10226) writes none too;
+        // that error is printed when the run ends.
+        if !sink.hit()
+            && !stream_tail_error_pending()
+            && !found_no_match(args.exit_status, any_truthy)
+        {
             if let Some((file, bytes)) = held_back {
                 write_in_place(file, &bytes)?;
             }
