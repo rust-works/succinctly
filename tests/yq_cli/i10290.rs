@@ -81,13 +81,15 @@ fn test_call_yq_does_not_run_over_an_empty_stream_10290() -> Result<()> {
             (".q | map(CALL)", "[]\n"),
             (".q | sort_by(CALL)", "[]\n"),
             (".q[] |= CALL", INPUT),
-            ("del(.q[] | select(CALL))", INPUT),
         ] {
             let filter = shape.replace("CALL", call);
             let (output, code) = run_yq_stdin(&filter, INPUT, &[])?;
             assert_eq!((output.as_str(), code), (expected, 0), "{filter}");
         }
     }
+    // `tz` only: a `del` refuses every selection by `eval` up front (#8020).
+    let (output, code) = run_yq_stdin(r#"del(.q[] | select(tz("Nope/X")))"#, INPUT, &[])?;
+    assert_eq!((output.as_str(), code), (INPUT, 0));
     Ok(())
 }
 
