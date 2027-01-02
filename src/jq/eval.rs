@@ -96863,9 +96863,9 @@ fn resolve_iterate_sink<'a, S: EvalSemantics>(
 }
 
 /// yq's `min` (`max` where `want_max`) as a path step (#10264): the step to the item or member it
-/// picks, and nothing for an empty container or a scalar. `null` becomes `[]`, as under `.[]`: a
-/// write target answers the static `.[]`, which the writers create and then write into no element.
-/// Not on the left of a `//`, which would go on to write to its right side under the new `[]`.
+/// picks, and nothing for an empty container, a scalar or a `null`. yq turns that `null` into `[]`
+/// whatever the rest of the target does with it, so a write records the `.[]` to create beside its
+/// targets ([`YqAltVivify`]) and never as one of them, which a `//` would take for an answer.
 ///
 /// yq compares an alias by its own node, which is neither a number nor a string, so an alias among
 /// several items is refused (it is taken as it is where it is the only one).
@@ -96886,8 +96886,12 @@ fn resolve_yq_extremum_sink<'a, S: EvalSemantics>(
             .iter()
             .map(|(name, member)| (Expr::Field(name.to_owned()), member))
             .collect(),
-        owned_null!() if frame.yq_write_target.is_write() && !frame.yq_in_alt_left => {
-            vec![(Expr::Iterate, value)]
+        owned_null!() => {
+            if let (Some(vivify), Some(at)) = (&frame.yq_alt_vivify, &frame.at) {
+                let created = PathPrefix::extend(at, Expr::Iterate);
+                vivify.borrow_mut().push(&created);
+            }
+            Vec::new()
         }
         _ => Vec::new(),
     };
@@ -130361,13 +130365,18 @@ fn yq_path_only_tracked_targets(expr: &Expr) -> bool {
     }
 }
 
-/// Fast syntactic precheck for whether `expr` may contain a yq `//` write target (#8935, #8953)
-/// or a variable-rooted write target whose navigated prefix auto-creates missing paths (#2643).
+/// Fast syntactic precheck for whether `expr` may contain a yq `//` write target (#8935, #8953),
+/// a variable-rooted write target whose navigated prefix auto-creates missing paths (#2643), or a
+/// `min`/`max`, which turns a `null` it reads into `[]` (#10264).
 fn yq_may_have_alt_vivify(expr: &Expr) -> bool {
     any_subexpr(expr, &mut |e| {
         matches!(
             e,
-            Expr::Alternative(..) | Expr::TrackedVar(_) | Expr::As { .. } | Expr::YqAsWithOuter(_)
+            Expr::Alternative(..)
+                | Expr::TrackedVar(_)
+                | Expr::As { .. }
+                | Expr::YqAsWithOuter(_)
+                | Expr::Builtin(Builtin::Min | Builtin::Max)
         )
     })
 }
