@@ -20821,9 +20821,8 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
         once if scope.nested && super::eval_generic::yq_stage_built_once(once) => {
             Some(once.clone())
         }
-        // #10283: a regex call yq refuses raises there as `error` with its message does.
-        #[cfg(feature = "regex")]
-        Expr::Builtin(call) => yq_refused_regex(call).map(|message| {
+        // #10283, #10290: a call yq refuses raises there as `error` with its message does.
+        Expr::Builtin(call) => yq_refused_call(call).map(|message| {
             Expr::Error(Some(Box::new(Expr::Literal(Literal::String(
                 message.into(),
             )))))
@@ -20833,14 +20832,38 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
 }
 
 /// Whether `expr` is a stage that raises over an empty context before anything beside it is read:
-/// an `error(m)`, or a regex call yq refuses (#10283).
+/// an `error(m)`, or a call yq refuses ([`yq_refused_call`]).
 fn reemit_raises(expr: &Expr) -> bool {
     let stage = super::eval_generic::strip_parens(expr);
-    #[cfg(feature = "regex")]
     if let Expr::Builtin(call) = stage {
-        return yq_refused_regex(call).is_some();
+        return yq_refused_call(call).is_some();
     }
     matches!(stage, Expr::Error(Some(_)))
+}
+
+/// What yq raises for a call whose literal argument it refuses, `None` for any other call.
+///
+/// yq reads the argument before it looks at its input, so it raises over an empty stream too: a
+/// regex (#10283), the zone of `tz` or the text of `eval` (#10290). An argument that is not a
+/// string literal is left to the evaluation.
+fn yq_refused_call(call: &Builtin) -> Option<String> {
+    match call {
+        Builtin::Tz(zone) => super::yq_datetime::refused_zone(string_literal(zone)?),
+        Builtin::EvalExpr(text, _) => super::yq_eval_text::yq_refuses(string_literal(text)?)
+            .then(|| super::yq_eval_text::BAD_EXPRESSION.into()),
+        #[cfg(feature = "regex")]
+        _ => yq_refused_regex(call),
+        #[cfg(not(feature = "regex"))]
+        _ => None,
+    }
+}
+
+/// The text of a string literal, in parentheses or not.
+fn string_literal(arg: &Expr) -> Option<&str> {
+    match super::eval_generic::strip_parens(arg) {
+        Expr::Literal(Literal::String(text)) => Some(text.as_str()),
+        _ => None,
+    }
 }
 
 /// What yq raises for a `test`, `match`, `capture` or `sub` whose literal pattern or flags it
@@ -20852,21 +20875,15 @@ fn reemit_raises(expr: &Expr) -> bool {
 /// argument that is not a string literal may read the input, and is left to the evaluation.
 #[cfg(feature = "regex")]
 fn yq_refused_regex(call: &Builtin) -> Option<String> {
-    fn literal(arg: &Expr) -> Option<&str> {
-        match super::eval_generic::strip_parens(arg) {
-            Expr::Literal(Literal::String(text)) => Some(text.as_str()),
-            _ => None,
-        }
-    }
     let (pattern, flags) = match call {
         Builtin::Test(re)
         | Builtin::Match(re)
         | Builtin::Capture(re)
         | Builtin::Sub(re, _)
-        | Builtin::SubFlags(re, ..) => (literal(re)?, ""),
+        | Builtin::SubFlags(re, ..) => (string_literal(re)?, ""),
         Builtin::TestFlags(re, flags)
         | Builtin::MatchFlags(re, flags)
-        | Builtin::CaptureFlags(re, flags) => (literal(re)?, literal(flags)?),
+        | Builtin::CaptureFlags(re, flags) => (string_literal(re)?, string_literal(flags)?),
         _ => return None,
     };
     if let Err(refusal) = validate_yq_match_flags(flags) {
@@ -21070,7 +21087,7 @@ fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool, nested: bool) -> b
                 && inner(layout)
                 && inner(body)
         }
-        // #10283: and a regex call yq refuses, whatever it stands in.
+        // #10283, #10290: and a call yq refuses, whatever it stands in.
         once => (nested && super::eval_generic::yq_stage_built_once(once)) || reemit_raises(once),
     }
 }
@@ -21166,7 +21183,7 @@ fn reemit_stage_is_objects(expr: &Expr) -> bool {
     }
 }
 
-/// Whether `expr` is an `error(m)`, or a regex call yq refuses (#10283), that may be a computed
+/// Whether `expr` is an `error(m)`, or a call yq refuses ([`yq_refused_call`]), that may be a computed
 /// object key after an empty stage (#8124), alone or as a union branch: the constructor raises it,
 /// as yq does (`.a.x | {(error(.q)): 1}` over `a: 1` is `Error: aborted`). Not in a write's right side ([`yq_write_rhs`]), where the
 /// object declines as before, nor while an operand or a binding's source is being read
@@ -155182,6 +155199,10 @@ fn yq_del_walk_admitted_in(expr: &Expr, bound_vars: &[&str], in_subexpr: bool) -
         {
             true
         }
+        // #10290: a `tz` or an `eval` yq refuses raises wherever the walk runs it, as an `error` does.
+        Expr::Builtin(call @ (Builtin::Tz(_) | Builtin::EvalExpr(..))) => {
+            !in_subexpr && yq_refused_call(call).is_some()
+        }
         Expr::Builtin(Builtin::ParentN(n)) => yq_del_subexpr_admitted(n),
         Expr::Builtin(Builtin::Select(cond)) => {
             yq_del_subexpr_admitted(cond)
@@ -158032,6 +158053,10 @@ fn yq_del_walk_expr_inner(
         }
         Expr::Builtin(b) if yq_del_keeps_builtin(b, None) => {
             yq_del_eval_owned_nodes(expr, nodes, doc, optional, mode, true)
+        }
+        // #10290: a target holds only a `tz` or an `eval` that raises.
+        Expr::Builtin(Builtin::Tz(_) | Builtin::EvalExpr(..)) if !mode.is_subexpr() => {
+            yq_del_eval_owned_nodes(expr, nodes, doc, optional, mode, false)
         }
         Expr::Error(_) => {
             for node in nodes {
@@ -164477,7 +164502,7 @@ fn parse_eval_text<S: EvalSemantics>(
         super::parser::ParserMode::Yq,
         jq_extensions,
     )
-    .map_err(|_| EvalError::new("bad expression, please check expression syntax"))
+    .map_err(|_| EvalError::new(super::yq_eval_text::BAD_EXPRESSION))
 }
 
 /// Builtin: `eval(expr)` (yq, #6081): every output of `expr` is read as a yq expression and

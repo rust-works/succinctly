@@ -11321,6 +11321,40 @@ fn test_refused_regex_reemits_an_error_10283() {
     }
 }
 
+/// #10290: a literal zone or `eval` text yq refuses raises over an empty context, with or without
+/// the `regex` feature. The names here need no zone database.
+#[test]
+fn test_refused_tz_and_eval_reemit_an_error_10290() {
+    let yq = |src: &str| crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
+    for src in [
+        r#"tz("../x")"#,
+        r#"(tz(("/x")))"#,
+        r#"eval(".a +")"#,
+        r#"eval("(")"#,
+    ] {
+        let reemit = yq_empty_input_reemit(&yq(src));
+        assert!(matches!(reemit, Some(Expr::Error(Some(_)))), "`{src}`");
+    }
+    for src in [
+        r#"tz("UTC")"#,
+        r#"tz("")"#,
+        r#"tz("Local")"#,
+        "tz(.z)",
+        "tz(5)",
+        r#"select(tz("../x"))"#,
+        r#"tz("../x")[0]"#,
+        r#"eval(".a")"#,
+        r#"eval("")"#,
+        r#"eval("1 2 +")"#,
+        "eval(.s)",
+        "eval(5)",
+        r#"select(eval("("))"#,
+    ] {
+        assert_eq!(yq_empty_input_reemit(&yq(src)), None, "`{src}`");
+        assert!(!yq_stage_can_reemit(&yq(src)), "`{src}`");
+    }
+}
+
 /// #8044: only a copy is charged, so a rewrite that copies nothing is never refused, and one
 /// that spends the budget exactly still answers.
 #[test]
@@ -11476,6 +11510,11 @@ fn test_yq_stage_can_reemit_covers_the_rewrite_6943() {
         "{\"k\": sub(\"[\"; .b)}",
         "{(match(\"[\")): 1}",
         "{((\"k\", capture(\"[\"))): 1}",
+        // #10290: and a `tz` or an `eval` it refuses.
+        "tz(\"../x\")",
+        "{\"k\": tz(\"/x\")}",
+        "eval(\".a +\") + .b",
+        "{(eval(\"(\")): 1}",
     ];
     for src in corpus {
         // Extensions on: the bare `error` in the corpus needs them (#9061).

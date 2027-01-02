@@ -5710,6 +5710,9 @@ Every row of the issue is pinned against yq v4.53.3 in `tests/yq_cli/i5863.rs`, 
 - A quoted string that reads as a date is named `!!timestamp` in the arithmetic errors above, where yq names it `!!str`, for the same reason: `.i - "2001-01-01T00:00:00Z"` is `!!int cannot be added to !!timestamp` here and `!!int cannot be added to !!str` in yq, and `.l - "2001-01-01T00:00:00Z"` is `!!timestamp () cannot be subtracted from !!seq` against `!!str ()`.
   The same holds for `+`, `/` and `%` (#6904 review).
   Only the message differs; the error and the exit status are the same.
+- yq loads the zone of `tz` before it looks at its input, so a literal one it cannot load raises over an empty stream, here too since [#10290](https://github.com/rust-works/succinctly/issues/10290).
+  Another argument yq refuses there (`tz("No" + "pe")`, `tz(5)`, `tz(.zone)`, `tz("UTC")[0]`) still answers nothing here, as does any unknown name in a build without the zone database.
+  A refused `tz` or `eval` beside an operand that reads the input (`{"k": .a, "j": tz("Nope")}`), in another call's argument (`split(tz("Nope"))`), or as a write's target (`(.q[] | tz("Nope")) = 3`) does too.
 - `tz("Europe")` and `tz("zone.tab")` (a directory and a file that is not a zone) raise a different message here (`is a directory`, `malformed time zone information`) from yq's.
 - Go matches a zone abbreviation read by a layout's `MST` against every zone the local zone has ever used; here only the zones in effect at the date and half a year either side are asked, which covers standard and daylight time.
 - `with_dtf("2006")` and `format_datetime` with no argument are parse errors in succinctly's wording, not yq's (`must provide a date time format string and an expression, ...`, `'format_datetime' expects 1 arg but received none`).
@@ -9967,6 +9970,11 @@ These differ:
   A stored expression that evaluates itself (`s: "eval(.s)"`) runs yq out of stack, and stops here with `eval: expressions nest more than 32 deep` (ADR-0018 rule 4, a crash; tagged `ErrorKind::ResourceLimit` since #8370, so `?` and `try`/`catch` under `--jq-extensions` do not swallow it).
 - **The text of the error for an expression that does not parse differs.**
   yq says `bad expression - probably missing close bracket on (` or reports the lexer's message; both fail with exit 1.
+- **Not every text yq refuses raises over an empty stream ([#10290](https://github.com/rust-works/succinctly/issues/10290)).**
+  yq parses the text before it looks at its input, so `.q[] | eval(".a +")` over `q: []` raises in both tools.
+  Here that covers a literal text whose brackets do not pair up, or one of plain paths, scalars and operators with an operand missing, unless it holds an escape, a comment, a tab or an `env(..)`.
+  Any other text yq refuses (an unknown name as in `eval("zzz")`, `eval("1 2")`, `eval("select(.a ==)")`) and a computed one (`eval(".a" + " +")`) still answer nothing there.
+  This parser refuses some texts yq accepts (`1 2 +`, `.a | min().b`), so its own refusal is not evidence of yq's.
 - **`is_key` is evaluated at runtime since [#8585](https://github.com/rust-works/succinctly/issues/8585).**
   `key` and bare `first` over a mapping hand on a key node (on both the cursor and owned-identity routes, and across positioned update/assignment pipes such as `.a |= (key | is_key)`), so `is_key` / `iskey` answers `true` wherever that node travels — including `first | is_key`, `.a | key | select(is_key)`, `.a | key as $k | $k | is_key`, `.a | key | [is_key]`, and `.a | key | is_key as $x | $x` — and `false` for non-key nodes and after `tostring` or `path`.
   Two narrow residuals remain: arithmetic on a key node (`first | . + "!" | is_key`) clears the key flag (`false` here, `true` in yq), and `... | select(is_key)` still needs the `...` operator, which is only a metadata-assignment target here.

@@ -246,6 +246,11 @@ enum Loaded {
     Named,
 }
 
+/// Whether `time.LoadLocation` refuses `name` without looking for it.
+fn is_invalid_location(name: &str) -> bool {
+    name.contains("..") || name.starts_with('/') || name.starts_with('\\')
+}
+
 /// `time.LoadLocation(name)`: `""` and `UTC` are UTC, `Local` the local zone, and anything else a
 /// name in the zone database, Go's error otherwise.
 fn load_location(name: &str) -> Result<Loaded, String> {
@@ -254,7 +259,7 @@ fn load_location(name: &str) -> Result<Loaded, String> {
         "Local" => return Ok(Loaded::Local),
         _ => {}
     }
-    if name.contains("..") || name.starts_with('/') || name.starts_with('\\') {
+    if is_invalid_location(name) {
         return Err(String::from("time: invalid location name"));
     }
     match local_zone::named_at(name, 0) {
@@ -263,10 +268,26 @@ fn load_location(name: &str) -> Result<Loaded, String> {
     }
 }
 
+/// The error yq wraps `time.LoadLocation`'s in for `tz`.
+fn zone_error(zone: &str, error: &str) -> String {
+    format!("could not load tz [{zone}]: {error}")
+}
+
+/// What yq raises for `tz(zone)` whatever its input (#10290), `None` for a zone it may load.
+///
+/// Asked of every pipe that holds the call: a known zone is a lookup in the database's cache. A name
+/// that only this build cannot load ([`local_zone::is_unknown`]) is not one yq is known to refuse.
+pub(crate) fn refused_zone(zone: &str) -> Option<String> {
+    if !is_invalid_location(zone) && !local_zone::is_unknown(zone) {
+        return None;
+    }
+    load_location(zone).err().map(|e| zone_error(zone, &e))
+}
+
 /// yq's `tz(zone)`: `text` read under the layout, moved to `zone` and written under the layout.
 /// The zone is loaded before the text is read, so a bad zone is the error.
 pub(crate) fn tz(text: &str, zone: &str) -> Result<String, String> {
-    let loaded = load_location(zone).map_err(|e| format!("could not load tz [{zone}]: {e}"))?;
+    let loaded = load_location(zone).map_err(|e| zone_error(zone, &e))?;
     let layout = layout();
     let time = go_time::yq_parse_datetime(&layout, text, &GoLocal)
         .map_err(|e| parse_error_using_layout(&layout, &e))?;

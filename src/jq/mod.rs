@@ -206,6 +206,7 @@ pub mod walk;
 #[doc(hidden)]
 pub mod write_snapshot;
 mod yq_datetime;
+mod yq_eval_text;
 mod yq_xml;
 
 pub use error::{BinOp, Control, ErrorKind, EvalError, EvalErrorPayload};
