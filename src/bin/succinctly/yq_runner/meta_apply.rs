@@ -65,6 +65,92 @@ fn clears_comments(slot: WritableSlot, value: &Expr) -> bool {
     ) && matches!(strip_parens(value), Expr::Literal(Literal::String(text)) if text.is_empty())
 }
 
+/// The node at `steps` among the comments of yq's XML decoder.
+fn xml_decoder_node<'n>(
+    root: &'n mut jq::XmlCommentNode,
+    steps: &[TreeStep<'_>],
+) -> Option<&'n mut jq::XmlCommentNode> {
+    let mut node = root;
+    for step in steps {
+        node = match (step, &mut node.members) {
+            (TreeStep::Key(key), jq::XmlCommentMembers::Map(entries)) => {
+                &mut entries.iter_mut().find(|e| e.key == *key)?.value
+            }
+            (TreeStep::Index(i), jq::XmlCommentMembers::Seq(items)) => items.get_mut(*i)?,
+            _ => return None,
+        };
+    }
+    Some(node)
+}
+
+/// Write `text`, as the program spelled it, to the comments of yq's XML decoder that `slot` names (#10245).
+///
+/// A document read with `-p xml` and written with `-o xml` takes its comments from there and not from the
+/// presentation tree (#7212). `path` leads to the node, or to the member whose key it is (`on_key`).
+fn write_xml_decoder_comment(path: &[MetaPathStep], on_key: bool, slot: WritableSlot, text: &str) {
+    use WritableSlot::{Comments, FootComment, HeadComment, KeyLineComment, LineComment};
+    let writes_head = matches!(slot, HeadComment | Comments);
+    let writes_line = matches!(slot, LineComment | KeyLineComment | Comments);
+    let writes_foot = matches!(slot, FootComment | Comments);
+    if !(writes_head || writes_line || writes_foot) {
+        return;
+    }
+    jq::edit_xml_decoder_comments(&mut |root| {
+        let steps = tree_steps_of(path);
+        let found = if on_key {
+            let Some((TreeStep::Key(key), parent)) = steps.split_last() else {
+                return; // patchcov: coverage tolerate-line reason="unreachable: a key-node write names a member, so its last step is a key (#2796)"
+            };
+            match xml_decoder_node(root, parent).map(|node| &mut node.members) {
+                Some(jq::XmlCommentMembers::Map(entries)) => entries
+                    .iter_mut()
+                    .find(|e| e.key == *key)
+                    .map(|e| (&mut e.head, &mut e.line, &mut e.foot)),
+                _ => None,
+            }
+        } else {
+            xml_decoder_node(root, &steps).map(|n| (&mut n.head, &mut n.line, &mut n.foot))
+        };
+        let Some((head, line, foot)) = found else {
+            return;
+        };
+        for (writes, held) in [
+            (writes_head, head),
+            (writes_line, line),
+            (writes_foot, foot),
+        ] {
+            if writes {
+                text.clone_into(held);
+            }
+        }
+    });
+}
+
+/// Forget what yq's XML decoder attached below each node `program` replaces with a literal
+/// (`.a = {"b": 3}`, #10245): the node keeps its own comments, and its new members have none.
+pub(super) fn forget_replaced_xml_comments(program: &Expr) {
+    let mut stages = Vec::new();
+    flatten_plain_pipe(program, &mut stages);
+    for stage in stages {
+        let (Expr::Assign { path, value }
+        | Expr::Update {
+            path,
+            filter: value,
+        }) = strip_parens(stage)
+        else {
+            continue;
+        };
+        let Some(steps) = static_nav_steps(path).filter(|_| is_closed_literal(value)) else {
+            continue;
+        };
+        jq::edit_xml_decoder_comments(&mut |root| {
+            if let Some(node) = xml_decoder_node(root, &steps) {
+                node.members = jq::XmlCommentMembers::None;
+            }
+        });
+    }
+}
+
 /// The key nodes of each mapping among the nodes `found`, as `...` visits them (#2796).
 fn member_keys(
     found: &[(Vec<MetaPathStep>, bool)],
@@ -557,6 +643,7 @@ pub(super) fn resolve_one_meta_assign(
         } else {
             slot
         };
+        write_xml_decoder_comment(&path, on_key, slot, &s);
         let effect = match slot {
             WritableSlot::HeadComment
             | WritableSlot::FootComment

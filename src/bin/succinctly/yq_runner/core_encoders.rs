@@ -59,6 +59,9 @@ pub(super) fn encoder_route<W: AsRef<[u64]> + Clone>(
                 || (matches!(encoder, YqOutputEncoder::Props { .. })
                     && matches!(split_reorder_read(inner), Some((None, _)))))
     }) {
+        if matches!(encoder, YqOutputEncoder::Xml(_)) {
+            forget_replaced_xml_comments(&inner);
+        }
         let results = evaluate_yaml_cursor_core(
             cursor,
             &inner,

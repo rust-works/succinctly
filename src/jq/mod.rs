@@ -404,8 +404,9 @@ pub use eval::yq_node_scalar_text;
 pub use eval::yq_group_by_indices;
 // #6923: what `-e` reads under an `-o=<format>` encoder.
 pub use encoder_comments::{
-    clear_toml_decoder_comments, push_toml_decoder_comments, set_xml_decoder_comments,
-    TomlCommentMembers, TomlCommentNode, XmlCommentEntry, XmlCommentMembers, XmlCommentNode,
+    clear_toml_decoder_comments, edit_xml_decoder_comments, push_toml_decoder_comments,
+    set_xml_decoder_comments, TomlCommentMembers, TomlCommentNode, XmlCommentEntry,
+    XmlCommentMembers, XmlCommentNode,
 };
 #[doc(hidden)]
 pub use eval::yq_cursor_no_match;
