@@ -5274,8 +5274,8 @@ Two consequences worth naming:
   to itself is a no-op: `.a = (7, .a)` is `.a = 7`, and `.a = (.b, .a)` is `.a = .b`.
   succinctly drops such a branch from the program when the left side is one static path and the branch spells the same path, optional (`?`), identity-pipe (`. | ...`) and parenthesized spellings included.
   The write then keeps the comments, tag, anchor and style that the assignment without the branch keeps.
-  This is done where a run evaluates a file, stdin or `-n` document by document, `--split-exp` and `-i` on YAML included.
-  It is not done under `--slurp`, `-R`, `-i` on JSON input or `--eval-all`, for a program given to `eval`, or in the library: there the branch is still read as the value before the write.
+  This is done where a run evaluates a file, stdin or `-n` document by document, `--split-exp` and `-i` included.
+  It is not done under `--slurp`, `-R` or `--eval-all`, for a program given to `eval`, or in the library: there the branch is still read as the value before the write.
   `--eval-all` over one document so answers `a: 1` for `.a = (7, .a)` on `a: 1`, where yq answers `a: 7`; over several documents yq writes another document's `.a`, and succinctly agrees.
   succinctly collects values and applies the last, so these still answer the pre-write value
   (on `a: 1`, `b: 5`, `l: [3, 4]`, against yq v4.53.3):

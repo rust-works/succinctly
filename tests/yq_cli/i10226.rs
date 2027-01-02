@@ -74,3 +74,11 @@ fn a_refused_json_file_is_left_alone_10226() -> Result<()> {
     }
     Ok(())
 }
+
+/// A right side naming its own target is dropped on this route too (#9421).
+#[test]
+fn own_target_branch_is_dropped_under_inplace_json_10226() -> Result<()> {
+    let (code, after) = in_place(&["-I0"], ".a = (7, .a)", "{\"a\":1}\n")?;
+    assert_eq!((code, after.as_str()), (0, "{\"a\":7}\n"));
+    Ok(())
+}
