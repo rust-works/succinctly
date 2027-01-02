@@ -82777,22 +82777,25 @@ pub(crate) fn meta_write_value_target(target: &Expr) -> Cow<'_, Expr> {
 /// so detecting the shape doesn't need to inspect the pipe at all, just
 /// `path`'s own value.
 fn yq_metadata_builtin_as_assign_path_error(path_expr: &Expr) -> Option<EvalError> {
+    // `type` is refused only bare: yq reads `.a | (type) = "x"` as no path (#10258).
+    let bare_type = matches!(path_expr, Expr::Builtin(Builtin::Type));
     let mut target = path_expr;
     while let Expr::Paren(inner) | Expr::Optional(inner) = target {
         target = inner;
     }
-    matches!(
-        target,
-        Expr::Builtin(
-            Builtin::LineComment
-                | Builtin::HeadComment
-                | Builtin::FootComment
-                | Builtin::Style
-                | Builtin::Anchor
-                | Builtin::Alias
-                | Builtin::Tag,
-        )
-    )
+    (bare_type
+        || matches!(
+            target,
+            Expr::Builtin(
+                Builtin::LineComment
+                    | Builtin::HeadComment
+                    | Builtin::FootComment
+                    | Builtin::Style
+                    | Builtin::Anchor
+                    | Builtin::Alias
+                    | Builtin::Tag,
+            )
+        ))
     .then(|| EvalError::new("'|' expects 2 args but there is 1"))
 }
 
