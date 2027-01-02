@@ -8593,11 +8593,12 @@ flag combination, not read from the Go source: every string whose `${` is follow
 matches. Only two shapes differ, both a lexer artifact in `a8m/envsubst`: a `${` followed by something
 that is not a name (`${${MISSING-d}...`, `${ =...`, `${:=...`), where yq's own answer depends on a nested
 brace scan this does not model (a `${-}`, `${@}`, `${.}` or `${}` standing alone is literal text, as in
-yq); and a lone `${_` (yq prints it literally, `${_U}` is a variable). `${FOO^^}`, `${FOO:1}`,
+yq); and a `${_ ...}` or `${_}` that is closed (yq prints it literally, `${_U}` is a variable). `${FOO^^}`, `${FOO:1}`,
 `${FOO/a/b}` and `${FOO:?m}` are `$FOO` in yq, which is mirrored.
+Which texts are `closing brace expected` follows yq's lexer, an unnamed `${` included (`a${`, `${-`, `${:}`), and was fuzzed separately ([#10287](https://github.com/rust-works/succinctly/issues/10287)).
 An operand (`d` of `${X:-d}`) is substituted only when it is a lone `$Y`; from its first plain text on it is literal up to the `}`, so `${X:-/home/$Y}` is `/home/$Y` and `envsubst(nu)` does not ask for `Y` (#10204).
 The rest of yq's token stream there is mirrored too: `${X:-$Y.z}` is `.z`, the operator after a variable wins (`${X:-$Y+z}` is `${X+z}`), a single character between a variable and the `}` is lost (`${X:-a$Y/}` is `a$Y`), `${X:-${Y}}` is a variable named `{Y` and a stray `}`, and a line break before the `}` is `closing brace expected`.
-An operand holding a lone `$_` (`${X:-$_}`) makes yq loop forever; here the `$_` is text.
+An operand holding a lone `$_` (`${X:-$_}`) makes yq loop forever; here the `$_` is text, and `closing brace expected` with no `}` at all.
 A `${` followed by a blank or `#` and then no name (`${ }`, `${  FOO}`) is still read as a variable, where yq mostly prints it as written.
 `envsubst` refuses a node whose tag is not `!!str`, as yq does, an alias and a `!foo x` among them ([#10250](https://github.com/rust-works/succinctly/issues/10250)).
 Still different: the refusal reads the document's node, so `envsubst` still substitutes where the value reaching it is a copy with no tag, as on the right side of `=` (`.c = (.a | envsubst)`), after an earlier write (`.c = 1 | .a |= envsubst`), out of a collection (`[.a] | .[] | envsubst`), in a `|=` whose left side is more than navigation (`(.a | select(. != "")) |= envsubst`), under `with` (`with(.a; . |= envsubst)`, `with(.a; . = envsubst)`), and in `map`, `map_values` and `with_entries` (`.a | map(envsubst)`, `.a |= map_values(envsubst)`, `.m |= with_entries(.value |= envsubst)`).
