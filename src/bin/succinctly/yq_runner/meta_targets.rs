@@ -3142,6 +3142,13 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     if effectful {
         return None;
     }
+    // #10215: a selection by `parent` or `path` that the owned route does not place drops the
+    // write there. Where nothing else asks for the cursor, a target it cannot resolve runs as
+    // written instead of refusing.
+    let by_place =
+        !has_aliases && !has_merge_keys && tail.is_empty() && selects_by_place(navigation);
+    let only_place = by_place && !filters;
+    filters |= by_place;
     // #9330: what paths cannot write of a wildcard. One that matches nothing names its pattern as
     // a key, and a step after one can name a missing node; yq's traversal creates both. A `del()`
     // creates only under a bracket wildcard, which turns the `null` it indexes into a mapping. Nor
@@ -3240,7 +3247,7 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
         return None;
     }
     let navigation_expr = Expr::pipe(navigation.iter().map(|stage| (*stage).clone()).collect());
-    let refusal = |why: &str| (!only_alias_tag).then(|| path_refusal(why));
+    let refusal = |why: &str| (!only_alias_tag && !only_place).then(|| path_refusal(why));
     if inexact {
         return refusal(
             "this document holds what yq reads differently in that selection (an alias, a merge \
@@ -3384,6 +3391,68 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
 }
 
 const UNRESOLVED_SELECTION: &str = "the selection could not be resolved on the document";
+
+/// Whether a `select` of `navigation` reads `parent` or `path` where only the cursor places it
+/// (#10215): not behind `...`, with no step in such a condition but one inside a pipe from `path`
+/// (yq reads `parent["k"]` otherwise than the cursor does), and not a target of fields, indexes and
+/// `[]` whose conditions the owned route places itself (#9644).
+fn selects_by_place(navigation: &[&Expr]) -> bool {
+    fn reads_place(cond: &Expr) -> bool {
+        jq::walk::any_subexpr(cond, &mut |e| {
+            matches!(
+                e,
+                Expr::Builtin(Builtin::PathNoArg | Builtin::Parent | Builtin::ParentN(_))
+            )
+        })
+    }
+    // `e` with each pipe that starts at `path` taken out.
+    fn without_path_pipes(e: &Expr) -> Expr {
+        match e {
+            Expr::Pipe(stages)
+                if stages.first().is_some_and(|first| {
+                    matches!(strip_parens(first), Expr::Builtin(Builtin::PathNoArg))
+                }) =>
+            {
+                Expr::Identity
+            }
+            _ => jq::walk::map_subexprs(e, &mut without_path_pipes),
+        }
+    }
+    let (mut reads, mut steps, mut keys) = (false, false, false);
+    for stage in navigation {
+        jq::walk::any_subexpr(stage, &mut |e| {
+            match e {
+                Expr::RecursiveDescentWithKeys => keys = true,
+                Expr::Builtin(Builtin::Select(cond)) if reads_place(cond) => {
+                    reads = true;
+                    steps |= jq::walk::any_subexpr(&without_path_pipes(cond), &mut |part| {
+                        matches!(
+                            part,
+                            Expr::Field(_)
+                                | Expr::Index { .. }
+                                | Expr::Slice { .. }
+                                | Expr::Iterate
+                                | Expr::IndexExpr { .. }
+                                | Expr::SliceExpr { .. }
+                        )
+                    });
+                }
+                _ => {}
+            }
+            false
+        });
+    }
+    reads
+        && !steps
+        && !keys
+        && !navigation.iter().all(|stage| match strip_parens(stage) {
+            Expr::Identity | Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
+            select @ Expr::Builtin(Builtin::Select(cond)) => {
+                !reads_place(cond) || jq::yq_places_select(select)
+            }
+            _ => false,
+        })
+}
 
 /// The target of a write that is refused.
 fn path_refusal(why: &str) -> Expr {
