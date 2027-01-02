@@ -20609,6 +20609,73 @@ mod update_pos {
         push_tree(tree, prefix, meta)
     }
 
+    /// The path of an update whose body is `unique_by`, `sort_by` or `group_by` of a bare `tag`,
+    /// `type` or `kind`, where the nodes of the document can answer it otherwise than the values
+    /// (#10244): the value alone answers `!!str` for `!Ref A` and for a plain date, so
+    /// `.R |= unique_by(tag)` dropped nodes.
+    ///
+    /// Not in a document with an alias, whose `tag` is `""` and whose value has another.
+    #[cold]
+    #[inline(never)]
+    fn path_of_by_tag_update<'e, C: DocumentCursor>(
+        expr: &'e Expr,
+        cursor: &C,
+    ) -> Option<&'e Expr> {
+        let Expr::Update { path, filter } = strip_parens(expr) else {
+            return None;
+        };
+        let Expr::Builtin(Builtin::SortBy(key) | Builtin::GroupBy(key) | Builtin::UniqueBy(key)) =
+            strip_parens(filter)
+        else {
+            return None;
+        };
+        (matches!(strip_parens(key), Expr::Builtin(b) if super::is_yq_exact_node_getter(b))
+            && !cursor.document_has_aliases()
+            && (cursor.word_keys_may_have_notes() || holds_timestamp(cursor, 0)))
+        .then_some(&**path)
+    }
+
+    /// The node that `path`, of keys and indexes alone, steps to from `tree`.
+    fn node_at<'t>(tree: &'t PosNode, path: &Expr) -> Option<&'t PosNode> {
+        match strip_parens(path) {
+            Expr::Identity => Some(tree),
+            // `.a*` is yq's wildcard key.
+            Expr::Field(name) if !name.contains(['*', '?']) => {
+                tree.step(&OwnedValue::String(name.as_str().into()))
+            }
+            Expr::Index { idx, .. } => tree.step(&OwnedValue::Int(*idx)),
+            Expr::Pipe(stages) => stages.iter().try_fold(tree, node_at),
+            _ => None,
+        }
+    }
+
+    /// Whether a value at or below `cursor` is a plain timestamp, which yq tags `!!timestamp`.
+    fn holds_timestamp<C: DocumentCursor>(cursor: &C, depth: usize) -> bool {
+        if depth >= MAX_NESTING_DEPTH {
+            return false; // patchcov: coverage tolerate-line reason="defensive: the same depth cap as build_tree's"
+        }
+        let value = cursor.value();
+        if let Some(mut fields) = value.as_object() {
+            while let Some((_, member, next)) = fields.uncons_cursors() {
+                if holds_timestamp(&member, depth + 1) {
+                    return true;
+                }
+                fields = next;
+            }
+            false
+        } else if let Some(mut items) = value.as_array() {
+            while let Some((item, next)) = items.uncons_cursor() {
+                if holds_timestamp(&item, depth + 1) {
+                    return true;
+                }
+                items = next;
+            }
+            false
+        } else {
+            super::plain_timestamp(cursor, &value)
+        }
+    }
+
     #[cold]
     #[inline(never)]
     pub(crate) fn enter_bridge<C: DocumentCursor>(
@@ -20632,7 +20699,10 @@ mod update_pos {
                     expr,
                     &mut |e| matches!(e, Expr::Update { filter, .. } if super::expr_reads_value_meta_mask(filter, super::META_ALL_GETTERS & !super::META_POS, false)),
                 );
-            if wants_pos || wants_meta {
+            let by_tag = (sourced && !climb_to_root && !wants_pos && !wants_meta)
+                .then(|| path_of_by_tag_update(expr, c))
+                .flatten();
+            if wants_pos || wants_meta || by_tag.is_some() {
                 let mut root = *c;
                 if climb_to_root {
                     while let Some(parent) = root.document_parent() {
@@ -20641,17 +20711,25 @@ mod update_pos {
                 }
                 let mut budget = MAX_POS_NODES;
                 let tree = build_tree(&root, 0, &mut budget);
-                let meta = wants_meta
-                    .then(|| {
-                        collect_node_meta(
-                            &tree,
-                            &root,
-                            super::expr_reads_value_meta_mask(expr, 0, true),
-                        )
-                    })
-                    .flatten();
-                POS_STACK.with(|s| s.borrow_mut().push(Some((tree, meta))));
-                bits |= 2;
+                // A by-tag update needs its one target to be a list, and the tree to be whole.
+                let usable = by_tag.is_none_or(|path| {
+                    budget > 0
+                        && node_at(&tree, path)
+                            .is_some_and(|n| matches!(n.children, PosChildren::Seq(_)))
+                });
+                if usable {
+                    let meta = (wants_meta || by_tag.is_some())
+                        .then(|| {
+                            collect_node_meta(
+                                &tree,
+                                &root,
+                                super::expr_reads_value_meta_mask(expr, 0, true),
+                            )
+                        })
+                        .flatten();
+                    POS_STACK.with(|s| s.borrow_mut().push(Some((tree, meta))));
+                    bits |= 2;
+                }
             }
         }
         if let Some(tok) = throwaway {
