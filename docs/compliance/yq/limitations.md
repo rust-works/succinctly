@@ -3512,6 +3512,10 @@ same expression already answered without the consumer around it.
   but routes through the same eager, escape-clearing `fanout_arg` machinery `FirstOnly`/
   `RejectMany` already use. Confirmed by
   `test_yq_contains_gate_emits_nothing_when_the_argument_escapes_1553` and its siblings.
+- **`contains` of a missing key** ([#10242](https://github.com/rust-works/succinctly/issues/10242), fixed for plain paths).
+  yq evaluates the argument read-only, so `.m | contains(.q)` prints nothing and `.m | contains(.x, .q)` prints only the answer for `.x`.
+  `succinctly yq` does the same where every stage of the argument is a plain key or `.`, joined by pipes, commas, parentheses or `?`.
+  An argument with any other stage anywhere in it (`$v.q`, `.q | length`, `.q[]`, `.q | {}`) is evaluated as before, reading a missing key as `null`.
 - **`contains`/`inside` on a top-level kind mismatch** ([#1649](https://github.com/rust-works/succinctly/issues/1649),
   now closed). `f_contains`'s `jq_kind(a) != jq_kind(b)` screen raises
   `EvalError::containment_check` unconditionally in jq mode — correct there — but real yq
