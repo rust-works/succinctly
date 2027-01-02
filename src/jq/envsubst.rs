@@ -63,6 +63,8 @@ fn substitute(
     errors: &mut Vec<String>,
 ) -> String {
     let mut out = String::with_capacity(chars.len());
+    // Where scans for a `}` have been, see `operator_and_operand`.
+    let mut seen: Vec<u8> = Vec::new();
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
@@ -86,7 +88,9 @@ fn substitute(
                 i += 1;
             }
             Some('{') => {
-                if let Some((consumed, value)) = braced(&chars[i + 2..], flags, lookup, errors) {
+                seen.resize(chars.len(), 0);
+                let (rest, seen) = (&chars[i + 2..], &mut seen[i + 2..]);
+                if let Some((consumed, value)) = braced(rest, seen, flags, lookup, errors) {
                     out.push_str(&value);
                     i += 2 + consumed;
                 } else {
@@ -354,8 +358,14 @@ enum Operand {
 /// (`${X:-$Y.z}` is `.z`). After a variable an operator may follow, which replaces the one before it
 /// (`${X:-$Y+z}` is `${X+z}`), or else one character (two after a `:`) is read as the start of the
 /// next token, and lost if the `}` comes first (`${X:-a$Y/}` is `a$Y`).
+///
+/// `seen` (as long as `rest`) marks the states earlier scans passed through. Where the walk goes
+/// from a state does not depend on where it began, and a scan that found its `}` consumed every
+/// position it marked, so reaching a marked state means no `}`: many unclosed `${_` on one line
+/// are scanned once, not once each.
 fn operator_and_operand(
     rest: &[char],
+    seen: &mut [u8],
     mut pos: usize,
 ) -> Option<(usize, Option<Operator>, Option<Operand>)> {
     let mut operator = None;
@@ -365,6 +375,15 @@ fn operator_and_operand(
     let mut previous = 0;
     let mut after_variable = true;
     loop {
+        // The state is the position and the two flags, once no character is pending.
+        if let Some(marks) = seen.get_mut(pos).filter(|_| token == pos) {
+            let opens = rest[previous..].starts_with(&['$', '{']);
+            let state = 1 << (u8::from(after_variable) | (u8::from(opens) << 1));
+            if *marks & state != 0 {
+                return None;
+            }
+            *marks |= state;
+        }
         let c = match rest.get(pos) {
             None | Some('\n' | '\r') => return None,
             Some('}') => return Some((pos + 1, operator, operand)),
@@ -414,6 +433,7 @@ fn operator_and_operand(
 /// consumed (closing brace included) and what it stands for, or `None` with no `}` on its line.
 fn braced(
     rest: &[char],
+    seen: &mut [u8],
     flags: EnvsubstFlags,
     lookup: &dyn Fn(&str) -> Option<String>,
     errors: &mut Vec<String>,
@@ -424,7 +444,7 @@ fn braced(
     let name_len = 1 + rest_of_name.count();
     let name: String = rest[..name_len].iter().collect();
     let name = name.trim_end();
-    let (consumed, operator, operand) = operator_and_operand(rest, name_len)?;
+    let (consumed, operator, operand) = operator_and_operand(rest, seen, name_len)?;
     let value = lookup(name);
     let out = match (operator, operand, value) {
         (Some(Operator::Empty), Some(_), Some(value)) if !value.is_empty() => value,

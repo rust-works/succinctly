@@ -2,9 +2,10 @@
 //! Every row was captured from yq v4.53.3 with `SUCCINCTLY_T1=bar`, `SUCCINCTLY_T2=` (set, empty)
 //! and `SUCCINCTLY_T0` unset.
 
+use std::io::Write;
 use std::process::{Command, Stdio};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 /// (text, `envsubst`, `envsubst(nu, ne)`): the output, or the error.
 type Row = (
@@ -109,4 +110,36 @@ fn a_name_left_open_after_a_lone_underscore_is_refused_10287() -> Result<()> {
         "envsubst",
         Err("closing brace expected"),
     )
+}
+
+/// Every `${_` is text to yq. Each must not rescan the rest of the line: at this size that took
+/// billions of steps. The text is too long for an environment variable on some platforms.
+#[test]
+#[allow(clippy::literal_string_with_formatting_args)]
+fn many_unclosed_lone_underscores_on_one_line_are_scanned_once_10287() -> Result<()> {
+    for (tail, want_code) in [("", 0), ("\\n}", 0), ("$a:}", 1)] {
+        let text = "${_".repeat(40_000);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_succinctly"))
+            .args(["yq", "-r", ".a | envsubst"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child
+            .stdin
+            .take()
+            .context("no stdin")?
+            .write_all(format!("{{\"a\": \"{text}{tail}\"}}\n").as_bytes())?;
+        let output = child.wait_with_output()?;
+        assert_eq!(output.status.code(), Some(want_code), "{tail:?}");
+        let (stdout, stderr) = if want_code == 0 {
+            let tail = tail.replace("\\n", "\n");
+            (format!("{text}{tail}\n"), "")
+        } else {
+            (String::new(), "Error: closing brace expected\n")
+        };
+        assert!(String::from_utf8(output.stdout)? == stdout, "{tail:?}");
+        assert_eq!(String::from_utf8(output.stderr)?, stderr, "{tail:?}");
+    }
+    Ok(())
 }
