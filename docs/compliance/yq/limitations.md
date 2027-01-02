@@ -4873,6 +4873,13 @@ A `del()` argument, an assignment target (`=`, `|=`, the compound operators, `st
 Not matched, all as before: `del((A + B)[.k])` with a computed key, `del((A + B)[0] | select(.))` with the key piped into another stage, and a write through a whole-number key past 2^63 (`(A + B)[9.3e18] = 1`) fail with `Invalid path expression` where yq leaves the document alone.
 `(A + B)[.k]` over an array head with a mapping-valued key words its error differently.
 
+### A path step written after `del(...)` ([#10254](https://github.com/rust-works/succinctly/issues/10254)) — resolved for steps; operators remain
+
+yq reads the steps written after `del(X)` as part of what it deletes: `del(X).k`, `del(X)[0]`, `del(X)[]` and slices are `del((X).k)` and so on, and `succinctly yq` reads them the same way.
+`succinctly jq` keeps jq's reading, which applies the step to the result of the deletion.
+Not matched: an operator written after `del(X)` also joins the argument in yq (`del(.a).k == 1` deletes `.a.k`), where here it applies to the result of the deletion.
+After a step, an assignment (`del(.a).k = 1`) prints the document unchanged, as `del(.a.k) = 1` does here, where yq prints nothing.
+
 ### `//` maps per left output and keeps a falsy left value when the right side is empty — resolved ([#2817](https://github.com/rust-works/succinctly/issues/2817)); yq's auto-creating key lookup remains
 
 Real yq v4.53.3's `L // R` is not jq's collect-then-fallback. Captured live when
