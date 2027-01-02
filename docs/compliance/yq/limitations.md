@@ -2126,6 +2126,8 @@ What is still different, each a place that has not been taught the entries (an e
 
 - **`sort_keys`** stable-sorts every entry of a repeated key (`a: 1 / a: 2 / b: 3` stays `{"a":1,"a":2,"b":3}`).
   yq copies the last value over the earlier entries (`{"a":2,"a":2,"b":3}`), which would destroy a document value, so this is a recorded divergence (ADR-0018, ADR-0027 P4, #5426).
+- **CSV and TSV columns** are matched by a key's text (#10217).
+  Where two keys of one mapping share it with different types (`- {1: x, "1": y}`), both columns hold the first entry's value (`x,x`), where yq gives each type its own (`x,y`).
 - **An anchor on an earlier entry's value** and anchors or aliases among the members of an earlier container entry are kept since [#5426](https://github.com/rust-works/succinctly/issues/5426), and checked by the soundness pass in printed order (`a: &x 1` / `b: *x` / `a: 2` and `t:` / `  a: &x 1` / `  b: *x` / `t: 2` keep both the anchor and the alias under `-P .`, `[.] | .[0]`, and writes, while `del(.a)`, `explode(.m)`, or a reversed order drops any dangling alias per ADR-0017).
   Each entry's own key keeps its quoting, tag, comment and anchor since [#9254](https://github.com/rust-works/succinctly/issues/9254), and since [#9263](https://github.com/rust-works/succinctly/issues/9263) an anchor on an earlier key stays on that key and resolves aliases after it in printed order (`&a k: 1` / `k: 2` / `b: *a` and `&q "1": a` / `1: b` / `c: *q` keep both the anchor and the alias, as yq does).
   An alias used as a repeated key is still written as its text (`a: &v x` / `*v : 1` / `x: 2` prints `x: 1` / `x: 2`).
