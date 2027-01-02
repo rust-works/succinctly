@@ -3022,7 +3022,16 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                             }
                             // #1485/#1881: rounded up from the field's own
                             // (compact-adjusted) column.
-                            let child_indent = deeper_yaml_indent(indent, indent_spaces, unit);
+                            let mut child_indent = deeper_yaml_indent(indent, indent_spaces, unit);
+                            // #10238: under yq's `-c` a sequence under a key stands two columns
+                            // back. Only the encoders reach this: `-c` output is not streamed.
+                            if !explicit_key
+                                && unit == ' '
+                                && crate::jq::presentation_src::compact_seq_indent()
+                                && self.index.is_sequence_at_bp(value.bp_pos)
+                            {
+                                child_indent.truncate(child_indent.len().saturating_sub(2));
+                            }
                             // An anchor, a tag or a comment on the `:` line keeps the first entry
                             // off it (#4950: `? key` / `: &a` / `  a: 1`, `? key` / `: # c` /
                             // `  a: 1`).

@@ -721,6 +721,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         unwrap_scalar,
         reads_toml: string_format == Some(TranscodedInput::Toml),
         indent: encoder_indent,
+        compact_seq_indent: args.yaml_compact_seq_indent,
         // `to_xml` indents by two whatever `-I` says, as yq's does.
         xml: XmlOptions {
             indent: 2,
