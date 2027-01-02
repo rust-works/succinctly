@@ -57184,8 +57184,10 @@ fn test_reduce_register_reentry_is_jq_mode_only_on_the_write_side_2632() -> Resu
 /// the first pass changed yq-mode text to jq's with no yq oracle behind it.
 #[test]
 fn test_flatten_negative_depth_widening_is_jq_mode_only_2747() -> Result<()> {
-    // Unaffected: same wording succinctly yq raised before #2747.
-    let (_stdout, stderr, code) = run_yq_stdin_with_stderr("[[1]] | flatten(-1)", "null\n", &[])?;
+    // Unaffected: same wording succinctly yq raised before #2747. Without `--jq-extensions`
+    // these arguments are now refused at parse time (#10284, `tests/yq_cli/i10284.rs`).
+    let ext = &["--jq-extensions"];
+    let (_stdout, stderr, code) = run_yq_stdin_with_stderr("[[1]] | flatten(-1)", "null\n", ext)?;
     assert_eq!(code, 1, "stderr: {stderr:?}");
     assert!(
         stderr.contains("depth must be non-negative"),
@@ -57197,7 +57199,7 @@ fn test_flatten_negative_depth_widening_is_jq_mode_only_2747() -> Result<()> {
     );
 
     for filter in ["[[1]] | flatten(null)", "[[1]] | flatten(false)"] {
-        let (_stdout, stderr, code) = run_yq_stdin_with_stderr(filter, "null\n", &[])?;
+        let (_stdout, stderr, code) = run_yq_stdin_with_stderr(filter, "null\n", ext)?;
         assert_eq!(code, 1, "`{filter}` -- stderr: {stderr:?}");
         assert!(
             stderr.contains("expected number, got non-number"),
@@ -57222,8 +57224,9 @@ fn test_flatten_negative_depth_widening_is_jq_mode_only_2747() -> Result<()> {
 /// succeed in yq mode instead of erroring.
 #[test]
 fn test_flatten_depth_widening_is_jq_mode_only_2755() -> Result<()> {
+    // Without `--jq-extensions` the float is refused at parse time (#10284).
     let (_stdout, stderr, code) =
-        run_yq_stdin_with_stderr("[[1,[2]],3] | flatten(2.0)", "null\n", &[])?;
+        run_yq_stdin_with_stderr("[[1,[2]],3] | flatten(2.0)", "null\n", &["--jq-extensions"])?;
     assert_eq!(code, 1, "stderr: {stderr:?}");
     assert!(
         stderr.contains("expected number, got non-number"),

@@ -149,11 +149,14 @@ fn refusals_of_flatten_and_group_by_before_a_descent_4223() -> Result<()> {
     for filter in [
         ".b | flatten | [..]",
         ".b | group_by(.) | [..]",
-        r#".z | flatten("a") | [..]"#,
         r#".h | group_by(error("e")) | [..]"#,
     ] {
         let (_, _, code) = run_yq_stdin_with_stderr(filter, DOC, JSON)?;
         assert_ne!(code, 0, "{filter}");
     }
+    // A string depth parses only under `--jq-extensions` (#10284), and is refused on running.
+    let args = [JSON, &["--jq-extensions"]].concat();
+    let (_, _, code) = run_yq_stdin_with_stderr(r#".z | flatten("a") | [..]"#, DOC, &args)?;
+    assert_ne!(code, 0);
     Ok(())
 }
